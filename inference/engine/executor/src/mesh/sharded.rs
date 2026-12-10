@@ -2448,6 +2448,34 @@ impl ShardedVisionRuntime {
         })
     }
 
+    pub fn is_bound(&self) -> bool {
+        self.program.is_some()
+    }
+
+    pub(crate) fn binding_constant_allocations(&self) -> Result<Vec<u64>, String> {
+        self.loader.binding_constant_allocations()
+    }
+
+    pub(crate) fn ensure_program_bound(
+        &mut self,
+        charges: &Charges,
+        attested: &AttestedPrograms,
+        definition: &ModelDefinition,
+    ) -> Result<(), String> {
+        if self.program.is_some() {
+            return Ok(());
+        }
+        let resident = self
+            .loader
+            .load(charges)
+            .map_err(|e| format!("sharded vision weight import failed: {e}"))?;
+        let program = attested
+            .bind_vision(charges, resident, definition)
+            .map_err(|e| format!("sharded vision bind failed: {e}"))?;
+        self.program = Some(Box::new(program));
+        Ok(())
+    }
+
     pub(crate) fn encode(
         &mut self,
         charges: &Charges,
@@ -2455,16 +2483,7 @@ impl ShardedVisionRuntime {
         definition: &ModelDefinition,
         prepared: &magnitude_family_contracts::PreparedVisionInput,
     ) -> Result<Vec<u8>, String> {
-        if self.program.is_none() {
-            let resident = self
-                .loader
-                .load(charges)
-                .map_err(|e| format!("sharded vision weight import failed: {e}"))?;
-            let program = attested
-                .bind_vision(charges, resident, definition)
-                .map_err(|e| format!("sharded vision bind failed: {e}"))?;
-            self.program = Some(Box::new(program));
-        }
+        self.ensure_program_bound(charges, attested, definition)?;
 
         let cell = usize::try_from(self.cell_rows)
             .map_err(|_| "vision merge area exceeds host domain".to_owned())?;
@@ -2669,8 +2688,16 @@ impl ShardedDrafterRuntime {
         returned
     }
 
+    pub fn is_bound(&self) -> bool {
+        self.program.is_some()
+    }
+
+    pub(crate) fn binding_constant_allocations(&self) -> Result<Vec<u64>, String> {
+        self.loader.binding_constant_allocations()
+    }
+
     #[inline(never)]
-    fn ensure_program_bound(
+    pub(crate) fn ensure_program_bound(
         &mut self,
         attested: &AttestedPrograms,
         definition: &ModelDefinition,
@@ -2844,10 +2871,7 @@ impl ShardedDrafterRuntime {
         }
 
         let steps = proposals.len();
-        let advance_rows = match form {
-            crate::DraftForm::Chained => tokens.len().saturating_add(steps.saturating_sub(1)),
-            crate::DraftForm::Block => tokens.len(),
-        };
+        let advance_rows = operation.row_count();
         let demands = head_seq.demands(advance_rows);
         if let Err(e) = self.head_bindings.provision(&demands, 1) {
             return Err((
@@ -2855,7 +2879,12 @@ impl ShardedDrafterRuntime {
                 format!("provision sharded drafter head state: {e}"),
             ));
         }
-        let advance = match magnitude_state::OwnedStateAdvance::begin(head_seq, advance_rows) {
+        let advance = match magnitude_state::OwnedStateAdvance::begin_rows(
+            head_seq,
+            operation.committed_rows(),
+            operation.acceptable_rows(),
+            operation.front_rows(),
+        ) {
             Ok(adv) => adv,
             Err((seq_back, e)) => {
                 return Err((
@@ -7713,6 +7742,15 @@ impl ShardedRank {
                                 fixed_owned.push((c.port().clone(), t.clone()));
                                 all_constants.push(t);
                             }
+                            if let Some(g_port) = step_inputs
+                                .as_ref()
+                                .and_then(|si| si.guesses.as_ref())
+                            {
+                                let zeros = Tensor::zeros(&graph_charges, Element::i32(), &[rows, 2])
+                                    .map_err(|e| format!("block {block_idx} {label} zero guesses: {e}"))?;
+                                fixed_owned.push((g_port.clone(), zeros.clone()));
+                                all_constants.push(zeros);
+                            }
                             let fixed_refs: Vec<(&NativePort, &Tensor)> =
                                 fixed_owned.iter().map(|(p, t)| (p, t)).collect();
                             let bound = plan
@@ -9106,6 +9144,15 @@ impl ShardedRank {
                         let t = const_cache.tensor(c)?;
                         f_fixed_owned.push((c.port().clone(), t.clone()));
                         all_constants.push(t);
+                    }
+                    if let Some(g_port) = f_step_inputs
+                        .as_ref()
+                        .and_then(|si| si.guesses.as_ref())
+                    {
+                        let zeros = Tensor::zeros(&graph_charges, Element::i32(), &[rows, 2])
+                            .map_err(|e| format!("block {block_idx} ffn zero guesses: {e}"))?;
+                        f_fixed_owned.push((g_port.clone(), zeros.clone()));
+                        all_constants.push(zeros);
                     }
                     let f_fixed_refs: Vec<(&NativePort, &Tensor)> =
                         f_fixed_owned.iter().map(|(p, t)| (p, t)).collect();
@@ -13291,6 +13338,68 @@ impl ShardedMeshExecutor {
     /// allocated on the device (and a single-slab tail-relocation cushion for
     /// streamed banks so blocked-tail relocation never collides with an
     /// over-expanded expert bank).
+    /// Device VRAM required by `rank` to lazily import and bind its still-unbound
+    /// optional components (`ShardedDrafterRuntime` and/or `ShardedVisionRuntime`).
+    ///
+    /// Returns `(drafter_resident_and_constants, vision_resident_and_constants, peak_upload)`.
+    /// Once a component is bound, its resident weights and binding constants are
+    /// live on the device and already reflected in the device reading, while its
+    /// transient upload staging is released, so its reserve drops to `0`.
+    fn rank_unbound_optional_component_bytes(rank: &ShardedRank) -> (u64, u64, u64) {
+        let demands = rank.load_plan.weight_demands().ok();
+        let device_weight_bytes = |idx: usize| -> u64 {
+            demands
+                .as_ref()
+                .and_then(|d| d[idx].checked_bytes().and_then(|b| b.checked_sub(d[idx].host)))
+                .unwrap_or(0)
+        };
+        let (drafter_resident, drafter_upload) = match rank.drafter.as_deref() {
+            Some(drafter) if !drafter.is_bound() => {
+                let weights = device_weight_bytes(1);
+                let constants = drafter
+                    .binding_constant_allocations()
+                    .ok()
+                    .and_then(|allocs| {
+                        crate::planning::device_claim_bytes_for_allocations(
+                            rank.device.backend(),
+                            allocs,
+                            None,
+                        )
+                        .ok()
+                    })
+                    .unwrap_or(0);
+                (
+                    weights.saturating_add(constants),
+                    rank.load_plan.head_upload_peak_bytes(),
+                )
+            }
+            _ => (0, 0),
+        };
+        let (vision_resident, vision_upload) = match rank.vision.as_deref() {
+            Some(vision) if !vision.is_bound() => {
+                let weights = device_weight_bytes(2);
+                let constants = vision
+                    .binding_constant_allocations()
+                    .ok()
+                    .and_then(|allocs| {
+                        crate::planning::device_claim_bytes_for_allocations(
+                            rank.device.backend(),
+                            allocs,
+                            None,
+                        )
+                        .ok()
+                    })
+                    .unwrap_or(0);
+                (
+                    weights.saturating_add(constants),
+                    rank.load_plan.vision_upload_peak_bytes(),
+                )
+            }
+            _ => (0, 0),
+        };
+        (drafter_resident, vision_resident, drafter_upload.max(vision_upload))
+    }
+
     fn rank_device_growth_reserve(&self, rank_idx: usize, mesh_occupied: u64) -> u64 {
         let Some(rank) = self.ranks.get(rank_idx) else {
             return 0;
@@ -13317,6 +13426,16 @@ impl ShardedMeshExecutor {
                 .saturating_add(class_reserve)
                 .saturating_add(recorded_demand);
         }
+        // Protect VRAM needed by any still-unbound lazy optional components
+        // (rank-0 speculative drafter and/or vision encoder) so elastic
+        // `ExpertBank` growth at load or during serving cannot starve their
+        // first import.
+        let (drafter_res, vision_res, optional_upload) =
+            Self::rank_unbound_optional_component_bytes(rank);
+        reserve = reserve
+            .saturating_add(drafter_res)
+            .saturating_add(vision_res)
+            .saturating_add(optional_upload);
         let startup_state = rank.state_plan.startup_state_bytes().unwrap_or(0);
         let p = self.ranks.len().max(1) as u64;
         let per_rank_occupied = mesh_occupied / p;
@@ -13325,6 +13444,59 @@ impl ShardedMeshExecutor {
         // against blocked-tail relocation / new-slab growth while streamed.
         let tail_cushion = startup_state.min(256 << 20);
         reserve.saturating_add(unallocated_startup.max(tail_cushion))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn rank_unbound_optional_reserve_bytes(&self, rank_idx: usize) -> (u64, u64, u64) {
+        self.ranks
+            .get(rank_idx)
+            .map_or((0, 0, 0), Self::rank_unbound_optional_component_bytes)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn rank_device_growth_reserve_for_test(
+        &self,
+        rank_idx: usize,
+        mesh_occupied: u64,
+    ) -> u64 {
+        self.rank_device_growth_reserve(rank_idx, mesh_occupied)
+    }
+
+    /// Synchronously reclaim at least `need_bytes` of evictable streamed
+    /// `ExpertBank` VRAM on a single rank via `DeviceLedgers::reclaim`,
+    /// installing a brief per-rank growth backoff so background polling does
+    /// not immediately re-expand into the freed VRAM before the caller's
+    /// retrying allocation completes.
+    fn reclaim_streamed_bank_on_rank(&mut self, rank_idx: usize, need_bytes: u64) -> u64 {
+        if !self.has_any_streamed_bank || self.quarantined || need_bytes == 0 {
+            return 0;
+        }
+        let Some(rank) = self.ranks.get(rank_idx) else {
+            return 0;
+        };
+        let Some(ledgers) = rank.resident.ledgers.as_ref() else {
+            return 0;
+        };
+        if rank.bank.is_none() {
+            return 0;
+        }
+        let reclaimed = ledgers
+            .device()
+            .reclaim(need_bytes, crate::memory::ledger::ReliefBoundary::Idle);
+        if reclaimed > 0 {
+            let backoff_until = std::time::Instant::now() + std::time::Duration::from_secs(8);
+            if let Some(slot) = self.rank_growth_backoff.get_mut(rank_idx) {
+                *slot = Some((backoff_until, 1));
+            }
+            tracing::info!(
+                rank = rank_idx,
+                need = need_bytes,
+                reclaimed,
+                slots = rank.bank.as_ref().map_or(0, |b| b.slots()),
+                "multi-GPU rank synchronously reclaimed streamed expert bank VRAM"
+            );
+        }
+        reclaimed
     }
 
     /// Synchronously reclaim at least `need_bytes` of evictable streamed
@@ -13337,32 +13509,10 @@ impl ShardedMeshExecutor {
         if !self.has_any_streamed_bank || self.quarantined || need_bytes == 0 {
             return 0;
         }
-        let now = std::time::Instant::now();
-        let backoff_until = now + std::time::Duration::from_secs(8);
         let mut total_reclaimed = 0u64;
-        for (rank_idx, rank) in self.ranks.iter().enumerate() {
-            let Some(ledgers) = rank.resident.ledgers.as_ref() else {
-                continue;
-            };
-            if rank.bank.is_none() {
-                continue;
-            }
-            let reclaimed = ledgers
-                .device()
-                .reclaim(need_bytes, crate::memory::ledger::ReliefBoundary::Idle);
-            if reclaimed > 0 {
-                total_reclaimed = total_reclaimed.saturating_add(reclaimed);
-                if let Some(slot) = self.rank_growth_backoff.get_mut(rank_idx) {
-                    *slot = Some((backoff_until, 1));
-                }
-                tracing::info!(
-                    rank = rank_idx,
-                    need = need_bytes,
-                    reclaimed,
-                    slots = rank.bank.as_ref().map_or(0, |b| b.slots()),
-                    "multi-GPU rank synchronously reclaimed streamed expert bank VRAM"
-                );
-            }
+        for rank_idx in 0..self.ranks.len() {
+            total_reclaimed =
+                total_reclaimed.saturating_add(self.reclaim_streamed_bank_on_rank(rank_idx, need_bytes));
         }
         total_reclaimed
     }
@@ -14082,6 +14232,51 @@ impl ShardedMeshExecutor {
     /// Encode one prepared image on rank 0's vision tower and return its
     /// `[output_rows, H]` F32 feature bytes on host for broadcast as
     /// [`ConditioningOverlay`]s across all `P` ranks.
+    fn ensure_vision_bound(&mut self) -> Result<(), String> {
+        let needs_bind = self
+            .ranks
+            .first()
+            .and_then(|r| r.vision.as_deref())
+            .is_some_and(|v| !v.is_bound());
+        if !needs_bind {
+            return Ok(());
+        }
+        let first_attempt = {
+            let rank0 = self
+                .ranks
+                .first_mut()
+                .ok_or("sharded mesh executor has no rank 0")?;
+            let vision = rank0
+                .vision
+                .as_mut()
+                .ok_or("sharded mesh executor has no vision encoder loaded")?;
+            vision.ensure_program_bound(&rank0.charges, &rank0.attested, &rank0.definition)
+        };
+        let Err(first_err) = first_attempt else {
+            return Ok(());
+        };
+        let (_, vision_res, upload) = Self::rank_unbound_optional_component_bytes(&self.ranks[0]);
+        let need = vision_res.saturating_add(upload).max(256 << 20);
+        if let Some(rank0) = self.ranks.first_mut() {
+            rank0.pipelined_banks = None;
+            rank0.graphs.retain(|k, _| k.rows == 1);
+        }
+        let freed_state = self.reclaim_state_pools();
+        let freed_bank = self.reclaim_streamed_bank_on_rank(0, need);
+        if freed_state == 0 && freed_bank == 0 {
+            return Err(first_err);
+        }
+        let rank0 = self
+            .ranks
+            .first_mut()
+            .ok_or("sharded mesh executor has no rank 0")?;
+        let vision = rank0
+            .vision
+            .as_mut()
+            .ok_or("sharded mesh executor has no vision encoder loaded")?;
+        vision.ensure_program_bound(&rank0.charges, &rank0.attested, &rank0.definition)
+    }
+
     pub fn encode_vision(
         &mut self,
         prepared: &magnitude_family_contracts::PreparedVisionInput,
@@ -14092,6 +14287,7 @@ impl ShardedMeshExecutor {
                     .into(),
             );
         }
+        self.ensure_vision_bound()?;
         let rank0 = self
             .ranks
             .first_mut()
@@ -14240,6 +14436,51 @@ impl ShardedMeshExecutor {
     /// Execute one rank-0 drafter transaction (`Operation::Head`) against
     /// `head_seq`, committing entry rows and returning proposed tokens in
     /// `Outcome::Head`.
+    fn ensure_drafter_bound(&mut self) -> Result<(), String> {
+        let needs_bind = self
+            .ranks
+            .first()
+            .and_then(|r| r.drafter.as_deref())
+            .is_some_and(|d| !d.is_bound());
+        if !needs_bind {
+            return Ok(());
+        }
+        let first_attempt = {
+            let rank0 = self
+                .ranks
+                .first_mut()
+                .ok_or("sharded mesh executor has no rank 0")?;
+            let drafter = rank0
+                .drafter
+                .as_mut()
+                .ok_or("sharded mesh executor has no drafter loaded")?;
+            drafter.ensure_program_bound(&rank0.attested, &rank0.definition)
+        };
+        let Err(first_err) = first_attempt else {
+            return Ok(());
+        };
+        let (drafter_res, _, upload) = Self::rank_unbound_optional_component_bytes(&self.ranks[0]);
+        let need = drafter_res.saturating_add(upload).max(256 << 20);
+        if let Some(rank0) = self.ranks.first_mut() {
+            rank0.pipelined_banks = None;
+            rank0.graphs.retain(|k, _| k.rows == 1);
+        }
+        let freed_state = self.reclaim_state_pools();
+        let freed_bank = self.reclaim_streamed_bank_on_rank(0, need);
+        if freed_state == 0 && freed_bank == 0 {
+            return Err(first_err);
+        }
+        let rank0 = self
+            .ranks
+            .first_mut()
+            .ok_or("sharded mesh executor has no rank 0")?;
+        let drafter = rank0
+            .drafter
+            .as_mut()
+            .ok_or("sharded mesh executor has no drafter loaded")?;
+        drafter.ensure_program_bound(&rank0.attested, &rank0.definition)
+    }
+
     pub fn step_drafter(
         &mut self,
         head_seq: magnitude_state::SequenceState,
@@ -14254,6 +14495,9 @@ impl ShardedMeshExecutor {
                 "sharded mesh executor is permanently quarantined after an uncertain GPU fault"
                     .into(),
             ));
+        }
+        if let Err(e) = self.ensure_drafter_bound() {
+            return Err((Some(head_seq), e));
         }
         let Some(rank0) = self.ranks.first_mut() else {
             return Err((Some(head_seq), "sharded mesh executor has no rank 0".into()));
@@ -26038,7 +26282,7 @@ mod tests {
         assert_ne!(bf16_bits, 0x8000, "BF16 NaN must not wrap to -0.0");
     }
 
-    fn run_streamed_bank_ep_p2_equivalence(test_name: &str, whole_bank: bool) {
+    fn run_streamed_bank_ep_p2_equivalence(test_name: &str, whole_bank: bool, rank0_fronts_target: bool) {
         let _placement = crate::test_support::process_placement();
         use crate::domain::fixtures::loaded::{fixture_valued, limits, load, Banked};
         use crate::memory::ledger::{CommittedKind, DeviceLedgers, LoadShape};
@@ -26453,6 +26697,15 @@ mod tests {
         for (rank, device) in devices.iter().enumerate() {
             let sharded_def = shard_model_definition(&definition, &shard_plan, rank)
                 .expect("shard_model_definition");
+            let rank_method = if rank == 0 && rank0_fronts_target {
+                PlannedMethod::Mtp {
+                    greedy_proposals: 2,
+                    sampled_proposals: 2,
+                    widths: crate::DraftWidths::Adaptive,
+                }
+            } else {
+                PlannedMethod::Plain
+            };
             let base_draft = ExecutionPlanner::prepare(
                 &selected_dev,
                 &pkg_manifest,
@@ -26462,11 +26715,17 @@ mod tests {
                     vision: false,
                 },
                 ExecutionPath::Native,
-                PlannedMethod::Plain,
+                rank_method,
                 KvCodec::Dense,
-                default_sharded_limits(max_rows),
+                default_sharded_limits_for_method(max_rows, rank_method),
             )
             .expect("prepare base draft");
+            if rank == 0 && rank0_fronts_target {
+                assert!(
+                    base_draft.load().fronts_target(),
+                    "MTP rank 0 streamed load plan must set fronts_target() so StepInputs.guesses is emitted"
+                );
+            }
             let whole = base_draft
                 .load()
                 .clone()
@@ -26825,12 +27084,17 @@ mod tests {
 
     #[test]
     fn streamed_bank_grouped_prefill_p2_matches_p1_no_doubling() {
-        run_streamed_bank_ep_p2_equivalence("streamed-bank-ep-p2-partial", false);
+        run_streamed_bank_ep_p2_equivalence("streamed-bank-ep-p2-partial", false, false);
     }
 
     #[test]
     fn streamed_bank_whole_decode_p2_matches_p1_no_doubling() {
-        run_streamed_bank_ep_p2_equivalence("streamed-bank-ep-p2-whole", true);
+        run_streamed_bank_ep_p2_equivalence("streamed-bank-ep-p2-whole", true, false);
+    }
+
+    #[test]
+    fn streamed_bank_whole_decode_p2_mtp_fronts_target_binds_zero_guesses() {
+        run_streamed_bank_ep_p2_equivalence("streamed-bank-ep-p2-mtp-guesses", true, true);
     }
 
     #[test]
