@@ -124,6 +124,22 @@ fn assembly(module: &[u32]) -> Result<String, NativeCompilationError> {
         .expect("a disassembly not printed is returned"))
 }
 
+/// Shader-level opt-in directive requesting call inlining in shipped SPIR-V
+/// regardless of the device's global `inline_calls` setting.
+///
+/// GLSL ignores unrecognized `#pragma` directives silently. Streaming landing
+/// shaders (`lib/streaming/land.glsl`) include this top-level directive so
+/// helper calls crossing `barrier()` and Workgroup LDS boundaries are always
+/// inlined (avoiding cross-call races on Windows `amdvlk64.dll` LLPC,
+/// Issue #355) without turning on global `InlineExhaustive` for general
+/// kernels (which crashes `amdvlk64.dll` LLPC in `vkCreateComputePipelines`,
+/// Issues #469/#473).
+pub const INLINE_CALLS_PRAGMA: &str = "#pragma seismic_inline_calls";
+
+fn requests_inline_calls(source: &str) -> bool {
+    source.lines().any(|line| line.trim() == INLINE_CALLS_PRAGMA)
+}
+
 /// [`compile`]'s module, and whether it reads its subgroups on some device:
 /// as formed for `environment`, or through a 32-lane hardware join, which
 /// is a subgroup operation on 64 lanes.
@@ -174,8 +190,9 @@ fn compiled(
     let reads_subgroups = !joins.is_empty() || uniformity::reads_subgroups(&sealed).map_err(malformed)?;
     let merges_returns =
         findings.relies_on_maximal_reconvergence && environment.merge_maximal_reconvergence_returns;
+    let inline_calls = environment.inline_calls || requests_inline_calls(source);
     Ok((
-        shipped(sealed, &joins, merges_returns, environment.inline_calls)?,
+        shipped(sealed, &joins, merges_returns, inline_calls)?,
         reads_subgroups,
     ))
 }
@@ -2475,6 +2492,47 @@ mod tests {
             count_op(&simple_inlined, OP_LOOP_MERGE),
             0,
             "expected no synthetic OpLoopMerge when no called helper has an early return"
+        );
+    }
+
+    /// A shader declaring top-level `#pragma seismic_inline_calls` inlines all
+    /// helper calls (including early-return helpers) even when the device
+    /// environment has `inline_calls: false` (e.g. `AMD_PROPRIETARY`), while
+    /// shaders without the pragma (or with it commented out) keep their calls
+    /// untouched.
+    #[test]
+    fn a_shader_with_inline_calls_pragma_inlines_when_env_inline_calls_is_false() {
+        const OP_FUNCTION_CALL: u32 = 57;
+        let calls = |module: &[u32]| {
+            seal::instructions(module)
+                .expect("valid module")
+                .into_iter()
+                .filter(|instruction| instruction.opcode == OP_FUNCTION_CALL)
+                .count()
+        };
+        let helper = "uint64_t early_helper(uint x) { if (x == 0u) return 0ul; return uint64_t(x) + 1ul; }";
+        let body = "data.x[gl_WorkGroupID.x] = early_helper(gl_WorkGroupID.x);";
+        let amd_env = seal::Environment {
+            maximal_reconvergence: true,
+            merge_maximal_reconvergence_returns: true,
+            inline_calls: false,
+            ..ENVIRONMENT
+        };
+
+        let with_pragma = source(&format!("{INLINE_CALLS_PRAGMA}\n{helper}"), body);
+        let inlined = compile(&with_pragma, "probe", amd_env).expect("compiles with pragma");
+        validate(&inlined).expect("valid SPIR-V");
+        assert_eq!(
+            calls(&inlined),
+            0,
+            "expected `#pragma seismic_inline_calls` to inline all helper calls even when env.inline_calls is false"
+        );
+
+        let commented_pragma = source(&format!("// {INLINE_CALLS_PRAGMA}\n{helper}"), body);
+        let kept = compile(&commented_pragma, "probe", amd_env).expect("compiles with commented pragma");
+        assert!(
+            calls(&kept) > 0,
+            "commented pragma must not trigger call inlining when env.inline_calls is false"
         );
     }
 

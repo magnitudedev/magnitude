@@ -68,15 +68,19 @@ pub struct FormationTarget {
     pub merge_maximal_reconvergence_returns: bool,
     /// Inline helper function calls in shipped SPIR-V (`InlineExhaustive` +
     /// `EliminateDeadFunctions` + `DeadBranchElim` + `AggressiveDCE`, preceded
-    /// by `DeadBranchElim` + `MergeReturn` whenever `merge_maximal_reconvergence_returns`
-    /// or a called helper has an early return so `InlineExhaustive` can inline
-    /// it without hitting its `PrettyPrint` warning path): set on
+    /// by `DeadBranchElim` + `MergeReturn` whenever
+    /// `merge_maximal_reconvergence_returns` or a called helper has an early
+    /// return so `InlineExhaustive` can inline it without hitting its
+    /// `PrettyPrint` warning path): set globally only on
     /// `vk::DriverId::MESA_RADV` (where Mesa 23.x's `nir_inline_functions` /
     /// `nir_opt_copy_prop_vars` exhibits exponential compile time and
-    /// multi-gigabyte memory blowup on deeply nested SPIR-V call graphs) and on
-    /// `vk::DriverId::AMD_PROPRIETARY` (Windows `amdvlk64.dll` LLPC, where
-    /// non-inlined helpers around barriers and LDS cause cross-call races and
-    /// wave divergence in streaming landing kernels, Issue #355).
+    /// multi-gigabyte memory blowup on deeply nested SPIR-V call graphs).
+    /// Must stay false globally on `vk::DriverId::AMD_PROPRIETARY` (Windows
+    /// consumer Adrenalin `amdvlk64.dll` LLPC segfaults in
+    /// `vkCreateComputePipelines` on general kernels run through
+    /// `InlineExhaustive`, Issues #469/#473); individual shaders that require
+    /// call inlining across barriers and LDS opt in via
+    /// `#pragma seismic_inline_calls` (`formation::INLINE_CALLS_PRAGMA`).
     pub inline_calls: bool,
 }
 
@@ -605,8 +609,7 @@ impl DeviceInfo {
     /// The target this device, of `properties`, forms in.
     pub fn formation(&self, properties: &Properties) -> FormationTarget {
         let merge_returns = self.driver_id == vk::DriverId::AMD_PROPRIETARY.as_raw();
-        let inline_calls = self.driver_id == vk::DriverId::MESA_RADV.as_raw()
-            || self.driver_id == vk::DriverId::AMD_PROPRIETARY.as_raw();
+        let inline_calls = self.driver_id == vk::DriverId::MESA_RADV.as_raw();
         let target = FormationTarget::of(properties, self.matrix_path, merge_returns, inline_calls);
         assert!(
             target.consistent(),
@@ -1369,5 +1372,85 @@ mod tests {
         assert!(supports_vulkan_1_3(vk::make_api_version(0, 1, 3, 280)));
         assert!(supports_vulkan_1_3(vk::make_api_version(0, 1, 4, 0)));
         assert!(supports_vulkan_1_3(vk::make_api_version(0, 2, 0, 0)));
+    }
+
+    #[test]
+    fn driver_formation_flags_keep_amd_proprietary_non_inlining_and_radv_inlining() {
+        let queried = Queried {
+            device_type: DeviceType::Discrete,
+            amd_compute_units: Some(96),
+            nv_shader_sm_count: None,
+            subgroup_width: Some(SubgroupWidth::Required32),
+            min_subgroup_size: 32,
+            max_compute_work_group_invocations: 1024,
+            max_compute_shared_memory_size: 65536,
+            max_compute_work_group_count: [65535; 3],
+            shader_float16: true,
+            shader_rounding_mode_rte_float16: true,
+            shader_signed_zero_inf_nan_preserve_float16: true,
+            shader_rounding_mode_rte_float32: true,
+            cooperative_matrix: true,
+            cooperative_matrix_f16_16x16x16: true,
+            integer_dot_product_4x8_mixed_signedness_accelerated: true,
+            shader_buffer_float32_atomic_add: true,
+            shader_shared_int64_atomics: true,
+            shader_denorm_preserve_float32: true,
+            shader_fma: ShaderFma::default(),
+            shader_subgroup_uniform_control_flow: true,
+            shader_maximal_reconvergence: true,
+        };
+        let properties = seismic_lang::device::vulkan::describe(&queried, &Probed::default()).unwrap();
+        let layout = discrete(1 << 30);
+        let allocation = Allocation::of(&layout, false);
+        let device_for = |driver: vk::DriverId| DeviceInfo {
+            name: "Test GPU".into(),
+            uuid: [0; 16],
+            vendor_id: AMD_VENDOR,
+            device_id: 0x744c,
+            device_type: DeviceType::Discrete,
+            driver_id: driver.as_raw(),
+            driver_name: String::new(),
+            driver_info: String::new(),
+            driver_version: 1,
+            api_version: vk::make_api_version(0, 1, 3, 0),
+            pipeline_cache_uuid: [0; 16],
+            limits: Limits {
+                max_group_count: [65535; 3],
+                max_group_size: [1024, 1024, 64],
+                max_allocation_bytes: 1 << 32,
+                max_memory_allocations: 4096,
+                timestamp_period: 1.0,
+                timestamp_valid_bits: 64,
+            },
+            queue_family: 0,
+            dedicated_compute_queue: true,
+            queue_count: 1,
+            side_family: None,
+            pipeline_statistics: false,
+            memory_priority: false,
+            matrix_path: true,
+            luid: None,
+            pci: None,
+            memory: layout.clone(),
+            allocation: allocation.clone(),
+            queried: queried.clone(),
+        };
+
+        let amd_prop = device_for(vk::DriverId::AMD_PROPRIETARY).formation(&properties);
+        assert!(amd_prop.merge_maximal_reconvergence_returns);
+        assert!(
+            !amd_prop.inline_calls,
+            "AMD_PROPRIETARY must not enable global inline_calls (Issues #469/#473)"
+        );
+        assert!(amd_prop.identity().contains("inline_calls=false"));
+
+        let radv = device_for(vk::DriverId::MESA_RADV).formation(&properties);
+        assert!(!radv.merge_maximal_reconvergence_returns);
+        assert!(radv.inline_calls, "MESA_RADV must keep global inline_calls enabled");
+        assert!(radv.identity().contains("inline_calls=true"));
+
+        let nvidia = device_for(vk::DriverId::NVIDIA_PROPRIETARY).formation(&properties);
+        assert!(!nvidia.merge_maximal_reconvergence_returns);
+        assert!(!nvidia.inline_calls);
     }
 }

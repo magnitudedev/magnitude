@@ -12,6 +12,13 @@
 // `LAND_SOURCE_GATE_BUFFER` ... their buffers), then includes this file.
 // Its group memory holds the landing words (LAND_GROUP_WORDS) from word 0,
 // then a packed record's window (`STREAMING_LAND_WINDOW`).
+//
+// Streaming landing shaders (`routed_land`, `routed_round`) opt into SPIR-V
+// call inlining so helper calls crossing `barrier()` and Workgroup LDS
+// boundaries never leave non-inlined `OpFunctionCall`s on Windows
+// `amdvlk64.dll` LLPC (Issue #355) without enabling global `InlineExhaustive`
+// on general Vulkan kernels (Issues #469/#473).
+#pragma seismic_inline_calls
 
 // A window's first byte in the group memory: past the landing words, at a
 // 16-byte boundary (a window is copied in 16-byte loads).
