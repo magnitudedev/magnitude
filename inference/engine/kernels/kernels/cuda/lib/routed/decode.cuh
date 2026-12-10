@@ -21,9 +21,13 @@ template <int NB, int TPW, bool S8, class W> __host__ __device__ constexpr bool 
                   || projection::GemvRecords<W>::value
                   || projection::GemvEntries<W>::value)
         return false;
-    else
-        return projection::gemv_stage_mode<W, projection::NoWeight, TPW, S8, NB>()
-               == projection::GemvStageMode::DoubleSuper;
+    else {
+        const auto mode = projection::gemv_stage_mode<W, projection::NoWeight, TPW, S8, NB>();
+        return mode == projection::GemvStageMode::DoubleSuper ||
+               (mode == projection::GemvStageMode::KBlockPipe &&
+                sizeof(projection::GemvKStage<W, projection::NoWeight, TPW>) <= projection::GEMV_PAIRED_KBLOCK_LIMIT &&
+                sizeof(projection::GemvStage<W, projection::NoWeight, TPW, S8>) <= projection::GEMV_DOUBLE_STAGE_LIMIT);
+    }
 }
 template <int NB, int TPW, bool S8, class... W> struct DecodeNarrowPaired {
     static constexpr bool value = false;

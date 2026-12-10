@@ -1258,11 +1258,14 @@ __host__ __device__ constexpr GemvStageMode gemv_stage_mode() {
                  Same<typename Stage::SuperB, typename WB::Super>::value)) &&
         can_kblock_pipe<WA> && can_kblock_pipe<WB>;
     constexpr bool WIDE_KBLOCK = CAN_KBLOCK && sizeof(Stage) > GEMV_DOUBLE_STAGE_LIMIT;
-    constexpr bool NARROW_PAIRED_KBLOCK = (NB == 1) && PAIR && CAN_KBLOCK &&
-                                          sizeof(Stage) > GEMV_PAIRED_KBLOCK_LIMIT &&
-                                          sizeof(Stage) <= GEMV_DOUBLE_STAGE_LIMIT &&
-                                          sizeof(KStage) <= GEMV_PAIRED_KBLOCK_LIMIT;
-    if constexpr (WIDE_KBLOCK || NARROW_PAIRED_KBLOCK)
+    constexpr bool NARROW_KBLOCK = (NB == 1) && CAN_KBLOCK &&
+                                   sizeof(KStage) <= GEMV_PAIRED_KBLOCK_LIMIT &&
+                                   (PAIR ? (sizeof(Stage) > GEMV_PAIRED_KBLOCK_LIMIT &&
+                                            sizeof(Stage) <= GEMV_DOUBLE_STAGE_LIMIT)
+                                         : (sizeof(Stage) > 48ull && sizeof(Stage) <= GEMV_DOUBLE_STAGE_LIMIT));
+    constexpr bool NVFP4_KBLOCK = packets::nvfp4_operands<WA>::value && !PAIR && CAN_KBLOCK &&
+                                  sizeof(KStage) <= GEMV_PAIRED_KBLOCK_LIMIT;
+    if constexpr (WIDE_KBLOCK || NARROW_KBLOCK || NVFP4_KBLOCK)
         return GemvStageMode::KBlockPipe;
     else if constexpr (sizeof(Stage) <= GEMV_DOUBLE_STAGE_LIMIT)
         return GemvStageMode::DoubleSuper;
@@ -1428,11 +1431,15 @@ __device__ __forceinline__ void gemv_mma_group(const Ready &ready, u32 M, u64 kb
     // superblocks so register-staging choices (KBlockPipe vs DoubleSuper) never
     // perturb reduction order between full/gathered or M=1..8/M=9..16 GEMVs.
     constexpr bool SPLIT_KBLOCKS =
-        !S8 && KBLOCK_PIPE && WA::DENSE && (Same<WB, NoWeight>::value || WB::DENSE);
+        !S8 && (KSPLIT > 1) &&
+        ((NVFP4 && (KBLOCK_PIPE || DOUBLE_SUPER)) ||
+         (KBLOCK_PIPE && WA::DENSE && (Same<WB, NoWeight>::value || WB::DENSE)));
     const u64 kblock_begin = SPLIT_KBLOCKS ? kblocks * part / KSPLIT : 4 * begin;
     const u64 kblock_end = SPLIT_KBLOCKS
                                ? (tile0 < tiles ? kblocks * (part + 1) / KSPLIT : kblock_begin)
                                : (begin < end ? (4 * end < kblocks ? 4 * end : kblocks) : kblock_begin);
+    const u64 sb_begin = SPLIT_KBLOCKS ? (kblock_begin / 4) : begin;
+    const u64 sb_end = SPLIT_KBLOCKS ? (kblock_begin < kblock_end ? (kblock_end + 3) / 4 : sb_begin) : end;
     typename element::Select<KBLOCK_PIPE, KStage, Stage>::type current;
     typename element::Select<KBLOCK_PIPE, BlockStage, EmptyStage>::type blocks;
     if constexpr (KBLOCK_PIPE) {
@@ -1441,8 +1448,8 @@ __device__ __forceinline__ void gemv_mma_group(const Ready &ready, u32 M, u64 kb
             load_blocks(blocks, kblock_begin / 4);
         }
     } else {
-        if (begin < end)
-            load(current, begin);
+        if (sb_begin < sb_end)
+            load(current, sb_begin);
     }
     const auto pro = ready();
     static_assert(decltype(ready())::FACTORS == 0, "a GEMV reads its operands in place");
@@ -1641,28 +1648,38 @@ __device__ __forceinline__ void gemv_mma_group(const Ready &ready, u32 M, u64 kb
         typename WB::Block ubb[TPW];
         if (kblock_begin < kblock_end) {
             unpack_gemv_blocks<TPW, PAIR>(wa, wb, blocks, uba, ubb, kblock_begin / 4, tile0, tiles, lane);
-            for (u64 kblock = kblock_begin; kblock < kblock_end; ++kblock) {
-                const u64 superblock = kblock / 4;
-                const int q = (int)(kblock % 4);
-                const bool has_next = kblock + 1 < kblock_end;
-                if constexpr (DOUBLE_KBLOCK) {
-                    KStage next;
-                    if (has_next) {
-                        load_kblock(next, kblock + 1);
-                        if (q == 3)
-                            load_blocks(blocks, superblock + 1);
+            const u64 sb_first = kblock_begin / 4;
+            const u64 sb_last = (kblock_end - 1) / 4;
+            for (u64 superblock = sb_first; superblock <= sb_last; ++superblock) {
+#pragma unroll
+                for (int q = 0; q < 4; ++q) {
+                    const u64 kblock = 4 * superblock + (u64)q;
+                    if constexpr (KSPLIT > 1) {
+                        if (kblock < kblock_begin)
+                            continue;
                     }
-                    compute_kblock(current.ra, current.rb, uba, ubb, kblock, q);
-                    current = next;
-                    if (has_next && q == 3)
-                        unpack_gemv_blocks<TPW, PAIR>(wa, wb, blocks, uba, ubb, superblock + 1, tile0, tiles, lane);
-                } else {
-                    compute_kblock(current.ra, current.rb, uba, ubb, kblock, q);
-                    if (has_next) {
-                        load_kblock(current, kblock + 1);
-                        if (q == 3) {
-                            load_blocks(blocks, superblock + 1);
+                    if (kblock >= kblock_end)
+                        break;
+                    const bool has_next = kblock + 1 < kblock_end;
+                    if constexpr (DOUBLE_KBLOCK) {
+                        KStage next;
+                        if (has_next) {
+                            load_kblock(next, kblock + 1);
+                            if (q == 3)
+                                load_blocks(blocks, superblock + 1);
+                        }
+                        compute_kblock(current.ra, current.rb, uba, ubb, kblock, q);
+                        current = next;
+                        if (has_next && q == 3)
                             unpack_gemv_blocks<TPW, PAIR>(wa, wb, blocks, uba, ubb, superblock + 1, tile0, tiles, lane);
+                    } else {
+                        compute_kblock(current.ra, current.rb, uba, ubb, kblock, q);
+                        if (has_next) {
+                            load_kblock(current, kblock + 1);
+                            if (q == 3) {
+                                load_blocks(blocks, superblock + 1);
+                                unpack_gemv_blocks<TPW, PAIR>(wa, wb, blocks, uba, ubb, superblock + 1, tile0, tiles, lane);
+                            }
                         }
                     }
                 }
@@ -1676,6 +1693,12 @@ __device__ __forceinline__ void gemv_mma_group(const Ready &ready, u32 M, u64 kb
 #pragma unroll
             for (int q = 0; q < 4; ++q) {
                 const u64 kblock = 4 * sb + q;
+                if constexpr (SPLIT_KBLOCKS) {
+                    if (kblock < kblock_begin)
+                        continue;
+                    if (kblock >= kblock_end)
+                        break;
+                }
                 if (kblock >= kblocks)
                     break;
                 RawA ra_tile[TPW];
@@ -1697,16 +1720,16 @@ __device__ __forceinline__ void gemv_mma_group(const Ready &ready, u32 M, u64 kb
                 compute_kblock(ra_tile, rb_tile, uba, ubb, kblock, q);
             }
         };
-        for (u64 sb = begin; sb < end; ++sb) {
+        for (u64 sb = sb_begin; sb < sb_end; ++sb) {
             if constexpr (DOUBLE_SUPER) {
                 Stage next;
-                if (sb + 1 < end)
+                if (sb + 1 < sb_end)
                     load(next, sb + 1);
                 compute(current, sb);
                 current = next;
             } else {
                 compute(current, sb);
-                if (sb + 1 < end)
+                if (sb + 1 < sb_end)
                     load(current, sb + 1);
             }
         }

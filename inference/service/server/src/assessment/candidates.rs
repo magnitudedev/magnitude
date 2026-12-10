@@ -6449,13 +6449,32 @@ fn build_context_candidates_response(
         .unwrap_or_default();
     let draft_method = drafted.as_ref().map(|(method, _)| method.clone());
 
+    let is_resident_rung = |r: &ContextRungAssessment| {
+        matches!(
+            &r.execution,
+            ModelExecution::Fits {
+                residency: magnitude_engine::assessment::ModelResidency::Resident { .. },
+                ..
+            }
+        )
+    };
     let plain_auto = plain_rungs
         .iter()
-        .find(|r| r.tokens >= floor && matches!(r.execution, ModelExecution::Fits { .. }));
+        .find(|r| r.tokens >= floor && is_resident_rung(r))
+        .or_else(|| {
+            plain_rungs
+                .iter()
+                .find(|r| r.tokens >= floor && matches!(r.execution, ModelExecution::Fits { .. }))
+        });
     let drafted_auto = drafted.as_ref().and_then(|(_, rungs)| {
         rungs
             .iter()
-            .find(|r| r.tokens >= floor && matches!(r.execution, ModelExecution::Fits { .. }))
+            .find(|r| r.tokens >= floor && is_resident_rung(r))
+            .or_else(|| {
+                rungs
+                    .iter()
+                    .find(|r| r.tokens >= floor && matches!(r.execution, ModelExecution::Fits { .. }))
+            })
     });
     let auto_fits_with_drafter = match (plain_auto, drafted_auto) {
         (Some(plain_rung), Some(drafted_rung)) => {
