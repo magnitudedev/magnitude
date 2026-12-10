@@ -1,5 +1,5 @@
 import { Rpc } from "@effect/rpc"
-import { Schema } from "effect"
+import { Option, Schema } from "effect"
 import { replaySafe } from "../transport/recovery"
 import { ServableModelsUnavailable } from "../errors"
 import { optional } from "../schemas/codec"
@@ -73,16 +73,24 @@ export type ChatModelDefaultsSave = typeof ChatModelDefaultsSave.Type
 /** A payload's IDs each name a different message: one ID never names two. */
 const distinct = (ids: ReadonlyArray<MessageId>) => new Set(ids).size === ids.length || "A request's IDs must differ."
 
+const requestedAudio = Schema.Struct({
+  data: Schema.String.pipe(Schema.maxLength(24_000_000)),
+  mediaType: Schema.Literal("audio/wav"),
+})
+
 /** A message and the response it asks for: the first of a new chat, or the next of an existing one. */
 export const ChatMessagePayload = Schema.Struct({
   chatId,
   messageId,
-  text: Schema.String.pipe(
-    Schema.maxLength(1_048_576),
-    Schema.filter((text) => text.trim().length > 0 || "Enter a message first.")
-  ),
+  text: Schema.String.pipe(Schema.maxLength(1_048_576)),
+  audio: optional(requestedAudio),
   ...response,
-}).pipe(Schema.filter((payload) => distinct([payload.messageId, payload.responseId])))
+}).pipe(
+  Schema.filter((payload) =>
+    payload.text.trim().length > 0 || Option.isSome(payload.audio) || "Enter a message or attach audio first."
+  ),
+  Schema.filter((payload) => distinct([payload.messageId, payload.responseId]))
+)
 export type ChatMessagePayload = typeof ChatMessagePayload.Type
 
 export const ChatRetryPayload = Schema.Struct({

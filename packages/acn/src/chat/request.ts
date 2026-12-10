@@ -25,7 +25,15 @@ export const buildRequest = (
       // Preserve reasoning_content across turns so the engine's prefix cache stays append-only.
       // Only responses with neither text nor reasoning (e.g. failed before any output) are omitted.
       ...history.flatMap((message): readonly Native.ChatMessageRequestEncoded[] => {
-        if (message._tag === "user") return [{ role: "user", content: message.text }]
+        if (message._tag === "user") {
+          if (Option.isNone(message.audio)) return [{ role: "user", content: message.text }]
+          const content: Native.ChatContentPartRequestEncoded[] = [{
+            type: "input_audio",
+            input_audio: { data: message.audio.value.data, format: "wav" },
+          }]
+          if (message.text.length > 0) content.push({ type: "text", text: message.text })
+          return [{ role: "user", content }]
+        }
         const text = partsOf(message, "text")
         const reasoning = partsOf(message, "reasoning")
         if (text.length === 0 && reasoning.length === 0) return []

@@ -48,6 +48,7 @@ impl ModelInputAdapter for TextInput {
             continuation,
             (0..=continuation).collect(),
             BTreeMap::new(),
+            BTreeMap::new(),
         )
     }
 }

@@ -966,12 +966,16 @@ pub struct InputModalities {
     /// Images: the definition has a vision component and its family renders
     /// images in the chat template.
     pub image: bool,
+    /// Audio: the definition has an audio component and its family renders
+    /// audio in the chat template.
+    pub audio: bool,
 }
 
 impl InputModalities {
     pub fn of(family: &dyn ModelFamily, definition: &ModelDefinition) -> Self {
         Self {
             image: definition.vision.is_some() && family.media_placeholder(definition).is_some(),
+            audio: definition.audio.is_some() && family.audio_placeholder(definition).is_some(),
         }
     }
 }

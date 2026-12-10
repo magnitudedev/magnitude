@@ -341,7 +341,7 @@ fn glm53_images_in_user_messages_and_tool_results_reach_the_prompt() {
         output: OutputFormat::Text,
         template_arguments: Map::new(),
     };
-    let rendered = input.render(0, Some(MARKER)).unwrap();
+    let rendered = input.render(0, Some(MARKER), None).unwrap();
     assert_eq!(rendered.images.len(), 2);
     let prepared = PreparedChat::prepare(
         &templates,
@@ -456,6 +456,7 @@ impl Generated {
             events.extend(stream.feed(&OutputToken {
                 index,
                 token: *token,
+                features: None,
             })?);
         }
         events.extend(stream.finish(FinishReason::Stop)?);

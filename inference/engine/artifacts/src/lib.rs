@@ -5,6 +5,7 @@
 //! families assign numerical meaning to those facts elsewhere.
 
 pub mod catalog_headers;
+mod audio;
 mod error;
 pub mod gguf;
 mod identity;
@@ -16,6 +17,7 @@ mod preprocessing;
 mod source;
 pub mod support;
 
+pub use audio::{AudioProcessor, AudioProcessorConfig, MAX_AUDIOS_PER_REQUEST};
 pub use error::{Error, SplitError};
 pub use identity::{ArtifactIdentity, PackageIdentity};
 pub use layout::{BoundaryRule, InputLayout, InputSpan, PromptCoordinates};

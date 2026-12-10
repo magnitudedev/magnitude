@@ -425,7 +425,10 @@ mod tests {
             },
         };
         assert_eq!(round_trip(&refusal), refusal);
-        let modalities = InputModalities { image: true };
+        let modalities = InputModalities {
+            image: true,
+            audio: false,
+        };
         assert_eq!(round_trip(&modalities), modalities);
     }
 }

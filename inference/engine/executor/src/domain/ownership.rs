@@ -168,7 +168,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         let tokens = from.map_or_else(Default::default, |(state, pos)| {
             input::TokenHistory::starting(&state.tokens[..pos])
         });
-        let (image_features, encodes) = {
+        let (mut image_features, encodes, audio_inputs) = {
             let entry = self.requests.get(&request).expect("request checked above");
             let mut image_features = BTreeMap::new();
             let mut encodes = Vec::new();
@@ -186,8 +186,20 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                     }
                 }
             }
-            (image_features, encodes)
+            let audio_inputs = entry
+                .input
+                .audio()
+                .iter()
+                .map(|(identity, prepared)| (identity.clone(), prepared.clone()))
+                .collect::<Vec<_>>();
+            (image_features, encodes, audio_inputs)
         };
+        for (identity, prepared) in audio_inputs {
+            if image_features.contains_key(&identity) {
+                continue;
+            }
+            image_features.insert(identity, self.publish_audio_features(&prepared)?);
+        }
         let graph_replays_at_open = self.graph_replays();
         self.change_state(|this, _| {
             this.requests

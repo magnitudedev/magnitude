@@ -37,13 +37,13 @@ pub use magnitude_executor::{
     Demand, FeatureReader, FeatureRef, FrontGrant, LaunchDuration, Operation, Priming, RequestId, Sampling,
     SelectSpec, Shaping, TokenId, WorkKind,
 };
-use magnitude_executor::{AheadVerdict, ChainEntry, Guess, GuessKind, PhysicalDecision, Rows, StreamedVerifyPrior, TwoRowDecode};
+use magnitude_executor::{AheadVerdict, ChainEntry, FeatureSpan, Guess, GuessKind, PhysicalDecision, Rows, StreamedVerifyPrior, TwoRowDecode};
 pub use method::{
     CheckpointCompatibility, DraftCheckpoint, FrontEntry, Method, MethodCheckpoint, MethodCheckpointError,
     MethodChoice, MethodEffects, MethodRequirements, MethodState, Propose, Verification,
 };
 pub use mtp::{drafted_chain, Mtp};
-pub use plain::Plain;
+pub use plain::{FeaturePublishing, Plain};
 pub use round::{MethodUpdate, RoundAcceptance, RoundForward, RoundState};
 pub use shaping::{selection_history, verification_selects, HISTORY_WIDTH};
 use std::{
@@ -233,6 +233,10 @@ pub struct PendingReconciliation {
 pub struct OutputToken {
     pub index: usize,
     pub token: TokenId,
+    /// Raw F32 hidden-state row bytes when the request's method publishes
+    /// target features (Soprano's codec-frame conditioning rows).
+    #[serde(default)]
+    pub features: Option<Vec<u8>>,
 }
 
 /// The outcome of starting the next round. Method (drafter) work starts no
@@ -1036,7 +1040,10 @@ impl Generation {
                 let rows = plan.build_rows(&all_tokens, GuessKind::Chained)?;
                 // A round that verifies nothing publishes its feature only
                 // where its method reads it.
-                let verify_demand = match rows.acceptable().is_empty() && !self.method.taps() {
+                let verify_demand = match rows.acceptable().is_empty()
+                    && !self.method.taps()
+                    && !self.method_factory.publishes_target_features()
+                {
                     true => Demand::NONE,
                     false => requirements.verify_demand,
                 };
@@ -1731,6 +1738,44 @@ impl Generation {
                 })
                 .transpose()?
         };
+        let published_features = if self.method_factory.publishes_target_features()
+            && !acceptance.emitted.is_empty()
+            && !round.forward().selects.is_empty()
+        {
+            let lease = features
+                .clone()
+                .ok_or("feature-publishing round returned no target features")?;
+            let target_rows = round.forward().tokens.len() - round.forward().front.len();
+            if lease.rows() < target_rows {
+                return Err("feature-publishing round returned too few target rows".into());
+            }
+            let last_only = matches!(round.forward().kind, WorkKind::Prefill | WorkKind::Replay);
+            let (start, count) = if last_only {
+                (target_rows - 1, 1)
+            } else {
+                (0, target_rows)
+            };
+            let rows = reader.read(&FeatureSpan {
+                features: lease,
+                start,
+                count,
+            })?;
+            let row_bytes = rows.row_bytes();
+            acceptance
+                .emitted
+                .iter()
+                .enumerate()
+                .map(|(index, _)| {
+                    let source = if last_only { 0 } else { index };
+                    if source >= rows.rows() {
+                        return Err("feature-publishing round lacks an emitted token's row".into());
+                    }
+                    Ok(Some(rows.bytes()[source * row_bytes..(source + 1) * row_bytes].to_vec()))
+                })
+                .collect::<Result<Vec<_>, String>>()?
+        } else {
+            vec![None; acceptance.emitted.len()]
+        };
         let mut method = self.method.fork_transition();
         let effects = match acceptance.method_update {
             MethodUpdate::None => MethodEffects::default(),
@@ -1779,7 +1824,7 @@ impl Generation {
         let mut generated = self.generated.clone();
         let mut output = self.output.clone();
         let mut finish = self.finish;
-        for &token in &acceptance.emitted {
+        for (&token, features) in acceptance.emitted.iter().zip(published_features) {
             generated.push(token);
             if self.options.stop_tokens.contains(&token) {
                 finish = Some(FinishReason::Stop);
@@ -1789,7 +1834,7 @@ impl Generation {
                 .published
                 .checked_add(output.len())
                 .ok_or("output index exhausted")?;
-            output.push_back(OutputToken { index, token });
+            output.push_back(OutputToken { index, token, features });
         }
         if finish.is_none() && generated.len() >= self.options.max_tokens {
             finish = Some(FinishReason::Length);
@@ -2157,13 +2202,14 @@ fn method_matches_choice(choice: MethodChoice, method: &dyn Method) -> bool {
     let requirements = method.requires();
     match (choice, method.capability()) {
         (MethodChoice::Plain, MethodChoice::Plain) => {
-            requirements
-                == (MethodRequirements {
-                    prefill_demand: Demand::NONE,
-                    closing_demand: Demand::NONE,
-                    verify_demand: Demand::NONE,
-                    head: false,
-                })
+            // Host feature publication does not change plain selection
+            // semantics: a plain method may demand feature rows, but no
+            // logits, taps or head state.
+            let feature_or_none = |demand| demand == Demand::NONE || demand == Demand::FEATURES;
+            !requirements.head
+                && feature_or_none(requirements.prefill_demand)
+                && feature_or_none(requirements.closing_demand)
+                && feature_or_none(requirements.verify_demand)
         }
         (
             MethodChoice::Mtp { proposals },

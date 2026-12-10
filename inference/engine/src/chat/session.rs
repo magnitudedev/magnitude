@@ -66,6 +66,11 @@ pub enum SessionEvent {
         event: OutputEvent,
         snapshot: Option<TimingSnapshot>,
     },
+    /// Complete PCM WAV audio synthesized from codec-frame hidden rows.
+    /// Emitted before `Completed`; streaming frame synthesis is still open.
+    Audio {
+        wav: Vec<u8>,
+    },
     Completed(Completion),
     Failed(SessionError),
 }
@@ -196,6 +201,7 @@ async fn run(
     };
     let mut semantics = Semantics::new(OutputSchemas::new(&request.input, &chat));
     let mut prefill_reported = None;
+    let mut audio_feature_rows = Vec::new();
     loop {
         let event = if clock.first_output.is_none() {
             let received = tokio::time::timeout(PROGRESS_INTERVAL, admitted.receive()).await;
@@ -244,6 +250,9 @@ async fn run(
                 }
                 let mut stopped = false;
                 for token in &tokens {
+                    if let Some(features) = &token.features {
+                        audio_feature_rows.push(features.clone());
+                    }
                     clock.generated += 1;
                     let parsing = Instant::now();
                     let parsed = parser.feed(token);
@@ -264,7 +273,7 @@ async fn run(
                     // A caller or template stop string ended the output: drain
                     // the ordered stop for terminal usage.
                     let terminal = admitted.stop().await;
-                    return finish(events, terminal, &mut parser, &mut semantics, &mut clock, &host)
+                    return finish(events, terminal, &mut parser, &mut semantics, &mut clock, &host, &audio_feature_rows)
                         .await;
                 }
             }
@@ -276,6 +285,7 @@ async fn run(
                     &mut semantics,
                     &mut clock,
                     &host,
+                    &audio_feature_rows,
                 )
                 .await;
             }
@@ -316,6 +326,7 @@ async fn finish(
     semantics: &mut Semantics,
     clock: &mut Clock,
     host: &HostArtifacts,
+    audio_feature_rows: &[Vec<u8>],
 ) -> Result<(), Abandoned> {
     let Some(terminal) = terminal else {
         return events
@@ -357,6 +368,14 @@ async fn finish(
         }
     }
     emit(events, produced, None).await?;
+    if !audio_feature_rows.is_empty() {
+        if let Some(vocoder) = host.audio_output() {
+            match vocoder.wav_rows(audio_feature_rows) {
+                Ok(wav) => events.send(SessionEvent::Audio { wav }).await?,
+                Err(error) => return fail_internal(events, format!("Soprano vocoder failed: {error}")).await,
+            }
+        }
+    }
     let termination = termination(
         semantics.completed_calls,
         semantics.calls.len(),

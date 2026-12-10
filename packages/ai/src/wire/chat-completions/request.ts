@@ -11,7 +11,15 @@ const ChatImageUrlContentPartSchema = Schema.Struct({
   type: Schema.Literal("image_url"),
   image_url: Schema.Struct({ url: Schema.String }),
 })
-const ChatContentPartSchema = Schema.Union(ChatTextContentPartSchema, ChatImageUrlContentPartSchema)
+const ChatInputAudioContentPartSchema = Schema.Struct({
+  type: Schema.Literal("input_audio"),
+  input_audio: Schema.Struct({ data: Schema.String, format: Schema.Literal("wav") }),
+})
+const ChatContentPartSchema = Schema.Union(
+  ChatTextContentPartSchema,
+  ChatImageUrlContentPartSchema,
+  ChatInputAudioContentPartSchema,
+)
 
 const ChatToolCallSchema = Schema.Struct({
   id: Schema.String,

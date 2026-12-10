@@ -652,7 +652,7 @@ fn decoded(
     mut at: impl FnMut(Moment) -> Result<bool, String>,
 ) -> Result<(Vec<u32>, bool), Failure> {
     let host = engine.host();
-    let input = host.prepare_input(prompt.to_vec(), &[]).map_err(|error| error.to_string())?;
+    let input = host.prepare_input(prompt.to_vec(), &[], &[]).map_err(|error| error.to_string())?;
     let definition = host.definition();
     let options = Options {
         max_tokens,

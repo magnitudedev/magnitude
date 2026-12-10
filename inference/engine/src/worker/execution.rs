@@ -2406,22 +2406,32 @@ impl<E: ShardedExecutorOps> Driven for ShardedExecutionOwner<E> {
                 && span.end > seq_pos
                 && !req.encoded_vision.contains_key(&span.identity)
             {
-                let Some(prepared) = req.input.vision().get(&span.identity) else {
+                if let Some(prepared) = req.input.vision().get(&span.identity) {
+                    match executor.encode_vision(prepared) {
+                        Ok(bytes) => {
+                            req.encoded_vision
+                                .insert(span.identity.clone(), Arc::new(bytes));
+                        }
+                        Err(err) => {
+                            vision_err = Some(err);
+                            break;
+                        }
+                    }
+                } else if let Some(prepared) = req.input.audio().get(&span.identity) {
+                    let Some(features) = prepared.decoder_features() else {
+                        vision_err = Some("audio input has no host-encoded decoder features".into());
+                        break;
+                    };
+                    req.encoded_vision.insert(
+                        span.identity.clone(),
+                        Arc::new(features.data().to_vec()),
+                    );
+                } else {
                     vision_err = Some(format!(
-                        "missing prepared vision input for span identity '{}'",
+                        "missing prepared media input for span identity '{}'",
                         span.identity
                     ));
                     break;
-                };
-                match executor.encode_vision(prepared) {
-                    Ok(bytes) => {
-                        req.encoded_vision
-                            .insert(span.identity.clone(), Arc::new(bytes));
-                    }
-                    Err(err) => {
-                        vision_err = Some(err);
-                        break;
-                    }
                 }
             }
         }
@@ -2771,6 +2781,7 @@ mod tests {
             buf.push_output(vec![OutputToken {
                 index: i as usize,
                 token: TokenId(100 + i),
+                features: None,
             }]);
         }
         buf.set_finish(FinishReason::Length, RequestTimings::default());
@@ -2879,6 +2890,7 @@ mod tests {
             buf.push_output(vec![OutputToken {
                 index: i as usize,
                 token: TokenId(200 + i),
+                features: None,
             }]);
         }
         buf.set_finish(FinishReason::Length, RequestTimings::default());
@@ -4247,6 +4259,7 @@ mod tests {
             tokens.len(),
             vec![0, 1, 2, 3],
             vision_map,
+            std::collections::BTreeMap::new(),
         )
         .unwrap();
 
@@ -4410,6 +4423,7 @@ mod tests {
                 continuation,
                 source_boundaries.clone(),
                 vision_map,
+                std::collections::BTreeMap::new(),
             )
             .unwrap();
             let seed = GenerationSeed::with_coordinates(

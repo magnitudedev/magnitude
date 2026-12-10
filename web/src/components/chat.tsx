@@ -40,6 +40,8 @@ import {
   PlusIcon,
   SquareIcon,
   CircleNotchIcon,
+  PaperclipIcon,
+  XIcon,
 } from "@phosphor-icons/react"
 import { Button } from "./ui/button"
 import { MagnitudeMark } from "./magnitude-mark"
@@ -74,6 +76,19 @@ export function ChatPage({ observation }: { observation?: ServiceObservation }) 
   }
   return <ChatView key={id ?? "new"} id={id} select={select} modelsSettled={modelsSettled} />
 }
+
+const wavToBase64 = async (file: File): Promise<string> => {
+  const bytes = new Uint8Array(await file.arrayBuffer())
+  let binary = ""
+  for (let offset = 0; offset < bytes.length; offset += 0x8000) {
+    binary += String.fromCharCode(...bytes.subarray(offset, offset + 0x8000))
+  }
+  return btoa(binary)
+}
+
+const isWavFile = (file: File) =>
+  ["audio/wav", "audio/x-wav", "audio/wave"].includes(file.type) || file.name.toLowerCase().endsWith(".wav")
+
 function ChatView({
   id,
   select,
@@ -139,6 +154,7 @@ function ChatView({
     reasoningEffort: reasoningEffortFor(model, settings.reasoningEffort),
   }
   const request = chatRequest(effectiveSettings)
+  const audioCapable = model?.architecture.input_modalities.includes("audio") ?? false
   const settingsValid = Schema.is(Schema.typeSchema(RequestedResponseSettings))(
     effectiveSettings
   )
@@ -161,6 +177,7 @@ function ChatView({
   const pending = startState.waiting || sendState.waiting || retryState.waiting
   const active = Option.getOrUndefined(runningResponse(messages))
   const input = useRef<HTMLTextAreaElement>(null)
+  const audioFile = useRef<HTMLInputElement>(null)
   const scroller = useRef<HTMLDivElement>(null)
   /** A new chat with this model, its draft `text`: empty, or the message a chat that outgrew its context couldn't answer. */
   const startNewChat = (text = "") => {
@@ -169,6 +186,7 @@ function ChatView({
     // The new chat keeps this model and starts from its settings.
     setNewDraft({
       text,
+      audio: null,
       settings: { model: effectiveSettings.model },
       submitted: null,
     })
@@ -213,7 +231,8 @@ function ChatView({
         settingsValid &&
         model !== undefined &&
         !(id && !chat) &&
-        (replaces !== undefined || composerText.trim() !== "")
+        (replaces !== undefined || composerText.trim() !== "" || draft.audio !== null) &&
+        (draft.audio === null || audioCapable)
     )
   const canSend = Option.isSome(submittable())
   const submit = async (replaces?: MessageId) => {
@@ -235,7 +254,7 @@ function ChatView({
       let submitted: { readonly chatId: SessionId; readonly responseId: MessageId; readonly text: string }
       if (!id) {
         const payload = Effect.runSync(
-          chatSend(Effect.runSync(generateSessionId), text, ready.value)
+          chatSend(Effect.runSync(generateSessionId), text, ready.value, draft.audio)
         )
         await start(payload)
         submitted = payload
@@ -244,7 +263,7 @@ function ChatView({
         await retry(payload)
         submitted = { chatId: id, responseId: payload.responseId, text }
       } else {
-        const payload = Effect.runSync(chatSend(id, text, ready.value))
+        const payload = Effect.runSync(chatSend(id, text, ready.value, draft.audio))
         await send(payload)
         submitted = { chatId: id, responseId: payload.responseId, text }
       }
@@ -258,10 +277,11 @@ function ChatView({
       setDraft(next)
       if (!id) {
         registry.set(chatDraft(submitted.chatId), next)
-        setNewDraft({ ...latest, text: "", submitted: null })
+        setNewDraft({ ...latest, text: "", audio: null, submitted: null })
         if (registry.get(selectedChat) === id) select(submitted.chatId)
       }
       input.current?.focus()
+      if (audioFile.current) audioFile.current.value = ""
     } catch {
       /* The mutation's typed failure is rendered below; the draft stays intact. */
     }
@@ -333,9 +353,14 @@ function ChatView({
                 {messages.map((message, index) =>
                   message._tag === "user" ? (
                     <div key={message.id} className="chat-hover-group ml-auto flex w-fit max-w-[88%] flex-col items-end gap-2">
-                      <div className="max-w-full whitespace-pre-wrap break-words rounded-2xl bg-slate-150 px-4 py-3 text-sm leading-6 dark:bg-slate-800">
-                        {message.text}
-                      </div>
+                      {Option.isSome(message.audio) && (
+                        <audio controls preload="metadata" className="w-72 max-w-full" src={`data:audio/wav;base64,${message.audio.value.data}`} />
+                      )}
+                      {message.text.length > 0 && (
+                        <div className="max-w-full whitespace-pre-wrap break-words rounded-2xl bg-slate-150 px-4 py-3 text-sm leading-6 dark:bg-slate-800">
+                          {message.text}
+                        </div>
+                      )}
                       <span className="chat-message-actions -mt-1">
                         {message.text.length > 0 && <CopyText text={message.text} label="Copy message" notify={setNotice} />}
                         <SentAt time={DateTime.toEpochMillis(message.time)} />
@@ -426,7 +451,56 @@ function ChatView({
                 }}
                 className="block max-h-48 min-h-14 w-full resize-none bg-transparent px-1 py-1 text-sm leading-6 outline-none dark:placeholder:text-slate-500"
               />
+              {draft.audio && (
+                <div className="mt-2 flex items-center gap-2 rounded-lg bg-slate-100 px-2 py-1 text-xs text-slate-600 dark:bg-slate-800 dark:text-slate-300">
+                  <audio controls preload="metadata" className="h-8 min-w-0 flex-1" src={`data:audio/wav;base64,${draft.audio.data}`} />
+                  <button
+                    type="button"
+                    aria-label="Remove audio attachment"
+                    className="rounded p-1 hover:bg-slate-200 dark:hover:bg-slate-700"
+                    onClick={() => setDraft({ ...draft, audio: null })}
+                  >
+                    <XIcon />
+                  </button>
+                </div>
+              )}
+              <input
+                ref={audioFile}
+                type="file"
+                accept="audio/wav,.wav"
+                className="hidden"
+                onChange={(e) => {
+                  const file = e.currentTarget.files?.[0]
+                  if (!file) return
+                  if (!isWavFile(file)) {
+                    setNotice("Attach a WAV file.")
+                    e.currentTarget.value = ""
+                    return
+                  }
+                  if (file.size > 16 * 1024 * 1024) {
+                    setNotice("Audio attachments are limited to 16 MiB.")
+                    e.currentTarget.value = ""
+                    return
+                  }
+                  e.currentTarget.value = ""
+                  void wavToBase64(file).then((data) => {
+                    setDraft({ ...registry.get(draftAtom), audio: { data, mediaType: "audio/wav" } })
+                    setNotice(null)
+                  }).catch(() => setNotice("Could not read that audio file."))
+                }}
+              />
               <div className="mt-3 flex items-end justify-end gap-2">
+                <Button
+                  type="button"
+                  size="icon"
+                  variant="ghost"
+                  aria-label="Attach WAV audio"
+                  title={audioCapable ? "Attach WAV audio" : "The selected model does not accept audio"}
+                  disabled={pending || !audioCapable}
+                  onClick={() => audioFile.current?.click()}
+                >
+                  <PaperclipIcon />
+                </Button>
                 {loadingConversation ? (
                   <ModelPickerSkeleton />
                 ) : (

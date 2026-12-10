@@ -93,6 +93,7 @@ const messageSent = (input: ChatMessagePayload, time: DateTime.Utc): MessageSent
   time,
   messageId: input.messageId,
   text: input.text,
+  audio: input.audio,
 })
 
 const responseStarted = (

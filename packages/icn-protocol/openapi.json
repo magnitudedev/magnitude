@@ -3241,6 +3241,9 @@
             "items": {
               "$ref": "#/components/schemas/CompletionToolCall"
             }
+          },
+          "audio": {
+            "$ref": "#/components/schemas/CompletionAudio"
           }
         },
         "additionalProperties": false
@@ -3592,6 +3595,24 @@
                 ]
               }
             }
+          },
+          {
+            "type": "object",
+            "required": [
+              "input_audio",
+              "type"
+            ],
+            "properties": {
+              "input_audio": {
+                "$ref": "#/components/schemas/InputAudioRequest"
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "input_audio"
+                ]
+              }
+            }
           }
         ]
       },
@@ -3824,6 +3845,9 @@
             "items": {
               "$ref": "#/components/schemas/ChunkToolCall"
             }
+          },
+          "audio": {
+            "$ref": "#/components/schemas/CompletionAudio"
           }
         },
         "additionalProperties": false
@@ -3903,6 +3927,29 @@
           }
         ],
         "description": "Where a streamed fit keeps the experts its bank lacks."
+      },
+      "CompletionAudio": {
+        "type": "object",
+        "required": [
+          "data",
+          "format",
+          "sample_rate"
+        ],
+        "properties": {
+          "data": {
+            "type": "string",
+            "description": "Base64-encoded WAV bytes."
+          },
+          "format": {
+            "type": "string"
+          },
+          "sample_rate": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          }
+        },
+        "additionalProperties": false
       },
       "CompletionFunctionCall": {
         "type": "object",
@@ -6797,6 +6844,24 @@
           "instances"
         ]
       },
+      "InputAudioRequest": {
+        "type": "object",
+        "required": [
+          "data",
+          "format"
+        ],
+        "properties": {
+          "data": {
+            "type": "string",
+            "description": "Base64-encoded audio bytes."
+          },
+          "format": {
+            "type": "string",
+            "description": "Audio container/encoding. Only `wav` is currently admitted."
+          }
+        },
+        "additionalProperties": false
+      },
       "JsonSchemaRequest": {
         "type": "object",
         "required": [
@@ -8198,12 +8263,20 @@
         "type": "object",
         "required": [
           "vision",
+          "audio",
+          "audioOutput",
           "tools",
           "structuredOutput",
           "reasoning"
         ],
         "properties": {
           "vision": {
+            "type": "boolean"
+          },
+          "audio": {
+            "type": "boolean"
+          },
+          "audioOutput": {
             "type": "boolean"
           },
           "tools": {

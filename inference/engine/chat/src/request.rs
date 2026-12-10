@@ -14,10 +14,19 @@ pub struct ImageInput {
     pub bytes: Arc<[u8]>,
 }
 
+/// Validated audio bytes. Source policy (encoding, format and size limits) is
+/// applied by the protocol layer before a request reaches the engine.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AudioInput {
+    pub media_type: String,
+    pub bytes: Arc<[u8]>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum UserPart {
     Text(String),
     Image(ImageInput),
+    Audio(AudioInput),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -31,6 +40,7 @@ pub struct ToolCall {
 pub enum ToolResultPart {
     Text(String),
     Image(ImageInput),
+    Audio(AudioInput),
 }
 
 /// An assistant tool call and the result the caller supplied for it.
@@ -198,23 +208,37 @@ pub struct ChatInput {
     pub template_arguments: Map<String, Value>,
 }
 
-/// Rendered template input and the images its media markers stand for, in
+/// Rendered template input and the media its markers stand for, each kind in
 /// prompt order.
 pub struct RenderedInput {
     pub request: ChatRequest,
     pub images: Vec<ImageInput>,
+    pub audios: Vec<AudioInput>,
 }
 
 impl ChatInput {
-    /// Render into the template-level request. Images become the model's media
-    /// marker; a model without one rejects image input.
-    pub fn render(&self, now: i64, media_marker: Option<&str>) -> Result<RenderedInput, ChatError> {
+    /// Render into the template-level request. Media becomes the model's
+    /// matching marker; a model without one rejects that input explicitly.
+    pub fn render(
+        &self,
+        now: i64,
+        media_marker: Option<&str>,
+        audio_marker: Option<&str>,
+    ) -> Result<RenderedInput, ChatError> {
         let mut images = Vec::new();
+        let mut audios = Vec::new();
         let mut media = |image: &ImageInput| -> Result<Value, ChatError> {
             let marker = media_marker.ok_or_else(|| {
                 ChatError::InvalidRequest("the loaded model takes no image input".into())
             })?;
             images.push(image.clone());
+            Ok(json!({"type": "media_marker", "text": marker}))
+        };
+        let mut audio = |input: &AudioInput| -> Result<Value, ChatError> {
+            let marker = audio_marker.ok_or_else(|| {
+                ChatError::InvalidRequest("the loaded model takes no audio input".into())
+            })?;
+            audios.push(input.clone());
             Ok(json!({"type": "media_marker", "text": marker}))
         };
         let mut messages = Vec::new();
@@ -229,6 +253,7 @@ impl ChatInput {
                         .map(|part| match part {
                             UserPart::Text(text) => Ok(json!({"type": "text", "text": text})),
                             UserPart::Image(image) => media(image),
+                            UserPart::Audio(input) => audio(input),
                         })
                         .collect::<Result<Vec<_>, _>>()?;
                     messages.push(json!({"role": "user", "content": content(parts)}));
@@ -260,6 +285,7 @@ impl ChatInput {
                                     Ok(json!({"type": "text", "text": text}))
                                 }
                                 ToolResultPart::Image(image) => media(image),
+                                ToolResultPart::Audio(input) => audio(input),
                             })
                             .collect::<Result<Vec<_>, _>>()?;
                         messages.push(json!({
@@ -299,7 +325,11 @@ impl ChatInput {
             }
             OutputFormat::Grammar(grammar) => request.grammar = Some(grammar.clone()),
         }
-        Ok(RenderedInput { request, images })
+        Ok(RenderedInput {
+            request,
+            images,
+            audios,
+        })
     }
 }
 
@@ -353,4 +383,52 @@ pub struct GenerationControls {
 pub struct GenerationRequest {
     pub input: ChatInput,
     pub controls: GenerationControls,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn audio_input() -> ChatInput {
+        ChatInput {
+            conversation: Conversation::new(
+                None,
+                vec![Entry::User(vec![
+                    UserPart::Text("transcribe".into()),
+                    UserPart::Audio(AudioInput {
+                        media_type: "audio/wav".into(),
+                        bytes: b"RIFF".as_slice().into(),
+                    }),
+                ])],
+            )
+            .unwrap(),
+            tools: Tools::none(),
+            reasoning: Default::default(),
+            output: OutputFormat::Text,
+            template_arguments: Map::new(),
+        }
+    }
+
+    #[test]
+    fn audio_renders_at_the_audio_marker_and_is_returned_in_order() {
+        let rendered = audio_input()
+            .render(0, None, Some("<|audio_start|><|audio_pad|><|audio_end|>"))
+            .unwrap();
+        assert_eq!(rendered.audios.len(), 1);
+        let content = rendered.request.messages[0]["content"].as_array().unwrap();
+        assert_eq!(content[1]["type"], "media_marker");
+        assert_eq!(
+            content[1]["text"],
+            "<|audio_start|><|audio_pad|><|audio_end|>"
+        );
+    }
+
+    #[test]
+    fn audio_is_rejected_without_an_audio_marker() {
+        let error = audio_input().render(0, None, None).unwrap_err();
+        assert_eq!(
+            error,
+            ChatError::InvalidRequest("the loaded model takes no audio input".into())
+        );
+    }
 }

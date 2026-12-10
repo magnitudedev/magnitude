@@ -35,10 +35,11 @@ export {
   ToolResultMessageSchema,
   MessageSchema,
 } from "./prompt/messages"
-export type { TextPart, ImagePart, ImageMediaType, ToolCallPart, JsonValue } from "./prompt/parts"
+export type { TextPart, ImagePart, ImageMediaType, AudioPart, AudioMediaType, ToolCallPart, JsonValue } from "./prompt/parts"
 export {
   TextPartSchema,
   ImagePartSchema,
+  AudioPartSchema,
   ToolCallPartSchema,
   JsonValueSchema,
 } from "./prompt/parts"

@@ -267,6 +267,7 @@ pub fn inspect_components(
         vision: projector
             .map(|projector| describe_projector(projector, hidden, epsilon))
             .transpose()?,
+        audio: None,
         draft: None,
     };
     m.finish()?;

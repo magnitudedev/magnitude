@@ -87,6 +87,7 @@ impl ModelInputAdapter for QwenInputAdapter {
                 continuation,
                 (0..=continuation).collect(),
                 BTreeMap::new(),
+                BTreeMap::new(),
             );
         }
         let markers = self
@@ -240,6 +241,7 @@ impl ModelInputAdapter for QwenInputAdapter {
             continuation,
             source_boundaries,
             vision_inputs,
+            BTreeMap::new(),
         )
     }
 }

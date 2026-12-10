@@ -78,7 +78,7 @@ const settings: ResponseSettings = {
   stop: ["\n"],
 }
 const model = ServingModelId.make("model-1")
-const sent = (text: string, ms = 0): MessageSent => ({ _tag: "message_sent", time: at(ms), messageId: newMessage(), text })
+const sent = (text: string, ms = 0): MessageSent => ({ _tag: "message_sent", time: at(ms), messageId: newMessage(), text, audio: Option.none() })
 const started = (ms = 0, replaces: Option.Option<MessageId> = Option.none()): ResponseStarted => ({
   _tag: "response_started", time: at(ms), responseId: newMessage(), replaces, model,
   reasoningEffort: Option.none(), settings,
@@ -156,7 +156,7 @@ describe("ChatStore format decisions", () => {
 describe("ChatStore layout", () => {
   const message = MessageIdSchema.make("message-1")
   const response = MessageIdSchema.make("response-1")
-  const first: MessageSent = { _tag: "message_sent", time: at(1), messageId: message, text: "  hi\n there " }
+  const first: MessageSent = { _tag: "message_sent", time: at(1), messageId: message, text: "  hi\n there ", audio: Option.none() }
   const reply: ResponseStarted = {
     _tag: "response_started", time: at(2), responseId: response, replaces: Option.none(), model,
     reasoningEffort: Option.some("high"), settings,

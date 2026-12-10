@@ -1,4 +1,4 @@
-import type { ImagePart, TextPart } from "./parts"
+import type { AudioPart, ImagePart, TextPart } from "./parts"
 import type { Message, UserMessage, ToolResultMessage } from "./messages"
 import { Prompt } from "./prompt"
 
@@ -12,9 +12,9 @@ export function imagePlaceholder(part: ImagePart): string {
 }
 
 function normalizePartsVision(
-  parts: readonly (TextPart | ImagePart)[],
+  parts: readonly (TextPart | ImagePart | AudioPart)[],
   format: (part: ImagePart) => string,
-): readonly (TextPart | ImagePart)[] {
+): readonly (TextPart | ImagePart | AudioPart)[] {
   let changed = false
   const result = parts.map((part) => {
     if (part._tag === "ImagePart") {

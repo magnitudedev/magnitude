@@ -35,16 +35,23 @@ function encodeUserContent(message: UserMessage): string | readonly ChatContentP
     return message.parts.map((part) => part.text).join("\n")
   }
 
-  return message.parts.map((part): ChatContentPart =>
-    part._tag === "TextPart"
-      ? { type: "text", text: part.text }
-      : {
-          type: "image_url",
-          image_url: {
-            url: encodeImageUrl(part.data, part.mediaType),
-          },
-        },
-  )
+  return message.parts.map((part): ChatContentPart => {
+    if (part._tag === "TextPart") {
+      return { type: "text", text: part.text }
+    }
+    if (part._tag === "AudioPart") {
+      return {
+        type: "input_audio",
+        input_audio: { data: part.data, format: "wav" },
+      }
+    }
+    return {
+      type: "image_url",
+      image_url: {
+        url: encodeImageUrl(part.data, part.mediaType),
+      },
+    }
+  })
 }
 
 function encodeAssistantToolCall(toolCall: ToolCallPart): ChatToolCall {
@@ -82,16 +89,23 @@ function encodeToolResultContent(message: ToolResultMessage): string | readonly 
     return message.parts.map((part) => part.text).join("\n")
   }
 
-  return message.parts.map((part): ChatContentPart =>
-    part._tag === "TextPart"
-      ? { type: "text", text: part.text }
-      : {
-          type: "image_url",
-          image_url: {
-            url: encodeImageUrl(part.data, part.mediaType),
-          },
-        },
-  )
+  return message.parts.map((part): ChatContentPart => {
+    if (part._tag === "TextPart") {
+      return { type: "text", text: part.text }
+    }
+    if (part._tag === "AudioPart") {
+      return {
+        type: "input_audio",
+        input_audio: { data: part.data, format: "wav" },
+      }
+    }
+    return {
+      type: "image_url",
+      image_url: {
+        url: encodeImageUrl(part.data, part.mediaType),
+      },
+    }
+  })
 }
 
 function absurdMessage(message: never): never {

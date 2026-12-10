@@ -958,6 +958,7 @@ fn prepared_input_holds_exactly_the_images_its_spans_place() {
             input.continuation(),
             source_boundaries,
             vision,
+            std::collections::BTreeMap::new(),
         )
         .map(|_| ())
     };

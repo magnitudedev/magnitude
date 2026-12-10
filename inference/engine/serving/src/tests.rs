@@ -324,6 +324,7 @@ impl HostChat for ScriptedHost {
             context_tokens: 4096,
             training_context_tokens: 262_144,
             vision: false,
+            audio: false,
             chat_template: "{{ messages }}".into(),
             template_fingerprint: "fingerprint".into(),
             template_capabilities: [
@@ -726,7 +727,7 @@ fn chat_renders_tool_results_in_call_order() {
         ]
     }))
     .unwrap();
-    let rendered = request.input.render(0, None).unwrap().request.messages;
+    let rendered = request.input.render(0, None, None).unwrap().request.messages;
     let results = rendered
         .iter()
         .filter(|message| message["role"] == "tool")

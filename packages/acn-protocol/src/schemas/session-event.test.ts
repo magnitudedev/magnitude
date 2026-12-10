@@ -4,6 +4,7 @@ import { generateMessageId } from "./identifier"
 import {
   SessionEvent,
   StoredMessageSent,
+  StoredResponseAudio,
   StoredResponseEnded,
   StoredResponseOutput,
   StoredResponseStarted,
@@ -32,7 +33,7 @@ const settings = {
 // Each runtime event with the exact JSON it encodes to.
 const cases: ReadonlyArray<readonly [SessionEvent, unknown]> = [
   [
-    { _tag: "message_sent", time, messageId, text: "Hello" },
+    { _tag: "message_sent", time, messageId, text: "Hello", audio: Option.none() },
     { type: "message_sent", time: epoch, messageId, text: "Hello" },
   ],
   [
@@ -70,6 +71,22 @@ const cases: ReadonlyArray<readonly [SessionEvent, unknown]> = [
       part: "reasoning",
       deltas: ["Let", " me", " think"],
       at: [0, 21, 40],
+    },
+  ],
+  [
+    {
+      _tag: "response_audio",
+      time,
+      responseId,
+      data: "UklGRg==",
+      mediaType: "audio/wav",
+    },
+    {
+      type: "response_audio",
+      time: epoch,
+      responseId,
+      data: "UklGRg==",
+      mediaType: "audio/wav",
     },
   ],
   [
@@ -184,5 +201,6 @@ const storedSchemas = {
   message_sent: StoredMessageSent,
   response_started: StoredResponseStarted,
   response_output: StoredResponseOutput,
+  response_audio: StoredResponseAudio,
   response_ended: StoredResponseEnded,
 } as const

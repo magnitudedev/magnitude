@@ -126,6 +126,13 @@ pub trait ModelFamily: Send + Sync {
     /// definition has a vision component.
     fn media_placeholder(&self, definition: &ModelDefinition) -> Option<&'static str>;
 
+    /// The text one audio clip renders as in the family's chat template, when
+    /// the definition has an audio component. The default keeps text/image-only
+    /// families unchanged.
+    fn audio_placeholder(&self, _definition: &ModelDefinition) -> Option<&'static str> {
+        None
+    }
+
     /// The target residual a draft component taps at the artifact's layer
     /// `layer` (a draft names target layers by their GGUF index): the input
     /// of that layer. By default a GGUF layer is one decoder block, and

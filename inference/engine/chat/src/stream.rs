@@ -55,8 +55,9 @@ impl<'a> TokenChatStream<'a> {
         Ok(Self {
             state: TokenChatStreamState::Active {
                 // Parser delimiters can themselves be control tokens. Generation
-                // removes EOS before publication; preserve every other token byte.
-                decoder: tokenizer.decoder(false),
+                // removes EOS before publication; preserve control bytes except in
+                // codec-token vocabularies, where control pieces are not text.
+                decoder: tokenizer.decoder(tokenizer.skip_control_output()),
                 chat: ChatStream::new(prepared.native(), stops, max_output_bytes)?,
                 next_index: 0,
             },

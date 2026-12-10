@@ -612,6 +612,7 @@ mod tests {
         OutputToken {
             index,
             token: TokenId(index as u32),
+            features: None,
         }
     }
 

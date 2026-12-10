@@ -59,7 +59,11 @@ pub fn prepare(
     input: &ChatInput,
     bound: InputBound,
 ) -> Result<PreparedInput, ChatError> {
-    let RenderedInput { request, images } = input.render(now(), host.media_placeholder())?;
+    let RenderedInput {
+        request,
+        images,
+        audios,
+    } = input.render(now(), host.media_placeholder(), host.audio_placeholder())?;
     let selection = TemplateSelection::default();
     let chat = PreparedChat::prepare(host.templates(), host.tokenizer(), &request, &selection)?;
     if let Some(constraint) = chat.constraint() {
@@ -72,7 +76,7 @@ pub fn prepare(
     let tokens = chat.input().tokens.clone();
     let (input, cache_points, user_branch) = match bound {
         InputBound::Served => {
-            let input = host.prepare_input(tokens, &images).map_err(input_error)?;
+            let input = host.prepare_input(tokens, &images, &audios).map_err(input_error)?;
             let map_boundary = |boundary: usize| -> Result<usize, ChatError> {
                 input.prompt_position_row(boundary).ok_or_else(|| {
                     ChatError::Internal(format!(
@@ -104,7 +108,7 @@ pub fn prepare(
             (input, cache_points, user_branch)
         }
         InputBound::Declared => (
-            host.prepare_count_input(tokens, &images).map_err(input_error)?,
+            host.prepare_count_input(tokens, &images, &audios).map_err(input_error)?,
             Vec::new(),
             None,
         ),
@@ -175,6 +179,7 @@ pub struct ModelProperties {
     /// The artifact's declared context capability.
     pub training_context_tokens: u64,
     pub vision: bool,
+    pub audio: bool,
     pub chat_template: String,
     pub template_fingerprint: String,
     /// The native template's capability flags.
@@ -196,6 +201,7 @@ pub fn model_properties(host: &HostArtifacts) -> Result<ModelProperties, ChatErr
         context_tokens: host.definition().decoder.context_limit,
         training_context_tokens: host.declared_context_limit(),
         vision: host.media_placeholder().is_some(),
+        audio: host.audio_placeholder().is_some(),
         chat_template: host.templates().default_source().to_owned(),
         template_fingerprint: inspection.fingerprint,
         template_capabilities: host

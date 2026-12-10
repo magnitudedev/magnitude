@@ -2,6 +2,7 @@ import { ParseResult, Schema } from "effect"
 import {
   SessionEvent,
   StoredMessageSent,
+  StoredResponseAudio,
   StoredResponseEnded,
   StoredResponseOutput,
   StoredResponseStarted,
@@ -20,6 +21,7 @@ const stored: { readonly [Type in SessionEvent["_tag"]]: Schema.Schema<Extract<S
   message_sent: StoredMessageSent,
   response_started: StoredResponseStarted,
   response_output: StoredResponseOutput,
+  response_audio: StoredResponseAudio,
   response_ended: StoredResponseEnded,
 }
 const isType = (type: string): type is SessionEvent["_tag"] => Object.hasOwn(stored, type)

@@ -14,12 +14,18 @@ pub use magnitude_artifacts::{
 use serde::{Deserialize, Serialize};
 use std::{error, fmt};
 
+mod audio;
+mod audio_input;
 mod decoder;
 mod draft;
 mod family;
 mod images;
 mod inputs;
 mod vision;
+pub use audio::{
+    AudioAttention, AudioBlock, AudioConvolution, AudioDescription, AudioPositions,
+    AudioPreprocessing, audio_output_rows,
+};
 pub use decoder::{
     ActivationFunction, Attention, AttentionGate, AttentionSinks, Block, BlockAttentionInput,
     BlockAttentionNorm, BlockAttentionQueries, BlockElement, BlockRounding, BlockScale,
@@ -49,12 +55,15 @@ pub use draft::{
     MarkovHead, RnnMarkovHead, SelectorSoftcapMode, TapPoint,
 };
 pub use family::{FamilyError, FamilyInputAdapter, MarkerTokens, ModelFamily};
+pub use audio_input::{
+    AudioClip, AudioMarkers, SequentialAudioInput, audio_clip_identity, audio_clips,
+};
 pub use images::{
     ImageCrop, ImageMarkers, SequentialImageInput, SpatialControls, cell_raster_controls,
     image_crop_identity, image_crops,
 };
 pub use inputs::{
-    InputPreparationError, ModelInputAdapter, PreparedModelInput, PreparedVisionInput, TokenPlan,
+    InputPreparationError, ModelInputAdapter, PreparedAudioInput, PreparedModelInput, PreparedVisionInput, TokenPlan,
     VisionPositionBlend, VisionSpatialControls,
 };
 pub use vision::{
@@ -1395,6 +1404,10 @@ pub struct ModelDefinition {
     /// program and assessment holding a definition by value would carry
     /// for a model without it too.
     pub vision: Option<Box<VisionDescription>>,
+    /// The package's audio encoder/projector component. Boxed for the same
+    /// reason as vision: most definitions carry no media tower.
+    #[serde(default)]
+    pub audio: Option<Box<AudioDescription>>,
     /// The package's separate draft component.
     pub draft: Option<DraftDefinition>,
 }
@@ -1414,6 +1427,14 @@ impl ModelDefinition {
             if vision.output_hidden != self.decoder.hidden {
                 return Err(DefinitionError::new(
                     "image features must have the decoder's width",
+                ));
+            }
+        }
+        if let Some(audio) = &self.audio {
+            audio.validate()?;
+            if audio.output_hidden != self.decoder.hidden {
+                return Err(DefinitionError::new(
+                    "audio features must have the decoder's width",
                 ));
             }
         }
@@ -1643,6 +1664,7 @@ mod tests {
             },
             head: None,
             vision: None,
+            audio: None,
             draft: None,
         }
     }
@@ -3232,6 +3254,7 @@ mod tests {
             },
             head: None,
             vision: None,
+            audio: None,
             draft: None,
         };
         assert_eq!(model.decoder.active_vocabulary(), UNPADDED);

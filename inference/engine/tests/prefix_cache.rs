@@ -791,7 +791,7 @@ fn image_prompt(host: &HostArtifacts) -> PreparedModelInput {
             SpecialTokens::Recognize,
         )
         .unwrap();
-    host.prepare_input(tokens, &[image]).unwrap()
+    host.prepare_input(tokens, &[image], &[]).unwrap()
 }
 
 /// Vision holds no activation or output until an image arrives: an image

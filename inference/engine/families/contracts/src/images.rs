@@ -358,6 +358,7 @@ impl ModelInputAdapter for SequentialImageInput {
             continuation,
             source_boundaries,
             vision_inputs,
+            BTreeMap::new(),
         )
     }
 }

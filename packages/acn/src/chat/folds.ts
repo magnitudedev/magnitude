@@ -88,7 +88,13 @@ export const Transcript = ChatEngine.Projection.singleton({
   initial: [] as ReadonlyArray<ChatMessage>,
   handlers: (on) => [
     on.event("message_sent", ({ event, state }) =>
-      Projection.set<ReadonlyArray<ChatMessage>>(Arr.append(state, { _tag: "user", id: event.messageId, text: event.text, time: event.time }))),
+      Projection.set<ReadonlyArray<ChatMessage>>(Arr.append(state, {
+        _tag: "user",
+        id: event.messageId,
+        text: event.text,
+        audio: event.audio,
+        time: event.time,
+      }))),
     on.event("response_started", ({ event, state }) => {
       const message: ChatMessage = {
         _tag: "assistant",
@@ -113,6 +119,16 @@ export const Transcript = ChatEngine.Projection.singleton({
           text: event.deltas.join(""),
           time: { started: event.time, ended: DateTime.add(event.time, { millis: Arr.lastNonEmpty(event.at) }) },
         }),
+      }))),
+    on.event("response_audio", ({ event, state }) =>
+      updateResponse(state, event.responseId, (message) => ({
+        ...message,
+        content: [...message.content, {
+          _tag: "audio" as const,
+          data: event.data,
+          mediaType: event.mediaType,
+          time: { started: event.time, ended: event.time },
+        }],
       }))),
     on.event("response_ended", ({ event, state }) =>
       updateResponse(state, event.responseId, (message) => withEnd(message, event))),

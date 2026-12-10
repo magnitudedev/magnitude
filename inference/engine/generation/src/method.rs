@@ -373,6 +373,12 @@ pub trait Method: Send + Sync {
     /// Structured method family and proposal capacity.
     fn capability(&self) -> MethodChoice;
     fn requires(&self) -> MethodRequirements;
+    /// Whether accepted target rows publish their raw hidden-state features on
+    /// their output tokens. Audio-codec models use this to hand the vocoder
+    /// the row that predicted each codec frame.
+    fn publishes_target_features(&self) -> bool {
+        false
+    }
     /// The most proposals one round may draft.
     fn proposals(&self) -> usize;
     /// The most proposals one verification pass may carry (at least
