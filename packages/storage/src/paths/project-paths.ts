@@ -1,4 +1,5 @@
 import { join } from 'node:path'
+import { insideRoot } from './containment'
 
 export interface ProjectStoragePaths {
   readonly cwd: string
@@ -17,18 +18,19 @@ export interface ProjectStoragePaths {
 export function makeProjectStoragePaths(cwd: string): ProjectStoragePaths {
   const root = join(cwd, '.magnitude')
   const skillsRoot = join(root, 'skills')
+  const tasksRoot = join(root, 'tasks')
 
   return {
     cwd,
     root,
     memoryFile: join(root, 'memory.md'),
-    tasksDir: join(root, 'tasks'),
-    taskDateDir: (date: string) => join(root, 'tasks', date),
+    tasksDir: tasksRoot,
+    taskDateDir: (date: string) => insideRoot(tasksRoot, join(tasksRoot, date)),
     taskFile: (date: string, taskId: string) =>
-      join(root, 'tasks', date, `${taskId}.md`),
+      insideRoot(tasksRoot, join(tasksRoot, date, `${taskId}.md`)),
     skillsRoot,
-    projectSkillDir: (skillName: string) => join(skillsRoot, skillName),
+    projectSkillDir: (skillName: string) => insideRoot(skillsRoot, join(skillsRoot, skillName)),
     projectSkillFile: (skillName: string) =>
-      join(skillsRoot, skillName, 'SKILL.md'),
+      insideRoot(skillsRoot, join(skillsRoot, skillName, 'SKILL.md')),
   }
 }
