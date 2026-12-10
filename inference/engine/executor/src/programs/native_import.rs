@@ -321,6 +321,25 @@ pub(crate) fn import_whole_bounded(
     records: &Tensor,
     record_at: &dyn Fn(u64) -> Result<Tensor, String>,
 ) -> Result<(), String> {
+    let [experts, _, _] = import_view(&weight.shape).map_err(|error| error.to_string())?;
+    import_expert_ranges_bounded(handle, charges, weight, stored, records, &[(0, experts)], record_at)
+}
+
+/// Import specific contiguous expert index ranges `[start .. end)` of a banked
+/// expert stack (`[E, N, K]`) in bounded `<= 16 MiB` upload chunks directly
+/// into each expert's home record (`records[start..end]` / `record_at(e)`).
+pub(crate) fn import_expert_ranges_bounded(
+    handle: &AttestedImport,
+    charges: &seismic::Charges,
+    weight: &crate::WeightPlan,
+    stored: &Stored,
+    records: &Tensor,
+    ranges: &[(u64, u64)],
+    record_at: &dyn Fn(u64) -> Result<Tensor, String>,
+) -> Result<(), String> {
+    if ranges.is_empty() {
+        return Ok(());
+    }
     let import_full = || -> Result<(), String> {
         let source = crate::resources::filled_import(weight, stored, charges)
             .map_err(|error| error.to_string())?;
@@ -331,21 +350,74 @@ pub(crate) fn import_whole_bounded(
                 .map_err(|error| error.to_string())
         }
     };
-    if weight.host_prepared() || weight.source.is_planar() || !stored.parts().is_empty() {
+    let [experts, n, k] = import_view(&weight.shape).map_err(|error| error.to_string())?;
+    if experts == 0 || !weight.slice.is_full() {
         return import_full();
     }
-    let [experts, n, k] = import_view(&weight.shape).map_err(|error| error.to_string())?;
+    const CHUNK_TARGET_BYTES: u64 = 16 * 1024 * 1024;
+    if weight.host_prepared() || weight.source.is_planar() || !stored.parts().is_empty() {
+        let per_expert_transforms = weight.descriptor.transforms.iter().all(|t| {
+            matches!(
+                t,
+                magnitude_family_contracts::ImportTransform::ScaleBlocks { .. }
+                    | magnitude_family_contracts::ImportTransform::Rows(_)
+                    | magnitude_family_contracts::ImportTransform::AppendRows { .. }
+                    | magnitude_family_contracts::ImportTransform::PermuteRows { .. }
+                    | magnitude_family_contracts::ImportTransform::Scale { .. }
+                    | magnitude_family_contracts::ImportTransform::ScaleByTensor { .. }
+            )
+        });
+        if !per_expert_transforms || stored.slice_experts(0, 1).is_none() {
+            return import_full();
+        }
+        let total_stored_bytes = stored.source_bytes().saturating_add(
+            stored
+                .parts()
+                .iter()
+                .map(|p| p.nbytes.saturating_add(p.grid.as_ref().map_or(0, |g| g.nbytes)))
+                .sum::<u64>(),
+        );
+        let expert_bytes = (total_stored_bytes / experts).max(1);
+        let chunk_experts = (CHUNK_TARGET_BYTES / expert_bytes).clamp(1, experts);
+        if ranges == [(0, experts)] && chunk_experts == experts {
+            return import_full();
+        }
+        for &(range_start, range_end) in ranges {
+            let mut start = range_start;
+            while start < range_end {
+                let count = (range_end - start).min(chunk_experts);
+                let chunk_stored = stored
+                    .slice_experts(start, count)
+                    .ok_or_else(|| format!("expert slice [{start}..{}) exceeds stored tensor", start + count))?;
+                let mut chunk_weight = weight.clone();
+                chunk_weight.shape[0] = count;
+                chunk_weight.descriptor.shape[0] = count;
+                let source = crate::resources::filled_import(&chunk_weight, &chunk_stored, charges)
+                    .map_err(|error| error.to_string())?;
+                if handle.writes_records() {
+                    let dest = records
+                        .slice_leading(start, start + count)
+                        .map_err(|error| error.to_string())?;
+                    import_into(handle, charges, &source, &dest, None).map_err(|error| error.to_string())?;
+                } else {
+                    import_records(handle, charges, &source, &[count, n, k], &|i| record_at(start + i))
+                        .map_err(|error| error.to_string())?;
+                }
+                start += count;
+            }
+        }
+        return Ok(());
+    }
     let (file_source, offset, length) = stored.file_range();
-    if experts == 0 || length % experts != 0 {
+    if length % experts != 0 {
         return import_full();
     }
     let expert_bytes = length / experts;
     let matrix_elems = n
         .checked_mul(k)
         .ok_or_else(|| "expert matrix element count overflows".to_owned())?;
-    const CHUNK_TARGET_BYTES: u64 = 16 * 1024 * 1024;
     let chunk_experts = (CHUNK_TARGET_BYTES / expert_bytes.max(1)).clamp(1, experts);
-    if chunk_experts == experts {
+    if ranges == [(0, experts)] && chunk_experts == experts {
         return import_full();
     }
     let fill_chunk = |upload: &mut Tensor, chunk_offset: u64, chunk_len: u64| -> Result<(), String> {
@@ -373,45 +445,47 @@ pub(crate) fn import_whole_bounded(
         }
     };
     let mut full_upload: Option<Tensor> = None;
-    let mut start = 0u64;
-    while start < experts {
-        let count = (experts - start).min(chunk_experts);
-        let chunk_elems = count
-            .checked_mul(matrix_elems)
-            .ok_or_else(|| "chunked expert element count overflows".to_owned())?;
-        let chunk_offset = offset + start * expert_bytes;
-        let chunk_len = count * expert_bytes;
-        let mut tail_upload;
-        let upload = if count == chunk_experts {
-            if full_upload.is_none() {
+    for &(range_start, range_end) in ranges {
+        let mut start = range_start;
+        while start < range_end {
+            let count = (range_end - start).min(chunk_experts);
+            let chunk_elems = count
+                .checked_mul(matrix_elems)
+                .ok_or_else(|| "chunked expert element count overflows".to_owned())?;
+            let chunk_offset = offset + start * expert_bytes;
+            let chunk_len = count * expert_bytes;
+            let mut tail_upload;
+            let upload = if count == chunk_experts {
+                if full_upload.is_none() {
+                    // SAFETY: filled immediately below before any kernel binds it.
+                    let tensor = unsafe { Tensor::uninitialized(charges, weight.upload, &[chunk_elems]) }
+                        .map_err(|error| error.to_string())?;
+                    full_upload = Some(tensor);
+                }
+                full_upload.as_mut().expect("full_upload just initialized")
+            } else {
+                // Release the full-chunk buffer before allocating a smaller chunk
+                // so peak temporary memory never exceeds one chunk.
+                full_upload = None;
                 // SAFETY: filled immediately below before any kernel binds it.
-                let tensor = unsafe { Tensor::uninitialized(charges, weight.upload, &[chunk_elems]) }
+                tail_upload = unsafe { Tensor::uninitialized(charges, weight.upload, &[chunk_elems]) }
                     .map_err(|error| error.to_string())?;
-                full_upload = Some(tensor);
+                &mut tail_upload
+            };
+            fill_chunk(upload, chunk_offset, chunk_len)?;
+            if handle.writes_records() {
+                let dest = records
+                    .slice_leading(start, start + count)
+                    .map_err(|error| error.to_string())?;
+                import_into(handle, charges, upload, &dest, None).map_err(|error| error.to_string())?;
+            } else {
+                import_records(handle, charges, upload, &[count, n, k], &|i| {
+                    record_at(start + i)
+                })
+                .map_err(|error| error.to_string())?;
             }
-            full_upload.as_mut().expect("full_upload just initialized")
-        } else {
-            // Release the full-chunk buffer before allocating the final remainder
-            // chunk so peak temporary memory never exceeds one chunk.
-            full_upload = None;
-            // SAFETY: filled immediately below before any kernel binds it.
-            tail_upload = unsafe { Tensor::uninitialized(charges, weight.upload, &[chunk_elems]) }
-                .map_err(|error| error.to_string())?;
-            &mut tail_upload
-        };
-        fill_chunk(upload, chunk_offset, chunk_len)?;
-        if handle.writes_records() {
-            let dest = records
-                .slice_leading(start, start + count)
-                .map_err(|error| error.to_string())?;
-            import_into(handle, charges, upload, &dest, None).map_err(|error| error.to_string())?;
-        } else {
-            import_records(handle, charges, upload, &[count, n, k], &|i| {
-                record_at(start + i)
-            })
-            .map_err(|error| error.to_string())?;
+            start += count;
         }
-        start += count;
     }
     Ok(())
 }

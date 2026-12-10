@@ -41,7 +41,7 @@ use super::map::{LandingMap, StampedMap};
 use super::records::{Back, BankRecords, Record};
 use super::horizon::{Horizon, Reader, Tally, Tier, Time, Window};
 use super::reuse::{Rank, Ranker, Ranking, Reuse, Unlogged};
-use super::staging::Staged;
+pub(in crate::experts) use super::staging::Staged;
 use super::watcher::{ParkFrom, ScratchGroup, Step, Steps, Unbegun, UnmapStep};
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
@@ -256,6 +256,21 @@ fn seeding<P: Ord + Copy, R: Ord + Copy>(
 pub(super) struct Placed {
     pub records: Vec<BankRecord>,
     pub evicted: Vec<(usize, usize, Step)>,
+}
+
+/// Plan for an idle-boundary rehome and missing-expert fill of one full group
+/// (`group_fits_all_experts(group) && !group_at_home(group)`).
+#[derive(Debug)]
+pub(crate) struct GroupRehomePlan {
+    pub group: usize,
+    /// Currently held/kept experts displaced from their home slot: `(staged, old_slot, home_slot)`.
+    pub moved: Vec<(Staged, usize, usize)>,
+    /// Optional free/ready slot in the group for breaking `< lent` copy cycles without allocation.
+    pub free_slot: Option<usize>,
+    /// Missing experts already cached in `HostTier` (`Placer::Tier` only): `(staged, host_record, home_slot)`.
+    pub from_host: Vec<(Staged, u32, usize)>,
+    /// Missing experts absent from `HostTier` (or on `Placer::Bank`) to load from disk: `(stack, sorted expert indices)`.
+    pub from_disk: Vec<(usize, Vec<u64>)>,
 }
 
 /// A promotion the ranking asks ([`Directory::promotions`]): expert
@@ -1008,13 +1023,29 @@ impl Directory {
             crate::planning::Placer::Tier => Resolution::AfterStore,
             crate::planning::Placer::Bank => Resolution::BeforeStamp,
         };
+        let stack_homes: Vec<u32> = (0..layers.len())
+            .map(|stack| {
+                let group = layers[stack];
+                let home = homes[group]
+                    .iter()
+                    .find(|&&(_, s)| s == stack)
+                    .map(|&(h, _)| h)
+                    .unwrap_or(0);
+                u32::try_from(home).expect("home slot fits u32")
+            })
+            .collect();
         let host = host_records
             .iter()
             .zip(members)
             .zip(host_lent)
             .map(|((&count, members), lent)| {
-                HostRecords::new(count, layers.len(), members, resolution, (lent, host_reserve), inbound.clone())
-                    .with_last_visits(last_visits.to_vec())
+                let hr = HostRecords::new(count, layers.len(), members, resolution, (lent, host_reserve), inbound.clone())
+                    .with_last_visits(last_visits.to_vec());
+                if placer == crate::planning::Placer::Bank {
+                    hr.with_homes(stack_homes.clone())
+                } else {
+                    hr
+                }
             })
             .collect::<Vec<_>>();
         let bank = BankRecords::new(records, &layers.iter().copied().zip(experts.iter().copied()).collect::<Vec<_>>(), bank_maps)
@@ -1302,7 +1333,11 @@ impl Directory {
             .iter()
             .map(|&(_, layer)| self.bank.experts(layer))
             .sum();
-        self.bank.counts()[group] >= total_experts
+        let present = match self.placer {
+            crate::planning::Placer::Tier => self.bank.counts()[group],
+            crate::planning::Placer::Bank => self.host[group].records() as usize,
+        };
+        present >= total_experts
     }
 
     /// Member layer indices belonging to `group`.
@@ -1696,7 +1731,7 @@ impl Directory {
     fn should_cover(&self) -> bool {
         self.placer == crate::planning::Placer::Tier
             || !cfg!(target_os = "macos")
-            || self.all_groups_whole()
+            || (0..self.homes.len()).all(|group| self.group_fits_all_experts(group))
     }
 
     /// The experts the tier's cover reads next, at most `count`: of each
@@ -1835,12 +1870,140 @@ impl Directory {
     }
 
     /// Whether every expert of group `group`'s layers is at its home record
-    /// ([`Self::home`]), which a route then sources without the map: a bank
-    /// imported whole is, one regrown to every expert need not be.
+    /// ([`Self::home`]), which a route then sources without the map.
     pub fn group_at_home(&self, group: usize) -> bool {
         (0..self.bank.layers())
             .filter(|&layer| self.bank.group(layer) == group)
             .all(|layer| self.layer_at_home(layer))
+    }
+
+    /// Whether every expert of every group is currently at its home record.
+    pub fn all_groups_at_home(&self) -> bool {
+        (0..self.homes.len()).all(|group| self.group_at_home(group))
+    }
+
+    /// Whether any group currently has enough backed records to hold all of
+    /// its experts (`group_fits_all_experts`) while not yet settled at home.
+    pub fn any_group_needs_rehome(&self) -> bool {
+        (0..self.homes.len()).any(|group| self.group_fits_all_experts(group) && !self.group_at_home(group))
+    }
+
+    /// Between flights (when zero steps are running and no copies or reads are
+    /// in flight), settle pending/staging/releasing/answering/graced records
+    /// across every group so idle-boundary rehoming sees every backed record idle.
+    pub(in crate::experts) fn settle_idle_for_rehome(
+        &mut self,
+        frontier: Step,
+        can_release_stage: impl FnMut(usize, usize) -> bool,
+    ) {
+        self.bank.settle_idle(frontier, can_release_stage);
+        for host in &mut self.host {
+            host.settle_idle(frontier);
+        }
+    }
+
+    /// Plan an idle-boundary rehome and missing-expert fill for `group` when
+    /// `group_fits_all_experts(group) && !group_at_home(group)`. Returns `None`
+    /// if the group is already at home, does not fit all experts, or is not
+    /// completely idle (`group_idle_for_rehome` / `idle_for_rehome`).
+    pub(crate) fn plan_group_rehome(&self, group: usize) -> Option<GroupRehomePlan> {
+        if !self.group_fits_all_experts(group) || self.group_at_home(group) {
+            return None;
+        }
+        let total_experts: usize = self.homes[group]
+            .iter()
+            .map(|&(_, stack)| self.bank.experts(stack))
+            .sum();
+        let idle = match self.placer {
+            crate::planning::Placer::Tier => self.bank.group_idle_for_rehome(group, total_experts),
+            crate::planning::Placer::Bank => self.host[group].idle_for_rehome(total_experts),
+        };
+        if !idle {
+            return None;
+        }
+        let mut moved: Vec<(Staged, usize, usize)> = Vec::new();
+        let mut from_host: Vec<(Staged, u32, usize)> = Vec::new();
+        let mut from_disk: Vec<(usize, Vec<u64>)> = Vec::new();
+        for &(home, stack) in &self.homes[group] {
+            let experts = self.bank.experts(stack);
+            let mut disk_experts: Vec<u64> = Vec::new();
+            for expert in 0..experts {
+                let target = home + expert;
+                let current = match self.placer {
+                    crate::planning::Placer::Tier => self.bank.held(stack, expert),
+                    crate::planning::Placer::Bank => {
+                        self.host[group].kept_record((stack, expert)).map(|r| r as usize)
+                    }
+                };
+                match current {
+                    Some(cur) if cur == target => {}
+                    Some(cur) => moved.push(((stack, expert), cur, target)),
+                    None => {
+                        if self.placer == crate::planning::Placer::Tier {
+                            if let Some(host_rec) = self.host[group].kept_record((stack, expert)) {
+                                from_host.push(((stack, expert), host_rec, target));
+                                continue;
+                            }
+                        }
+                        disk_experts.push(expert as u64);
+                    }
+                }
+            }
+            if !disk_experts.is_empty() {
+                from_disk.push((stack, disk_experts));
+            }
+        }
+        let free_slot = match self.placer {
+            crate::planning::Placer::Tier => self.bank.free(group).next(),
+            crate::planning::Placer::Bank => self.host[group].first_ready(),
+        };
+        Some(GroupRehomePlan { group, moved, free_slot, from_host, from_disk })
+    }
+
+    /// Commit the moved experts of `group` after `SlabTensor::permute_slots`
+    /// succeeded at idle boundary.
+    pub(crate) fn commit_group_rehome(&mut self, group: usize, moved: &[(Staged, usize, usize)]) {
+        match self.placer {
+            crate::planning::Placer::Tier => {
+                self.bank.rehome_group(group, moved);
+                for &(staged, _, _) in moved {
+                    self.resettle(staged.0, staged.1);
+                }
+            }
+            crate::planning::Placer::Bank => {
+                let host_moved: Vec<(Staged, u32, u32)> = moved
+                    .iter()
+                    .map(|&(staged, old, new)| {
+                        (
+                            staged,
+                            u32::try_from(old).expect("bank record fits u32"),
+                            u32::try_from(new).expect("bank record fits u32"),
+                        )
+                    })
+                    .collect();
+                self.host[group].rehome_kept(&host_moved);
+            }
+        }
+    }
+
+    /// Commit newly loaded missing experts directly at their free home slots in
+    /// `group` after H2D copy or bounded disk import succeeded at idle boundary.
+    pub(crate) fn commit_group_home_experts(&mut self, group: usize, loaded: &[(Staged, usize)]) {
+        match self.placer {
+            crate::planning::Placer::Tier => {
+                for &(staged, record) in loaded {
+                    self.bank.hold_at_home(staged, record);
+                    self.host[group].banked(staged);
+                    self.resettle(staged.0, staged.1);
+                }
+            }
+            crate::planning::Placer::Bank => {
+                for &(staged, record) in loaded {
+                    let rec = u32::try_from(record).expect("bank record fits u32");
+                    self.host[group].keep_at_home(rec, staged);
+                }
+            }
+        }
     }
 
     /// Claim a demand landing of `layer`'s `expert` while the device is
@@ -2347,25 +2510,45 @@ impl Directory {
             // Prefer permanent records past `0..lent` first so the hottest
             // experts survive across prompt groups untouched, then fill
             // `0..lent` during decode when `!lending`.
-            let non_lent = self
+            let non_lent_free: Vec<usize> = self
                 .bank
                 .free(group)
-                .filter(|&record| self.bank.usable_when(group, record, true));
-            let lent_free = self
-                .bank
-                .free(group)
-                .filter(|&record| !lending && self.bank.lends(group, record) && self.bank.usable_when(group, record, false));
-            let all_free: Vec<usize> = non_lent
-                .chain(lent_free)
-                .filter(|&record| can_reuse(group, record))
+                .filter(|&record| self.bank.usable_when(group, record, true) && can_reuse(group, record))
                 .collect();
+            let lent_free: Vec<usize> = self
+                .bank
+                .free(group)
+                .filter(|&record| !lending && self.bank.lends(group, record) && self.bank.usable_when(group, record, false) && can_reuse(group, record))
+                .collect();
+            let total_free = non_lent_free.len() + lent_free.len();
             let demand_reserve = self.demand_replenish_target(group);
-            let available = all_free.len().saturating_sub(demand_reserve);
-            let free = all_free.into_iter().take(take.min(available)).collect::<Vec<_>>();
-            let promoted = free.len();
+            let available = total_free.saturating_sub(demand_reserve);
+            let count = take.min(available);
+            // Match each wanted expert to its own free NON-LENT home record first
+            // (never stealing a lent record while permanent non-lent records exist),
+            // then pair remaining experts with remaining non-lent records, then lent.
+            let mut non_lent_set: std::collections::HashSet<usize> = non_lent_free.iter().copied().collect();
+            let mut assigned: Vec<((usize, usize), usize)> = Vec::with_capacity(count);
+            let mut unmatched: Vec<(usize, usize)> = Vec::new();
+            for &(layer, expert) in wanted.iter().take(count) {
+                let home = self.home(layer) + expert;
+                if non_lent_set.remove(&home) {
+                    assigned.push(((layer, expert), home));
+                } else {
+                    unmatched.push((layer, expert));
+                }
+            }
+            let remaining_free = non_lent_free
+                .into_iter()
+                .filter(|r| non_lent_set.contains(r))
+                .chain(lent_free);
+            for (staged, record) in unmatched.into_iter().zip(remaining_free) {
+                assigned.push((staged, record));
+            }
+            let promoted = assigned.len();
             budget_left -= promoted;
             let short = wanted.len() - promoted;
-            for ((layer, expert), record) in wanted.into_iter().zip(free) {
+            for ((layer, expert), record) in assigned {
                 let promotion = Promotion { group, record: bank_record(record), layer, expert };
                 self.bank.promote(&promotion);
                 self.asked += 1;
@@ -2939,7 +3122,8 @@ impl Directory {
                 return DemandSlotClaim::AlreadyHeld { staged: (layer, expert), slot };
             }
         }
-        match self.bank.claim_demand_landing(group, staged, lending, can_reuse) {
+        let preferred = staged.map(|(layer, expert)| self.home(layer) + expert);
+        match self.bank.claim_demand_landing_preferred(group, staged, preferred, lending, can_reuse) {
             Some(slot) => DemandSlotClaim::Allocated { staged, slot },
             None => DemandSlotClaim::Overflow { staged },
         }

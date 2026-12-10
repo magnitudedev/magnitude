@@ -74,6 +74,16 @@ impl Candidates {
     }
 }
 
+/// Completed physical rehome & home-fill operations for one group, handed back
+/// to `expert-residency` via `Ask::CommitRehome` to atomically update
+/// `Directory` and publish `POLICY_WHOLE = 1`.
+#[derive(Debug, Default)]
+pub(in crate::experts) struct CommittedGroupRehome {
+    pub group: usize,
+    pub moved: Vec<(crate::experts::directory::Staged, usize, usize)>,
+    pub loaded: Vec<(crate::experts::directory::Staged, usize)>,
+}
+
 /// What the owner asks of the watcher to resize the bank.
 pub(super) enum Ask {
     /// Evict `evicting`'s records down to the deepest of `candidates` whose
@@ -82,6 +92,15 @@ pub(super) enum Ask {
     Evict { evicting: Evicting, candidates: Candidates, chain: Option<ScratchGroup> },
     /// Serve the places the bank holds from now by their words.
     Place(PlacedWords),
+    /// Phase 1 of idle-boundary rehoming: wait for all flights and background
+    /// moves to drain, pause background residency work (`self.rehoming = true`),
+    /// and return per-group plans for the owner thread to execute outside
+    /// `NoBlockingAllocationGuard`.
+    BeginRehome,
+    /// Phase 2 of idle-boundary rehoming: commit the physical moves and newly
+    /// loaded home experts into `Directory`, resume residency (`rehoming = false`),
+    /// and publish `POLICY_WHOLE = 1` atomically.
+    CommitRehome(Vec<CommittedGroupRehome>),
 }
 
 /// A growth's slot, which the watcher's directory applies at its next pass
@@ -158,10 +177,11 @@ impl Joins {
 
 impl Ask {
     /// Whether it is served only between flights, once nothing moves a
-    /// record: the places' words, which every step binds. A shrink waits on
-    /// nothing: it evicts only records none moves.
+    /// record: the places' words (which every step binds) and idle-boundary
+    /// home rehoming/filling. A shrink waits on nothing: it evicts only
+    /// records none moves.
     fn waits(&self) -> bool {
-        matches!(self, Self::Place(_))
+        matches!(self, Self::Place(_) | Self::BeginRehome)
     }
 }
 
@@ -194,6 +214,8 @@ enum Answer {
     Done(Trip),
     /// A shrink: evicted, writing back, unavailable, or refused.
     Evicted(Result<ShrinkOutcome, String>),
+    /// Phase 1 rehome plans computed while residency is paused.
+    RehomePlans(Vec<crate::experts::directory::GroupRehomePlan>),
 }
 
 enum Resize {
@@ -315,8 +337,43 @@ impl Shared {
     pub fn shrink_outcome(&self, evicting: Evicting, candidates: Candidates, chain: Option<ScratchGroup>) -> Result<ShrinkOutcome, String> {
         match self.ask(Ask::Evict { evicting, candidates, chain })? {
             Answer::Evicted(outcome) => outcome,
-            Answer::Done(_) => unreachable!("a shrink is answered by its evictions"),
+            Answer::Done(_) | Answer::RehomePlans(_) => unreachable!("a shrink is answered by its evictions"),
         }
+    }
+
+    /// Execute an idle-boundary rehome and home-fill transaction on the caller
+    /// thread (outside `NoBlockingAllocationGuard`), holding `ask_lock` across
+    /// `BeginRehome -> execute -> CommitRehome` so no concurrent resize can
+    /// interleave and `rehoming` is always cleared even on error.
+    pub(in crate::experts) fn run_rehome_transaction(
+        &self,
+        execute: impl FnOnce(
+            &[crate::experts::directory::GroupRehomePlan],
+            &mut Vec<CommittedGroupRehome>,
+        ) -> Result<(), String>,
+    ) -> Result<bool, String> {
+        let ask_guard = self.resizing.ask_lock.lock().expect("watcher resize caller");
+        let plans = match self.ask_locked(&ask_guard, Ask::BeginRehome)? {
+            Answer::RehomePlans(plans) => plans,
+            Answer::Done(_) | Answer::Evicted(_) => unreachable!("BeginRehome is answered by RehomePlans"),
+        };
+        if plans.is_empty() {
+            return Ok(false);
+        }
+        let mut committed = Vec::with_capacity(plans.len());
+        let exec_result = execute(&plans, &mut committed);
+        let changed = committed.iter().any(|c| !c.moved.is_empty() || !c.loaded.is_empty());
+        let commit_result = self.ask_locked(&ask_guard, Ask::CommitRehome(committed)).map(drop);
+        exec_result?;
+        commit_result?;
+        Ok(changed)
+    }
+
+    /// Whether every streamed layer currently has `POLICY_WHOLE == 1` published
+    /// (lock-free read of `Telemetry::whole_flags`).
+    pub(in crate::experts) fn all_whole_published(&self) -> bool {
+        let flags = self.telemetry.whole_flags();
+        !flags.is_empty() && flags.iter().all(|flag| flag.load(std::sync::atomic::Ordering::Acquire))
     }
 
     /// A growth's next slot is backed by every record tensor of its
@@ -347,8 +404,12 @@ impl Shared {
     }
 
     fn ask(&self, ask: Ask) -> Result<Answer, String> {
+        let ask_guard = self.resizing.ask_lock.lock().expect("watcher resize caller");
+        self.ask_locked(&ask_guard, ask)
+    }
+
+    fn ask_locked(&self, _ask: &std::sync::MutexGuard<'_, ()>, ask: Ask) -> Result<Answer, String> {
         let resizing = &self.resizing;
-        let _ask = resizing.ask_lock.lock().expect("watcher resize caller");
         let post = |ask: Ask| {
             let mut resize = resizing.resize.lock().expect("watcher resize");
             if matches!(resize.state, Resize::Closed) || self.life.ended().is_some() {
@@ -362,6 +423,8 @@ impl Shared {
             let kind = match &ask {
                 Ask::Evict { .. } => "evict",
                 Ask::Place(_) => "place",
+                Ask::BeginRehome => "begin_rehome",
+                Ask::CommitRehome(_) => "commit_rehome",
             };
             resize.next_seq = resize.next_seq.wrapping_add(1).max(1);
             let seq = resize.next_seq;
@@ -567,6 +630,47 @@ impl Residency {
                 self.shared.telemetry.place(GroupReadWords { layers, places });
                 Answer::Done(trip())
             }
+            Ask::BeginRehome => {
+                self.core.directory.settle_idle_for_rehome(self.shared.steps.frontier(), |group, slot| {
+                    self.shared
+                        .transport
+                        .try_release_hint_slot(crate::experts::transport::DestSlot { group, slot })
+                });
+                let mut plans = Vec::new();
+                let group_count = self.core.groups.len();
+                for group in 0..group_count {
+                    if !self.core.directory.group_fits_all_experts(group) {
+                        continue;
+                    }
+                    // Clear decode-miss splitting headroom before checking/filling
+                    // so `demand_floor` never withholds home slots.
+                    self.core.directory.set_group_splitting(group, false);
+                    if let Some(plan) = self.core.directory.plan_group_rehome(group) {
+                        plans.push(plan);
+                    } else if !self.core.directory.group_at_home(group) {
+                        tracing::debug!(
+                            group,
+                            "BeginRehome skipped full non-home group (records not idle)"
+                        );
+                    }
+                }
+                if !plans.is_empty() {
+                    self.rehoming = true;
+                }
+                Answer::RehomePlans(plans)
+            }
+            Ask::CommitRehome(committed) => {
+                for group_commit in committed {
+                    if !group_commit.moved.is_empty() {
+                        self.core.directory.commit_group_rehome(group_commit.group, &group_commit.moved);
+                    }
+                    if !group_commit.loaded.is_empty() {
+                        self.core.directory.commit_group_home_experts(group_commit.group, &group_commit.loaded);
+                    }
+                }
+                self.rehoming = false;
+                Answer::Done(trip())
+            }
         };
         let published = self.publish_resized();
         assert!(self.owed.answer.replace((answer, published)).is_none(), "a resize is answered before residency is released");
@@ -579,7 +683,9 @@ impl Residency {
     /// words, the whole words learning which groups it left whole. The one
     /// way to the proof an answer takes.
     fn publish_resized(&mut self) -> Published {
-        self.refill_tier();
+        if !self.rehoming {
+            self.refill_tier();
+        }
         self.publish_policy();
         self.shared.write_staged();
         self.publish_lines();

@@ -593,6 +593,9 @@ pub(super) struct HostRecords {
     /// mid-flight because active steps read them at `home + expert` without
     /// consulting the map.
     protected_layers: Arc<[AtomicBool]>,
+    /// Optional per-stack home slot bases (populated on `Placer::Bank` so
+    /// landings prefer `home(stack) + expert` when ready; empty on `HostTier`).
+    homes: Vec<u32>,
 }
 
 impl HostRecords {
@@ -656,6 +659,7 @@ impl HostRecords {
             inbound,
             last_visits: (0..layers).collect(),
             protected_layers: Arc::from([]),
+            homes: Vec::new(),
         };
         assert!(lent <= records, "a tier lends {lent} of its {records} records");
         host.grow(0..records, 0);
@@ -1084,6 +1088,22 @@ impl HostRecords {
             self.set(record, Host::Ready);
         }
         !drained.is_empty()
+    }
+
+    /// Between flights (when zero steps are running on the device), drain any
+    /// `Host::Pending` records at or behind `frontier`, settle outstanding
+    /// `Host::Answering` records back to `Host::Kept`, and free any
+    /// `Host::Graced` records whose grace is unconditionally past so
+    /// idle-boundary rehoming sees every backed record as `Ready` or `Kept`.
+    pub fn settle_idle(&mut self, frontier: Step) {
+        self.drain_pending(frontier);
+        for record in self.answering.clone() {
+            let Host::Answering(whole, _) = self.records[record as usize] else {
+                unreachable!("an answering record is listed answering");
+            };
+            self.set(record, Host::Kept(whole));
+        }
+        let _ = self.free(|_, _, _, _, _| true);
     }
 
     /// Kept record `record`'s place in the taking order at `rank`; none for
@@ -1543,12 +1563,20 @@ impl HostRecords {
     }
 
     fn take_lacked_inner(&mut self, staged: Staged, park: Option<&Park>, taking: Taking, transient: bool) -> Grant {
-        let record = match taking {
-            Taking::Ahead => self.ready.range(self.lent..).next(),
-            Taking::Out => self.ready.range(self.lent..).next().or_else(|| self.ready.first()),
-        }
-        .copied()
-        .expect("a record taken is ready");
+        let preferred = self
+            .homes
+            .get(staged.0)
+            .and_then(|&base| base.checked_add(staged.1 as u32))
+            .filter(|&home| {
+                self.ready.contains(&home)
+                    && (home >= self.lent || (taking == Taking::Out && self.ready_past_lent == 0))
+            });
+        let record = preferred
+            .or_else(|| match taking {
+                Taking::Ahead => self.ready.range(self.lent..).next().copied(),
+                Taking::Out => self.ready.range(self.lent..).next().or_else(|| self.ready.first()).copied(),
+            })
+            .expect("a record taken is ready");
         let parked = park.map(|park| park.unresolved(self.last_visits[staged.0]));
         self.set(record, Host::Landing { staged, answer: park.map(|park| park.point), from: parked.map_or(MapStep::EVERY, MapStep::from), taking, transient });
         let from = match parked {
@@ -1671,6 +1699,91 @@ impl HostRecords {
         assert_eq!(landing, staged, "{staged:?} lands into the record taken for it");
         let whole = Whole { staged, kept, read, holds: 0, from, transient };
         self.set(record, self.answering(whole, answer));
+    }
+
+    /// Attach per-stack home slot bases (`Placer::Bank`) so landings naturally
+    /// prefer `home(stack) + expert` when that slot is ready.
+    pub fn with_homes(mut self, homes: Vec<u32>) -> Self {
+        self.homes = homes;
+        self
+    }
+
+    /// First ready record in this group (used as a cycle-breaking scratch slot
+    /// during idle-boundary rehoming).
+    pub fn first_ready(&self) -> Option<usize> {
+        self.ready.first().map(|&r| r as usize)
+    }
+
+    /// Whether every home record in `0..total_experts` is backed and strictly
+    /// `Ready` or unheld `Kept`, and every record in the group is idle (no
+    /// landings, graces, pending slabs, or active copy holds).
+    pub fn idle_for_rehome(&self, total_experts: usize) -> bool {
+        if total_experts > self.records.len() {
+            return false;
+        }
+        self.records[..total_experts].iter().all(|rec| {
+            matches!(rec, Host::Ready | Host::Kept(Whole { holds: 0, .. }))
+        }) && self.records[total_experts..].iter().all(|rec| {
+            matches!(rec, Host::Ready | Host::Kept(Whole { holds: 0, .. }) | Host::Absent)
+        })
+    }
+
+    /// Commit an idle-boundary physical permutation of kept experts in this
+    /// group (`(staged, old_record, new_record)` pairs) after
+    /// `SlabTensor::permute_slots` has moved their bytes/pointers.
+    pub fn rehome_kept(&mut self, moved: &[(Staged, u32, u32)]) {
+        if moved.is_empty() {
+            return;
+        }
+        let mut extracted: Vec<(Whole, u32)> = Vec::with_capacity(moved.len());
+        for &(staged, old_record, new_record) in moved {
+            let Host::Kept(whole) = self.records[old_record as usize] else {
+                panic!("rehome source {old_record} does not hold Kept({staged:?})");
+            };
+            assert_eq!(whole.staged, staged, "rehome source {old_record} holds {:?}, not {staged:?}", whole.staged);
+            assert_eq!(whole.holds, 0, "rehome source {old_record} has active holds");
+            self.set(old_record, Host::Ready);
+            extracted.push((whole, new_record));
+        }
+        for (whole, new_record) in extracted {
+            assert_eq!(self.records[new_record as usize], Host::Ready, "rehome destination {new_record} is not Ready");
+            assert!(
+                self.inbound.claim(whole.staged),
+                "rehome expert {:?} should be claimable after vacating old record",
+                whole.staged
+            );
+            self.set(
+                new_record,
+                Host::Kept(Whole {
+                    staged: whole.staged,
+                    kept: whole.kept,
+                    read: whole.read,
+                    holds: 0,
+                    from: MapStep::EVERY,
+                    transient: false,
+                }),
+            );
+            self.store(whole.staged, Some(new_record));
+        }
+    }
+
+    /// Keep a single newly populated expert directly at its ready home `record`
+    /// (at idle boundary, idempotent against prior warmup/eviction state).
+    pub fn keep_at_home(&mut self, record: u32, staged: Staged) {
+        assert_eq!(self.records[record as usize], Host::Ready, "a kept home is ready");
+        let _ = self.inbound.claim(staged);
+        self.set(
+            record,
+            Host::Kept(Whole {
+                staged,
+                kept: Kept::Alone,
+                read: None,
+                holds: 0,
+                from: MapStep::EVERY,
+                transient: false,
+            }),
+        );
+        self.store(staged, Some(record));
     }
 
     /// Ready record `record` already holds `staged` whole (a bank imported

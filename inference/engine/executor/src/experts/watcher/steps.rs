@@ -246,6 +246,23 @@ impl GroupKind {
     }
 }
 
+/// How a newly begun group's kernels interact with the expert exchange.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GroupServing {
+    /// Whether grouped steps are scratch-served (at least one non-whole layer).
+    pub scratch: bool,
+    /// Whether every streamed layer is wholly resident (`POLICY_WHOLE == 1`),
+    /// meaning no kernel in this group spins on an exchange table.
+    pub all_whole: bool,
+}
+
+impl GroupServing {
+    /// A streamed group whose kernels may wait on exchange tables.
+    pub const fn streamed(scratch: bool) -> Self {
+        Self { scratch, all_whole: false }
+    }
+}
+
 /// A group of steps begun: its steps, those ended, when it began, whether the
 /// watcher has retired it (the device is past it), its work, and its form.
 struct Begun {
@@ -262,6 +279,9 @@ struct Begun {
     /// Its form's state: decode (no group reads record, never scratch-served)
     /// or grouped (group reads record, per-layer merge sets, scratch-served).
     kind: GroupKind,
+    /// Whether any kernel in this group may wait on an exchange table and
+    /// therefore requires the host pulse to beat while it runs.
+    pulsed: bool,
 }
 
 /// A group's hold of one of the group reads records, one for each group in
@@ -313,6 +333,9 @@ struct State {
     /// The last sequence begun, and the steps begun and not yet ended.
     last: Step,
     running: usize,
+    /// In-flight steps belonging to non-whole groups whose kernels may spin on
+    /// an exchange table and therefore require the host pulse to be active.
+    pulsed_running: usize,
     /// The frontier, the least step not yet ended, and the steps above it
     /// that have ended: every step below the frontier has.
     frontier: Step,
@@ -793,6 +816,7 @@ impl Steps {
             state: Mutex::new(State {
                 last: 0,
                 running: 0,
+                pulsed_running: 0,
                 frontier: 1,
                 ended: BTreeSet::new(),
                 slots: vec![None; flight].into_boxed_slice(),
@@ -913,6 +937,7 @@ impl Steps {
         group.ended += 1;
         let steps = group.steps;
         let prompt = group.is_prompt();
+        let pulsed = group.pulsed;
         let held = match (&mut group.kind, group.ended == steps) {
             (GroupKind::Grouped { reads, merges, .. }, true) => reads.take().map(|record| (record, merges.clone())),
             (GroupKind::Decode, _) | (GroupKind::Grouped { .. }, false) => None,
@@ -920,7 +945,12 @@ impl Steps {
         state.running -= 1;
         if state.running == 0 {
             state.last_ended = Some(Instant::now());
-            self.pulse.set_active(false);
+        }
+        if pulsed {
+            state.pulsed_running -= 1;
+            if state.pulsed_running == 0 {
+                self.pulse.set_active(false);
+            }
         }
         state.forget();
         let earliest = state
@@ -1178,12 +1208,14 @@ impl Steps {
             retired: false,
             work: LaunchWork::Generation,
             kind: GroupKind::Decode,
+            pulsed: true,
         };
         state.groups.insert(first, begun);
         state.last = first + count - 1;
-        let was_idle = state.running == 0;
         state.running += count as usize;
-        if was_idle && state.running > 0 {
+        let pulse_was_idle = state.pulsed_running == 0;
+        state.pulsed_running += count as usize;
+        if pulse_was_idle && state.pulsed_running > 0 {
             self.pulse.set_active(true);
         }
         first
@@ -1211,11 +1243,20 @@ impl Steps {
         }
         let frontier = *frontier;
         self.frontier.store(frontier, Ordering::Release);
-        state.group(sequence).1.ended += 1;
+        let pulsed = {
+            let group = state.group(sequence).1;
+            group.ended += 1;
+            group.pulsed
+        };
         state.running -= 1;
         if state.running == 0 {
             state.last_ended = Some(Instant::now());
-            self.pulse.set_active(false);
+        }
+        if pulsed {
+            state.pulsed_running -= 1;
+            if state.pulsed_running == 0 {
+                self.pulse.set_active(false);
+            }
         }
     }
 
@@ -1427,9 +1468,9 @@ impl Shared {
         launches: Chain<L>,
         route: impl Fn(&L) -> StepRoute,
         work: impl Fn(&L) -> LaunchWork,
-        scratch: impl FnOnce() -> Result<bool, String>,
+        serving: impl FnOnce() -> Result<GroupServing, String>,
     ) -> Result<(Chain<(L, ExpertStep)>, Vec<usize>), (String, Chain<L>)> {
-        self.open(launches, route, work, scratch, None)
+        self.open(launches, route, work, serving, None)
     }
 
     /// [`Self::begin`] a group cut in before layer `layer` of running group
@@ -1446,10 +1487,10 @@ impl Shared {
         launches: Chain<L>,
         route: impl Fn(&L) -> StepRoute,
         work: impl Fn(&L) -> LaunchWork,
-        scratch: impl FnOnce() -> Result<bool, String>,
+        serving: impl FnOnce() -> Result<GroupServing, String>,
         (group, layer): (Step, usize),
     ) -> Result<(Chain<(L, ExpertStep)>, Vec<usize>), (String, Chain<L>)> {
-        self.open(launches, route, work, scratch, Some((group, layer)))
+        self.open(launches, route, work, serving, Some((group, layer)))
     }
 
     /// Begin the next group of `launches` ([`Self::begin`]), cut in
@@ -1460,7 +1501,7 @@ impl Shared {
         launches: Chain<L>,
         route: impl Fn(&L) -> StepRoute,
         work: impl Fn(&L) -> LaunchWork,
-        scratch: impl FnOnce() -> Result<bool, String>,
+        serving: impl FnOnce() -> Result<GroupServing, String>,
         before: Option<(Step, usize)>,
     ) -> Result<(Chain<(L, ExpertStep)>, Vec<usize>), (String, Chain<L>)> {
         // A step beginning where none runs is a pipeline's break: the
@@ -1489,7 +1530,9 @@ impl Shared {
                     return Err(format!("step {sequence}'s routing record is still owned by step {held}"));
                 }
             }
-            let scratch = scratch()?;
+            let mode = serving()?;
+            let scratch = mode.scratch;
+            let pulsed = !mode.all_whole;
             assert!(grouped || !scratch, "a decode group is never scratch-served");
             let record = match grouped {
                 false => None,
@@ -1502,12 +1545,12 @@ impl Shared {
                     Some(record)
                 }
             };
-            let merges = self
-                .telemetry
-                .merge_sets(self.priced().as_deref(), self.passes().as_deref(), self.notice(), launches.len())
-                .into_iter()
-                .map(|size| if scratch { size } else { launches.len() })
-                .collect::<Vec<_>>();
+            let merges = if scratch {
+                self.telemetry
+                    .merge_sets(self.priced().as_deref(), self.passes().as_deref(), self.notice(), launches.len())
+            } else {
+                vec![launches.len(); self.telemetry.layer_count()]
+            };
             let (index, kind) = match record {
                 None => (None, GroupKind::Decode),
                 Some(record) => (Some(record.0), GroupKind::Grouped { reads: Some(record), merges: merges.clone(), first_places: Vec::new(), scratch }),
@@ -1524,16 +1567,20 @@ impl Shared {
                     retired: false,
                     work: group_work,
                     kind,
+                    pulsed,
                 },
             );
             for sequence in first..first + count {
                 state.slots[self.steps.slot(sequence)] = Some(NonZeroU64::new(sequence).expect("sequences begin at one"));
             }
             state.last = first + count - 1;
-            let was_idle = state.running == 0;
             state.running += launches.len();
-            if was_idle && state.running > 0 {
-                self.steps.pulse.set_active(true);
+            if pulsed {
+                let pulse_was_idle = state.pulsed_running == 0;
+                state.pulsed_running += launches.len();
+                if pulse_was_idle && state.pulsed_running > 0 {
+                    self.steps.pulse.activate_slots(self.steps.slot(first), launches.len());
+                }
             }
             Ok((first, index, merges))
         })();
@@ -2181,7 +2228,7 @@ impl ExpertStep {
     /// its bank by the step.
     pub fn unwatched() -> Self {
         let shared = Self::unbanked(FlightDepth::PIPELINED, 1);
-        let begun = shared.begin(Chain::one(()), |_| StepRoute::Decode, |_| LaunchWork::Generation, || Ok(false));
+        let begun = shared.begin(Chain::one(()), |_| StepRoute::Decode, |_| LaunchWork::Generation, || Ok(GroupServing::streamed(false)));
         let ((_, step), _) = begun.map_err(|(error, _)| error).unwrap().0.split_first();
         shared.register_step(
             step.sequence,
@@ -2282,7 +2329,7 @@ mod slot_tests {
         let mut chain = Chain::one(labels[0]);
         for &label in &labels[1..] { chain.push(label); }
         let steps: Vec<ExpertStep> = shared
-            .begin(chain, |_| StepRoute::Decode, |_| LaunchWork::Generation, || Ok(false))
+            .begin(chain, |_| StepRoute::Decode, |_| LaunchWork::Generation, || Ok(GroupServing::streamed(false)))
             .map_err(|(error, _)| error).unwrap().0.into_iter().map(|(_, step)| step).collect();
         for step in &steps {
             shared.register_step(
@@ -2432,7 +2479,7 @@ mod slot_tests {
                 // The grouped scan routes all three; then the second mapping panics.
                 if calls.get() == 5 { panic!("second step mapping"); }
                 StepRoute::Decode
-            }, |_| LaunchWork::Generation, || Ok(false));
+            }, |_| LaunchWork::Generation, || Ok(GroupServing::streamed(false)));
         }));
         assert!(unwind.is_err());
         assert_eq!(shared.steps.in_flight(), 0);
@@ -2460,9 +2507,47 @@ mod slot_tests {
     /// steps it began, or why it could not begin.
     fn prompt(shared: &Arc<Shared>, scratch: bool) -> Result<usize, String> {
         shared
-            .begin(Chain::one(0usize), |_| StepRoute::Grouped, |_| LaunchWork::Prompt, || Ok(scratch))
+            .begin(Chain::one(0usize), |_| StepRoute::Grouped, |_| LaunchWork::Prompt, || Ok(GroupServing::streamed(scratch)))
             .map(|(steps, _)| steps.len())
             .map_err(|(error, _)| error)
+    }
+
+    #[test]
+    fn whole_group_does_not_activate_pulse_while_streamed_group_does() {
+        let shared = ExpertStep::unbanked(FlightDepth::SERIAL, 4);
+        assert_eq!(shared.steps.lock().pulsed_running, 0);
+
+        let whole_steps = shared
+            .begin(
+                Chain::one(0usize),
+                |_| StepRoute::Decode,
+                |_| LaunchWork::Generation,
+                || Ok(GroupServing { scratch: false, all_whole: true }),
+            )
+            .map_err(|(error, _)| error)
+            .unwrap()
+            .0;
+        assert_eq!(shared.steps.lock().running, 1);
+        assert_eq!(shared.steps.lock().pulsed_running, 0, "whole group must not activate pulse");
+        drop(whole_steps);
+        assert_eq!(shared.steps.lock().running, 0);
+        assert_eq!(shared.steps.lock().pulsed_running, 0);
+
+        let streamed_steps = shared
+            .begin(
+                Chain::one(1usize),
+                |_| StepRoute::Decode,
+                |_| LaunchWork::Generation,
+                || Ok(GroupServing::streamed(false)),
+            )
+            .map_err(|(error, _)| error)
+            .unwrap()
+            .0;
+        assert_eq!(shared.steps.lock().running, 1);
+        assert_eq!(shared.steps.lock().pulsed_running, 1, "streamed group must activate pulse");
+        drop(streamed_steps);
+        assert_eq!(shared.steps.lock().running, 0);
+        assert_eq!(shared.steps.lock().pulsed_running, 0);
     }
 
     /// A scratch-served group's lease is out from its begin until the

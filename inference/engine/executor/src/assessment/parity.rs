@@ -765,8 +765,8 @@ fn glm_5_3_flash_at_32k_fits_on_an_rtx3090_by_windowing_its_scratch_and_not_on_a
                 );
                 assert_eq!(
                     assessed_bank.ceiling,
-                    assessed_bank.slots,
-                    "{label}: WindowedBankForm::at_slots sizes the assessed bank at its fitted slots"
+                    form_ceiling,
+                    "{label}: assessed bank preserves its structural device-capacity ceiling independent of unallocated KV"
                 );
                 assert!(
                     assessed_bank.slots <= form_ceiling,

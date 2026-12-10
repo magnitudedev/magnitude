@@ -2886,11 +2886,11 @@ pub(crate) fn streams(load: &ModelLoadPlan, scope: WeightScope) -> bool {
     load.expert_bank().is_some_and(|bank| bank.feed_forward(scope).is_some())
 }
 
-/// Whether the streamed feed-forward of `scope` has a resident form
-/// (`RunStage::Resident`): its bank was planned whole
-/// (`ExpertBankPlan::resident`), so it starts whole.
+/// Whether the streamed feed-forward of `scope` has a sealed resident form
+/// (`RunStage::Resident`): its bank may hold every expert at home
+/// (`ExpertBankPlan::may_hold_homes`).
 pub(crate) fn resident_form(load: &ModelLoadPlan, scope: WeightScope) -> bool {
-    streams(load, scope) && load.expert_bank().is_some_and(|bank| bank.resident)
+    streams(load, scope) && load.expert_bank().is_some_and(ExpertBankPlan::may_hold_homes)
 }
 
 impl<'p, 'a, G: GraphDraft + 'a, W: PlannedWeights + ?Sized> StreamedLayer<'p, 'a, G, W> {

@@ -955,6 +955,7 @@ fn render(setup: &AssessmentSetup, assessment: &ModelAssessment) -> Value {
                     breakdown,
                     placement,
                     bank: planned,
+                    short_context_resident: _,
                 },
             residency,
         } => json!({

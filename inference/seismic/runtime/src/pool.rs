@@ -53,7 +53,7 @@ use seismic_compiler::errors::ExecutionError;
 use seismic_lang::ids::RepresentationId;
 use seismic_memory::pool::{BlockId, Blocks, Claimed, Fence, GranuleId, GranulePool, Move};
 use seismic_topology::Contract;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 
@@ -2238,6 +2238,275 @@ impl SlabStore {
         Ok((start_slot..end_slot).collect())
     }
 
+    /// Permute backed slots according to `moves` (`(from_slot, to_slot)` pairs)
+    /// while no device work or external views hold those slots.
+    ///
+    /// - Chains and cycles consisting strictly of pool-backed slots (`>= lent`)
+    ///   are permuted in O(1) with **zero weight-byte copies** by swapping slab
+    ///   ownership, rebinding pool granule holders, and issuing one batched
+    ///   table repoint (`point_many`).
+    /// - Chains and cycles touching fixed lent slots (`< lent`) copy region
+    ///   bytes in hazard-free waves via `moves::submit_multi_domain` (working
+    ///   across CUDA, Metal, Vulkan, and CPU), using `scratch_slot` when a
+    ///   closed cycle needs a scratch slab or a single transient `slab_bytes`
+    ///   allocation through `charges` if no free slot exists.
+    pub fn permute_slots(
+        &self,
+        moves: &[(usize, usize)],
+        scratch_slot: Option<usize>,
+        charges: &Charges,
+    ) -> Result<(), TensorError> {
+        let filtered: Vec<(usize, usize)> = moves.iter().copied().filter(|&(from, to)| from != to).collect();
+        if filtered.is_empty() {
+            return Ok(());
+        }
+        let slots = &self.slots;
+        let mut forward: BTreeMap<usize, usize> = BTreeMap::new();
+        let mut incoming: BTreeSet<usize> = BTreeSet::new();
+        for &(from, to) in &filtered {
+            if from >= slots.capacity || to >= slots.capacity {
+                return Err(TensorError::SlabLayout(format!(
+                    "permute_slots ({from} -> {to}) exceeds slab capacity {}",
+                    slots.capacity
+                )));
+            }
+            if forward.insert(from, to).is_some() {
+                return Err(TensorError::SlabLayout(format!("duplicate permute_slots source {from}")));
+            }
+            if !incoming.insert(to) {
+                return Err(TensorError::SlabLayout(format!("duplicate permute_slots destination {to}")));
+            }
+        }
+        // Decompose into disjoint open chains (from not in incoming) and closed cycles.
+        let mut visited: BTreeSet<usize> = BTreeSet::new();
+        let mut pointer_cycles: Vec<Vec<usize>> = Vec::new();
+        let mut copy_chains: Vec<Vec<usize>> = Vec::new();
+        let mut copy_cycles: Vec<Vec<usize>> = Vec::new();
+        for &start in forward.keys() {
+            if incoming.contains(&start) || visited.contains(&start) {
+                continue;
+            }
+            let mut chain = vec![start];
+            visited.insert(start);
+            let mut cur = start;
+            while let Some(&next) = forward.get(&cur) {
+                chain.push(next);
+                visited.insert(next);
+                cur = next;
+            }
+            if chain.iter().all(|&s| s >= slots.lent) && slots.pool.is_some() {
+                // Close open chain `s_0 -> ... -> s_k` (where `s_k` is free) into
+                // a zero-copy granule rotation `s_0 -> ... -> s_k -> s_0`.
+                pointer_cycles.push(chain);
+            } else {
+                copy_chains.push(chain);
+            }
+        }
+        for &start in forward.keys() {
+            if visited.contains(&start) {
+                continue;
+            }
+            let mut cycle = Vec::new();
+            let mut cur = start;
+            while visited.insert(cur) {
+                cycle.push(cur);
+                cur = forward[&cur];
+            }
+            if cycle.len() >= 2 {
+                if cycle.iter().all(|&s| s >= slots.lent) && slots.pool.is_some() {
+                    pointer_cycles.push(cycle);
+                } else {
+                    copy_cycles.push(cycle);
+                }
+            }
+        }
+
+        let _mutate = slots.mutate();
+
+        // Wait for any pending adopt fences on touched slots outside `slabs`.
+        let adopt_fences: Vec<Arc<AdoptFence>> = {
+            let slabs = slots.slabs();
+            visited
+                .iter()
+                .filter_map(|slot| slabs.slots.get(slot)?.hold.adopt.clone())
+                .collect()
+        };
+        for fence in adopt_fences {
+            fence.wait()?;
+        }
+
+        // Phase 1: Zero-copy pointer-table swaps for all pure `>= lent` cycles.
+        if !pointer_cycles.is_empty() {
+            let pool = slots.pool.as_ref().expect("pointer_cycles require a pool");
+            let mut rebinds: Vec<(GranuleId, usize)> = Vec::new();
+            let mut updates: Vec<(usize, u64)> = Vec::new();
+            {
+                let slabs = slots.slabs();
+                for cycle in &pointer_cycles {
+                    for (i, &from) in cycle.iter().enumerate() {
+                        let to = cycle[(i + 1) % cycle.len()];
+                        let slab = slabs.slots.get(&from).ok_or_else(|| {
+                            TensorError::SlabLayout(format!("permute_slots slot {from} is not backed"))
+                        })?;
+                        if Arc::strong_count(&slab.hold) != 1 {
+                            return Err(TensorError::SlabLayout(format!(
+                                "permute_slots slot {from} still has active views"
+                            )));
+                        }
+                        let granule = slab.granule().ok_or_else(|| {
+                            TensorError::SlabLayout(format!(
+                                "permute_slots slot {from} is not pool-backed"
+                            ))
+                        })?;
+                        let base_address = slots
+                            .device
+                            .allocation_address(&slab.regions[0].0, slab.regions[0].1 - slots.offsets[0]);
+                        rebinds.push((granule, to));
+                        updates.push((to, base_address));
+                    }
+                }
+            }
+            // Update pool granule holder records first (leaf lock, never nested with `slabs`).
+            {
+                let mut state = pool.state();
+                for &(granule, to) in &rebinds {
+                    state.granules.rebind_holder(granule, Holder { store: slots.id, slot: to });
+                }
+            }
+            // Rotate `Slab` ownership in `slabs` without dropping any `GranuleHold`.
+            {
+                let mut slabs = slots.slabs();
+                for cycle in &pointer_cycles {
+                    let taken: Vec<Slab> = cycle
+                        .iter()
+                        .map(|&slot| slabs.take(slot).expect("validated backed above"))
+                        .collect();
+                    for (i, slab) in taken.into_iter().enumerate() {
+                        let to = cycle[(i + 1) % cycle.len()];
+                        let inner = Arc::try_unwrap(slab.hold)
+                            .ok()
+                            .expect("validated strong_count == 1 under mutate lock");
+                        let hold = SlabHold::new(inner.store, to, inner.granule, inner.adopt);
+                        slabs.insert(to, Slab::new(slab.regions, hold));
+                    }
+                }
+                slots.generation.fetch_add(1, Ordering::AcqRel);
+            }
+            slots.point_many(&updates)?;
+        }
+
+        // Phase 2: Hazard-free wave copies for any chains/cycles touching `0..lent`.
+        if !copy_chains.is_empty() || !copy_cycles.is_empty() {
+            let region_bytes: Vec<u64> = self
+                .geometry
+                .regions
+                .iter()
+                .map(|(rep, row_shape, _)| {
+                    let mut extents = Vec::with_capacity(row_shape.len() + 1);
+                    extents.push(self.geometry.rows_per_slab);
+                    extents.extend_from_slice(row_shape);
+                    crate::layout::canonical(*rep, &extents).map(|layout| layout.byte_len)
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+
+            let usable_scratch = scratch_slot.filter(|&s| s < slots.capacity && !visited.contains(&s));
+            let mut slot_regions: BTreeMap<usize, Vec<(Arc<Allocation>, u64)>> = BTreeMap::new();
+            {
+                let slabs = slots.slabs();
+                for &slot in copy_chains.iter().flatten().chain(copy_cycles.iter().flatten()) {
+                    if slot_regions.contains_key(&slot) {
+                        continue;
+                    }
+                    let slab = slabs.slots.get(&slot).ok_or_else(|| {
+                        TensorError::SlabLayout(format!("permute_slots copy slot {slot} is not backed"))
+                    })?;
+                    slot_regions.insert(slot, slab.regions.clone());
+                }
+                if let Some(scratch) = usable_scratch {
+                    if let Some(slab) = slabs.slots.get(&scratch) {
+                        slot_regions.insert(scratch, slab.regions.clone());
+                    }
+                }
+            }
+            let transient_scratch: Option<Vec<(Arc<Allocation>, u64)>> = if !copy_cycles.is_empty()
+                && usable_scratch.is_none_or(|s| !slot_regions.contains_key(&s))
+            {
+                let alloc = charges.allocate_contract(
+                    Contract::DeviceOnly,
+                    slots.slab_bytes,
+                    self.geometry.slab_alignment,
+                    None,
+                )?;
+                Some(slots.offsets.iter().map(|&offset| (alloc.clone(), offset)).collect())
+            } else {
+                None
+            };
+
+            let submit_copy_wave = |pairs: &[(&[(Arc<Allocation>, u64)], &[(Arc<Allocation>, u64)])]| -> Result<Option<Arc<dyn DeviceCompletion>>, TensorError> {
+                let mut domains: Vec<&Arc<Allocation>> = Vec::new();
+                let mut steps: Vec<MoveStep<'_>> = Vec::with_capacity(pairs.len() * region_bytes.len());
+                for &(src, dst) in pairs {
+                    for (r, &bytes) in region_bytes.iter().enumerate() {
+                        if bytes == 0 {
+                            continue;
+                        }
+                        domains.push(&src[r].0);
+                        domains.push(&dst[r].0);
+                        steps.push(MoveStep::Copy {
+                            source: &src[r].0,
+                            source_offset: src[r].1,
+                            destination: &dst[r].0,
+                            destination_offset: dst[r].1,
+                            bytes,
+                        });
+                    }
+                }
+                Ok(moves::submit_multi_domain(&slots.device, &domains, &steps)?)
+            };
+
+            let mut last_completion: Option<Arc<dyn DeviceCompletion>> = None;
+            // Open chains: copy backwards in waves (all chains advance in lockstep, disjoint slots).
+            let max_chain_steps = copy_chains.iter().map(|c| c.len().saturating_sub(1)).max().unwrap_or(0);
+            for step in 0..max_chain_steps {
+                let mut wave: Vec<(&[(Arc<Allocation>, u64)], &[(Arc<Allocation>, u64)])> = Vec::new();
+                for chain in &copy_chains {
+                    let edges = chain.len() - 1;
+                    if step < edges {
+                        let idx = edges - 1 - step;
+                        let src = &slot_regions[&chain[idx]];
+                        let dst = &slot_regions[&chain[idx + 1]];
+                        wave.push((src.as_slice(), dst.as_slice()));
+                    }
+                }
+                if !wave.is_empty() {
+                    last_completion = submit_copy_wave(&wave)?;
+                }
+            }
+            // Closed cycles touching `< lent`: save last -> scratch, shift backwards, restore scratch -> first.
+            if !copy_cycles.is_empty() {
+                let scratch_regions: &[(Arc<Allocation>, u64)] = match &transient_scratch {
+                    Some(regs) => regs.as_slice(),
+                    None => slot_regions[&usable_scratch.expect("validated above")].as_slice(),
+                };
+                for cycle in &copy_cycles {
+                    let last = cycle[cycle.len() - 1];
+                    last_completion = submit_copy_wave(&[(slot_regions[&last].as_slice(), scratch_regions)])?;
+                    for idx in (0..cycle.len() - 1).rev() {
+                        last_completion = submit_copy_wave(&[(
+                            slot_regions[&cycle[idx]].as_slice(),
+                            slot_regions[&cycle[idx + 1]].as_slice(),
+                        )])?;
+                    }
+                    last_completion = submit_copy_wave(&[(scratch_regions, slot_regions[&cycle[0]].as_slice())])?;
+                }
+            }
+            if let Some(completion) = last_completion {
+                completion.ended()?;
+            }
+        }
+        Ok(())
+    }
+
     /// Free slot `slot`: its entries name the absent slab from now, and its
     /// granule leaves the store once no view of it remains, claimable once
     /// the pool's work submitted by then completes. Never waits on device
@@ -3342,5 +3611,153 @@ mod tests {
         handle.join().expect("waiter thread joins cleanly");
         assert!(done.load(Ordering::Acquire));
         assert!(ended_calls.load(Ordering::Acquire) >= 1);
+    }
+
+    #[test]
+    fn permute_slots_zero_copy_swaps_pool_backed_cycles_and_chains() {
+        let catalog = crate::devices::Devices::discover(&[]).unwrap();
+        let id = catalog.resolve(seismic_topology::ExecutorSelector::HostCpu).unwrap();
+        let device = catalog.open(id).unwrap();
+        let charges = Charges::tally(&device);
+        let pool = Pool::open(&PoolCharges::one(&charges), Contract::DeviceOnly, 1 << 16, 1 << 18).unwrap();
+        let i32s = seismic_lang::registry::dense(seismic_lang::types::DType::I32);
+        let lent0 = Arc::new(
+            TensorInner::zeros(&charges, i32s, &[8, 2]).unwrap(),
+        );
+        let lent1 = Arc::new(
+            TensorInner::zeros(&charges, i32s, &[8, 2]).unwrap(),
+        );
+        let geometry = SlabGeometry {
+            rows_per_slab: 4,
+            logical_rows: 32,
+            capacity: 8,
+            slab_bytes: 2 * BLOCK_ALIGNMENT,
+            slab_alignment: BLOCK_ALIGNMENT,
+            regions: vec![(i32s, vec![2], 0), (i32s, vec![2], BLOCK_ALIGNMENT)],
+        };
+        let slabs = SlabStore::in_pool(&charges, &pool, geometry, &[lent0, lent1]).unwrap();
+        let added = slabs.add_slabs(6, SlabFill::Zeroed).unwrap();
+        assert_eq!(added, vec![2, 3, 4, 5, 6, 7]);
+
+        // Tag every slot's two regions with unique byte patterns.
+        let write_tag = |slot: usize, tag: i32| {
+            for region in 0..2 {
+                let view = slabs.slab_region(slot, region).unwrap().unwrap();
+                let vals: Vec<i32> = (0..8).map(|i| tag * 100 + (region as i32) * 10 + i).collect();
+                let bytes: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+                view.write_from_host(&bytes).unwrap();
+            }
+        };
+        let read_tag = |slot: usize, region: usize| -> Vec<i32> {
+            let view = slabs.slab_region(slot, region).unwrap().unwrap();
+            let bytes = view.read_to_host().unwrap();
+            bytes.chunks_exact(4).map(|c| i32::from_le_bytes(c.try_into().unwrap())).collect()
+        };
+        for slot in 0..8 {
+            write_tag(slot, (slot as i32) + 1);
+        }
+
+        // Snapshot physical granule IDs before permutation to prove zero-copy swap.
+        let granule_of = |slot: usize| -> GranuleId {
+            slabs.slots.slabs().slots.get(&slot).unwrap().granule().unwrap()
+        };
+        let (g2, g3, g4, g6) = (granule_of(2), granule_of(3), granule_of(4), granule_of(6));
+
+        // Permute pure >= lent cycle (2 -> 4 -> 6 -> 2) and open chain (3 -> 5).
+        slabs
+            .permute_slots(&[(2, 4), (4, 6), (6, 2), (3, 5)], None, &charges)
+            .unwrap();
+
+        // Granules moved in O(1) without copying bytes, and pool holder records match.
+        assert_eq!(granule_of(4), g2);
+        assert_eq!(granule_of(6), g4);
+        assert_eq!(granule_of(2), g6);
+        assert_eq!(granule_of(5), g3);
+        {
+            let state = pool.0.state();
+            assert_eq!(state.granules.holder(g2).unwrap().slot, 4);
+            assert_eq!(state.granules.holder(g4).unwrap().slot, 6);
+            assert_eq!(state.granules.holder(g6).unwrap().slot, 2);
+            assert_eq!(state.granules.holder(g3).unwrap().slot, 5);
+        }
+        // Data at every destination slot matches original source tag across both regions.
+        for &(dst, orig_tag) in &[(4, 3), (6, 5), (2, 7), (5, 4), (0, 1), (1, 2), (7, 8)] {
+            for region in 0..2 {
+                let expected: Vec<i32> = (0..8).map(|i| orig_tag * 100 + (region as i32) * 10 + i).collect();
+                assert_eq!(read_tag(dst, region), expected, "slot {dst} region {region}");
+            }
+        }
+    }
+
+    #[test]
+    fn permute_slots_copies_cycles_and_chains_touching_lent() {
+        let catalog = crate::devices::Devices::discover(&[]).unwrap();
+        let id = catalog.resolve(seismic_topology::ExecutorSelector::HostCpu).unwrap();
+        let device = catalog.open(id).unwrap();
+        let charges = Charges::tally(&device);
+        let pool = Pool::open(&PoolCharges::one(&charges), Contract::DeviceOnly, 1 << 16, 1 << 18).unwrap();
+        let i32s = seismic_lang::registry::dense(seismic_lang::types::DType::I32);
+        let lent0 = Arc::new(TensorInner::zeros(&charges, i32s, &[8, 2]).unwrap());
+        let lent1 = Arc::new(TensorInner::zeros(&charges, i32s, &[8, 2]).unwrap());
+        let geometry = SlabGeometry {
+            rows_per_slab: 4,
+            logical_rows: 24,
+            capacity: 6,
+            slab_bytes: 2 * BLOCK_ALIGNMENT,
+            slab_alignment: BLOCK_ALIGNMENT,
+            regions: vec![(i32s, vec![2], 0), (i32s, vec![2], BLOCK_ALIGNMENT)],
+        };
+        let slabs = SlabStore::in_pool(&charges, &pool, geometry, &[lent0, lent1]).unwrap();
+        assert_eq!(slabs.add_slabs(4, SlabFill::Zeroed).unwrap(), vec![2, 3, 4, 5]);
+
+        let write_tag = |slot: usize, tag: i32| {
+            for region in 0..2 {
+                let view = slabs.slab_region(slot, region).unwrap().unwrap();
+                let vals: Vec<i32> = (0..8).map(|i| tag * 100 + (region as i32) * 10 + i).collect();
+                let bytes: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+                view.write_from_host(&bytes).unwrap();
+            }
+        };
+        let read_tag = |slot: usize, region: usize| -> Vec<i32> {
+            let view = slabs.slab_region(slot, region).unwrap().unwrap();
+            let bytes = view.read_to_host().unwrap();
+            bytes.chunks_exact(4).map(|c| i32::from_le_bytes(c.try_into().unwrap())).collect()
+        };
+        for slot in 0..6 {
+            write_tag(slot, (slot as i32) + 10);
+        }
+
+        // Case 1: closed cycle touching lent (0 -> 3 -> 1 -> 0) using free scratch_slot = Some(5).
+        slabs
+            .permute_slots(&[(0, 3), (3, 1), (1, 0)], Some(5), &charges)
+            .unwrap();
+        for &(dst, orig_tag) in &[(3, 10), (1, 13), (0, 11), (2, 12), (4, 14)] {
+            for region in 0..2 {
+                let expected: Vec<i32> = (0..8).map(|i| orig_tag * 100 + (region as i32) * 10 + i).collect();
+                assert_eq!(read_tag(dst, region), expected, "case1 slot {dst} region {region}");
+            }
+        }
+
+        // Case 2: closed cycle touching lent (0 -> 2 -> 1 -> 0) with NO scratch_slot (transient alloc).
+        slabs
+            .permute_slots(&[(0, 2), (2, 1), (1, 0)], None, &charges)
+            .unwrap();
+        for &(dst, orig_tag) in &[(2, 11), (1, 12), (0, 13), (3, 10), (4, 14)] {
+            for region in 0..2 {
+                let expected: Vec<i32> = (0..8).map(|i| orig_tag * 100 + (region as i32) * 10 + i).collect();
+                assert_eq!(read_tag(dst, region), expected, "case2 slot {dst} region {region}");
+            }
+        }
+
+        // Case 3: open chain touching lent (0 -> 1 -> 5).
+        slabs
+            .permute_slots(&[(0, 1), (1, 5)], None, &charges)
+            .unwrap();
+        for &(dst, orig_tag) in &[(1, 13), (5, 12), (2, 11), (3, 10), (4, 14)] {
+            for region in 0..2 {
+                let expected: Vec<i32> = (0..8).map(|i| orig_tag * 100 + (region as i32) * 10 + i).collect();
+                assert_eq!(read_tag(dst, region), expected, "case3 slot {dst} region {region}");
+            }
+        }
     }
 }

@@ -526,7 +526,7 @@ impl AllocatedResources {
             .ledgers
             .device()
             .estimate()
-            .free()
+            .bank_free()
             .saturating_sub(reserved_device_bytes);
         let mut upload_free = self.ledgers.host().estimate().free();
         for pool in [

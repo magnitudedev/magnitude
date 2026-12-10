@@ -514,6 +514,19 @@ impl<B: Blocks, H: Copy + std::fmt::Debug> GranulePool<B, H> {
         }
     }
 
+    /// Rebind an already-held `granule` to a new `holder` (e.g. a zero-copy
+    /// slot permutation within the same store).
+    ///
+    /// # Panics
+    /// Where `granule` is not currently held.
+    pub fn rebind_holder(&mut self, granule: GranuleId, holder: H) {
+        assert!(
+            self.holder(granule).is_some(),
+            "invariant violated: rebinding unheld granule {granule:?}"
+        );
+        *self.slot(granule) = Granule::Held(holder);
+    }
+
     /// The completions released granules still wait for, which a claim that
     /// found none free waits on: at most one flight.
     pub fn pending(&self) -> impl Iterator<Item = &Arc<B::Fence>> + '_ {

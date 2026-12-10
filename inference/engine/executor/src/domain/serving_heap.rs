@@ -966,6 +966,14 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         // sets it again only if synchronous reclaim at this boundary needs a
         // quiet gap to detach `IdleClass` (`CacheKind::GraphSlots`).
         self.wants_idle_class_gap.set(false);
+        // When an elastic bank has grown enough VRAM slots for a group to fit
+        // all of its experts and we are at a quiet step boundary, rehome and
+        // fill home slots BEFORE deriving targets so missing experts are copied
+        // from HostTier before HostTier shrinks to 0.
+        if bank.in_gap() {
+            let allow_disk_fill = self.requests.is_empty();
+            let _ = bank.settle_homes(self.resources.ledgers(), allow_disk_fill)?;
+        }
         let next = self.next_bank_move(bank)?;
         match next {
             None => {
@@ -1316,7 +1324,11 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                     }) {
                         held_step_seconds = cached.held_step_seconds;
                         bank_whole_saved = Some((cached.saved.max(0.0), bytes));
-                        bank.value(Value::recompute(cached.saved.max(0.0), bank_uses, bytes));
+                        let mut val = Value::recompute(cached.saved.max(0.0), bank_uses, bytes);
+                        if let Some((evict_saved, evict_bytes)) = cached.marginal_evict {
+                            val = val.max(Value::recompute(evict_saved, bank_uses, evict_bytes));
+                        }
+                        bank.value(val);
                     } else if let Some(price) = self.decode_price()? {
                         let floor_held = match self.expert_bank_plan() {
                             Some(plan) => plan.held_slots_runtime(plan.floor(), bank.host_slots()),
@@ -1335,14 +1347,45 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                             held_step_seconds = Some(at_held);
                             price.step(&floor_held).total_seconds - at_held
                         };
+                        let marginal_evict = self.expert_bank_plan().and_then(|plan| {
+                            let current = bank.slots();
+                            let floor = plan.floor();
+                            if !plan.whole_at(current) || current <= floor {
+                                return None;
+                            }
+                            let at_held = held_step_seconds?;
+                            let charge = |slots| {
+                                plan.resident_charge(slots)
+                                    .expect("invariant violated: a bank plan charges every size within its ceiling")
+                            };
+                            let cur_charge = charge(current);
+                            let block = plan.tier_block_bytes(crate::planning::BankTier::Bank).max(1);
+                            let target_charge = cur_charge.saturating_sub(block);
+                            let below = crate::experts::derived::slots_within(
+                                target_charge.saturating_sub(charge(floor)),
+                                (floor, current - 1),
+                                &|s| Ok::<_, std::convert::Infallible>(charge(s)),
+                            )
+                            .unwrap_or_else(|never| match never {});
+                            let evict_bytes = std::num::NonZeroU64::new(cur_charge.saturating_sub(charge(below)))?;
+                            let host_slots = if plan.tiered() { bank.host_slots() } else { 0 };
+                            let below_held = plan.held_slots_runtime(below, host_slots);
+                            let evict_saved = (price.step(&below_held).total_seconds - at_held).max(0.0);
+                            (evict_saved > 0.0).then_some((evict_saved, evict_bytes))
+                        });
                         bank_whole_saved = Some((saved.max(0.0), bytes));
-                        bank.value(Value::recompute(saved.max(0.0), bank_uses, bytes));
+                        let mut val = Value::recompute(saved.max(0.0), bank_uses, bytes);
+                        if let Some((evict_saved, evict_bytes)) = marginal_evict {
+                            val = val.max(Value::recompute(evict_saved, bank_uses, evict_bytes));
+                        }
+                        bank.value(val);
                         self.bank_value_cache = Some(super::BankValueCache {
                             measures_generation,
                             held,
                             live_steps,
                             held_step_seconds,
                             saved,
+                            marginal_evict,
                         });
                     }
                 }
@@ -1409,9 +1452,9 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                     // - `Prefix` (`evicts_graph_slots = false`) uses `Reclaim::Deferred`
                     //   and drops whole retained prefix entries (`release_unit`), so even
                     //   a 1-byte shortfall pays at least one full `release_unit`!
-                    let marginal_for = |victim_bytes: u64, release_unit: u64, evicts_graph_slots: bool, uses: u64| -> Value {
+                    let marginal_for = |victim_bytes: u64, release_unit: u64, evicts_graph_slots: bool, uses: u64| -> (Value, u64) {
                         if victim_bytes == 0 {
-                            return Value::NONE;
+                            return (Value::NONE, lo_slots);
                         }
                         let with_victim_room = est
                             .bank_growth_room(victim_bytes, evicts_graph_slots, prefill_reserve)
@@ -1430,7 +1473,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                         .unwrap_or_else(|never| match never {});
                         let hi_slots = hold_with_victim.max(with_victim_grow);
                         if hi_slots <= lo_slots {
-                            return Value::NONE;
+                            return (Value::NONE, hi_slots);
                         }
                         let surrendered = if evicts_graph_slots {
                             victim_bytes
@@ -1444,20 +1487,92 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                                 .unwrap_or(0)
                         };
                         let Some(bytes) = std::num::NonZeroU64::new(surrendered) else {
-                            return Value::NONE;
+                            return (Value::NONE, hi_slots);
                         };
                         let victim_held = plan.held_slots_runtime(hi_slots, host_slots);
                         let saved = (at_lo - price.step(&victim_held).total_seconds).max(0.0);
-                        Value::recompute(saved, uses.max(1), bytes)
+                        (Value::recompute(saved, uses.max(1), bytes), hi_slots)
                     };
                     let releasable_gs = self.idle_class.bytes().min(est.cache_of(CacheKind::GraphSlots));
                     let prefix_total = est.releasable_prefix();
                     let prefix_entry = self.retained_entry_bytes().min(prefix_total);
                     let prefix_unit = if prefix_entry > 0 { prefix_entry } else { prefix_total };
-                    (
-                        Some(marginal_for(releasable_gs, releasable_gs, true, bank_uses)),
-                        Some(marginal_for(prefix_total, prefix_unit, false, prefix_bank_uses)),
-                    )
+                    let (mut gs_val, gs_hi) = marginal_for(releasable_gs, releasable_gs, true, bank_uses);
+                    let (mut prefix_val, prefix_hi) = marginal_for(prefix_total, prefix_unit, false, prefix_bank_uses);
+                    // Non-convex `Streamed -> Resident` cliff coalition: when
+                    // the bank's ceiling reaches `RunStage::Resident`
+                    // (`plan.whole_at(plan.ceiling)`) and both `GraphSlots` and
+                    // `Prefix` are held simultaneously, neither cache alone may
+                    // unlock `whole` even though evicting both together does.
+                    // Price the coalition only when neither cache alone reaches
+                    // `whole` and both contribute (`prefix_needed > 0`), so
+                    // warm `Prefix` is never elevated when `GraphSlots` alone
+                    // already unlocks `RunStage::Resident`.
+                    if releasable_gs > 0
+                        && prefix_total > 0
+                        && !plan.whole_at(lo_slots)
+                        && !plan.whole_at(gs_hi)
+                        && !plan.whole_at(prefix_hi)
+                        && plan.whole_at(plan.ceiling)
+                    {
+                        let combined_bytes = releasable_gs.saturating_add(prefix_total);
+                        let combined_room = est
+                            .bank_growth_room(combined_bytes, true, prefill_reserve)
+                            .saturating_sub(parked_drafter_bytes);
+                        let combined_grow = crate::experts::derived::slots_within(
+                            combined_room,
+                            (current, plan.ceiling),
+                            &|s| Ok::<_, std::convert::Infallible>(charge(s)),
+                        )
+                        .unwrap_or_else(|never| match never {});
+                        let combined_hold = crate::experts::derived::slots_within(
+                            est.hold_room_with(combined_bytes),
+                            (floor, current),
+                            &|s| Ok::<_, std::convert::Infallible>(charge(s)),
+                        )
+                        .unwrap_or_else(|never| match never {});
+                        let combined_hi = combined_hold.max(combined_grow);
+                        if combined_hi > lo_slots && plan.whole_at(combined_hi) {
+                            let prefix_needed = if combined_hi > current {
+                                let needed_growth = charge(combined_hi).saturating_sub(current_charge);
+                                let gs_room = est
+                                    .bank_growth_room(releasable_gs, true, prefill_reserve)
+                                    .saturating_sub(parked_drafter_bytes);
+                                let residual = needed_growth.saturating_sub(gs_room);
+                                if residual == 0 {
+                                    0
+                                } else {
+                                    est.min_prefix_release(residual, prefix_total, prefix_unit, prefill_reserve)
+                                        .unwrap_or(prefix_total)
+                                }
+                            } else {
+                                let target_above_floor = charge(combined_hi).saturating_sub(floor_charge);
+                                if est.hold_room_with(releasable_gs) >= target_above_floor {
+                                    0
+                                } else {
+                                    est.min_prefix_hold_release(target_above_floor, prefix_total, prefix_unit)
+                                        .unwrap_or(prefix_total)
+                                }
+                            };
+                            if prefix_needed > 0 {
+                                if let Some(total_surrendered) =
+                                    std::num::NonZeroU64::new(releasable_gs.saturating_add(prefix_needed))
+                                {
+                                    let whole_held = plan.held_slots_runtime(combined_hi, host_slots);
+                                    let saved = (at_lo - price.step(&whole_held).total_seconds).max(0.0);
+                                    if saved > 0.0 {
+                                        gs_val = gs_val.max(Value::recompute(saved, bank_uses.max(1), total_surrendered));
+                                        prefix_val = prefix_val.max(Value::recompute(
+                                            saved,
+                                            prefix_bank_uses.max(1),
+                                            total_surrendered,
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    (Some(gs_val), Some(prefix_val))
                 } else {
                     (Some(Value::NONE), Some(Value::NONE))
                 }
@@ -2191,6 +2306,9 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                 }
                 _ => break,
             }
+        }
+        if let Some(bank) = self.family.expert_bank() {
+            let _ = bank.settle_homes(self.resources.ledgers(), true)?;
         }
         Ok(())
     }

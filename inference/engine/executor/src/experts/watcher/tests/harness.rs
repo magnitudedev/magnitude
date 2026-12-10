@@ -977,7 +977,7 @@ pub(super) fn begin_as(shared: &Arc<Shared>, launches: &[(StepRoute, LaunchWork)
     let (first, rest) = launches.split_first().expect("a group of steps");
     let mut chain = crate::programs::Chain::one(*first);
     rest.iter().for_each(|&launch| chain.push(launch));
-    let steps = shared.begin(chain, |&(route, _)| route, |&(_, work)| work, || Ok(scratch)).map_err(|(error, _)| error)?.0;
+    let steps = shared.begin(chain, |&(route, _)| route, |&(_, work)| work, || Ok(crate::experts::watcher::GroupServing::streamed(scratch))).map_err(|(error, _)| error)?.0;
     Ok(steps.into_iter().map(|(_, step)| step).collect())
 }
 

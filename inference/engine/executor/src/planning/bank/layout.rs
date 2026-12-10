@@ -1145,6 +1145,7 @@ impl ExpertBankPlan {
         if !self.tier_copy_dma()
             || self.backend != seismic::BackendName::Cuda
             || self.whole()
+            || self.may_hold_homes()
             || self.ceiling < 32
         {
             return Ok(None);

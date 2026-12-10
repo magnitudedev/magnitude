@@ -255,6 +255,19 @@ impl SlabTensor {
         self.store.device_repoints()
     }
 
+    /// Permute backed slots according to `moves` (`(from_slot, to_slot)` pairs)
+    /// while no device work or external views hold those slots. Pure `>= lent`
+    /// chains/cycles execute as O(1) zero-copy pointer-table swaps; cycles
+    /// touching `0..lent` execute hazard-free wave copies across all backends.
+    pub fn permute_slots(
+        &self,
+        moves: &[(usize, usize)],
+        scratch_slot: Option<usize>,
+        charges: &Charges,
+    ) -> Result<(), TensorError> {
+        self.store.permute_slots(moves, scratch_slot, charges.inner())
+    }
+
     /// Free slot `index`: its table entries name the pool's zero slab from
     /// now, and its granule returns to the pool once no view of it remains
     /// and the device work submitted by then completes, so work in flight

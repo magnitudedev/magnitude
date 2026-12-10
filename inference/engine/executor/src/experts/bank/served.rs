@@ -378,6 +378,10 @@ impl ElasticBank for ServedBank {
         self.bank.slots()
     }
 
+    fn all_whole_published(&self) -> bool {
+        self.bank.all_whole_published()
+    }
+
     #[cfg(test)]
     fn starve(&self, duration: std::time::Duration) -> bool {
         self.bank.starve(duration);
@@ -583,7 +587,12 @@ impl ElasticBank for ServedBank {
                 owed: owed_for(BankHolding::Host, self.above_floor(BankHolding::Host, host)?),
                 prefill_reserve: plan.prefill_idle_host_bytes,
                 device_headroom: self.bank.device.host_tier_headroom(),
-                shape: BankShape::host(host_block, ceiling, bound, plan.whole_at(at)),
+                shape: BankShape::host(
+                    host_block,
+                    ceiling,
+                    bound,
+                    plan.whole_at(at) && self.bank.all_whole_published(),
+                ),
                 charge: Box::new(move |slots| counts.host_charge(slots)),
             });
         }
@@ -737,6 +746,13 @@ impl ElasticBank for ServedBank {
 
     fn wants_gap(&self) -> bool {
         self.bank.watcher.shared().policy_staged()
+            || (self.bank.needs_rehome() && !(self.bank.plan.tiered() && self.bank.host_growing()))
+    }
+
+    fn settle_homes(&self, ledgers: &DeviceLedgers, allow_disk_fill: bool) -> Result<bool, DomainError> {
+        self.bank
+            .rehome_and_fill_homes(ledgers, allow_disk_fill)
+            .map_err(DomainError::invariant)
     }
 
     fn cover(&self) -> crate::ExpertCover {

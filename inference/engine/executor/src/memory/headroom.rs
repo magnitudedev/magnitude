@@ -428,11 +428,17 @@ impl StoreReservePolicy {
             crate::platform::DomainRole::of(topology, executor, host_ram) == crate::platform::DomainRole::Allocation;
         if !unified_host {
             let policy = DiscreteCacheReservePolicy::for_discrete_executor(executor);
+            let fixed_reserve = match (policy, executor.backend()) {
+                (DiscreteCacheReservePolicy::Fixed, BackendName::Cuda) => {
+                    discrete_cuda_elastic_headroom(device_stable_bytes)
+                }
+                _ => 0,
+            };
             return (
                 Self {
                     kind: StoreReserveKind::Discrete {
                         policy,
-                        fixed_reserve: 0,
+                        fixed_reserve,
                     },
                     max_allocation_bytes,
                 },

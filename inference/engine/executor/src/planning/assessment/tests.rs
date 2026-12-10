@@ -5007,3 +5007,69 @@ fn phase_b2_vision_prices_max_of_upload_and_runtime_graph_storage() {
         }
     );
 }
+
+#[test]
+fn short_context_decode_steady_bytes_strips_unallocated_kv_and_adds_extra_bank_bytes() {
+    let weight_demand = ClaimDemand {
+        device: 10 * GIB,
+        host: 6 * GIB,
+        ..ClaimDemand::default()
+    };
+    let bounds = AssessmentMemoryBounds {
+        graph_bytes: 2 * GIB - AttestedPrograms::DEVICE_BYTES,
+        graph_upload_bytes: 0,
+        recorded_graph_bytes: 0,
+        recorded_graph_upload_bytes: 0,
+        qualification_peak_bytes: 4 * GIB,
+        target_upload_peak_bytes: 256 << 20,
+        head_upload_peak_bytes: 0,
+        component_upload_bytes: 0,
+        vision_runtime_graph: VisionGraphRuntimeBounds::default(),
+        sealed_graph_host_bytes: SealedGraphHostBytes {
+            at_most: 0,
+            at_least: 0,
+        },
+        bound_graph_host_bytes: 0,
+        drafter_graph_host_bytes: 0,
+        host_process: NO_HOST_PROCESS,
+        device_process: NO_DEVICE_PROCESS,
+    };
+    let full_state = 4 * GIB;
+    let startup_state = 512 << 20;
+    let extra_bank = 3 * GIB;
+    let charge = AssessmentMemoryCharge::compose(
+        weight_demand.checked_bytes().unwrap(),
+        weight_demand,
+        bounds,
+        full_state,
+        startup_state,
+        0,
+        0,
+        crate::PassLaunches::FLOOR,
+    )
+    .unwrap();
+
+    // Split discrete GPU (RTX 3090): device steady = 10 GiB weights + 2 GiB
+    // prepared + 512 MiB startup_state + 3 GiB extra_bank (unallocated KV
+    // stripped, host weights excluded).
+    let split_topology = recorded::rtx3090();
+    let split_executor = executor(&split_topology, BackendName::Cuda);
+    assert_eq!(
+        charge
+            .short_context_decode_steady_bytes(extra_bank, &split_topology, split_executor)
+            .unwrap(),
+        10 * GIB + 2 * GIB + startup_state + extra_bank
+    );
+
+    // Unified memory (Apple M4 Pro): both device and host weights share the
+    // allocation store, so short-context steady = 16 GiB weights + 2 GiB
+    // prepared + 512 MiB startup_state + 3 GiB extra_bank.
+    let uma_topology = recorded::m4_pro();
+    let uma_executor = executor(&uma_topology, BackendName::Metal);
+    assert_eq!(
+        charge
+            .short_context_decode_steady_bytes(extra_bank, &uma_topology, uma_executor)
+            .unwrap(),
+        16 * GIB + 2 * GIB + startup_state + extra_bank
+    );
+}

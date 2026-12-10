@@ -3534,6 +3534,41 @@ impl AssessmentMemoryCharge {
         Ok(self.startup_store_demands(topology, executor)?.allocation_bytes())
     }
 
+    /// Steady-state allocation-store bytes at short context (`startup_state_bytes`
+    /// instead of full `state_bytes`) when an elastic bank holds `extra_bank_bytes`
+    /// above its planned settled slots (including unified host bytes on UMA).
+    /// Single-owner derivation directly from [`Self::phase_peaks`] (`decode_steady`).
+    pub(crate) fn short_context_decode_steady_bytes(
+        &self,
+        extra_bank_bytes: u64,
+        topology: &DeviceTopology,
+        executor: &Executor,
+    ) -> Result<u64, String> {
+        let unallocated_kv = self.state_bytes.saturating_sub(self.startup_state_bytes);
+        let unified_host = DomainRole::of(topology, executor, topology.host_ram().id())
+            == DomainRole::Allocation;
+        if let Some(components) = self.components {
+            let peaks = self.phase_peaks(components, topology, executor)?;
+            let device = peaks
+                .decode_steady
+                .saturating_sub(unallocated_kv)
+                .checked_add(extra_bank_bytes)
+                .ok_or_else(|| "short-context decode steady device charge overflows".to_owned())?;
+            return if unified_host {
+                device
+                    .checked_add(self.host_bytes()?)
+                    .ok_or_else(|| "short-context decode steady unified charge overflows".to_owned())
+            } else {
+                Ok(device)
+            };
+        }
+        self.store_demands(topology, executor)?
+            .allocation_bytes()
+            .saturating_sub(unallocated_kv)
+            .checked_add(extra_bank_bytes)
+            .ok_or_else(|| "short-context decode steady charge overflows".to_owned())
+    }
+
     /// Device-side runtime overhead (prepared programs, graph pools, recorded
     /// graphs, workspace, device process bytes, and loading peaks) excluding
     /// resident weights and workload state.

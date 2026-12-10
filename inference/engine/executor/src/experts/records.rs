@@ -639,11 +639,34 @@ impl BankRecords {
         group: usize,
         staged: Option<Staged>,
         lending: bool,
+        can_reuse: impl FnMut(usize) -> bool,
+    ) -> Option<usize> {
+        self.claim_demand_landing_preferred(group, staged, None, lending, can_reuse)
+    }
+
+    /// Like [`Self::claim_demand_landing`], preferring `preferred` (the expert's
+    /// home slot `home(layer) + expert`) when it is free, usable, and reusable
+    /// so streamed demand landings naturally land at home.
+    pub fn claim_demand_landing_preferred(
+        &mut self,
+        group: usize,
+        staged: Option<Staged>,
+        preferred: Option<usize>,
+        lending: bool,
         mut can_reuse: impl FnMut(usize) -> bool,
     ) -> Option<usize> {
-        let record = self
-            .free(group)
-            .find(|&record| self.usable_when(group, record, lending) && can_reuse(record))?;
+        let record = preferred
+            .filter(|&record| {
+                record < self.groups[group].present
+                    && self.groups[group].contents[record] == Record::Free
+                    && !self.lends(group, record)
+                    && self.usable_when(group, record, lending)
+                    && can_reuse(record)
+            })
+            .or_else(|| {
+                self.free(group)
+                    .find(|&record| self.usable_when(group, record, lending) && can_reuse(record))
+            })?;
         self.set(group, record, Record::DemandLanding { staged });
         Some(record)
     }
@@ -779,6 +802,64 @@ impl BankRecords {
                 self.map((layer, expert), record, MapStep::EVERY);
             }
         }
+    }
+
+    /// Commit an idle-boundary physical permutation of held experts in `group`
+    /// (`(staged, old_record, new_record)` pairs) after `SlabTensor::permute_slots`
+    /// has moved their bytes/pointers. Handles arbitrary cycles cleanly in two
+    /// passes and refreshes `StampedMap` (`MapStep::EVERY`) for every moved expert.
+    pub fn rehome_group(&mut self, group: usize, moved: &[(Staged, usize, usize)]) {
+        if moved.is_empty() {
+            return;
+        }
+        for &(staged, old_record, _) in moved {
+            assert_eq!(
+                self.groups[group].contents[old_record],
+                Record::Held(staged),
+                "rehome source {old_record} of group {group} does not hold {staged:?}"
+            );
+            self.layers[staged.0].1[staged.1] = None;
+            self.layer_held[staged.0] -= 1;
+            self.set(group, old_record, Record::Free);
+        }
+        for &(staged, _, new_record) in moved {
+            assert_eq!(
+                self.groups[group].contents[new_record],
+                Record::Free,
+                "rehome destination {new_record} of group {group} is not free"
+            );
+            self.hold(staged, new_record);
+            self.map(staged, new_record, MapStep::EVERY);
+        }
+    }
+
+    /// Hold a single newly populated expert directly at its free home `record`
+    /// (at idle boundary, mapped for every step).
+    pub fn hold_at_home(&mut self, staged: Staged, record: usize) {
+        let group = self.layers[staged.0].0;
+        assert_eq!(
+            self.groups[group].contents[record],
+            Record::Free,
+            "home record {record} of group {group} for {staged:?} is not free"
+        );
+        self.hold(staged, record);
+        self.map(staged, record, MapStep::EVERY);
+    }
+
+    /// Whether every home record in `0..total_experts` is backed and strictly
+    /// `Free` or `Held`, and every record in `group` is idle (no in-flight
+    /// promotions, releases, leases, pending slabs, or demand landings).
+    pub fn group_idle_for_rehome(&self, group: usize, total_experts: usize) -> bool {
+        let contents = &self.groups[group].contents;
+        if total_experts > contents.len() {
+            return false;
+        }
+        contents[..total_experts]
+            .iter()
+            .all(|record| matches!(record, Record::Free | Record::Held(_)))
+            && contents[total_experts..]
+                .iter()
+                .all(|record| matches!(record, Record::Free | Record::Held(_) | Record::Absent))
     }
 
     /// Promotion `promotion` takes its free record, which no step reads,
@@ -917,6 +998,39 @@ impl BankRecords {
             self.set(group, record, Record::Free);
         }
         !drained.is_empty()
+    }
+
+    /// Between flights (when zero steps are running on the device and no
+    /// copies/write-backs are in flight), drain any `Record::Pending` records
+    /// at or behind `frontier`, any landed `Record::Staging` slots whose
+    /// transport hint ownership releases cleanly, and any
+    /// `Record::Releasing { back: None, .. }` records so idle-boundary
+    /// rehoming sees every backed record as `Free` or `Held`.
+    pub fn settle_idle(
+        &mut self,
+        frontier: Step,
+        mut can_release_stage: impl FnMut(usize, usize) -> bool,
+    ) {
+        self.drain_pending(frontier);
+        if !self.staging.is_empty() {
+            let (drained, staging) = std::mem::take(&mut self.staging).into_iter().partition::<Vec<_>, _>(|&(group, record)| {
+                matches!(self.groups[group].contents[record], Record::Staging { batch: None, tier: None, .. })
+                    && can_release_stage(group, record)
+            });
+            self.staging = staging;
+            for &(group, record) in &drained {
+                self.set(group, record, Record::Free);
+            }
+        }
+        if !self.releasing.is_empty() {
+            let (drained, releasing) = std::mem::take(&mut self.releasing).into_iter().partition::<Vec<_>, _>(|&(group, record)| {
+                matches!(self.groups[group].contents[record], Record::Releasing { back: None, .. })
+            });
+            self.releasing = releasing;
+            for &(group, record) in &drained {
+                self.set(group, record, Record::Free);
+            }
+        }
     }
 
     /// The promotions copying, each (group, record, batch).

@@ -14601,7 +14601,7 @@ impl ShardedMeshExecutor {
             .ranks
             .iter()
             .filter_map(|r| r.bank.as_ref())
-            .filter(|b| !b.plan().whole())
+            .filter(|b| !b.all_whole_published())
             .map(|b| usize::try_from(b.plan().decode_rows()).unwrap_or(1).max(1))
             .min();
         streamed_decode_chunk_size_for(tokens_len, min_bank_decode_rows)

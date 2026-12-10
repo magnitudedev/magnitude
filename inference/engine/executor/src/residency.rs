@@ -197,6 +197,16 @@ impl StoredGrid {
             .map_err(|_| invalid("scale grid exceeds the host address range"))?;
         self.source.read(self.offset, length).map_err(Into::into)
     }
+
+    fn slice_experts(&self, start: u64, count: u64, experts: u64) -> Option<Self> {
+        if experts == 0 || count == 0 || !self.nbytes.is_multiple_of(experts) {
+            return None;
+        }
+        let per = self.nbytes / experts;
+        let offset = self.offset.checked_add(start.checked_mul(per)?)?;
+        let nbytes = count.checked_mul(per)?;
+        Some(Self { source: self.source.clone(), offset, nbytes, grid: self.grid })
+    }
 }
 
 /// The byte ranges of one stored part a weight appends
@@ -218,6 +228,20 @@ impl StoredPart {
             bytes: self.source.read(self.offset, length)?,
             grid: self.grid.as_ref().map(StoredGrid::read).transpose()?,
         })
+    }
+
+    fn slice_experts(&self, start: u64, count: u64, experts: u64) -> Option<Self> {
+        if experts == 0 || count == 0 || !self.nbytes.is_multiple_of(experts) {
+            return None;
+        }
+        let per = self.nbytes / experts;
+        let offset = self.offset.checked_add(start.checked_mul(per)?)?;
+        let nbytes = count.checked_mul(per)?;
+        let grid = match &self.grid {
+            Some(g) => Some(g.slice_experts(start, count, experts)?),
+            None => None,
+        };
+        Some(Self { source: self.source.clone(), offset, nbytes, grid })
     }
 }
 
@@ -348,6 +372,67 @@ impl Stored {
                 grid.as_ref().map_or(GgufScales::Own, |grid| GgufScales::Grid(grid.grid)),
                 shape.last().copied().unwrap_or(1),
             ),
+        }
+    }
+
+    /// Slice a 3D+ expert stack along its leading expert dimension `[start .. start + count)`,
+    /// preserving any companion `StoredGrid` and appended `StoredPart`s so bounded range imports
+    /// read only the requested experts instead of the entire stack.
+    pub(crate) fn slice_experts(&self, start: u64, count: u64) -> Option<Self> {
+        let shape = self.shape();
+        if shape.len() < 3 || count == 0 {
+            return None;
+        }
+        let experts = shape[0];
+        let end = start.checked_add(count)?;
+        if experts == 0 || end > experts {
+            return None;
+        }
+        let mut new_shape = shape.to_vec();
+        new_shape[0] = count;
+        match self {
+            Self::Dense { tensor, parts, companion } => {
+                if companion.is_some() || !tensor.nbytes.is_multiple_of(experts) {
+                    return None;
+                }
+                let per = tensor.nbytes / experts;
+                let offset = tensor.offset.checked_add(start.checked_mul(per)?)?;
+                let nbytes = count.checked_mul(per)?;
+                let sliced_parts = parts
+                    .iter()
+                    .map(|p| p.slice_experts(start, count, experts))
+                    .collect::<Option<Vec<_>>>()?;
+                Some(Self::Dense {
+                    tensor: StoredTensor { offset, nbytes, shape: new_shape, ..tensor.clone() },
+                    parts: sliced_parts,
+                    companion: None,
+                })
+            }
+            Self::GgmlBlocks { source, offset, nbytes, encoding, grid, parts, .. } => {
+                if !nbytes.is_multiple_of(experts) {
+                    return None;
+                }
+                let per = *nbytes / experts;
+                let new_offset = offset.checked_add(start.checked_mul(per)?)?;
+                let new_nbytes = count.checked_mul(per)?;
+                let sliced_grid = match grid {
+                    Some(g) => Some(g.slice_experts(start, count, experts)?),
+                    None => None,
+                };
+                let sliced_parts = parts
+                    .iter()
+                    .map(|p| p.slice_experts(start, count, experts))
+                    .collect::<Option<Vec<_>>>()?;
+                Some(Self::GgmlBlocks {
+                    source: source.clone(),
+                    offset: new_offset,
+                    nbytes: new_nbytes,
+                    shape: new_shape,
+                    encoding: *encoding,
+                    grid: sliced_grid,
+                    parts: sliced_parts,
+                })
+            }
         }
     }
 
@@ -1500,7 +1585,66 @@ impl ResidencyStore {
                 read_expert_output_norm(source_artifact, weight).map(Some)
             })
             .collect::<Result<Vec<_>, WeightImportError>>()?;
-        let bank = crate::experts::ExpertBank::open_with_placement(charges, plan, artifact, draft, &sites, &expert_output_norms, rounds.as_deref(), lines, &self.cpu_site, self.pools.clone(), (self.changes.clone(), self.host_backing.take()), place_process)?;
+        let home_importer = if plan.may_hold_homes() {
+            let stack_count = plan.layers().stack_representatives().len();
+            let mut stacks = Vec::with_capacity(stack_count);
+            for stack_id in 0..stack_count {
+                let rep_layer = plan.stack_representative(stack_id);
+                let layer = &plan.layers()[rep_layer];
+                let group = layer.group;
+                let home = plan.home(rep_layer);
+                let mut regions = Vec::new();
+                for (kind, weight) in layer.resident.iter() {
+                    let region = plan
+                        .regions(group)
+                        .iter()
+                        .position(|(of, _)| *of == kind)
+                        .ok_or_else(|| invalid("a home record of a tensor its group's regions lack"))?;
+                    let entry = self
+                        .programs
+                        .import_entry(weight)
+                        .map_err(|error| invalid(error.to_string()))?;
+                    let source_artifact = match weight.role.scope {
+                        magnitude_family_contracts::WeightScope::DraftSublayer(_) => {
+                            draft.ok_or_else(|| invalid("a banked draft layer has no draft artifact"))?
+                        }
+                        _ => artifact,
+                    };
+                    let stored = Stored::from_gguf(source_artifact, &weight.descriptor)
+                        .map_err(|error| invalid(error.to_string()))?;
+                    regions.push(crate::experts::HomeRegionImport {
+                        region,
+                        weight: weight.clone(),
+                        stored,
+                        entry,
+                    });
+                }
+                stacks.push(crate::experts::HomeStackImport {
+                    group,
+                    rep_layer,
+                    home,
+                    regions,
+                });
+            }
+            Some(Arc::new(crate::experts::HomeImporter { stacks }))
+        } else {
+            None
+        };
+        let bank = crate::experts::ExpertBank::open_with_placement(
+            charges,
+            plan,
+            artifact,
+            draft,
+            &sites,
+            &expert_output_norms,
+            rounds.as_deref(),
+            lines,
+            &self.cpu_site,
+            self.pools.clone(),
+            (self.changes.clone(), self.host_backing.take()),
+            place_process,
+            home_importer,
+        )?;
         // Each stack through the entry a resident load imports it with, from
         // a read around the file cache: no expert byte stays in it. For an
         // elastic bank that grew whole after `release_upload()` (`!plan.resident`),
@@ -2887,6 +3031,41 @@ mod tests {
             "more experts than the stack holds"
         );
         assert!(stack.leading(8).is_ok());
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn slice_experts_slices_primary_grid_and_appended_parts() {
+        let path = std::env::temp_dir().join(format!("magnitude-slice-experts-{}.bin", std::process::id()));
+        std::fs::write(&path, vec![0u8; 256]).unwrap();
+        let source = Arc::new(FileSource::open(&path).unwrap());
+        let stack = Stored::GgmlBlocks {
+            source: source.clone(),
+            offset: 16,
+            nbytes: 48, // 8 experts * 6 bytes
+            shape: vec![8, 3, 2],
+            encoding: Encoding::Q4K,
+            grid: Some(StoredGrid { source: source.clone(), offset: 64, nbytes: 16, grid: Grid::REGISTERED[0] }),
+            parts: vec![StoredPart {
+                source: source.clone(),
+                offset: 100,
+                nbytes: 32, // 8 experts * 4 bytes
+                grid: Some(StoredGrid { source, offset: 140, nbytes: 24, grid: Grid::REGISTERED[0] }),
+            }],
+        };
+        let Some(Stored::GgmlBlocks { offset, nbytes, shape, grid: Some(grid), parts, .. }) =
+            stack.slice_experts(2, 3)
+        else {
+            panic!("expected sliced GgmlBlocks");
+        };
+        assert_eq!((offset, nbytes, shape), (16 + 12, 18, vec![3, 3, 2]));
+        assert_eq!((grid.offset, grid.nbytes), (64 + 4, 6));
+        assert_eq!(parts.len(), 1);
+        assert_eq!((parts[0].offset, parts[0].nbytes), (100 + 8, 12));
+        let pgrid = parts[0].grid.as_ref().expect("part grid preserved");
+        assert_eq!((pgrid.offset, pgrid.nbytes), (140 + 6, 9));
+        assert!(stack.slice_experts(6, 3).is_none());
+        assert!(stack.slice_experts(0, 0).is_none());
         std::fs::remove_file(&path).unwrap();
     }
 

@@ -197,6 +197,12 @@ pub struct ExecutionFit {
     pub breakdown: MemoryBreakdown,
     pub placement: ModelPlacement,
     pub bank: Option<crate::planning::ExpertBankPlan>,
+    /// Whether this fit genuinely runs at full `RunStage::Resident` speed at
+    /// short contexts: always `true` for wholly resident plans, and for
+    /// elastic streamed banks `true` only when `max_slots` (all experts) +
+    /// this context rung's mandatory `startup_state_bytes` + 1-place prefill
+    /// floor fit inside `budget.for_elastic_bank()`.
+    pub short_context_resident: bool,
 }
 
 impl ExecutionFit {
@@ -204,6 +210,16 @@ impl ExecutionFit {
     /// without cloning the bank.
     pub fn streamed_bank(&self) -> Option<&crate::planning::ExpertBankPlan> {
         self.bank.as_ref().filter(|bank| !bank.whole())
+    }
+
+    /// Whether this fit executes at full `RunStage::Resident` speed at short
+    /// contexts: either planned wholly resident (`streamed_bank().is_none()`),
+    /// or an elastic bank verified to hold every expert beside this rung's
+    /// mandatory startup state and 1-place prefill floor inside the elastic
+    /// bank budget, settling to 100% VRAM (`POLICY_WHOLE = 1`) after startup
+    /// and streaming only if actual KV grows past resident headroom.
+    pub fn runs_resident_at_short_context(&self) -> bool {
+        self.short_context_resident
     }
 
     /// How the fit holds its routed experts ([`Residency::of_bank`]).
@@ -619,7 +635,7 @@ impl PreparedExecutionAssessment {
             slots,
             fit_bank.places,
             fit_bank.paths,
-            None,
+            fit_bank.prefill_stage,
             &charge,
             &budget,
         )? {
@@ -871,10 +887,15 @@ impl BankSlotModel {
         let initial_places_demand = bank.places_storage_demand(bank.places)?;
         let initial_paths_demand = bank.paths_layout_demand(bank.paths)?;
         let initial_pooled_demand = bank.pooled_demand_at(bank.slots, bank.paths)?;
+        let initial_shared_stage = ClaimDemand {
+            device: bank.shared_decode_stage_bytes()?,
+            ..ClaimDemand::default()
+        };
         let bank_storage_base = initial_storage
             .checked_minus(initial_places_demand)
             .and_then(|d| d.checked_minus(initial_paths_demand))
             .and_then(|d| d.checked_minus(initial_pooled_demand))
+            .and_then(|d| d.checked_minus(initial_shared_stage))
             .ok_or_else(|| "bank storage base underflows".to_owned())?;
 
         let non_bank_device_allocations = load.non_bank_device_allocations()?;
@@ -887,8 +908,7 @@ impl BankSlotModel {
             .max(load.head_upload_peak_bytes())
             .max(load.vision_upload_peak_bytes());
         let qual_peak = AttestedPrograms::qualification_peak_model(load)?;
-        let mut bank_template = bank.clone();
-        bank_template.ceiling = bank_template.max_slots();
+        let bank_template = bank.clone();
         Ok(Self {
             backend,
             bank_template,
@@ -943,7 +963,7 @@ impl BankSlotModel {
             );
         }
         bank.slots = slots;
-        bank.ceiling = max_slots;
+        bank.ceiling = bank.ceiling.max(slots).min(max_slots);
         bank.resident = bank.whole_at(slots);
         Ok(bank)
     }
@@ -955,11 +975,16 @@ impl BankSlotModel {
         let places_demand = bank.places_storage_demand(bank.places)?;
         let paths_demand = bank.paths_layout_demand(bank.paths)?;
         let pooled_demand = bank.pooled_demand_at(bank.slots, bank.paths)?;
+        let shared_stage = ClaimDemand {
+            device: bank.shared_decode_stage_bytes()?,
+            ..ClaimDemand::default()
+        };
         self.target_base_weight_demand
             .checked_plus(self.bank_storage_base)
             .and_then(|d| d.checked_plus(places_demand))
             .and_then(|d| d.checked_plus(paths_demand))
             .and_then(|d| d.checked_plus(pooled_demand))
+            .and_then(|d| d.checked_plus(shared_stage))
             .ok_or_else(|| "weight demand overflows".to_owned())
     }
 
@@ -1555,7 +1580,10 @@ impl StructuralCharge {
         Ok(arena)
     }
 
-    fn state_bytes_at_context(&self, context_limit: u64) -> Result<(u64, u64), AssessmentError> {
+    pub(crate) fn state_bytes_at_context(
+        &self,
+        context_limit: u64,
+    ) -> Result<(u64, u64), AssessmentError> {
         self.state_bytes_at_context_and_conversations(
             context_limit,
             self.state_sizer.limits.conversations,
@@ -2026,7 +2054,9 @@ fn size_bank_with_host_tier(
         ));
     }
     bank.slots = slots;
-    bank.ceiling = slots;
+    // Preserve the device-capacity ceiling independent of unallocated KV so
+    // `may_hold_homes()` remains true whenever all experts fit in VRAM alone.
+    bank.ceiling = bank.ceiling.max(slots).min(bank.max_slots());
     bank.resident = bank.whole_at(slots);
     bank.pass = PassLaunches::FLOOR;
     if draft.device().host_tier() != Some(HostTier::Linked) {
@@ -2281,11 +2311,18 @@ pub fn assess_execution_fit_with_priced_bank(
                           load: &crate::ModelLoadPlan,
                           bank: Option<crate::planning::ExpertBankPlan>,
                           charge: &AssessmentMemoryCharge,
-                          fit: crate::AssessmentFit|
+                          fit: crate::AssessmentFit,
+                          short_context_resident: bool|
      -> Result<_, AssessmentError> {
         let placement = match structure.base_weight_placement {
             Some((stored, tables)) => {
-                ModelPlacement::of_bank(stored, tables, bank.as_ref(), &fit.domains, topology)
+                // Elastic banks verified to run resident at short context settle
+                // to 100% VRAM (`HostTier = 0`) at startup/short contexts and
+                // only stream if actual KV grows past resident headroom; report
+                // settled short-context placement while `fit.bank` retains
+                // worst-case full-context slot guarantees.
+                let placement_bank = bank.as_ref().filter(|_| !short_context_resident);
+                ModelPlacement::of_bank(stored, tables, placement_bank, &fit.domains, topology)
                     .map_err(AssessmentError::Memory)?
             }
             None => ModelPlacement::of(load, &fit.domains, topology)
@@ -2297,9 +2334,80 @@ pub fn assess_execution_fit_with_priced_bank(
             placement,
             domains: fit.domains,
             bank,
+            short_context_resident,
         }))
     };
     let holds = |fit: &crate::AssessmentFit| matches!(fit.verdict, AssessmentFitVerdict::Fits);
+    let unified_host = DomainRole::of(topology, device, topology.host_ram().id())
+        == DomainRole::Allocation;
+    let fits_short_context_resident = |structure: &StructuralCharge,
+                                       draft: &ExecutionPlanDraft,
+                                       sized: &crate::planning::ExpertBankPlan,
+                                       charge: &AssessmentMemoryCharge|
+     -> Result<bool, AssessmentError> {
+        if sized.whole() {
+            return Ok(true);
+        }
+        if !sized.may_hold_homes() {
+            return Ok(false);
+        }
+        let elastic_budget = budget.for_elastic_bank().for_streamable_whole();
+        // Verify short-context residency directly against the settled bank
+        // `charge` + exact extra slots to `max_slots` (preserving standing
+        // streaming path records instead of resetting `bank.resident = true`),
+        // plus incremental KV for a short prompt (`<= 8K`), 1-place prefill
+        // workspace, and discrete driver/split-buffer headroom so `Auto` never
+        // selects a rung whose first 4K-8K prompt overflows `bank_free()`.
+        let whole_bytes = sized
+            .resident_charge(sized.max_slots())
+            .map_err(AssessmentError::Memory)?;
+        let settled_bytes = sized
+            .resident_charge(sized.slots)
+            .map_err(AssessmentError::Memory)?;
+        let extra_to_whole = whole_bytes.saturating_sub(settled_bytes);
+        let short_steady = charge
+            .short_context_decode_steady_bytes(extra_to_whole, topology, device)
+            .map_err(AssessmentError::Memory)?;
+        let short_headroom = elastic_budget.device.available.saturating_sub(short_steady);
+        let short_ctx = context_limit.min(8192);
+        let short_ctx_state = structure.state_bytes_at_context(short_ctx)?;
+        let short_kv = short_ctx_state.0.saturating_sub(short_ctx_state.1);
+        let prefill_arena = structure.floor_prefill_arena_at_context(
+            prepared.definition(),
+            draft,
+            context_limit,
+        )?;
+        let floor_idle = structure
+            .graph
+            .idle_class_demand_with_prefill_arena(
+                crate::planning::PassLaunches::FLOOR,
+                draft.policy().limits(),
+                draft.load(),
+                seismic::mirrors_upload_to_device(topology, device),
+                pricing.cost(),
+                Some(prefill_arena),
+            )
+            .map_err(AssessmentError::Plan)?;
+        let short_margin = sized
+            .tier_block_bytes(crate::planning::BankTier::Bank)
+            .saturating_mul(4)
+            .max(256 * 1024 * 1024);
+        // On discrete split GPUs, static `PassLaunches::FLOOR` assessment sees
+        // unsplit graphs (`floor_idle == 0`), minimal conveyor, and pre-context
+        // `device_process`; reserve space for the 1-place split prefill buffers
+        // + post-tuning workspace + runtime CUDA/Vulkan context (`1 GiB`) so
+        // `Auto` only claims short-context residency when a real 4K-8K prompt
+        // stays 100% resident with zero bank shrinks.
+        let prefill_and_context = if unified_host {
+            floor_idle.device
+        } else {
+            floor_idle.device.max(512 * 1024 * 1024).saturating_add(512 * 1024 * 1024)
+        };
+        Ok(short_kv
+            .saturating_add(prefill_and_context)
+            .saturating_add(short_margin)
+            <= short_headroom)
+    };
     // `state_plan` depends only on `definition.decoder`, `load.head.is_some()`,
     // policy, and device — identical across bank, resident, and windowed forms.
     let primary_form = forms.primary();
@@ -2365,7 +2473,7 @@ pub fn assess_execution_fit_with_priced_bank(
                 &whole_budget,
             )?
             .expect("a whole bank needs no host tier");
-            return fits_with_bank(&bank.form.structure, bank.form.draft.load(), Some(sized), &charge, fit);
+            return fits_with_bank(&bank.form.structure, bank.form.draft.load(), Some(sized), &charge, fit, true);
         }
     }
     let resident = match forms.resident() {
@@ -2401,6 +2509,7 @@ pub fn assess_execution_fit_with_priced_bank(
                         None,
                         &charge,
                         base_fit,
+                        true,
                     );
                 }
                 let floor_charge = charge.clone().with_idle_class_demand(floor_idle);
@@ -2412,6 +2521,7 @@ pub fn assess_execution_fit_with_priced_bank(
                         None,
                         &charge,
                         fit,
+                        true,
                     );
                 }
                 Some(fit)
@@ -2442,12 +2552,19 @@ pub fn assess_execution_fit_with_priced_bank(
                 &budget,
             )? {
                 Ok((sized, charge, fit)) => {
+                    let short_resident = fits_short_context_resident(
+                        &bank.form.structure,
+                        &bank.form.draft,
+                        &sized,
+                        &charge,
+                    )?;
                     return fits_with_bank(
                         &bank.form.structure,
                         bank.form.draft.load(),
                         Some(sized),
                         &charge,
                         fit,
+                        short_resident,
                     );
                 }
                 Err(shortfall) => shortfall,
@@ -2464,13 +2581,14 @@ pub fn assess_execution_fit_with_priced_bank(
                 let eval_rung = |idx: usize| -> Result<
                     Option<
                         Result<
-                            (
+                            Box<(
                                 &StructuralCharge,
                                 &crate::ModelLoadPlan,
                                 crate::planning::ExpertBankPlan,
                                 AssessmentMemoryCharge,
                                 crate::AssessmentFit,
-                            ),
+                                bool,
+                            )>,
                             crate::AssessmentFit,
                         >,
                     >,
@@ -2501,7 +2619,13 @@ pub fn assess_execution_fit_with_priced_bank(
                         &budget,
                     )? {
                         Ok((sized, charge, fit)) => {
-                            Ok(Some(Ok((structure, rung.draft.load(), sized, charge, fit))))
+                            let short_resident = fits_short_context_resident(
+                                structure,
+                                &rung.draft,
+                                &sized,
+                                &charge,
+                            )?;
+                            Ok(Some(Ok(Box::new((structure, rung.draft.load(), sized, charge, fit, short_resident)))))
                         }
                         Err(shortfall) => Ok(Some(Err(shortfall))),
                     }
@@ -2544,8 +2668,8 @@ pub fn assess_execution_fit_with_priced_bank(
                             }
                         }
                     }
-                    let (structure, load, sized, charge, fit) = best;
-                    return fits_with_bank(structure, load, Some(sized), &charge, fit);
+                    let (structure, load, sized, charge, fit, short_resident) = *best;
+                    return fits_with_bank(structure, load, Some(sized), &charge, fit, short_resident);
                 }
             }
             least_fit
