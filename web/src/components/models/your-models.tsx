@@ -1,5 +1,5 @@
 import { Fragment, useEffect, useRef, useState, type ReactNode } from "react"
-import { ArrowRightIcon, CaretDownIcon, CaretRightIcon, CheckIcon, CubeIcon, DotsThreeIcon, EyeIcon, EyeSlashIcon, FolderOpenIcon, FunnelSimpleIcon, MagnifyingGlassIcon, PlusIcon, TrashIcon, WarningCircleIcon } from "@phosphor-icons/react"
+import { ArrowRightIcon, ArrowsDownUpIcon, CaretDownIcon, CaretRightIcon, CheckIcon, CubeIcon, DotsThreeIcon, EyeIcon, EyeSlashIcon, FolderOpenIcon, FunnelSimpleIcon, MagnifyingGlassIcon, PlusIcon, TrashIcon, WarningCircleIcon } from "@phosphor-icons/react"
 import { formatContext, formatStorageSize } from "@magnitudedev/client-common"
 import { Button } from "../ui/button"
 import { Input } from "../ui/input"
@@ -43,13 +43,54 @@ export interface ModelFilters {
   readonly usOnly: boolean
 }
 
+export type ModelSort = "default" | "fastest" | "smallest" | "name"
+
+const SORT_OPTIONS: readonly { readonly id: ModelSort; readonly label: string }[] = [
+  { id: "default", label: "Default" },
+  { id: "fastest", label: "Fastest (est. tok/s)" },
+  { id: "smallest", label: "Smallest" },
+  { id: "name", label: "Name" },
+]
+
 const passes = (filters: ModelFilters, model: OwnedModel) =>
   (filters.lab === null || model.lab?.name === filters.lab.name) && (!filters.usOnly || model.country === "US")
 
-/** The models the list shows: those passing its filters whose text contains what was typed to find. */
-export const matchingModels = (models: readonly OwnedModel[], filters: ModelFilters, find: string): readonly OwnedModel[] => {
+const estimatedSpeed = (model: OwnedModel): number | null =>
+  model.quant.fits && !model.quant.measuring ? model.quant.speed : null
+
+/** Orders local models by the chosen metric, preserving input order on ties or missing estimates. */
+export const sortModels = (models: readonly OwnedModel[], sort: ModelSort): readonly OwnedModel[] => {
+  if (sort === "default" || models.length <= 1) return models
+  const indexed = models.map((model, index) => ({ model, index }))
+  indexed.sort((left, right) => {
+    if (sort === "fastest") {
+      const leftSpeed = estimatedSpeed(left.model)
+      const rightSpeed = estimatedSpeed(right.model)
+      if (leftSpeed !== null && rightSpeed !== null && leftSpeed !== rightSpeed) return rightSpeed - leftSpeed
+      if (leftSpeed !== null && rightSpeed === null) return -1
+      if (leftSpeed === null && rightSpeed !== null) return 1
+      return left.index - right.index
+    }
+    if (sort === "smallest") {
+      const diff = left.model.quant.sizeBytes - right.model.quant.sizeBytes
+      return diff !== 0 ? diff : left.index - right.index
+    }
+    const nameDiff = left.model.name.localeCompare(right.model.name, undefined, { sensitivity: "base" })
+    return nameDiff !== 0 ? nameDiff : left.index - right.index
+  })
+  return indexed.map(entry => entry.model)
+}
+
+/** The models the list shows: those passing its filters whose text contains what was typed to find, ordered by `sort`. */
+export const matchingModels = (
+  models: readonly OwnedModel[],
+  filters: ModelFilters,
+  find: string,
+  sort: ModelSort = "default",
+): readonly OwnedModel[] => {
   const needle = find.trim().toLowerCase()
-  return models.filter(model => passes(filters, model) && model.searchText.toLowerCase().includes(needle))
+  const filtered = models.filter(model => passes(filters, model) && model.searchText.toLowerCase().includes(needle))
+  return sortModels(filtered, sort)
 }
 
 function useDismiss(open: boolean, close: () => void) {
@@ -81,6 +122,42 @@ function FindToggle({ value, onChange, placeholder }: { value: string; onChange:
     <Input autoFocus value={value} onChange={event => onChange(event.target.value)} placeholder={placeholder} className="h-7 w-44 pl-8 text-xs"
       onBlur={() => { if (value === "") setOpen(false) }}
       onKeyDown={event => { if (event.key === "Escape") { event.stopPropagation(); onChange(""); setOpen(false) } }} />
+  </span>
+}
+
+/** One small menu for sorting local models by estimated speed, size, or name. */
+function SortMenu({ sort, setSort }: { sort: ModelSort; setSort: (sort: ModelSort) => void }) {
+  const [open, setOpen] = useState(false)
+  const ref = useDismiss(open, () => setOpen(false))
+  const current = SORT_OPTIONS.find(option => option.id === sort)
+  return <span ref={ref} className="relative">
+    <Button
+      size="icon-sm"
+      variant={sort !== "default" ? "secondary" : "ghost"}
+      aria-label={sort !== "default" && current ? `Sort (${current.label})` : "Sort"}
+      aria-expanded={open}
+      aria-haspopup="menu"
+      title={sort !== "default" && current ? `Sort: ${current.label}` : "Sort"}
+      onClick={() => setOpen(value => !value)}
+    >
+      <ArrowsDownUpIcon />
+    </Button>
+    {open && <div role="menu" className="absolute right-0 top-8 z-20 w-52 rounded-lg border border-slate-200 bg-white p-1.5 text-[13px] text-slate-800 shadow-lg dark:border-slate-750 dark:bg-slate-850 dark:text-slate-200">
+      <p className="px-2 pb-1 pt-1.5 text-[11px] font-medium text-slate-500">Sort by</p>
+      {SORT_OPTIONS.map(option => (
+        <button
+          key={option.id}
+          type="button"
+          role="menuitemradio"
+          aria-checked={sort === option.id}
+          onClick={() => { setSort(option.id); setOpen(false) }}
+          className="flex w-full cursor-pointer items-center gap-2 rounded px-2 py-1.5 text-left hover:bg-slate-100 dark:hover:bg-slate-800"
+        >
+          <span>{option.label}</span>
+          {sort === option.id && <CheckIcon className="ml-auto size-3.5 text-blue-600" />}
+        </button>
+      ))}
+    </div>}
   </span>
 }
 
@@ -286,8 +363,9 @@ export function YourModels({ models, action, onExploreQuants, onRemove, onDrafte
   const [open, setOpen] = useState<string | null>(defaultOpen)
   const [find, setFind] = useState("")
   const [filters, setFilters] = useState<ModelFilters>({ lab: null, usOnly: false })
+  const [sort, setSort] = useState<ModelSort>("default")
   const labs = modelLabs.filter(lab => models.some(model => model.lab?.name === lab.name))
-  const shown = matchingModels(models, filters, find)
+  const shown = matchingModels(models, filters, find, sort)
   return <section aria-label="Your models">
     <div className="mb-2 flex items-center justify-between gap-2 text-xs text-slate-500">
       <span className="tabular-nums">{shown.length === 1 ? "1 downloaded model" : `${shown.length} downloaded models`}</span>
@@ -299,6 +377,7 @@ export function YourModels({ models, action, onExploreQuants, onRemove, onDrafte
           </Button>
         )}
         <FindToggle value={find} onChange={setFind} placeholder="Find in your models" />
+        <SortMenu sort={sort} setSort={setSort} />
         <FilterMenu filters={filters} setFilters={setFilters} labs={labs} />
       </div>
     </div>

@@ -7,7 +7,7 @@ import { makeSetupModel, streamedReadyResidency } from "@magnitudedev/client-com
 import { modelLabs } from "../model-logo"
 import { ownedModel } from "./data"
 import { modelRowAction, OwnedModels } from "./models-screen"
-import { ExploreKickoutCard, matchingModels, YourModels } from "./your-models"
+import { ExploreKickoutCard, matchingModels, sortModels, YourModels } from "./your-models"
 
 /** Whether any button or link sits inside a button or an element acting as one. */
 const nestsControls = (html: string) => /role="button"/.test(html) || /<button\b(?:(?!<\/button>).)*<(?:button|a)\b/s.test(html)
@@ -281,5 +281,41 @@ describe("the user's models", () => {
     expect(html).toContain("mamba2 architecture")
     expect(html).not.toContain("Files unavailable")
     expect(html).not.toContain("0-bit")
+  })
+
+  it("sorts local models by estimated tok/s, size, or name while placing unmeasured or non-fitting models last", () => {
+    const slow = { ...model, modelId: "m-slow", name: "Qwen4 35B", quant: { ...model.quant, speed: 22, sizeBytes: 24e9, fits: true, measuring: false } }
+    const fast = { ...model, modelId: "m-fast", name: "LFM3 1.7B", quant: { ...model.quant, speed: 47, sizeBytes: 1.5e9, fits: true, measuring: false } }
+    const unmeasured = { ...model, modelId: "m-meas", name: "Alpha 7B", quant: { ...model.quant, speed: null, sizeBytes: 5e9, fits: true, measuring: true } }
+    const tooBig = { ...model, modelId: "m-big", name: "DeepSeek 671B", quant: { ...model.quant, speed: 99, sizeBytes: 200e9, fits: false, measuring: false } }
+
+    expect(sortModels([slow, unmeasured, fast, tooBig], "fastest").map(item => item.modelId)).toEqual([
+      "m-fast",
+      "m-slow",
+      "m-meas",
+      "m-big",
+    ])
+    expect(sortModels([slow, unmeasured, fast, tooBig], "smallest").map(item => item.modelId)).toEqual([
+      "m-fast",
+      "m-meas",
+      "m-slow",
+      "m-big",
+    ])
+    expect(sortModels([slow, unmeasured, fast, tooBig], "name").map(item => item.modelId)).toEqual([
+      "m-meas",
+      "m-big",
+      "m-fast",
+      "m-slow",
+    ])
+    expect(matchingModels([slow, fast], { lab: null, usOnly: false }, "", "fastest").map(item => item.modelId)).toEqual([
+      "m-fast",
+      "m-slow",
+    ])
+
+    const html = renderToStaticMarkup(
+      <YourModels models={[slow, fast]} action={() => null} onExploreQuants={() => {}} onRemove={() => {}} onDrafter={() => {}} />,
+    )
+    expect(html).toContain('aria-label="Sort"')
+    expect(nestsControls(html)).toBe(false)
   })
 })

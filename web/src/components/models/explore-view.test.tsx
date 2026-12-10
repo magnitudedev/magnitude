@@ -1,6 +1,16 @@
 import { renderToStaticMarkup } from "react-dom/server"
 import { describe, expect, it } from "vitest"
-import { ExploreView, familySearchQuery, runnableSummary, type ExploreHuggingFaceAccess, type PopularHuggingFaceState, type RunnableFamily } from "./explore-view"
+import {
+  DEFAULT_EXPLORE_SELECTION,
+  ExploreView,
+  familySearchQuery,
+  runnableSummary,
+  selectExploreRows,
+  type ExploreHuggingFaceAccess,
+  type ExploreRow,
+  type PopularHuggingFaceState,
+  type RunnableFamily,
+} from "./explore-view"
 import type { OfferedModel } from "./expanding-model"
 import type { QuantView } from "./view"
 
@@ -211,5 +221,55 @@ describe("Explore models", () => {
     expect(html).toContain("Check again")
     expect(html).toContain("https://huggingface.co/google/gemma-4-31B-it")
     expect(html).not.toContain("Try again")
+  })
+
+  it("filters and sorts Explore rows by estimated tok/s, fit, and size while keeping Unchecked rows at the end", () => {
+    const slow = makePick("qwen4-35b", "Qwen4 35B", undefined, { speed: 23, sizeBytes: 24e9, fits: true }).model
+    const fast = makePick("lfm3-1.7b", "LFM3 1.7B", undefined, { speed: 47, sizeBytes: 1.5e9, fits: true }).model
+    const medium = makePick("gemma-4-12b", "Gemma 4 12B", undefined, { speed: 34, sizeBytes: 8e9, fits: true }).model
+    const doesntFit = makePick("huge-400b", "Huge 400B", undefined, { speed: null, sizeBytes: 240e9, fits: false }).model
+    const unchecked: ExploreRow = {
+      _tag: "Unchecked",
+      key: "org/gated-model",
+      name: "Gated Model",
+      lab: undefined,
+      gated: true,
+      retrying: false,
+      retry: () => {},
+    }
+    const rows: readonly ExploreRow[] = [
+      { _tag: "Offered", model: slow, prefetched: false },
+      unchecked,
+      { _tag: "Offered", model: doesntFit, prefetched: false },
+      { _tag: "Offered", model: fast, prefetched: false },
+      { _tag: "Offered", model: medium, prefetched: false },
+    ]
+    const keys = (items: readonly ExploreRow[]) => items.map(row => row._tag === "Offered" ? row.model.key : row.key)
+
+    expect(keys(selectExploreRows(rows, DEFAULT_EXPLORE_SELECTION))).toEqual([
+      "qwen4-35b", "org/gated-model", "huge-400b", "lfm3-1.7b", "gemma-4-12b",
+    ])
+    expect(keys(selectExploreRows(rows, { sort: "fastest", minSpeed: null, fitsOnly: false }))).toEqual([
+      "lfm3-1.7b", "gemma-4-12b", "qwen4-35b", "huge-400b", "org/gated-model",
+    ])
+    expect(keys(selectExploreRows(rows, { sort: "smallest", minSpeed: null, fitsOnly: false }))).toEqual([
+      "lfm3-1.7b", "gemma-4-12b", "qwen4-35b", "huge-400b", "org/gated-model",
+    ])
+    expect(keys(selectExploreRows(rows, { sort: "fastest", minSpeed: 40, fitsOnly: false }))).toEqual([
+      "lfm3-1.7b",
+    ])
+    expect(keys(selectExploreRows(rows, { sort: "default", minSpeed: null, fitsOnly: true }))).toEqual([
+      "qwen4-35b", "lfm3-1.7b", "gemma-4-12b",
+    ])
+
+    const html = render("qwen", {
+      _tag: "Results",
+      rows: [{ _tag: "Offered", model: slow, prefetched: false }, { _tag: "Offered", model: fast, prefetched: false }],
+      more: null,
+    })
+    expect(html).toContain("Fastest")
+    expect(html).toContain("40+ tok/s")
+    expect(html).toContain("Fits here")
+    expect(nestsControls(html)).toBe(false)
   })
 })
