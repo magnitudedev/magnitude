@@ -32,6 +32,7 @@ Magnitude reads `~/.magnitude/config.json`, or `%USERPROFILE%\.magnitude\config.
 | `network.apiKey` | The key other devices must send. Generated when enabled through Settings. When editing this file, supply a long, randomly generated secret. | Next start |
 | `network.requireApiKey` | `false` lets other devices connect without a key. Default `true`. | Next start |
 | `network.allowedHosts` | Hostnames accepted in requests from other devices, in addition to IP addresses, `localhost`, `host.docker.internal`, and `.ts.net` names. | Next start |
+| `modelIdleTimeoutMinutes` | Minutes a loaded model stays loaded without requests. A whole number from `1` to `65535`. Absent means `60`. | Next start |
 | `contextLimits.softCapRatio` | Fraction of a model's context window used before compaction. Default `0.9`. | Next model load |
 | `contextLimits.softCapMaxTokens` | Absolute cap on context tokens, or `null`. | Next model load |
 | `providers` | OpenAI-compatible endpoints to expose alongside local models. Run `magnitude docs custom-endpoints` for the schema. | Immediately |
