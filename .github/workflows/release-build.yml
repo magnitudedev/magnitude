@@ -322,20 +322,66 @@ jobs:
         with:
           scope: ${{ matrix.id }}
           source_commit: ${{ inputs.source_commit }}
+      - name: Cache NVRTC redistributable
+        uses: actions/cache@v4
+        with:
+          path: inference/target/nvrtc
+          key: nvrtc-${{ matrix.id }}-${{ hashFiles('packages/release/src/targets.ts') }}
       - name: Install Windows native build components
         shell: pwsh
+        env:
+          HOST_ID: ${{ matrix.id }}
         run: |
+          $ErrorActionPreference = 'Stop'
           $installerRoot = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer'
           $installation = & (Join-Path $installerRoot 'vswhere.exe') -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
           if (!$installation) { throw 'Visual Studio C++ Build Tools are required.' }
+          function Find-VsArm64Compiler([string]$Root) {
+            Get-ChildItem -Path (Join-Path $Root 'VC\Tools\MSVC\*\bin\Host*\arm64\cl.exe') -ErrorAction SilentlyContinue | Select-Object -First 1
+          }
+          function Find-VsLlvmBin([string]$Root) {
+            foreach ($dir in @((Join-Path $Root 'VC\Tools\Llvm\x64\bin'), (Join-Path $Root 'VC\Tools\Llvm\bin'))) {
+              if ((Test-Path (Join-Path $dir 'clang-cl.exe')) -and (Test-Path (Join-Path $dir 'clang.exe'))) {
+                return $dir
+              }
+            }
+            return $null
+          }
           $cmake = Join-Path $installation 'Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe'
           $ninja = Join-Path $installation 'Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja\ninja.exe'
+          $missing = [Collections.Generic.List[string]]::new()
           if (!(Test-Path $cmake) -or !(Test-Path $ninja)) {
-            $arguments = @('modify', '--installPath', "`"$installation`"", '--add', 'Microsoft.VisualStudio.Component.VC.CMake.Project', '--quiet', '--norestart')
-            $setup = Start-Process -FilePath (Join-Path $installerRoot 'setup.exe') -ArgumentList $arguments -Wait -PassThru
+            $missing.Add('Microsoft.VisualStudio.Component.VC.CMake.Project')
+          }
+          $isArm64 = $env:HOST_ID -eq 'windows-arm64-msvc'
+          if ($isArm64) {
+            if (!(Find-VsArm64Compiler $installation)) {
+              $missing.Add('Microsoft.VisualStudio.Component.VC.Tools.ARM64')
+            }
+            if (!(Find-VsLlvmBin $installation)) {
+              $missing.Add('Microsoft.VisualStudio.Component.VC.Llvm.Clang')
+            }
+          }
+          if ($missing.Count -gt 0) {
+            $arguments = [Collections.Generic.List[string]]@('modify', '--installPath', "`"$installation`"")
+            foreach ($component in $missing) {
+              $arguments.Add('--add')
+              $arguments.Add($component)
+            }
+            $arguments.Add('--quiet')
+            $arguments.Add('--norestart')
+            $setup = Start-Process -FilePath (Join-Path $installerRoot 'setup.exe') -ArgumentList $arguments.ToArray() -Wait -PassThru
             if ($setup.ExitCode -notin @(0, 3010)) { throw "Visual Studio component installation failed ($($setup.ExitCode))." }
           }
           if (!(Test-Path $cmake) -or !(Test-Path $ninja)) { throw 'Visual Studio CMake installation is incomplete.' }
+          if ($isArm64) {
+            if (!(Find-VsArm64Compiler $installation)) { throw 'Visual Studio ARM64 C++ toolchain installation is incomplete.' }
+            $llvmBin = Find-VsLlvmBin $installation
+            if (!$llvmBin) { throw 'Visual Studio LLVM Clang installation is incomplete.' }
+            if (!(Get-Command clang-cl.exe -ErrorAction SilentlyContinue) -or !(Get-Command clang.exe -ErrorAction SilentlyContinue)) {
+              Add-Content -Path $env:GITHUB_PATH -Value $llvmBin
+            }
+          }
       - name: Install Windows installer tools
         shell: pwsh
         run: |
@@ -360,7 +406,7 @@ jobs:
           subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
       - name: Build Windows host
         shell: pwsh
-        run: ./packages/release/scripts/build/windows.ps1 -CatalogDirectory catalog-inputs -OutputDirectory "release/${{ matrix.id }}"
+        run: ./packages/release/scripts/build/windows.ps1 -HostId "${{ matrix.id }}" -CatalogDirectory catalog-inputs -OutputDirectory "release/${{ matrix.id }}"
         env:
           MAGNITUDE_WINDOWS_DISTRIBUTION: ${{ inputs.windows_distribution && 'artifact-signing' || 'unsigned' }}
           MAGNITUDE_WINDOWS_PUBLISHER: ${{ vars.WINDOWS_SIGNING_PUBLISHER }}
@@ -550,13 +596,13 @@ jobs:
       - run: bun install --frozen-lockfile
       - uses: actions/download-artifact@v4
         with:
-          name: host-windows-x64-msvc
-          path: release/windows-x64-msvc
-      - run: bun run packages/release/scripts/validate-host.ts windows-x64-msvc release/windows-x64-msvc
+          name: host-${{ matrix.id }}
+          path: release/${{ matrix.id }}
+      - run: bun run packages/release/scripts/validate-host.ts "${{ matrix.id }}" "release/${{ matrix.id }}"
       - name: Install and remove the accepted Windows application
         timeout-minutes: 10
         shell: pwsh
-        run: ./packages/release/scripts/test-windows-installed.ps1 -Directory release/windows-x64-msvc -Version '${{ needs.matrix.outputs.version }}' -RequireSignature:([bool]::Parse('${{ inputs.windows_distribution }}'))
+        run: ./packages/release/scripts/test-windows-installed.ps1 -HostId "${{ matrix.id }}" -Directory "release/${{ matrix.id }}" -Version '${{ needs.matrix.outputs.version }}' -RequireSignature:([bool]::Parse('${{ inputs.windows_distribution }}'))
         env:
           MAGNITUDE_WINDOWS_PUBLISHER: ${{ vars.WINDOWS_SIGNING_PUBLISHER }}
 

@@ -7,6 +7,7 @@ export type HostId =
   | "darwin-x64"
   | "linux-arm64-gnu"
   | "linux-x64-gnu"
+  | "windows-arm64-msvc"
   | "windows-x64-msvc"
 
 export const MACOS_DEPLOYMENT_TARGET = "15.0" as const
@@ -60,6 +61,8 @@ const linuxNvrtc = (platform: "linux-x86_64" | "linux-sbsa", bytes: number, sha2
 }
 
 const windowsNvrtcRoot = `cuda_nvrtc-windows-x86_64-${NVRTC_VERSION}-archive`
+const WINDOWS_ARM64_NVRTC_VERSION = "13.5.79"
+const windowsArm64NvrtcRoot = `cuda_nvrtc-windows-arm64-${WINDOWS_ARM64_NVRTC_VERSION}-archive`
 
 // This is product configuration, not a serialized registry or extension point.
 export const releaseHosts = [
@@ -102,6 +105,26 @@ export const releaseHosts = [
     nvrtc: Option.some(linuxNvrtc("linux-x86_64", 114_231_976, "82913658363892dbc0f2638b070476234476e06e084fed60db861cb7e161a6af")),
   },
   {
+    id: "windows-arm64-msvc",
+    // Cross-compile on fast x64 Windows Blacksmith; validate natively on windows-11-arm.
+    runner: "blacksmith-16vcpu-windows-2025",
+    consumerRunner: "windows-11-arm",
+    bunTarget: "bun-windows-arm64",
+    rustTarget: "aarch64-pc-windows-msvc",
+    executableExtension: ".exe",
+    nvrtc: Option.some({
+      version: WINDOWS_ARM64_NVRTC_VERSION,
+      url: `${NVRTC_REDISTRIBUTABLE}/windows-arm64/${windowsArm64NvrtcRoot}.zip`,
+      bytes: 341_604_748,
+      sha256: "30fd6443caeac6cc5e826b5efe14ccdce1136528b10214c8c946bd54e33fe1ec",
+      libraries: [
+        { member: `${windowsArm64NvrtcRoot}/bin/arm64/nvrtc64_130_0.dll`, name: "nvrtc64_130_0.dll" },
+        { member: `${windowsArm64NvrtcRoot}/bin/arm64/nvrtc-builtins64_135.dll`, name: "nvrtc-builtins64_135.dll" },
+      ],
+      license: { member: `${windowsArm64NvrtcRoot}/LICENSE`, name: NVRTC_LICENSE_NAME },
+    }),
+  },
+  {
     id: "windows-x64-msvc",
     runner: "blacksmith-16vcpu-windows-2025",
     consumerRunner: "blacksmith-8vcpu-windows-2025",
@@ -142,7 +165,8 @@ export const cliArchive = (host: HostId) => `magnitude-cli-${host}.tar.gz`
 export const acnArchive = (host: HostId) => `magnitude-acn-${host}.tar.gz`
 export const desktopInstaller = (host: "darwin-arm64" | "darwin-x64") => `magnitude-desktop-${host}.dmg`
 export const desktopUpdateArchive = (host: "darwin-arm64" | "darwin-x64") => `magnitude-desktop-${host}.zip`
-export const windowsDesktopInstaller = (version: string) => `magnitude-desktop-windows-x64-${version}.exe`
+export const windowsDesktopInstaller = (host: "windows-arm64-msvc" | "windows-x64-msvc", version: string) =>
+  `magnitude-desktop-windows-${host === "windows-arm64-msvc" ? "arm64" : "x64"}-${version}.exe`
 export const linuxDesktopInstaller = (host: "linux-arm64-gnu" | "linux-x64-gnu", format: LinuxPackageFormat, version: string, revision: number) => {
   const arch = linuxPackageArchitecture(format, host === "linux-arm64-gnu" ? "arm64" : "x64")
   switch (format) {
@@ -156,7 +180,7 @@ export const cliOnlyArchive = (host: HostId) => `magnitude-cli-only-${host}.tar.
 
 /** Every file of a host's CLI-only payload, sorted. They sit directly at the archive root and run from one directory. */
 export const cliOnlyPayloadPaths = (host: HostId): readonly string[] => {
-  const windows = host === "windows-x64-msvc"
+  const windows = host.startsWith("windows-")
   return [
     windows ? "magnitude.exe" : "magnitude",
     `${ACN_EXECUTABLE_NAME}${windows ? ".exe" : ""}`,
@@ -174,6 +198,7 @@ export const currentHost = (): HostId => {
   if (key === "darwin-x64") return "darwin-x64"
   if (key === "linux-arm64") return "linux-arm64-gnu"
   if (key === "linux-x64") return "linux-x64-gnu"
+  if (key === "win32-arm64") return "windows-arm64-msvc"
   if (key === "win32-x64") return "windows-x64-msvc"
   throw new Error(`Unsupported release host ${key}`)
 }

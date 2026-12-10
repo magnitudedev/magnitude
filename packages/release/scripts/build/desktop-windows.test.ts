@@ -31,6 +31,10 @@ describe("Windows installer file contract", () => {
     expect(result).toContain('!define MAGNITUDE_PUBLISHER "Magnitude AI Inc."')
     expect(result).not.toContain('Delete "$INSTDIR')
   })
+  it("renders the ARM64 installer OriginalFilename when host is windows-arm64-msvc", async () => {
+    const result = await Effect.runPromise(renderWindowsInstaller(template, { ...input, host: "windows-arm64-msvc" }))
+    expect(result).toContain('VIAddVersionKey "OriginalFilename" "magnitude-desktop-windows-arm64-1.2.3-alpha.1.exe"')
+  })
   it("records the exact owned payload and generated records with directories in removal order", async () => {
     const inventory = await Effect.runPromise(renderWindowsInstallationInventory({ ...input, files: ["Magnitude.exe", "resources/nested/model.txt"] }))
     expect(inventory.split("\n")).toEqual([
