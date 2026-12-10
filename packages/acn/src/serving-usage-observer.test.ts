@@ -30,12 +30,15 @@ it("measures first output rather than response creation", () => {
   now = 1200; observation.push({ type: "response.completed", response: { model: "magnitude-local/model-a", usage: responsesUsage } })
   expect(Option.getOrThrow(observation.finish())).toMatchObject({ model: "model-a", input: 100, cached: 40, output: 20, generationMs: 1000, firstTokenMs: 200, complete: true })
 })
-it("does not invent Anthropic streaming cache evidence or double-count cached input", () => {
-  const message = { model: "anthropic-local/model-a", usage: { input_tokens: 100, cache_creation_input_tokens: 0, cache_read_input_tokens: 40, output_tokens: 20 } }
-  const streamed = makeUsageObservation({ streaming: true, startedAt: 0 })
-  streamed.push({ type: "message_start", message: { ...message, usage: { ...message.usage, output_tokens: 0, cache_read_input_tokens: 0 } } })
-  streamed.push({ type: "message_delta", usage: { output_tokens: 20 } }); streamed.push({ type: "message_stop" })
-  expect(Option.getOrThrow(streamed.finish())).toMatchObject({ input: 100, cached: null, output: 20, complete: true })
+it("counts an Anthropic prompt's cache reads once and does not invent streaming cache evidence", () => {
+  // A 100-token prompt with a 40-token cache hit, as ICN reports it: disjoint parts.
+  const message = { model: "anthropic-local/model-a", usage: { input_tokens: 60, cache_creation_input_tokens: 0, cache_read_input_tokens: 40, output_tokens: 20 } }
+  const start = { type: "message_start", message: { ...message, usage: { ...message.usage, input_tokens: 100, cache_read_input_tokens: 0, output_tokens: 0 } } }
+  const interrupted = makeUsageObservation({ streaming: true, startedAt: 0 }); interrupted.push(start)
+  expect(Option.getOrThrow(interrupted.finish())).toMatchObject({ input: 100, cached: null, output: null, complete: false })
+  const streamed = makeUsageObservation({ streaming: true, startedAt: 0 }); streamed.push(start)
+  streamed.push({ type: "message_delta", delta: { stop_reason: "end_turn", stop_sequence: null }, usage: message.usage }); streamed.push({ type: "message_stop" })
+  expect(Option.getOrThrow(streamed.finish())).toMatchObject({ input: 100, cached: 40, output: 20, complete: true })
   const plain = makeUsageObservation({ streaming: false, startedAt: 0 }); plain.push(message)
   expect(Option.getOrThrow(plain.finish())).toMatchObject({ input: 100, cached: 40, output: 20, firstTokenMs: null, generationMs: null })
 })
