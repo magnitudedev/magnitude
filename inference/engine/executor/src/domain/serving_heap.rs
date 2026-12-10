@@ -1452,9 +1452,9 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                     // - `Prefix` (`evicts_graph_slots = false`) uses `Reclaim::Deferred`
                     //   and drops whole retained prefix entries (`release_unit`), so even
                     //   a 1-byte shortfall pays at least one full `release_unit`!
-                    let marginal_for = |victim_bytes: u64, release_unit: u64, evicts_graph_slots: bool, uses: u64| -> Value {
+                    let marginal_for = |victim_bytes: u64, release_unit: u64, evicts_graph_slots: bool, uses: u64| -> (Value, u64) {
                         if victim_bytes == 0 {
-                            return Value::NONE;
+                            return (Value::NONE, lo_slots);
                         }
                         let with_victim_room = est
                             .bank_growth_room(victim_bytes, evicts_graph_slots, prefill_reserve)
@@ -1473,7 +1473,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                         .unwrap_or_else(|never| match never {});
                         let hi_slots = hold_with_victim.max(with_victim_grow);
                         if hi_slots <= lo_slots {
-                            return Value::NONE;
+                            return (Value::NONE, hi_slots);
                         }
                         let surrendered = if evicts_graph_slots {
                             victim_bytes
@@ -1487,31 +1487,32 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                                 .unwrap_or(0)
                         };
                         let Some(bytes) = std::num::NonZeroU64::new(surrendered) else {
-                            return Value::NONE;
+                            return (Value::NONE, hi_slots);
                         };
                         let victim_held = plan.held_slots_runtime(hi_slots, host_slots);
                         let saved = (at_lo - price.step(&victim_held).total_seconds).max(0.0);
-                        Value::recompute(saved, uses.max(1), bytes)
+                        (Value::recompute(saved, uses.max(1), bytes), hi_slots)
                     };
                     let releasable_gs = self.idle_class.bytes().min(est.cache_of(CacheKind::GraphSlots));
                     let prefix_total = est.releasable_prefix();
                     let prefix_entry = self.retained_entry_bytes().min(prefix_total);
                     let prefix_unit = if prefix_entry > 0 { prefix_entry } else { prefix_total };
-                    let mut gs_val = marginal_for(releasable_gs, releasable_gs, true, bank_uses);
-                    let mut prefix_val = marginal_for(prefix_total, prefix_unit, false, prefix_bank_uses);
+                    let (mut gs_val, gs_hi) = marginal_for(releasable_gs, releasable_gs, true, bank_uses);
+                    let (mut prefix_val, prefix_hi) = marginal_for(prefix_total, prefix_unit, false, prefix_bank_uses);
                     // Non-convex `Streamed -> Resident` cliff coalition: when
                     // the bank's ceiling reaches `RunStage::Resident`
                     // (`plan.whole_at(plan.ceiling)`) and both `GraphSlots` and
-                    // `Prefix` are held simultaneously, evicting either cache
-                    // alone may fall short of `whole` and miss the discrete
-                    // resident-speed cliff even though evicting both together
-                    // unlocks `RunStage::Resident`. Price the coalition over
-                    // the combined surrendered bytes so recovery after long
-                    // prompts or external VRAM pressure never deadlocks below
-                    // `max_slots`.
+                    // `Prefix` are held simultaneously, neither cache alone may
+                    // unlock `whole` even though evicting both together does.
+                    // Price the coalition only when neither cache alone reaches
+                    // `whole` and both contribute (`prefix_needed > 0`), so
+                    // warm `Prefix` is never elevated when `GraphSlots` alone
+                    // already unlocks `RunStage::Resident`.
                     if releasable_gs > 0
                         && prefix_total > 0
                         && !plan.whole_at(lo_slots)
+                        && !plan.whole_at(gs_hi)
+                        && !plan.whole_at(prefix_hi)
                         && plan.whole_at(plan.ceiling)
                     {
                         let combined_bytes = releasable_gs.saturating_add(prefix_total);
@@ -1545,20 +1546,28 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                                         .unwrap_or(prefix_total)
                                 }
                             } else {
-                                prefix_total
+                                let target_above_floor = charge(combined_hi).saturating_sub(floor_charge);
+                                if est.hold_room_with(releasable_gs) >= target_above_floor {
+                                    0
+                                } else {
+                                    est.min_prefix_hold_release(target_above_floor, prefix_total, prefix_unit)
+                                        .unwrap_or(prefix_total)
+                                }
                             };
-                            if let Some(total_surrendered) =
-                                std::num::NonZeroU64::new(releasable_gs.saturating_add(prefix_needed))
-                            {
-                                let whole_held = plan.held_slots_runtime(combined_hi, host_slots);
-                                let saved = (at_lo - price.step(&whole_held).total_seconds).max(0.0);
-                                if saved > 0.0 {
-                                    gs_val = gs_val.max(Value::recompute(saved, bank_uses.max(1), total_surrendered));
-                                    prefix_val = prefix_val.max(Value::recompute(
-                                        saved,
-                                        prefix_bank_uses.max(1),
-                                        total_surrendered,
-                                    ));
+                            if prefix_needed > 0 {
+                                if let Some(total_surrendered) =
+                                    std::num::NonZeroU64::new(releasable_gs.saturating_add(prefix_needed))
+                                {
+                                    let whole_held = plan.held_slots_runtime(combined_hi, host_slots);
+                                    let saved = (at_lo - price.step(&whole_held).total_seconds).max(0.0);
+                                    if saved > 0.0 {
+                                        gs_val = gs_val.max(Value::recompute(saved, bank_uses.max(1), total_surrendered));
+                                        prefix_val = prefix_val.max(Value::recompute(
+                                            saved,
+                                            prefix_bank_uses.max(1),
+                                            total_surrendered,
+                                        ));
+                                    }
                                 }
                             }
                         }

@@ -133,7 +133,17 @@ impl Ledger {
     /// prefixes, spare granules), which holds spare granules in place
     /// first; its own entry ([`Cached::entry`]) otherwise. Refused where
     /// free room is short of them. Free room is the budget less everything
-    /// held; the bank's target subtracts the guarantee before it asks.
+    /// held (`State::free_for`, using `elastic_immediate_free` on elastic
+    /// immediate stores); the bank's target subtracts the guarantee before it
+    /// asks.
+    ///
+    /// Note: live state-pool settling (`StateSlabs::settle`) admits pooled
+    /// `CacheKind::Prefix` and `CacheKind::Spare` through
+    /// [`Self::cache_in_pool`], which further bounds new excess beyond physical
+    /// pool `spare` to `bank_free()` so state-pool cache never raids the
+    /// `budget() - bank_budget()` elastic reserve band; this generic method
+    /// admits up to `State::free_for` (and is also used by unit tests that
+    /// intentionally place cache inside `budget() - bank_budget()`).
     pub fn cache(&self, kind: CacheKind, bytes: u64, reclaim: Reclaim) -> Result<Cached, Short> {
         let mut state = self.state();
         let room = state.room_for(&self.store.identity, Holding::Cache(kind), bytes, self.rank);
@@ -170,12 +180,14 @@ impl Ledger {
         );
         let key = PoolKey::of(class, self.rank);
         let mut state = self.state();
-        // State-pool cache (`Prefix` / `Spare`) may freely occupy already-
-        // allocated `spare` granules of its own state pool, but any excess
-        // beyond physical pool allocation must stay strictly within
-        // `bank_free()` (never raiding the `budget() - bank_budget()` driver /
-        // elastic reserve band, which would create phantom `external_over` and
-        // evict `CacheKind::Bank` slots).
+        // Production state-pool cache (`Prefix` / `Spare` via
+        // `StateSlabs::settle`) may freely occupy already-allocated `spare`
+        // granules of its own state pool, but any excess beyond physical pool
+        // allocation is bounded to `bank_free().min(elastic_immediate_free())`
+        // (never raiding the `budget() - bank_budget()` elastic reserve band,
+        // which would create phantom `external_over` and sawtooth
+        // `CacheKind::Bank` slots). Deliberately stricter than generic
+        // `Ledger::cache()`, which admits against `State::free_for`.
         let room = if matches!(kind, CacheKind::Prefix | CacheKind::Spare) {
             let at = state.reading(&self.store.identity, None);
             let estimate = state.estimate_at(at, self.rank);

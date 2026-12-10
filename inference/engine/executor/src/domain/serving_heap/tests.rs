@@ -3148,7 +3148,9 @@ fn streamed_to_resident_coalition_elevates_graph_slots_and_prefix_together() {
         read_dev(start + Duration::from_millis(100));
         read_dev(start + Duration::from_millis(200));
 
-        let keep_free = row * 2 + row / 4;
+        let preexisting_spare = ledger.estimate().cache_of(CacheKind::Spare);
+        let prefix_bytes = row + preexisting_spare;
+        let keep_free = row + prefix_bytes + row / 4;
         let filler_bytes = ledger.estimate().bank_free().saturating_sub(keep_free);
         let filler = ledger
             .change(|keeping| ledger.claim_at(&keeping.claims(), None, CommittedKind::Load, filler_bytes))
@@ -3159,12 +3161,12 @@ fn streamed_to_resident_coalition_elevates_graph_slots_and_prefix_together() {
         read_dev(start + Duration::from_millis(300));
 
         let prefix = ledger
-            .cache(CacheKind::Prefix, row, Reclaim::Unbacked)
+            .cache(CacheKind::Prefix, prefix_bytes, Reclaim::Unbacked)
             .expect("prefix fits");
         prefix.value(crate::memory::ledger::Value::recompute(
             0.000_001,
             1,
-            std::num::NonZeroU64::new(row).unwrap(),
+            std::num::NonZeroU64::new(prefix_bytes).unwrap(),
         ));
 
         domain.with_family_mut(|f| f.release_group_retired = true);
@@ -3191,6 +3193,39 @@ fn streamed_to_resident_coalition_elevates_graph_slots_and_prefix_together() {
         assert!(
             est.prefix_yields_to_bank(),
             "{backend:?}: coalition pricing must yield cold Prefix to unlock whole bank"
+        );
+
+        // Now add a second GraphSlots claim so GraphSlots alone (`2 * row`)
+        // unlocks `whole` (`prefix_needed == 0`), and make `Prefix` warm enough
+        // to beat its own non-whole marginal value: coalition must NOT falsely
+        // elevate `prefix_val` when `GraphSlots` alone already reaches `whole`.
+        let extra_gs = ledger
+            .change(|keeping| ledger.claim_at(&keeping.claims(), None, CommittedKind::GroupClass, row))
+            .expect("second idle graph slots claim fits");
+        ledger
+            .change(|_| extra_gs.entry().take(&extra_gs.entry().change(), row, seismic::memory::Wiring::Pageable))
+            .expect("second idle graph slots allocate");
+        ledger.change(|_| {
+            domain.idle_class.idle(None, [extra_gs]);
+        });
+        // Warm Prefix beats its own 1-slot streamed marginal gain; if coalition
+        // wrongly credited `Streamed -> Resident` to Prefix despite
+        // `prefix_needed == 0`, this assertion would fail.
+        prefix.value(crate::memory::ledger::Value::recompute(
+            100.0,
+            1,
+            std::num::NonZeroU64::new(prefix_bytes).unwrap(),
+        ));
+        read_dev(start + Duration::from_millis(500));
+        domain.value_cache(None).unwrap();
+        let est_gs_alone = ledger.estimate();
+        assert!(
+            est_gs_alone.graph_slots_yield_to_bank(),
+            "{backend:?}: GraphSlots alone unlocking whole must still yield"
+        );
+        assert!(
+            !est_gs_alone.prefix_yields_to_bank(),
+            "{backend:?}: warm Prefix must NOT be elevated by coalition when GraphSlots alone unlocks whole"
         );
 
         drop(prefix);
