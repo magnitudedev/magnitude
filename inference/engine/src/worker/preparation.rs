@@ -148,9 +148,12 @@ pub enum PricedError<H, C> {
 ///    If preview reports any other error, release the device and propagate it.
 /// 3. Run the operation with the preview, held device, and caller state `S`.
 ///    If it reports [`LoadError::PricesPending`], release the device via
-///    `release_device` and return to step 1 with the returned state `S`; if
-///    step 2 finds nothing pending (settling made no progress), release the
-///    device and propagate the pending error immediately.
+///    `release_device` and return to step 1 with the returned state `S`. If
+///    step 2 then finds nothing pending, the worker priced something the
+///    preview did not: release the device and, unless the worker already
+///    reported this same pending set once (or settling makes no progress),
+///    `settle` for it and return to step 1; otherwise propagate the pending
+///    error immediately.
 pub async fn run_priced<P, D, S, T, H, C, PF, SF, AF, RF>(
     mut preview: impl FnMut() -> PF,
     mut settle: impl FnMut() -> SF,
@@ -165,7 +168,8 @@ where
     AF: Future<Output = Result<D, H>>,
     RF: Future<Output = Result<T, PricedFailure<H, C, S>>>,
 {
-    let mut pending_load: Option<(LoadError, C)> = None;
+    let mut pending_load: Option<(String, crate::error::PendingPrices, C)> = None;
+    let mut settled_for_worker: Vec<crate::error::PendingPrices> = Vec::new();
     let mut previous_pending: Option<crate::error::PendingPrices> = None;
     let mut last_settle = SettleProgress::Progressed;
     loop {
@@ -199,18 +203,41 @@ where
                 }
             }
         };
-        if let Some((error, context)) = pending_load.take() {
+        if let Some((reason, pending, context)) = pending_load.take() {
             if !settled {
+                // The worker's plan priced figures the preview did not ask
+                // for. Settle once per distinct pending set, then retry; the
+                // set of distinct sets is finite, so this terminates.
                 release_device(device);
-                return Err(PricedError::Load(error, context));
+                if settled_for_worker.contains(&pending) {
+                    return Err(PricedError::Load(
+                        LoadError::PricesPending { reason, pending },
+                        context,
+                    ));
+                }
+                tracing::info!(%reason, "the load's worker waits for standing figures its preview did not need");
+                settled_for_worker.push(pending.clone());
+                match settle().await.map_err(PricedError::Host)? {
+                    SettleProgress::Progressed => continue,
+                    SettleProgress::Unchanged => {
+                        return Err(PricedError::Load(
+                            LoadError::PricesPending { reason, pending },
+                            context,
+                        ));
+                    }
+                }
             }
         }
         match run(&previewed, &device, state).await {
             Ok(value) => return Ok((value, previewed, device)),
-            Err(PricedFailure::Load(error @ LoadError::PricesPending { .. }, context, returned)) => {
+            Err(PricedFailure::Load(
+                LoadError::PricesPending { reason, pending },
+                context,
+                returned,
+            )) => {
                 release_device(device);
                 state = returned;
-                pending_load = Some((error, context));
+                pending_load = Some((reason, pending, context));
             }
             Err(PricedFailure::Load(error, context, _)) => {
                 return Err(PricedError::Load(error, context));
@@ -851,15 +878,19 @@ mod tests {
             Err(PricedError::Preview(PreviewError::InsufficientMemory { .. }))
         ));
 
-        // Termination by construction (worker pending, preview not pending):
-        // settle does not run, the device is released, and the worker's
+        // Worker pending, preview not pending, settle makes no progress: the
+        // device is released before the one settle, and the worker's
         // PricesPending propagates.
-        let settled = Cell::new(false);
+        let settles = Cell::new(0);
         let held_no_progress = Cell::new(false);
         let outcome = crate::preview::now(run_priced(
             || std::future::ready(Ok("plan")),
             || {
-                settled.set(true);
+                assert!(
+                    !held_no_progress.get(),
+                    "settle must never run while holding the device"
+                );
+                settles.set(settles.get() + 1);
                 std::future::ready(Ok::<_, &'static str>(SettleProgress::Unchanged))
             },
             || {
@@ -879,11 +910,98 @@ mod tests {
                 )))
             },
         ));
-        assert!(!settled.get());
-        assert!(!held_no_progress.get(), "device must be released when terminating without progress");
+        assert_eq!(settles.get(), 1);
+        assert!(
+            !held_no_progress.get(),
+            "device must be released when terminating without progress"
+        );
         assert!(matches!(
             outcome,
-            Err(PricedError::Load(LoadError::PricesPending { .. }, "worker-2"))
+            Err(PricedError::Load(
+                LoadError::PricesPending { .. },
+                "worker-2"
+            ))
+        ));
+
+        // Worker pending on figures its clean preview did not request: settle
+        // runs (device released), the load is retried and succeeds.
+        let settles = Cell::new(0);
+        let runs = Cell::new(0);
+        let held_worker = Cell::new(false);
+        let outcome = crate::preview::now(run_priced(
+            || std::future::ready(Ok("plan")),
+            || {
+                assert!(
+                    !held_worker.get(),
+                    "settle must never run while holding the device"
+                );
+                settles.set(settles.get() + 1);
+                std::future::ready(Ok::<_, &'static str>(SettleProgress::Progressed))
+            },
+            || {
+                assert!(!held_worker.replace(true));
+                std::future::ready(Ok("share"))
+            },
+            |_share| assert!(held_worker.replace(false)),
+            (),
+            |&_plan, &_share, ()| {
+                runs.set(runs.get() + 1);
+                if runs.get() == 1 {
+                    return std::future::ready(Err(PricedFailure::Load(
+                        LoadError::PricesPending {
+                            reason: "storage".into(),
+                            pending: pending_a.clone(),
+                        },
+                        "worker-3",
+                        (),
+                    )));
+                }
+                std::future::ready(Ok("loaded"))
+            },
+        ));
+        assert_eq!(outcome.unwrap(), ("loaded", "plan", "share"));
+        assert_eq!((settles.get(), runs.get()), (1, 2));
+
+        // A worker that reports the same pending set again after a settle
+        // that progressed is not settled for twice: it terminates.
+        let settles = Cell::new(0);
+        let runs = Cell::new(0);
+        let held_repeat = Cell::new(false);
+        let outcome = crate::preview::now(run_priced(
+            || std::future::ready(Ok("plan")),
+            || {
+                settles.set(settles.get() + 1);
+                std::future::ready(Ok::<_, &'static str>(SettleProgress::Progressed))
+            },
+            || {
+                assert!(!held_repeat.replace(true));
+                std::future::ready(Ok("share"))
+            },
+            |_share| assert!(held_repeat.replace(false)),
+            (),
+            |&_plan, &_share, ()| {
+                runs.set(runs.get() + 1);
+                std::future::ready(Err::<(), _>(PricedFailure::Load(
+                    LoadError::PricesPending {
+                        reason: "never stored".into(),
+                        pending: pending_a.clone(),
+                    },
+                    "worker-4",
+                    (),
+                )))
+            },
+        ));
+        assert_eq!((settles.get(), runs.get()), (1, 2));
+        assert!(
+            !held_repeat.get(),
+            "device must be released when terminating"
+        );
+        assert!(matches!(
+            outcome,
+            Err(PricedError::Load(
+                LoadError::PricesPending { .. },
+                "worker-4"
+            ))
         ));
 
         // Termination by construction (preview pending unchanged after settle

@@ -2014,6 +2014,29 @@ fn resident_ep_fits_per_rank(
     })
 }
 
+/// Device-side runtime overhead (programs, graph pools, workspace, loading
+/// peaks; excluding weights and workload state) that `dev` reserves beside any
+/// plan of the manifest's model, as the assessment deducts it per rank before
+/// it solves a placement. Zero when the charge cannot be read.
+fn device_runtime_overhead_bytes(manifest: &ExecutionManifest, dev: &SelectedDevice) -> u64 {
+    plan_resident(manifest, dev)
+        .ok()
+        .and_then(|draft| {
+            ChargedDraft::<magnitude_executor::AssessmentMemoryCharge>::of(
+                &manifest.definition,
+                draft,
+            )
+            .ok()
+        })
+        .and_then(|charged| {
+            charged
+                .charge()
+                .device_overhead_bytes(&dev.reading.topology, &dev.info)
+                .ok()
+        })
+        .unwrap_or(0)
+}
+
 /// Plan unified `P >= 1` execution through `PlacementSolver` → `MeshShardPlan`
 /// → `MeshBudget` → rank-0 [`plan_execution`].
 ///
@@ -2168,7 +2191,15 @@ pub fn plan_mesh_execution<C: HeldCharge>(
                             .filter(|_| same_device_model(&dev.info, &peer.info))
                     })
             });
-            device_capability_for_device(dev, store.available, costs)
+            // The solver sees only weights, KV and overlap; each rank's runtime
+            // overhead must come off its room first (as in `assessment`), or a
+            // smaller group is judged to fit that the load then cannot hold.
+            let overhead = if selected.len() >= 2 {
+                device_runtime_overhead_bytes(manifest, dev)
+            } else {
+                0
+            };
+            device_capability_for_device(dev, store.available.saturating_sub(overhead), costs)
         })
         .collect();
     let input = magnitude_cost_model::PlacementInput {
@@ -2957,6 +2988,39 @@ mod tests {
         assert!(mesh.budget.is_single());
         assert!(mesh.primary_draft.is_some());
         mesh.shards.verify_prefill_decode_coverage(512, 1).unwrap();
+    }
+
+    #[test]
+    fn device_runtime_overhead_is_the_charge_the_plan_holds_beside_its_weights() {
+        use magnitude_executor::{
+            AssessmentMemoryCharge, ExecutionPath,
+            platform::{DeviceRequest, ReleaseRate},
+        };
+        let cache = tempfile::tempdir().unwrap();
+        let definition = magnitude_executor::fixtures::tiny_definition();
+        let model = crate::options::ModelPolicy::default().resolve(&definition).unwrap();
+        let manifest = ExecutionManifest::new(
+            magnitude_executor::fixtures::tiny_manifest(&definition),
+            definition,
+            model,
+            crate::options::standard_service_limits(),
+            ExecutionPath::Native,
+            DeviceRequest::Backend(seismic::BackendName::Cpu),
+            Some(cache.path().to_owned()),
+            Some(cache.path().to_owned()),
+            ReleaseRate::of_machine(None),
+        )
+        .unwrap();
+        let catalog = Devices::discover(&[]).unwrap();
+        let selected = select_mesh_devices(&catalog, &manifest).unwrap();
+        crate::execution::store_fixed_costs(&catalog.topology(), &selected[0].info, cache.path());
+        let dev = &selected[0];
+        let drafted = plan_execution::<AssessmentMemoryCharge>(&manifest, dev).unwrap();
+        let expected = drafted
+            .charge()
+            .device_overhead_bytes(&dev.reading.topology, &dev.info)
+            .unwrap();
+        assert_eq!(device_runtime_overhead_bytes(&manifest, dev), expected);
     }
 
     #[test]
