@@ -246,6 +246,14 @@ impl WorkerLauncher {
 }
 
 #[cfg(unix)]
+fn core_limit_refused(error: &std::io::Error) -> bool {
+    matches!(
+        error.raw_os_error(),
+        Some(libc::EPERM | libc::EACCES | libc::ENOSYS | libc::EINVAL | libc::EOPNOTSUPP)
+    )
+}
+
+#[cfg(unix)]
 fn configure_parent_lifetime(command: &mut Command) -> anyhow::Result<()> {
     use std::os::unix::process::CommandExt as _;
     let parent = std::process::id() as libc::pid_t;
@@ -258,7 +266,10 @@ fn configure_parent_lifetime(command: &mut Command) -> anyhow::Result<()> {
                 rlim_max: 0,
             };
             if libc::setrlimit(libc::RLIMIT_CORE, &limit) != 0 {
-                return Err(std::io::Error::last_os_error());
+                let error = std::io::Error::last_os_error();
+                if !core_limit_refused(&error) {
+                    return Err(error);
+                }
             }
             // Linux PDEATHSIG follows the spawning thread, which may be a temporary
             // blocking-pool thread. The worker's process-parent watchdog owns lifetime.
@@ -517,6 +528,21 @@ mod tests {
                 assert!(creation.to_str().unwrap().parse::<u64>().unwrap() > 0);
             }
         }
+    }
+    #[cfg(unix)]
+    #[test]
+    fn core_limit_refused_matches_sandbox_denials_only() {
+        for code in [
+            libc::EPERM,
+            libc::EACCES,
+            libc::ENOSYS,
+            libc::EINVAL,
+            libc::EOPNOTSUPP,
+        ] {
+            assert!(super::core_limit_refused(&std::io::Error::from_raw_os_error(code)));
+        }
+        assert!(!super::core_limit_refused(&std::io::Error::from_raw_os_error(libc::EFAULT)));
+        assert!(!super::core_limit_refused(&std::io::Error::from_raw_os_error(libc::EIO)));
     }
 }
 

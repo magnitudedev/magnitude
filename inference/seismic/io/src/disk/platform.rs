@@ -476,16 +476,47 @@ pub(crate) fn uncached(file: &File, path: &Path) -> Result<Through, Error> {
 }
 
 /// Advise the kernel against read-ahead on `file` so cached reads never pull
-/// unrequested neighbour pages into the page cache.
+/// unrequested neighbour pages into the page cache. Best-effort: sandbox
+/// kernels or seccomp profiles refusing `posix_fadvise` keep the kernel's
+/// default read-ahead and log once.
 #[cfg(target_os = "linux")]
 fn advise_random(file: &File) -> io::Result<()> {
     use std::os::fd::AsRawFd;
-    // SAFETY: advice on the whole of a descriptor the caller owns.
-    let advised = unsafe { libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_RANDOM) };
-    if advised != 0 {
-        return Err(io::Error::from_raw_os_error(advised));
+    static LOGGED: std::sync::Once = std::sync::Once::new();
+    apply_advise_random(
+        || {
+            // SAFETY: advice on the whole of a descriptor the caller owns.
+            let advised = unsafe { libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_RANDOM) };
+            if advised == 0 {
+                Ok(())
+            } else {
+                Err(io::Error::from_raw_os_error(advised))
+            }
+        },
+        |error| {
+            LOGGED.call_once(|| {
+                tracing::warn!(
+                    error = %error,
+                    "POSIX_FADV_RANDOM unavailable; keeping default file read-ahead"
+                );
+            });
+        },
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn apply_advise_random(
+    advise: impl FnOnce() -> io::Result<()>,
+    on_refused: impl FnOnce(&io::Error),
+) -> io::Result<()> {
+    match advise() {
+        Ok(()) => Ok(()),
+        Err(error) if crate::waited::kernel_tuning_refused(&error) => {
+            on_refused(&error);
+            Ok(())
+        }
+        Err(error) => Err(error),
     }
-    Ok(())
 }
 
 /// Disable read-ahead on `file` so cached reads never pull unrequested
@@ -751,6 +782,41 @@ mod tests {
         assert!(refuses_direct_sink(&io::Error::from_raw_os_error(libc::EFAULT)));
         assert!(!refuses_direct_sink(&io::Error::from_raw_os_error(libc::EINVAL)));
         assert!(!refuses_direct_sink(&io::Error::from_raw_os_error(libc::EIO)));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn advise_random_tolerates_sandbox_refusals_and_propagates_real_errors() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Once;
+
+        let logged = Once::new();
+        let log_count = AtomicUsize::new(0);
+        for code in [
+            libc::EINVAL,
+            libc::EPERM,
+            libc::EACCES,
+            libc::ENOSYS,
+            libc::EOPNOTSUPP,
+        ] {
+            super::apply_advise_random(
+                || Err(io::Error::from_raw_os_error(code)),
+                |_| {
+                    logged.call_once(|| {
+                        log_count.fetch_add(1, Ordering::Relaxed);
+                    });
+                },
+            )
+            .expect("sandbox refusal of POSIX_FADV_RANDOM must not fail open");
+        }
+        assert_eq!(log_count.load(Ordering::Relaxed), 1);
+
+        let err = super::apply_advise_random(
+            || Err(io::Error::from_raw_os_error(libc::EBADF)),
+            |_| panic!("genuine descriptor error must not be treated as sandbox refusal"),
+        )
+        .unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::EBADF));
     }
 }
 
