@@ -2909,6 +2909,49 @@ mod tests {
         assert_eq!(protocol.status(), StatusCode::NOT_FOUND);
     }
 
+    #[tokio::test]
+    async fn oversized_bodies_are_rejected_before_any_handler_runs() {
+        let service = test_app(AppState::new().with_authorization("private-capability"));
+        // The limit bites when the body is read, so the request authorizes first and the
+        // handler itself never runs.
+        let denied = service
+            .oneshot(
+                Request::post("/api/v1/candidates/inspect")
+                    .header("authorization", "Bearer private-capability")
+                    .header("content-type", "application/json")
+                    .body(Body::from(vec![
+                        b'x';
+                        magnitude_serving::MAX_HTTP_BODY_BYTES + 1
+                    ]))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(denied.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    }
+
+    #[tokio::test]
+    async fn responses_carry_no_cors_headers() {
+        let service = test_app(AppState::new().with_authorization("private-capability"));
+        for request in [
+            Request::get("/health").body(Body::empty()).unwrap(),
+            Request::get("/api/v1/instances")
+                .body(Body::empty())
+                .unwrap(),
+        ] {
+            let response = service.clone().oneshot(request).await.unwrap();
+            let cors = response
+                .headers()
+                .keys()
+                .any(|name| name.as_str().starts_with("access-control-"));
+            assert!(
+                !cors,
+                "localhost API must stay cross-origin closed: {:?}",
+                response.headers()
+            );
+        }
+    }
+
     use magnitude_service_contracts::models::{
         CandidateFile, CandidateSource, DrafterCandidate, DrafterCategory, DrafterLineage,
         DrafterReference, DrafterVerdict, ExploreCatalog, ExploreResponse,
