@@ -7667,11 +7667,20 @@ impl ShardedRank {
                         };
                         let (split_form, split_layer_u64) =
                             routed_split_shape(routed_op, decoder);
+                        // Sharded grouped prefill carries HC `join` / Sinkhorn `pre`
+                        // outside the routed crossing (exported from Front and joined
+                        // after cross-rank AllReduce), so omit them from SplitPorts.
+                        let split_form = split_form.without_stream_carry();
+                        let split_extents = SplitValues::of_parts(
+                            &split_form,
+                            &split_layer_u64,
+                            rows,
+                            rows,
+                        )
+                        .map_err(|e| {
+                            format!("block {block_idx} grouped split extents: {e}")
+                        })?;
                         let split_layer_dim = constant(split_layer_u64);
-                        let split_extents =
-                            SplitValues::of(routed_op, decoder, rows, rows).map_err(|e| {
-                                format!("block {block_idx} grouped split extents: {e}")
-                            })?;
 
                         let mut bind_stage = |plan: NativeGraphPlan,
                                               weights: &[(WeightPort, NativePort)],

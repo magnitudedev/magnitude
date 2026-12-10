@@ -23,6 +23,16 @@ pub(crate) struct SplitForm {
     pub pre_width: u64,
 }
 
+impl SplitForm {
+    /// Drop hyper-connection `join` and Sinkhorn `pre` crossing ports when the
+    /// caller carries them outside the routed split (e.g. `ShardedMeshExecutor`,
+    /// which exports them directly from the front stage and joins after the
+    /// cross-rank `AllReduce`).
+    pub(crate) const fn without_stream_carry(self) -> Self {
+        Self { join_width: 0, pre_width: 0, ..self }
+    }
+}
+
 /// The numbers of a routed layer's crossed and merged values: its experts,
 /// its selected experts, the width its experts act in, and its fused shared
 /// intermediate width (0 when not fused).
@@ -508,15 +518,35 @@ impl SplitValues<Extents> {
     /// merged experts' rows before the next pass writes them, and each row's
     /// positions stay in its chain region's rows.
     pub(crate) fn of(routed: &RoutedFfn, geometry: &Decoder, chain_rows: u64, pass_rows: u64) -> Result<Self, String> {
-        let crossing = Crossing::of(routed, geometry, chain_rows);
-        let merged = Merged::of(routed, geometry, pass_rows)?;
-        Ok(Self {
-            merged: Merged {
-                inverse: (merged.inverse.0, vec![chain_rows, routed.selected]),
-                ..merged
-            },
-            crossing,
-        })
+        let (form, layer) = split(routed, geometry);
+        Self::of_parts(&form, &layer, chain_rows, pass_rows)
+    }
+
+    /// The values a layer of `(form, layer)` crosses over `chain_rows` rows and
+    /// merges by passes of `pass_rows`.
+    pub(crate) fn of_parts(
+        form: &SplitForm,
+        layer: &SplitLayer<u64>,
+        chain_rows: u64,
+        pass_rows: u64,
+    ) -> Result<Self, String> {
+        let layer_dim = constant(layer.clone());
+        let crossing = Crossing::at(form, &layer_dim, &Dim::from(chain_rows));
+        let crossing = Crossing {
+            routes: fixed(crossing.routes),
+            weights: fixed(crossing.weights),
+            normalized: fixed(crossing.normalized),
+            coefficient: crossing.coefficient.map(fixed),
+            join: crossing.join.map(fixed),
+            pre: crossing.pre.map(fixed),
+        };
+        let merged = Merged::at(form, &layer_dim, &Dim::from(pass_rows))?;
+        let merged = Merged {
+            experts: fixed(merged.experts),
+            inverse: (merged.inverse.0, vec![chain_rows, layer.selected]),
+            table: fixed(merged.table),
+        };
+        Ok(Self { crossing, merged })
     }
 
     /// These values over a group of `rows` rows: the crossing and the merged
