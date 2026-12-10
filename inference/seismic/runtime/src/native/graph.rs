@@ -8218,7 +8218,21 @@ impl NativeGraphSequence {
         cuda_device: seismic_cuda::Device,
         reservation: super::WholeStepGraphReservation,
         graph: seismic_cuda::direct::DirectGraph,
+        boundaries: &[Vec<TimelineOperation>],
     ) -> CompiledWholeStep {
+        let timelines: Box<[CompiledWholeStepTimeline]> = boundaries
+            .iter()
+            .flat_map(|ops| ops.iter())
+            .map(|op| CompiledWholeStepTimeline {
+                timeline: Arc::clone(&op.timeline),
+                action: op.action,
+            })
+            .collect();
+        assert_eq!(
+            timelines.len(),
+            graph.words(),
+            "compiled whole-step timelines must match DirectGraph word nodes"
+        );
         let access: Box<[(Arc<Allocation>, bool)]> = merge_access(self.access)
             .into_iter()
             .filter(|(allocation, write)| *write || !allocation.storage().read_only())
@@ -8229,7 +8243,7 @@ impl NativeGraphSequence {
             has_writes |= *write;
             allocation.attach_whole_step(&tracker, *write);
         }
-        let graph = Arc::new(graph);
+        let graph = Arc::new(std::sync::Mutex::new(graph));
         let retained: Arc<dyn std::any::Any + Send + Sync> = Arc::new((
             Arc::clone(&graph),
             Arc::clone(&tracker),
@@ -8241,6 +8255,7 @@ impl NativeGraphSequence {
             device: self.device,
             cuda_device,
             graph,
+            timelines,
             tracker,
             has_writes,
             clean_fill_epoch: AtomicU64::new(u64::MAX),
@@ -8253,7 +8268,7 @@ impl NativeGraphSequence {
 
     /// Compute the exact [`seismic_compiler::graph_cost::GraphCensus`] required
     /// to compile this CUDA sequence with [`Self::compile_whole_step`], or
-    /// `None` if ineligible (non-CUDA, empty, timelines, stamps, gates, or
+    /// `None` if ineligible (non-CUDA, empty, parks/publishes, stamps, gates, or
     /// transfer waits).
     pub fn whole_step_census(&self) -> Option<seismic_compiler::graph_cost::GraphCensus> {
         if !self.dag_ops.is_empty() {
@@ -8390,11 +8405,14 @@ impl NativeGraphSequence {
             return Ok(Err(self));
         };
         drop(_order);
-        Ok(Ok(self.finalize_compiled_whole_step(
+        let boundaries = list.boundaries;
+        let compiled = self.finalize_compiled_whole_step(
             cuda_device,
             reservation,
             graph,
-        )))
+            &boundaries,
+        );
+        Ok(Ok(compiled))
     }
 
     /// Compile this multi-lane DAG CUDA sequence into one reusable
@@ -8485,6 +8503,7 @@ impl NativeGraphSequence {
             cuda_device,
             reservation,
             graph,
+            &[],
         )))
     }
 
@@ -8653,10 +8672,31 @@ impl NativeGraphSequence {
 /// retaining all bound allocations, external-op module owners, and its private
 /// `GraphHold`, launching in one `cuGraphLaunch` without per-step sequence
 /// reconstruction.
+/// Dynamic timeline binding passed to [`CompiledWholeStep::launch_with_timelines`]
+/// matching the compiled sequence's `Wait` / `Signal` timeline operations in
+/// exact order.
+#[derive(Clone)]
+pub enum WholeStepTimelineBinding {
+    Wait {
+        timeline: Arc<TimelineHost<super::timeline::Gate>>,
+        value: u64,
+    },
+    Signal {
+        timeline: Arc<TimelineHost<super::timeline::Reached>>,
+        value: u64,
+    },
+}
+
+struct CompiledWholeStepTimeline {
+    timeline: Arc<TimelineInner>,
+    action: TimelineAction,
+}
+
 pub struct CompiledWholeStep {
     device: Arc<DeviceInner>,
     cuda_device: seismic_cuda::Device,
-    graph: Arc<seismic_cuda::direct::DirectGraph>,
+    graph: Arc<std::sync::Mutex<seismic_cuda::direct::DirectGraph>>,
+    timelines: Box<[CompiledWholeStepTimeline]>,
     tracker: Arc<crate::driver::WholeStepTracker>,
     has_writes: bool,
     /// Last `WholeStepTracker::fill_epoch` verified to have zero active
@@ -8687,6 +8727,40 @@ impl CompiledWholeStep {
     /// hazards in O(1) steady-state via [`crate::driver::WholeStepTracker`] and
     /// never synchronizing the stream on post-launch event-record failure.
     pub fn launch(&self) -> Result<NativeGraphCompletion, CallError> {
+        self.launch_with_timelines(&[])
+    }
+
+    /// Variant of [`Self::launch`] that binds dynamic `Wait`/`Signal`
+    /// timeline word nodes via `cuGraphExecBatchMemOpNodeSetParams` before
+    /// issuing the whole-step graph.
+    pub fn launch_with_timelines(
+        &self,
+        bindings: &[WholeStepTimelineBinding],
+    ) -> Result<NativeGraphCompletion, CallError> {
+        if bindings.len() != self.timelines.len() {
+            return Err(CallError::Execution(ExecutionError::SubmissionFailed(
+                format!(
+                    "compiled whole-step expected {} timeline bindings, got {}",
+                    self.timelines.len(),
+                    bindings.len()
+                ),
+            )));
+        }
+        for (idx, (expected, binding)) in self.timelines.iter().zip(bindings).enumerate() {
+            let (tl, action) = match binding {
+                WholeStepTimelineBinding::Wait { timeline, .. } => {
+                    (timeline.inner(), TimelineAction::Wait)
+                }
+                WholeStepTimelineBinding::Signal { timeline, .. } => {
+                    (timeline.inner(), TimelineAction::Signal)
+                }
+            };
+            if expected.action != action || !Arc::ptr_eq(&expected.timeline, tl) {
+                return Err(CallError::Execution(ExecutionError::SubmissionFailed(
+                    format!("compiled whole-step timeline binding {idx} mismatched"),
+                )));
+            }
+        }
         let permit = self
             .tracker
             .acquire_for_launch(self.has_writes)
@@ -8729,21 +8803,50 @@ impl CompiledWholeStep {
             .iter()
             .map(|fence| super::cuda::cuda_submission(fence.as_ref()))
             .collect();
+        let mut graph = self
+            .graph
+            .lock()
+            .expect("compiled whole-step graph lock is never poisoned");
+        let mut gates = Vec::new();
+        for (idx, binding) in bindings.iter().enumerate() {
+            let (tl, action, value) = match binding {
+                WholeStepTimelineBinding::Wait { timeline, value } => {
+                    gates.push((Arc::clone(timeline.inner()), *value));
+                    (timeline.inner(), TimelineAction::Wait, *value)
+                }
+                WholeStepTimelineBinding::Signal { timeline, value } => {
+                    (timeline.inner(), TimelineAction::Signal, *value)
+                }
+            };
+            if let Err(e) =
+                super::cuda::bind_whole_sequence_word(&mut graph, idx, tl, action, value)
+            {
+                drop(graph);
+                drop(permit);
+                return Err(CallError::Execution(e));
+            }
+        }
+        for (tl, value) in &gates {
+            tl.await_at(*value);
+        }
         let inject_fail = self
             .fail_next_event_record
             .swap(false, std::sync::atomic::Ordering::SeqCst);
-        match seismic_cuda::direct::DirectBatch::launch_whole_step_no_sync(
+        let launch_result = seismic_cuda::direct::DirectBatch::launch_whole_step_no_sync(
             &self.cuda_device,
             seismic_cuda::NativeStream::Compute,
-            &self.graph,
+            &graph,
             &after_subs,
             inject_fail,
-        ) {
+        );
+        drop(graph);
+        match launch_result {
             Ok(committed) => {
                 self.device.native.record_whole_step_replay();
-                let submission = super::NativeSubmission::from_cuda_direct(
+                let submission = super::NativeSubmission::from_cuda_direct_with_gates(
                     committed,
                     Arc::clone(&self.retained),
+                    gates,
                 );
                 let completion = submission.completion();
                 permit.finish_ok(completion, self.has_writes);

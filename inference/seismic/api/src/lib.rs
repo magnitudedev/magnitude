@@ -5666,6 +5666,21 @@ pub struct PipelinedAllReduceDagTokens {
     pub reduce_done: DagNode,
 }
 
+/// Dynamic timeline binding passed to [`CompiledWholeStep::launch_with_timelines`]
+/// matching the compiled sequence's `Wait` / `Signal` timeline operations in
+/// exact order.
+#[derive(Clone)]
+pub enum WholeStepTimelineBinding {
+    Wait {
+        timeline: Timeline<timeline::Gate>,
+        value: u64,
+    },
+    Signal {
+        timeline: Timeline<timeline::Reached>,
+        value: u64,
+    },
+}
+
 /// Immutable, pre-validated whole-step CUDA `DirectGraph` replay descriptor
 /// launching in one `cuGraphLaunch` without per-step sequence reconstruction.
 pub struct CompiledWholeStep {
@@ -5683,6 +5698,38 @@ impl CompiledWholeStep {
     pub fn launch(&self) -> Result<NativeGraphCompletion, CallError> {
         self.inner
             .launch()
+            .map(|inner| NativeGraphCompletion { inner })
+    }
+
+    /// Launch this compiled whole-step graph after updating its dynamic
+    /// `Wait`/`Signal` timeline word nodes via `cuGraphExecBatchMemOpNodeSetParams`.
+    pub fn launch_with_timelines(
+        &self,
+        bindings: &[WholeStepTimelineBinding],
+    ) -> Result<NativeGraphCompletion, CallError> {
+        if bindings.is_empty() {
+            return self.launch();
+        }
+        let runtime_bindings: Vec<seismic_runtime::native::graph::WholeStepTimelineBinding> =
+            bindings
+                .iter()
+                .map(|b| match b {
+                    WholeStepTimelineBinding::Wait { timeline, value } => {
+                        seismic_runtime::native::graph::WholeStepTimelineBinding::Wait {
+                            timeline: Arc::clone(&timeline.host),
+                            value: *value,
+                        }
+                    }
+                    WholeStepTimelineBinding::Signal { timeline, value } => {
+                        seismic_runtime::native::graph::WholeStepTimelineBinding::Signal {
+                            timeline: Arc::clone(&timeline.host),
+                            value: *value,
+                        }
+                    }
+                })
+                .collect();
+        self.inner
+            .launch_with_timelines(&runtime_bindings)
             .map(|inner| NativeGraphCompletion { inner })
     }
 }

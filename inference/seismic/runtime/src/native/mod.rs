@@ -4110,11 +4110,21 @@ impl NativeSubmission {
         submission: seismic_cuda::direct::DirectSubmission,
         retained: Arc<dyn std::any::Any + Send + Sync>,
     ) -> Self {
+        Self::from_cuda_direct_with_gates(submission, retained, Vec::new())
+    }
+
+    /// Variant of [`Self::from_cuda_direct`] carrying dynamically bound
+    /// `Wait` timeline gates checked for unsignalled release on completion.
+    pub(super) fn from_cuda_direct_with_gates(
+        submission: seismic_cuda::direct::DirectSubmission,
+        retained: Arc<dyn std::any::Any + Send + Sync>,
+        gates: Vec<(Arc<timeline::TimelineInner>, u64)>,
+    ) -> Self {
         let mut lease = graph_replays::BindingLease::new();
         lease.push(retained);
         Self {
             route: Arc::new(RouteSubmission::Committed(Committed::Cuda(submission))),
-            gates: Vec::new(),
+            gates,
             barriers: Vec::new(),
             _lease: lease,
         }
