@@ -329,10 +329,26 @@ pub(crate) struct Retired {
     pub(crate) queries: Option<QuerySlice>,
     pub(crate) arguments: Vec<Range>,
     /// Owners of device-signalled semaphores waited on by this submission
-    /// (e.g. `Arc<TransferQueue>`), kept alive until `value` completes so the
+    /// (e.g. `Arc<TimelineSemaphore>`), kept alive until `value` completes so the
     /// waited `vk::Semaphore` is never destroyed while a submission is parked
     /// behind a host gate or in flight on the GPU.
     pub(crate) _wait_owners: Vec<Arc<dyn std::any::Any + Send + Sync>>,
+}
+
+/// Detached retirement payloads whose destructors must run after
+/// `Inner::recording` is unlocked: dropping an `Arc<Opened>` calls
+/// `Opened::drop -> retire_completed_best_effort`, and arbitrary
+/// `_wait_owners` may hold `Device` / `Opened` / `TransferQueue` handles.
+#[derive(Default)]
+struct DeferredRetirement {
+    wait_owners: Vec<Arc<dyn std::any::Any + Send + Sync>>,
+    opens: Vec<Arc<Opened>>,
+}
+
+impl DeferredRetirement {
+    fn is_empty(&self) -> bool {
+        self.wait_owners.is_empty() && self.opens.is_empty()
+    }
 }
 
 pub(crate) enum RetiredCommand {
@@ -1995,7 +2011,16 @@ impl Device {
     pub(crate) fn recording(&self) -> Result<MutexGuard<'_, Recording>, ExecutionError> {
         let mut recording = self.locked();
         let completed = self.completed()?;
-        self.inner.retire_up_to(&mut recording, completed);
+        let deferred = self.inner.retire_up_to(&mut recording, completed);
+        if !deferred.is_empty() {
+            // Release `self.recording` before dropping retired wait owners or
+            // `Arc<Opened>` references: dropping an `Opened` runs
+            // `Opened::drop -> retire_completed_best_effort`, which re-locks
+            // `self.recording`.
+            drop(recording);
+            drop(deferred);
+            recording = self.locked();
+        }
         Ok(recording)
     }
 
@@ -2593,12 +2618,14 @@ impl Inner {
         Ok(inner)
     }
 
-    fn retire_up_to(&self, recording: &mut Recording, completed: u64) {
-        let mut touched_opens: Vec<Arc<Opened>> = Vec::new();
+    #[must_use]
+    fn retire_up_to(&self, recording: &mut Recording, completed: u64) -> DeferredRetirement {
+        let mut deferred = DeferredRetirement::default();
         let mut index = 0;
         while index < recording.retired.len() {
             if recording.retired[index].0.value <= completed {
-                let (retired, owner) = recording.retired.swap_remove(index);
+                let (mut retired, owner) = recording.retired.swap_remove(index);
+                deferred.wait_owners.append(&mut retired._wait_owners);
                 match retired.command {
                     Some(RetiredCommand::Primary(command)) => recording.free_commands.push(command),
                     Some(RetiredCommand::Secondary(command)) => unsafe {
@@ -2616,22 +2643,22 @@ impl Inner {
                     }
                     None => {}
                 }
-                match owner.upgrade() {
-                    Some(opened) => {
-                        if !retired.arguments.is_empty() {
+                if !retired.arguments.is_empty() {
+                    match owner.upgrade() {
+                        Some(opened) => {
                             opened
                                 .free_chunks
                                 .lock()
                                 .expect("free chunks lock is never poisoned")
                                 .extend(retired.arguments);
-                            if !touched_opens.iter().any(|existing| Arc::ptr_eq(existing, &opened)) {
-                                touched_opens.push(opened);
+                            if !deferred.opens.iter().any(|existing| Arc::ptr_eq(existing, &opened)) {
+                                deferred.opens.push(opened);
                             }
                         }
-                    }
-                    None => {
-                        for chunk in retired.arguments {
-                            self.memory.release(&self.device, &chunk);
+                        None => {
+                            for chunk in retired.arguments {
+                                self.memory.release(&self.device, &chunk);
+                            }
                         }
                     }
                 }
@@ -2654,7 +2681,7 @@ impl Inner {
             self.device.destroy_query_pool(pool, None);
         });
         let chunk_cap = free_chunk_cap(recording.retired.len());
-        for opened in touched_opens {
+        for opened in &deferred.opens {
             let excess_chunks = {
                 let mut free = opened
                     .free_chunks
@@ -2666,17 +2693,21 @@ impl Inner {
                 self.memory.release(&self.device, &chunk);
             }
         }
+        deferred
     }
 
     fn retire_completed_best_effort(&self) {
         let Ok(completed) = (unsafe { self.device.get_semaphore_counter_value(self.timeline) }) else {
             return;
         };
-        let mut recording = self
-            .recording
-            .lock()
-            .expect("recording lock is never poisoned");
-        self.retire_up_to(&mut recording, completed);
+        let deferred = {
+            let mut recording = self
+                .recording
+                .lock()
+                .expect("recording lock is never poisoned");
+            self.retire_up_to(&mut recording, completed)
+        };
+        drop(deferred);
     }
 
     fn create_staging(&self, pools: &DevicePools, stores: &MemoryStores) -> Result<Staging, ExecutionError> {

@@ -24,7 +24,7 @@
 //!   signal or submission → the waiting submission is one happens-before
 //!   chain. No kernel waits on the transfer queue itself.
 
-use crate::device::{barrier, Device};
+use crate::device::{barrier, Device, Inner};
 use crate::Buffer;
 use ash::vk;
 use seismic_compiler::errors::ExecutionError;
@@ -83,9 +83,11 @@ struct State {
 /// Held inside [`TransferQueue`] and cloned as a `WaitOwner` for cross-queue
 /// and same-queue GPU waits so waiting submissions keep the `vk::Semaphore`
 /// alive without retaining `Arc<TransferQueue>` (preventing self-referential
-/// `Arc` cycles in `TransferQueue::state.flying`).
+/// `Arc` cycles in `TransferQueue::state.flying`) or `Arc<Opened>` (so
+/// dropping the caller's [`Device`] runs `Opened::drop` and retires completed
+/// submissions instead of keeping `Inner` alive in a retirement cycle).
 pub struct TimelineSemaphore {
-    device: Device,
+    inner: Arc<Inner>,
     raw: vk::Semaphore,
 }
 
@@ -97,7 +99,7 @@ impl TimelineSemaphore {
 
 impl Drop for TimelineSemaphore {
     fn drop(&mut self) {
-        if self.device.inner.is_lost() {
+        if self.inner.is_lost() {
             return;
         }
         // SAFETY: every GPU submission signalling or waiting on `self.raw`
@@ -105,7 +107,7 @@ impl Drop for TimelineSemaphore {
         // whose `Drop` waits for all submitted signals, or via a consumer's
         // `wait_owners`, released only after the consumer retires on GPU).
         unsafe {
-            self.device.inner.device.destroy_semaphore(self.raw, None);
+            self.inner.device.destroy_semaphore(self.raw, None);
         }
     }
 }
@@ -148,7 +150,7 @@ impl TransferQueue {
         Ok(Self {
             device: device.clone(),
             semaphore: Arc::new(TimelineSemaphore {
-                device: device.clone(),
+                inner: Arc::clone(&device.inner),
                 raw: semaphore,
             }),
             state: Mutex::new(State { pool, flying: Vec::new(), free: Vec::new() }),
@@ -601,6 +603,86 @@ mod tests {
                 "{}: TimelineSemaphore must drop once TransferQueue drops",
                 description.info.name
             );
+        }
+    }
+
+    /// Cross-queue `wait_device_semaphore_owned` with `TimelineSemaphore` (and
+    /// any `WaitOwner` that owns a `Device` handle) must neither leak
+    /// `TimelineSemaphore`/`Inner` across `Device` drop nor self-deadlock on
+    /// `Inner::recording` when retirement drops the last `Opened` handle.
+    #[test]
+    fn cross_queue_wait_owner_retires_without_cycle_or_reentrant_deadlock() {
+        for description in crate::test_devices() {
+            let weak_sem;
+            {
+                let device = Device::open(
+                    description.info.uuid,
+                    crate::unbounded_stores(&description.info),
+                    &Default::default(),
+                )
+                .expect("a device meeting the floor opens");
+                let Ok(queue) = TransferQueue::new(&device) else {
+                    continue;
+                };
+                weak_sem = Arc::downgrade(&queue.semaphore_owner());
+                let own = device.own();
+                let bytes = 4096u64;
+                let src = device.allocate_upload(bytes, 256, &own).expect("src");
+                let dst = device.allocate(bytes, 256, &own).expect("dst");
+                queue
+                    .copy(
+                        &[TransferItem::Run(TransferRun {
+                            source: TransferEnd(&src, 0),
+                            destination: TransferEnd(&dst, 0),
+                            bytes,
+                        })],
+                        1,
+                    )
+                    .unwrap();
+
+                let mut batch = crate::direct::DirectBatch::unmeasured(&device).unwrap();
+                batch.wait_device_semaphore_owned(
+                    queue.semaphore(),
+                    1,
+                    queue.semaphore_owner() as WaitOwner,
+                );
+                // Also attach a `Device`-owning wait owner to verify that
+                // `retire_up_to` drops wait owners after unlocking `recording`
+                // instead of self-deadlocking in `Opened::drop`.
+                let second_open = Device::open(
+                    description.info.uuid,
+                    crate::unbounded_stores(&description.info),
+                    &Default::default(),
+                )
+                .expect("second open shares logical device");
+                batch.wait_device_semaphore_owned(
+                    queue.semaphore(),
+                    1,
+                    Arc::new(second_open) as WaitOwner,
+                );
+                let sub = batch.commit().unwrap();
+                sub.finish().unwrap();
+                drop(sub);
+                drop(queue);
+            }
+            assert!(
+                weak_sem.upgrade().is_none(),
+                "{}: TimelineSemaphore must drop when Device and TransferQueue drop",
+                description.info.name
+            );
+
+            // Reopening and recording on the device immediately afterward must
+            // complete without deadlocking on `Inner::recording`.
+            let device = Device::open(
+                description.info.uuid,
+                crate::unbounded_stores(&description.info),
+                &Default::default(),
+            )
+            .expect("reopen succeeds after retirement");
+            let own = device.own();
+            let buf = device.allocate(4096, 256, &own).expect("buf");
+            let mut out = vec![0u8; 4096];
+            device.read(&buf, 0, &mut out).unwrap();
         }
     }
 }
