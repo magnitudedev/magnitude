@@ -609,6 +609,59 @@ impl AllocatedResources {
         });
     }
 
+    /// Synchronously free all idle (unlent) activation and output slots in
+    /// `VisionGraphPool`, releasing their device/upload storage and ledger
+    /// claims immediately. Joins any active `Changes::change` on the owner
+    /// thread.
+    pub(crate) fn release_idle_vision_slots_now(&self) {
+        let Some(vision) = self.vision_graph.as_ref() else {
+            return;
+        };
+        let mut idle = IdleSlots::default();
+        vision.release_idle(&mut idle);
+        if idle.len() == 0 {
+            return;
+        }
+        self.ledgers.changes().clone().change(|_| {
+            let _ = idle.release();
+        });
+    }
+
+    /// Synchronously free idle (unlent) activation and output slots in
+    /// `VisionGraphPool` for every patch class *other* than `keep_patch_rows`
+    /// so sequential encodes of different image sizes never accumulate idle
+    /// workspaces across classes.
+    pub(crate) fn release_idle_vision_slots_except(&self, keep_patch_rows: u64) {
+        let Some(vision) = self.vision_graph.as_ref() else {
+            return;
+        };
+        let mut idle = IdleSlots::default();
+        vision.release_idle_except(keep_patch_rows, &mut idle);
+        if idle.len() == 0 {
+            return;
+        }
+        self.ledgers.changes().clone().change(|_| {
+            let _ = idle.release();
+        });
+    }
+
+    /// Re-commit any cached idle slots for `patch_rows` in a change's keep
+    /// phase before `provision_vision` checks availability and `reserve`
+    /// acquires them, immediately releasing any slot whose cached claim was
+    /// logically taken by an earlier in-flight relief pass.
+    pub(crate) fn keep_vision_class_slots(&self, patch_rows: u64) {
+        let Some(vision) = self.vision_graph.as_ref() else {
+            return;
+        };
+        let mut taken = IdleSlots::default();
+        self.ledgers.changes().clone().change(|keeping| {
+            vision.keep_class_slots(patch_rows, &keeping, &mut taken);
+            if taken.len() > 0 {
+                let _ = taken.release();
+            }
+        });
+    }
+
     /// The load's release thread (`Releases`), which the expert bank
     /// releases on too.
     pub fn releases(&self) -> crate::Releases {

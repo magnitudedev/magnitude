@@ -3478,3 +3478,145 @@ fn observed_decode_steps_and_per_prompt_prefix_horizon_prevent_bank_sawtooth() {
         drop(filler);
     }
 }
+
+/// Regression for #416: `VisionGraphPool` idle slots must:
+/// 1. Release idle slots from other patch classes in `provision_vision` before
+///    growing a different class (no cross-class accumulation across images).
+/// 2. Transition to evictable `CacheKind::GraphSlots` and reclaim cleanly via
+///    `make_gs_reclaimer` even when prompt-group `IdleClass` is empty.
+/// 3. Re-commit warm same-class slots in place without leaking or double-growing.
+/// 4. Drain cleanly when `OptionalComponent::Vision` is unloaded or reclaimed.
+#[test]
+fn vision_graph_pool_releases_prior_classes_and_reclaims_idle_slots_without_idle_class() {
+    use crate::domain::{OptionalComponent, ReservationLane};
+    use crate::memory::ledger::{CacheKind, CommittedKind};
+
+    let (directory, _, mut domain, _bindings) =
+        crate::domain::fixtures::loaded::drafted_with_vision("vision-graph-pool-lifecycle");
+    let device_ledger = domain.resources.ledgers().device().clone();
+    let base_committed = device_ledger.estimate().committed();
+
+    // Verify `IdleClass` is empty throughout this test so `make_gs_reclaimer`
+    // must reclaim `VisionGraphPool` on its own without returning `AtFloor`.
+    assert!(domain.idle_class.held_places().is_none());
+    assert!(!domain.idle_class.taken());
+
+    // 1. Provision patch class 4, then idle it -> `CacheKind::GraphSlots`.
+    domain.provision_vision(4).unwrap();
+    {
+        let pool = domain.resources.vision_graph().expect("fixture has vision graph pool");
+        assert_eq!(pool.available_workspace(4), 1);
+        assert_eq!(pool.available_output(4), 1);
+        assert!(pool.has_idle_slots());
+    }
+    domain.idle_vision_slots();
+    let class4_cached = device_ledger.estimate().cache_of(CacheKind::GraphSlots);
+    assert!(
+        class4_cached > 0,
+        "idled VisionGraphPool class 4 slots must be accounted as evictable CacheKind::GraphSlots"
+    );
+
+    // 2. Provisioning the same class re-commits its warm cached slots in place
+    //    (no duplicate slot growth, cache drops back to 0 while committed).
+    domain.provision_vision(4).unwrap();
+    {
+        let pool = domain.resources.vision_graph().expect("vision graph pool");
+        assert_eq!(pool.available_workspace(4), 1);
+        assert_eq!(pool.available_output(4), 1);
+    }
+    assert_eq!(
+        device_ledger.estimate().cache_of(CacheKind::GraphSlots),
+        0,
+        "re-provisioning the same class keeps its warm slots committed in place"
+    );
+    domain.idle_vision_slots();
+    assert_eq!(device_ledger.estimate().cache_of(CacheKind::GraphSlots), class4_cached);
+
+    // 3. Provisioning a different patch class (16) immediately releases class 4's
+    //    idle workspace/output slots so cycling image sizes never accumulates VRAM.
+    domain.provision_vision(16).unwrap();
+    {
+        let pool = domain.resources.vision_graph().expect("vision graph pool");
+        assert_eq!(
+            pool.available_workspace(4),
+            0,
+            "class 4 idle workspace must be released before growing class 16"
+        );
+        assert_eq!(
+            pool.available_output(4),
+            0,
+            "class 4 idle output must be released before growing class 16"
+        );
+        assert_eq!(pool.available_workspace(16), 1);
+        assert_eq!(pool.available_output(16), 1);
+    }
+    domain.idle_vision_slots();
+    let class16_cached = device_ledger.estimate().cache_of(CacheKind::GraphSlots);
+    assert!(class16_cached > 0);
+    assert_eq!(
+        device_ledger.estimate().committed(),
+        base_committed,
+        "all idle vision graph slots are in CacheKind::GraphSlots, not leaked in CommittedKind::Component"
+    );
+
+    // 4. Synchronous ledger pressure with an EMPTY `IdleClass` must reclaim
+    //    `VisionGraphPool` slots via `make_gs_reclaimer` instead of hitting `AtFloor`.
+    let free_before = device_ledger.estimate().free();
+    let need = free_before + class16_cached;
+    let pressure_claim = device_ledger
+        .change(|keeping| {
+            device_ledger.claim_at(&keeping.claims(), None, CommittedKind::Scratch, need)
+        })
+        .expect("ledger admission must synchronously reclaim idle VisionGraphPool slots even when IdleClass is empty");
+    {
+        let pool = domain.resources.vision_graph().expect("vision graph pool");
+        assert!(!pool.has_idle_slots(), "reclaimer must drain all idle VisionGraphPool slots");
+        assert_eq!(pool.available_workspace(16), 0);
+        assert_eq!(pool.available_output(16), 0);
+    }
+    assert_eq!(device_ledger.estimate().cache_of(CacheKind::GraphSlots), 0);
+    drop(pressure_claim);
+
+    // 5. Unloading `OptionalComponent::Vision` drains idle `VisionGraphPool` slots
+    //    whether they are currently cached or committed.
+    domain.bind_component(ReservationLane::Vision).unwrap();
+    domain.provision_vision(16).unwrap();
+    domain.idle_optional();
+    assert!(device_ledger.estimate().cache_of(CacheKind::Vision) > 0);
+    assert!(device_ledger.estimate().cache_of(CacheKind::GraphSlots) > 0);
+
+    // First verify unload_component(Vision) drains both vision weights and graph slots.
+    domain.unload_component(OptionalComponent::Vision, ());
+    {
+        let pool = domain.resources.vision_graph().expect("vision graph pool");
+        assert!(!pool.has_idle_slots(), "unload_component(Vision) must drain idle VisionGraphPool slots");
+    }
+    assert_eq!(device_ledger.estimate().cache_of(CacheKind::Vision), 0);
+    assert_eq!(device_ledger.estimate().cache_of(CacheKind::GraphSlots), 0);
+    assert_eq!(device_ledger.estimate().committed(), base_committed);
+
+    // 6. Re-bind vision, provision committed (non-idled) slots, idle only the
+    //    vision component, and verify synchronous reclaim of `CacheKind::Vision`
+    //    also drains idle `VisionGraphPool` slots cleanly.
+    domain.bind_component(ReservationLane::Vision).unwrap();
+    domain.provision_vision(4).unwrap();
+    domain.idle_optional();
+    let vision_cache = device_ledger.estimate().cache_of(CacheKind::Vision);
+    let slots_cache = device_ledger.estimate().cache_of(CacheKind::GraphSlots);
+    assert!(vision_cache > 0 && slots_cache > 0);
+    let reclaim_need = device_ledger.estimate().free() + slots_cache + vision_cache;
+    let reclaim_claim = device_ledger
+        .change(|keeping| {
+            device_ledger.claim_at(&keeping.claims(), None, CommittedKind::Scratch, reclaim_need)
+        })
+        .expect("reclaiming both GraphSlots and Vision caches frees full vision footprint");
+    assert!(!domain.vision_component.imported());
+    assert!(!domain.resources.vision_graph().unwrap().has_idle_slots());
+    assert_eq!(device_ledger.estimate().cache_of(CacheKind::Vision), 0);
+    assert_eq!(device_ledger.estimate().cache_of(CacheKind::GraphSlots), 0);
+    drop(reclaim_claim);
+    assert_eq!(device_ledger.estimate().committed(), base_committed);
+
+    drop(domain);
+    let _ = std::fs::remove_dir_all(directory);
+}

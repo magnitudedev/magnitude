@@ -405,7 +405,7 @@ impl NativeGraphPool {
             domain: self.domain.clone(),
             slot_id,
             slot: LeaseSlot::Free(slot),
-            claims,
+            claims: claims.into_committed(),
             floor,
             free: self.output.clone(),
         })
@@ -600,6 +600,10 @@ impl VisionGraphPool {
             .borrow_mut()
             .pop()
             .ok_or_else(|| CapacityError::new(ResourceKind::Workspace, 1, 0))?;
+        debug_assert!(
+            slot.claims.is_committed(),
+            "vision workspace slot must be kept committed before acquisition"
+        );
         Ok(NativeGraphWorkspaceLease {
             domain: self.domain.clone(),
             slot: Some(slot),
@@ -619,10 +623,146 @@ impl VisionGraphPool {
             domain: self.domain.clone(),
             slot_id,
             slot: LeaseSlot::Free(slot),
-            claims,
+            claims: claims.into_committed(),
             floor,
             free: class.output.clone(),
         })
+    }
+
+    /// Whether any class holds a free (unlent) activation or output slot.
+    pub(crate) fn has_idle_slots(&self) -> bool {
+        self.classes
+            .iter()
+            .any(|class| !class.workspace.borrow().is_empty() || !class.output.borrow().is_empty())
+    }
+
+    /// Bytes currently held by free (unlent) activation and output slots in `store`.
+    pub(crate) fn idle_bytes_in(&self, store: &seismic::StoreIdentity) -> u64 {
+        self.classes
+            .iter()
+            .map(|class| {
+                let ws: u64 = class
+                    .workspace
+                    .borrow()
+                    .iter()
+                    .map(|slot| slot.claims.bytes_in(store))
+                    .sum();
+                let out: u64 = class
+                    .output
+                    .borrow()
+                    .iter()
+                    .map(|slot| slot.claims.bytes_in(store))
+                    .sum();
+                ws.saturating_add(out)
+            })
+            .sum()
+    }
+
+    /// Whether any free (unlent) cached slot has bytes logically taken by an
+    /// in-flight relief pass (`Cached::releasing() > 0`).
+    pub(crate) fn has_taken_idle_slots(&self) -> bool {
+        self.classes.iter().any(|class| {
+            class
+                .workspace
+                .borrow()
+                .iter()
+                .any(|slot| slot.claims.is_taken())
+                || class
+                    .output
+                    .borrow()
+                    .iter()
+                    .any(|slot| slot.claims.is_taken())
+        })
+    }
+
+    /// Transition every free (unlent) committed activation and output slot's
+    /// claims into evictable `CacheKind::GraphSlots` backed by the given
+    /// reclaimers so ledger admission and relief can reclaim idle vision slots
+    /// synchronously without leaking `CommittedKind::Component`.
+    pub(crate) fn idle_free_slots(
+        &self,
+        device_store: &seismic::StoreIdentity,
+        device_reclaim: &crate::memory::ledger::Reclaim,
+        host_reclaim: &crate::memory::ledger::Reclaim,
+    ) {
+        for class in &self.classes {
+            for slot in class.workspace.borrow_mut().iter_mut() {
+                slot.claims.idle_as_cache(
+                    crate::memory::ledger::CacheKind::GraphSlots,
+                    device_store,
+                    device_reclaim,
+                    host_reclaim,
+                );
+            }
+            for slot in class.output.borrow_mut().iter_mut() {
+                slot.claims.idle_as_cache(
+                    crate::memory::ledger::CacheKind::GraphSlots,
+                    device_store,
+                    device_reclaim,
+                    host_reclaim,
+                );
+            }
+        }
+    }
+
+    /// Re-commit free cached slots for `patch_rows` in a change's keep phase
+    /// before `provision_vision` checks availability and `reserve` acquires
+    /// them. Any slot whose cached claim was logically taken by an earlier
+    /// in-flight yield is moved into `taken` for immediate release.
+    pub(crate) fn keep_class_slots(
+        &self,
+        patch_rows: u64,
+        keeping: &crate::memory::ledger::Keeping,
+        taken: &mut IdleSlots,
+    ) {
+        let Ok(class) = self.class(patch_rows) else {
+            return;
+        };
+        fn keep_top<S>(
+            free: &mut Vec<Claimed<S>>,
+            allocated: &Cell<usize>,
+            keeping: &crate::memory::ledger::Keeping,
+            out: &mut Vec<Claimed<S>>,
+        ) {
+            while let Some(slot) = free.last_mut() {
+                if slot.claims.keep(keeping, crate::memory::ledger::CommittedKind::Component) {
+                    break;
+                }
+                if let Some(discarded) = free.pop() {
+                    out.push(discarded);
+                    allocated.set(allocated.get().saturating_sub(1));
+                }
+            }
+        }
+        keep_top(
+            &mut class.workspace.borrow_mut(),
+            &class.activations,
+            keeping,
+            &mut taken.activations,
+        );
+        keep_top(
+            &mut class.output.borrow_mut(),
+            &class.outputs,
+            keeping,
+            &mut taken.outputs,
+        );
+    }
+
+    /// Take every free activation and output slot of every class *other* than
+    /// `keep_patch_rows` into `idle` so switching image resolutions never
+    /// accumulates idle slots across multiple classes (vision encodes are
+    /// serial: at most one image encodes at a time).
+    pub(crate) fn release_idle_except(&self, keep_patch_rows: u64, idle: &mut IdleSlots) {
+        for class in &self.classes {
+            if class.patch_rows == keep_patch_rows {
+                continue;
+            }
+            let (activations, outputs) = (idle.activations.len(), idle.outputs.len());
+            idle.activations.extend(class.workspace.borrow_mut().drain(..));
+            idle.outputs.extend(class.output.borrow_mut().drain(..));
+            class.activations.set(class.activations.get() - (idle.activations.len() - activations));
+            class.outputs.set(class.outputs.get() - (idle.outputs.len() - outputs));
+        }
     }
 
     /// Take every free activation and output slot into `idle`, which
@@ -681,13 +821,123 @@ impl IdleSlots {
 /// A pool's free slots.
 type FreeSlots<S> = Rc<RefCell<Vec<Claimed<S>>>>;
 
+/// Ledger holdings attached to a pooled graph slot: committed while lent or
+/// freshly provisioned, or turned in place into evictable cache while idle in
+/// `VisionGraphPool`.
+enum SlotClaims {
+    Committed(Vec<crate::memory::ledger::Claim>),
+    Cached(Vec<crate::memory::ledger::Cached>),
+}
+
+impl SlotClaims {
+    fn is_committed(&self) -> bool {
+        matches!(self, Self::Committed(_))
+    }
+
+    fn into_committed(self) -> Vec<crate::memory::ledger::Claim> {
+        match self {
+            Self::Committed(claims) => claims,
+            Self::Cached(_) => {
+                panic!("invariant violated: cached graph slot acquired without being kept committed")
+            }
+        }
+    }
+
+    fn bytes_in(&self, store: &seismic::StoreIdentity) -> u64 {
+        match self {
+            Self::Committed(claims) => claims
+                .iter()
+                .filter(|claim| claim.store() == *store)
+                .map(crate::memory::ledger::Claim::bytes)
+                .sum(),
+            Self::Cached(cached) => cached
+                .iter()
+                .filter(|cached| cached.store() == *store)
+                .map(|cached| cached.bytes().saturating_add(cached.releasing()))
+                .sum(),
+        }
+    }
+
+    fn is_taken(&self) -> bool {
+        match self {
+            Self::Committed(_) => false,
+            Self::Cached(cached) => cached.iter().any(|c| c.releasing() > 0),
+        }
+    }
+
+    fn idle_as_cache(
+        &mut self,
+        kind: crate::memory::ledger::CacheKind,
+        device_store: &seismic::StoreIdentity,
+        device_reclaim: &crate::memory::ledger::Reclaim,
+        host_reclaim: &crate::memory::ledger::Reclaim,
+    ) {
+        let Self::Committed(claims) = self else {
+            return;
+        };
+        if claims.is_empty() {
+            return;
+        }
+        let has_unbacked_allocated = claims.iter().any(|claim| {
+            let reclaim = if claim.store() == *device_store {
+                device_reclaim
+            } else {
+                host_reclaim
+            };
+            matches!(reclaim, crate::memory::ledger::Reclaim::Unbacked) && claim.allocated_bytes() > 0
+        });
+        if has_unbacked_allocated {
+            return;
+        }
+        let claims = std::mem::take(claims);
+        let cached = claims
+            .into_iter()
+            .filter_map(|mut claim| {
+                claim.fit_allocated();
+                if claim.bytes() == 0 {
+                    drop(claim);
+                    return None;
+                }
+                let reclaim = if claim.store() == *device_store {
+                    device_reclaim.clone()
+                } else {
+                    host_reclaim.clone()
+                };
+                Some(claim.into_cache(kind, reclaim))
+            })
+            .collect();
+        *self = Self::Cached(cached);
+    }
+
+    fn keep(
+        &mut self,
+        keeping: &crate::memory::ledger::Keeping,
+        kind: crate::memory::ledger::CommittedKind,
+    ) -> bool {
+        let Self::Cached(cached) = self else {
+            return true;
+        };
+        let cached = std::mem::take(cached);
+        match keeping.keep(cached, kind) {
+            Ok(claims) => {
+                *self = Self::Committed(claims);
+                true
+            }
+            Err(taken) => {
+                *self = Self::Cached(taken);
+                false
+            }
+        }
+    }
+}
+
 /// A slot and the claims of its storage, which go where it goes and are
 /// released with it: a slot grown one at a time holds its own; one of a
 /// held class holds none, its class's claim paying for it.
 pub(crate) struct Claimed<S> {
     slot_id: u64,
     slot: S,
-    claims: Vec<crate::memory::ledger::Claim>,
+    claims: SlotClaims,
     /// Floor slot charged to `ArenaClaim`: never released by `release_idle`.
     floor: bool,
 }
@@ -704,7 +954,7 @@ impl<S> Claimed<S> {
         Ok(Self {
             slot_id: NEXT_SLOT_ID.fetch_add(1, Ordering::Relaxed),
             slot,
-            claims: held.into_claims(),
+            claims: SlotClaims::Committed(held.into_claims()),
             floor: false,
         })
     }
@@ -714,7 +964,7 @@ impl<S> Claimed<S> {
         Self {
             slot_id: NEXT_SLOT_ID.fetch_add(1, Ordering::Relaxed),
             slot,
-            claims: Vec::new(),
+            claims: SlotClaims::Committed(Vec::new()),
             floor: true,
         }
     }
@@ -724,7 +974,7 @@ impl<S> Claimed<S> {
         Self {
             slot_id: NEXT_SLOT_ID.fetch_add(1, Ordering::Relaxed),
             slot,
-            claims: Vec::new(),
+            claims: SlotClaims::Committed(Vec::new()),
             floor: false,
         }
     }
@@ -861,7 +1111,7 @@ impl Drop for ActiveGraphOutput {
         self.free.borrow_mut().push(Claimed {
             slot_id: self.slot_id,
             slot,
-            claims: std::mem::take(&mut self.claims),
+            claims: SlotClaims::Committed(std::mem::take(&mut self.claims)),
             floor: self.floor,
         });
     }
@@ -949,7 +1199,7 @@ impl Drop for NativeGraphOutputLease {
         self.free.borrow_mut().push(Claimed {
             slot_id: self.slot_id,
             slot,
-            claims: std::mem::take(&mut self.claims),
+            claims: SlotClaims::Committed(std::mem::take(&mut self.claims)),
             floor: self.floor,
         });
     }
@@ -974,7 +1224,7 @@ impl Drop for GraphOutputClaim {
         self.free.borrow_mut().push(Claimed {
             slot_id: self.slot_id,
             slot,
-            claims: std::mem::take(&mut self.claims),
+            claims: SlotClaims::Committed(std::mem::take(&mut self.claims)),
             floor: self.floor,
         });
     }

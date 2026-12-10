@@ -2519,6 +2519,46 @@ impl PreparedVisionGraphs {
             .map(|variant| (variant.patch_rows, &variant.outputs))
     }
 
+    /// Peak per-contract claim demand of one max-class vision encode
+    /// (`VisionGraphPool` activation workspace, sync, upload region, output
+    /// arena, and incremental recorded graph memory on `device`).
+    pub fn max_runtime_slot_demand(
+        &self,
+        device: &Device,
+    ) -> Result<crate::memory::ClaimDemand, String> {
+        let mut max_demand = crate::memory::ClaimDemand::default();
+        for variant in &self.variants {
+            let family = &variant.outputs;
+            let upload_regions = crate::planning::serial_upload_regions(family.upload_bytes());
+            let footprint =
+                seismic::UploadRegionFootprint::of(&upload_regions, family.mirrors_upload())
+                    .ok_or_else(|| "vision runtime upload footprint overflows".to_owned())?;
+            let class_graphs = family
+                .graphs()
+                .held(1)
+                .ok_or_else(|| "vision runtime graph census overflows".to_owned())?;
+            let graphs = crate::planning::graph_demand(
+                device.graph_cost(),
+                device.graph_budget(),
+                class_graphs,
+            )?;
+            let device_bytes = family
+                .workspace_bytes()
+                .checked_add(family.sync_bytes())
+                .and_then(|bytes| bytes.checked_add(footprint.device))
+                .and_then(|bytes| bytes.checked_add(family.output_bytes()))
+                .and_then(|bytes| bytes.checked_add(graphs.device))
+                .ok_or_else(|| "vision runtime device demand overflows".to_owned())?;
+            let upload_bytes = footprint
+                .upload
+                .checked_add(graphs.upload)
+                .ok_or_else(|| "vision runtime upload demand overflows".to_owned())?;
+            max_demand.device = max_demand.device.max(device_bytes);
+            max_demand.upload = max_demand.upload.max(upload_bytes);
+        }
+        Ok(max_demand)
+    }
+
     pub(crate) fn bind_weights(
         self: &Rc<Self>,
         charges: &seismic::Charges,

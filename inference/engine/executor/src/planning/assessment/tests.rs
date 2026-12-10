@@ -1846,6 +1846,7 @@ fn fixture_charge(allocation_bytes: u64, staging_bytes: u64) -> AssessmentMemory
             target_upload_peak_bytes: staging_bytes,
             head_upload_peak_bytes: 0,
             component_upload_bytes: 0,
+            vision_runtime_graph: VisionGraphRuntimeBounds::default(),
             sealed_graph_host_bytes: SealedGraphHostBytes {
                 at_most: 0,
                 at_least: 0,
@@ -1899,6 +1900,7 @@ fn workload_charge_composes_exact_terms_and_upper_bounds() {
         target_upload_peak_bytes: 60,
         head_upload_peak_bytes: 0,
         component_upload_bytes: 0,
+        vision_runtime_graph: VisionGraphRuntimeBounds::default(),
         sealed_graph_host_bytes: SealedGraphHostBytes {
             at_most: 0,
             at_least: 0,
@@ -1977,6 +1979,7 @@ fn qualification_phase_is_disjoint_from_weights_and_prepared_on_unified_and_spli
         target_upload_peak_bytes: 256 << 20,
         head_upload_peak_bytes: 0,
         component_upload_bytes: 0,
+        vision_runtime_graph: VisionGraphRuntimeBounds::default(),
         sealed_graph_host_bytes: SealedGraphHostBytes {
             at_most: 0,
             at_least: 0,
@@ -2098,6 +2101,7 @@ fn transient_target_upload_does_not_steal_streamed_bank_slots_past_floor() {
         target_upload_peak_bytes: 1 * GIB,
         head_upload_peak_bytes: 0,
         component_upload_bytes: 0,
+        vision_runtime_graph: VisionGraphRuntimeBounds::default(),
         sealed_graph_host_bytes: SealedGraphHostBytes {
             at_most: 0,
             at_least: 0,
@@ -3643,6 +3647,7 @@ fn head_upload_peak_runs_in_startup_phase_b1b_not_serving_phase_b2() {
         target_upload_peak_bytes: 437_000_000,
         head_upload_peak_bytes: 472_000_000,
         component_upload_bytes: 0,
+        vision_runtime_graph: VisionGraphRuntimeBounds::default(),
         sealed_graph_host_bytes: SealedGraphHostBytes {
             at_most: 0,
             at_least: 0,
@@ -3741,6 +3746,7 @@ fn unified_metal_wired_ceiling_separates_device_from_unwired_host_bytes() {
         target_upload_peak_bytes: 437_000_000,
         head_upload_peak_bytes: 472_000_000,
         component_upload_bytes: 0,
+        vision_runtime_graph: VisionGraphRuntimeBounds::default(),
         sealed_graph_host_bytes: SealedGraphHostBytes {
             at_most: 200_000_000,
             at_least: 200_000_000,
@@ -4184,6 +4190,7 @@ fn disjoint_decode_and_vision_phases_fit_tight_6gb_vram_and_recover_bank_slots()
         target_upload_peak_bytes: target_upload,
         head_upload_peak_bytes: head_upload,
         component_upload_bytes: vision_upload,
+        vision_runtime_graph: VisionGraphRuntimeBounds::default(),
         sealed_graph_host_bytes: SealedGraphHostBytes { at_most: 10_000_000, at_least: 10_000_000 },
         bound_graph_host_bytes: 5_000_000,
         drafter_graph_host_bytes: 2_000_000,
@@ -4409,6 +4416,7 @@ fn idle_class_demand_deducts_prefill_arena_covered_by_shared_startup_arena() {
         readout: make_charge(readout_ws, 1),
         head: None,
         vision: None,
+        vision_single_class_recorded: seismic::GraphCensus::default(),
         state: make_charge(4 << 20, 1),
         binding_constant_bytes: 0,
         binding_constant_allocations: Vec::new(),
@@ -4607,6 +4615,7 @@ fn bug057_unified_metal_streamable_whole_charges_host_bytes_against_budget_and_p
         target_upload_peak_bytes: TARGET_IMPORT,
         head_upload_peak_bytes: 0,
         component_upload_bytes: 0,
+        vision_runtime_graph: VisionGraphRuntimeBounds::default(),
         sealed_graph_host_bytes: SealedGraphHostBytes {
             at_most: 30_000_000,
             at_least: 30_000_000,
@@ -4811,5 +4820,190 @@ fn credit_own_host_footprint_bounds_credit_to_already_resident_process_baseline(
             deficit_bytes: NonZeroU64::new(1).unwrap(),
         },
         "even post-prepare credit must never erase not-yet-allocated sealed/bound graphs (total host {host_total})"
+    );
+}
+
+/// Regression for #416: `Phase B2-Vision` must price the max-class vision graph
+/// execution storage (`workspace + sync + output + upload_regions + recorded`)
+/// alongside lazy vision weight upload (`max(component_upload_bytes,
+/// vision_runtime_graph)`) on both unified (Metal) and split (CUDA) topologies.
+#[test]
+fn phase_b2_vision_prices_max_of_upload_and_runtime_graph_storage() {
+    let cuda_topo = recorded::rtx3090();
+    let cuda_exec = executor(&cuda_topo, BackendName::Cuda);
+    let metal_topo = recorded::m4_pro();
+    let metal_exec = executor(&metal_topo, BackendName::Metal);
+
+    let target_total = 3_800_000_000u64;
+    let deferred_bank = 200_000_000u64;
+    let target_floor = target_total - deferred_bank;
+    let head_bytes = 800_000_000u64;
+    let vision_bytes = 900_000_000u64;
+    let prepared_target = 350_000_000u64;
+    let state_slab = 500_000_000u64;
+    let startup_state = 20_000_000u64;
+    let vision_upload = 120_000_000u64;
+    let runtime_device = 400_000_000u64;
+    let runtime_upload = 150_000_000u64;
+    let runtime_recorded_upload = 30_000_000u64;
+
+    let components = ComponentDemands {
+        target: ClaimDemand { device: target_total, ..Default::default() },
+        head: ClaimDemand { device: head_bytes, ..Default::default() },
+        vision: ClaimDemand { device: vision_bytes, ..Default::default() },
+        head_binding_constants: 0,
+        vision_binding_constants: 0,
+        head_parkable: true,
+    };
+    let vision_runtime = VisionGraphRuntimeBounds {
+        device_bytes: runtime_device,
+        upload_region_bytes: runtime_upload,
+        recorded_upload_bytes: runtime_recorded_upload,
+    };
+    let bounds = AssessmentMemoryBounds {
+        graph_bytes: prepared_target - AttestedPrograms::DEVICE_BYTES,
+        graph_upload_bytes: 0,
+        recorded_graph_bytes: 0,
+        recorded_graph_upload_bytes: 0,
+        qualification_peak_bytes: 1_000_000_000,
+        target_upload_peak_bytes: 100_000_000,
+        head_upload_peak_bytes: 100_000_000,
+        component_upload_bytes: vision_upload,
+        vision_runtime_graph: vision_runtime,
+        sealed_graph_host_bytes: SealedGraphHostBytes { at_most: 0, at_least: 0 },
+        bound_graph_host_bytes: 0,
+        drafter_graph_host_bytes: 0,
+        host_process: NO_HOST_PROCESS,
+        device_process: NO_DEVICE_PROCESS,
+    };
+    let charge = AssessmentMemoryCharge::compose_components(
+        components,
+        bounds,
+        state_slab,
+        startup_state,
+        0,
+        deferred_bank,
+        crate::PassLaunches::FLOOR,
+    )
+    .unwrap();
+
+    // Unified Metal: upload regions and recorded uploads are in the unified store
+    // (total = 400 + 150 + 30 = 580 MB > 120 MB component upload).
+    let expected_unified_vision =
+        target_floor + vision_bytes + prepared_target + state_slab + vision_runtime.total_bytes().unwrap();
+    let unified = charge.store_demands(&metal_topo, metal_exec).unwrap();
+    assert_eq!(
+        unified.device_bytes(),
+        expected_unified_vision,
+        "unified Phase B2-Vision must price vision runtime graph storage when it exceeds component_upload_bytes"
+    );
+
+    // Split CUDA: device takes workspace+sync+output+upload_regions (550 MB > 120 MB);
+    // host staging takes max(component_upload=120 MB, mirrored upload_regions+recorded_upload=180 MB)
+    // plus parked head_bytes.
+    let (split_runtime_dev, split_runtime_host) = vision_runtime.placed(&cuda_topo, cuda_exec).unwrap();
+    assert_eq!(split_runtime_dev, runtime_device + runtime_upload);
+    assert_eq!(split_runtime_host, runtime_upload + runtime_recorded_upload);
+    let expected_split_vision_dev =
+        target_floor + vision_bytes + prepared_target + state_slab + split_runtime_dev;
+    let expected_split_host = head_bytes + split_runtime_host;
+    assert_eq!(
+        charge.store_demands(&cuda_topo, cuda_exec).unwrap(),
+        StoreDemands::Split {
+            device: expected_split_vision_dev,
+            host: expected_split_host,
+        },
+        "split Phase B2-Vision must price device runtime graph storage and mirrored host upload regions"
+    );
+
+    // When component_upload_bytes exceeds runtime graph storage, upload still dominates (disjoint phases).
+    let huge_upload = 900_000_000u64;
+    let upload_dominated = AssessmentMemoryCharge::compose_components(
+        components,
+        AssessmentMemoryBounds {
+            component_upload_bytes: huge_upload,
+            ..bounds
+        },
+        state_slab,
+        startup_state,
+        0,
+        deferred_bank,
+        crate::PassLaunches::FLOOR,
+    )
+    .unwrap();
+    assert_eq!(
+        upload_dominated.store_demands(&metal_topo, metal_exec).unwrap().device_bytes(),
+        target_floor + vision_bytes + prepared_target + state_slab + huge_upload,
+        "Phase B2-Vision takes max(upload, runtime_graph), never stacking disjoint upload and execution"
+    );
+
+    // Also verify AssessmentHeaderBounds::with_graph_resource_bound wires vision_runtime_graph.
+    let pass = crate::PassLaunches::FLOOR;
+    let empty_charge = NativeGraphCharge {
+        workspace_bytes: 0,
+        sync_bytes: 0,
+        output_bytes: 0,
+        upload_regions: Vec::new(),
+        mirrors_upload: false,
+        activations: 1,
+        output_slots: 0,
+        committed_bytes: 0,
+        graphs: seismic::LaunchGraphs::default(),
+    };
+    let vision_charge = NativeGraphCharge {
+        workspace_bytes: 300_000_000,
+        sync_bytes: 16_000,
+        output_bytes: 24_000_000,
+        upload_regions: vec![8_000_000, 4_000_000],
+        mirrors_upload: true,
+        activations: 0,
+        output_slots: 0,
+        committed_bytes: 0,
+        graphs: seismic::LaunchGraphs::default(),
+    };
+    let graph_bounds = AssessmentGraphResourceBounds {
+        target: TargetGraphBounds {
+            charge: empty_charge.clone(),
+            sealed: crate::PlannedSealedGraphs::default(),
+            binding_constant_bytes: 0,
+            binding_constant_allocations: Vec::new(),
+            group_demand: crate::planning::ByPass::of(pass, |_| Ok::<_, String>(ClaimDemand::default())).unwrap(),
+            group_largest_allocation: crate::planning::ByPass::of(pass, |_| Ok::<_, String>(0u64)).unwrap(),
+            prefill_arena: crate::planning::ByPass::of(pass, |_| Ok::<_, String>(0u64)).unwrap(),
+            census: Default::default(),
+        },
+        readout: empty_charge.clone(),
+        head: None,
+        vision: Some(vision_charge),
+        vision_single_class_recorded: seismic::GraphCensus::default(),
+        state: empty_charge,
+        binding_constant_bytes: 0,
+        binding_constant_allocations: Vec::new(),
+        total_bytes: 0,
+        recorded_graphs: seismic::GraphCensus::default(),
+        sealed_state_graphs: seismic::HostHeap::default(),
+        drafter_graph_host_bytes: 0,
+        readout_census: Default::default(),
+        draft_census: None,
+        other_kernels: Default::default(),
+        state_kernels: Default::default(),
+        state_bank_capacity: None,
+    };
+    let header = AssessmentHeaderBounds {
+        qualification_peak_bytes: 0,
+        target_upload_peak_bytes: 0,
+        head_upload_peak_bytes: 0,
+        component_upload_bytes: 50_000_000,
+    };
+    let derived = header
+        .with_graph_resource_bound(&graph_bounds, seismic::GraphCost::None, NO_HOST_PROCESS, NO_DEVICE_PROCESS)
+        .unwrap();
+    assert_eq!(
+        derived.vision_runtime_graph,
+        VisionGraphRuntimeBounds {
+            device_bytes: 300_000_000 + 16_000 + 24_000_000,
+            upload_region_bytes: 12_000_000,
+            recorded_upload_bytes: 0,
+        }
     );
 }

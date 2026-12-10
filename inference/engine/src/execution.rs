@@ -3603,10 +3603,14 @@ fn assemble_domain(
                 .vision_graphs()
                 .and_then(|vg| vg.binding_constant_bytes().ok())
                 .unwrap_or(0);
+            let vision_runtime = programs
+                .vision_graphs()
+                .and_then(|vg| vg.max_runtime_slot_demand(&device).ok())
+                .map_or(0, |demand| startup.ledgers.placed(&device, demand).0);
             let vision_need = bytes
                 .vision_weights
                 .saturating_add(vision_consts)
-                .saturating_add(vision_upload);
+                .saturating_add(vision_upload.max(vision_runtime));
             let unified = startup.ledgers.host().store() == startup.ledgers.device().store();
             if !unified && head_enabled {
                 // Discrete GPU: drafter head parks to host RAM during vision encode.

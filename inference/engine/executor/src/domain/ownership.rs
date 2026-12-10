@@ -370,6 +370,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         self.change_state(|this, _| {
             this.requests.remove(&request);
         });
+        self.idle_vision_slots();
         if self.requests.is_empty() {
             let _ = self.close_group();
         }
@@ -414,6 +415,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                     .residency = RequestResidency::Dormant;
             }
         });
+        self.idle_vision_slots();
         if self.resident_requests().next().is_none() {
             let _ = self.close_group();
         }

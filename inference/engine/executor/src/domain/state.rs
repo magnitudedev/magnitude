@@ -547,7 +547,14 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
     /// recorded ([`graph_demand`]). Each slot is claimed first like any
     /// growth ([`Self::claim_growth`]) and keeps its claim until released;
     /// a refusal is a demand deficit for the owner's release order.
-    fn provision_vision(&mut self, patch_rows: u64) -> Result<(), DomainError> {
+    pub(super) fn provision_vision(&mut self, patch_rows: u64) -> Result<(), DomainError> {
+        // Vision encodes are serial (at most one image in flight), so idle
+        // workspace/output slots from other patch classes can be freed
+        // immediately before provisioning `patch_rows`, and any cached idle
+        // slots for `patch_rows` itself are kept committed (or drained if
+        // logically taken) before availability is checked.
+        self.resources.release_idle_vision_slots_except(patch_rows);
+        self.resources.keep_vision_class_slots(patch_rows);
         let pool = self
             .resources
             .vision_graph()
@@ -2107,6 +2114,16 @@ impl IdleClass {
             ),
             None => crate::memory::ledger::Reclaim::Unbacked,
         }
+    }
+
+    pub(super) fn reclaim_policies(&self) -> (crate::memory::ledger::Reclaim, crate::memory::ledger::Reclaim) {
+        let policy = |slot: &Option<std::sync::Arc<crate::memory::ledger::LocalReclaimer>>| match slot {
+            Some(reclaimer) => crate::memory::ledger::Reclaim::Backed(
+                std::sync::Arc::downgrade(reclaimer) as std::sync::Weak<dyn crate::memory::ledger::CacheReclaimer>,
+            ),
+            None => crate::memory::ledger::Reclaim::Unbacked,
+        };
+        (policy(&self.device_reclaimer), policy(&self.host_reclaimer))
     }
 
     pub(super) fn record_rebuild(&mut self, seconds: f64, incremental: bool) {

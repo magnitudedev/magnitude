@@ -840,6 +840,13 @@ fn reclaim_idle_optional<F: ProgramFamily, T: Clone>(
         let own = inner.loader.as_deref().and_then(|l| l.own_bytes().ok()).unwrap_or(0);
         (freed, own)
     };
+    let vision_slots_freed = if component == OptionalComponent::Vision {
+        resources
+            .vision_graph()
+            .map_or(0, |pool| pool.idle_bytes_in(&store))
+    } else {
+        0
+    };
     let separate_host = ledgers.host().store() != ledgers.device().store();
     if for_device && separate_host {
         if let Some(unit) = std::num::NonZeroU64::new(own_bytes) {
@@ -876,6 +883,9 @@ fn reclaim_idle_optional<F: ProgramFamily, T: Clone>(
                     family.unbind_optional(component);
                     match slot.borrow_mut().park_to_host(Some(host_claim)) {
                         Ok(Some(bytes)) => {
+                            if component == OptionalComponent::Vision {
+                                resources.release_idle_vision_slots_now();
+                            }
                             tracing::info!(
                                 ?component,
                                 bytes,
@@ -896,8 +906,9 @@ fn reclaim_idle_optional<F: ProgramFamily, T: Clone>(
                     }
                 });
                 if parked {
-                    return Ok(if freed > 0 {
-                        crate::memory::ledger::ReclaimOutcome::Reclaimed(freed)
+                    let total_freed = freed.saturating_add(vision_slots_freed);
+                    return Ok(if total_freed > 0 {
+                        crate::memory::ledger::ReclaimOutcome::Reclaimed(total_freed)
                     } else {
                         crate::memory::ledger::ReclaimOutcome::AtFloor
                     });
@@ -915,10 +926,14 @@ fn reclaim_idle_optional<F: ProgramFamily, T: Clone>(
         family.unbind_optional(component);
         let cache = slot.borrow_mut().take_idle();
         slot.borrow_mut().unload();
+        if component == OptionalComponent::Vision {
+            resources.release_idle_vision_slots_now();
+        }
         drop(cache);
     });
-    Ok(if freed > 0 {
-        crate::memory::ledger::ReclaimOutcome::Reclaimed(freed)
+    let total_freed = freed.saturating_add(vision_slots_freed);
+    Ok(if total_freed > 0 {
+        crate::memory::ledger::ReclaimOutcome::Reclaimed(total_freed)
     } else {
         crate::memory::ledger::ReclaimOutcome::AtFloor
     })
@@ -3350,6 +3365,9 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                         };
                         match parked {
                             Ok(Some(bytes)) => {
+                                if component == OptionalComponent::Vision {
+                                    self.resources.release_idle_vision_slots_now();
+                                }
                                 tracing::info!(
                                     ?component,
                                     bytes,
@@ -4233,23 +4251,33 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                 if res.releasing_slots() {
                     return Ok(crate::memory::ledger::ReclaimOutcome::Pending);
                 }
-                let (has_any, has_places, freed) = {
+                let store = if for_device {
+                    res.ledgers().device().store()
+                } else {
+                    res.ledgers().host().store()
+                };
+                let (has_ic, has_places, ic_freed) = {
                     let inner = ic.borrow();
-                    let store = if for_device {
-                        res.ledgers().device().store()
-                    } else {
-                        res.ledgers().host().store()
-                    };
                     (
                         !inner.cached.is_empty() || inner.places.is_some(),
                         inner.places.is_some(),
                         inner.detached_bytes_in(&store),
                     )
                 };
-                if !has_any {
+                let vision_has_idle = res
+                    .vision_graph()
+                    .is_some_and(crate::VisionGraphPool::has_idle_slots);
+                let vision_freed = res
+                    .vision_graph()
+                    .map_or(0, |pool| pool.idle_bytes_in(&store));
+                if !has_ic && !vision_has_idle {
                     return Ok(crate::memory::ledger::ReclaimOutcome::AtFloor);
                 }
-                if !fam.expert_bank().is_none_or(|bank| bank.in_gap()) {
+                if has_ic && !fam.expert_bank().is_none_or(|bank| bank.in_gap()) {
+                    if vision_has_idle && vision_freed > 0 {
+                        res.release_idle_vision_slots_now();
+                        return Ok(crate::memory::ledger::ReclaimOutcome::Reclaimed(vision_freed));
+                    }
                     gap.set(true);
                     return Ok(crate::memory::ledger::ReclaimOutcome::Pending);
                 }
@@ -4262,6 +4290,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                 };
                 let cache = ic.borrow_mut().release();
                 res.release_idle_slots_now(cache, retired);
+                let freed = ic_freed.saturating_add(vision_freed);
                 Ok(if freed > 0 {
                     crate::memory::ledger::ReclaimOutcome::Reclaimed(freed)
                 } else {

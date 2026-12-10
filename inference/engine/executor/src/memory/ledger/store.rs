@@ -410,7 +410,7 @@ impl DeviceLedgers {
     /// store its storage lies in, a host tier's backing in host RAM, and
     /// the bytes the backend stages through host RAM there too. On unified
     /// memory every byte is the device's.
-    pub(crate) fn placed(&self, device: &seismic::Device, demand: crate::memory::ClaimDemand) -> (u64, u64) {
+    pub fn placed(&self, device: &seismic::Device, demand: crate::memory::ClaimDemand) -> (u64, u64) {
         let (mut on_device, mut on_host) = (0u64, 0u64);
         let mut place = |contract, bytes: u64| {
             if bytes == 0 {

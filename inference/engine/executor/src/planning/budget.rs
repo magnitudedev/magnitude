@@ -1707,6 +1707,7 @@ mod elastic_bank_budget_tests {
                 target_upload_peak_bytes: 0,
                 head_upload_peak_bytes: 0,
                 component_upload_bytes: 0,
+                vision_runtime_graph: crate::VisionGraphRuntimeBounds::default(),
                 sealed_graph_host_bytes: SealedGraphHostBytes {
                     at_most: 50 * MIB,
                     at_least: 50 * MIB,

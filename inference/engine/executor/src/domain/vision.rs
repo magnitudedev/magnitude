@@ -146,6 +146,9 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             physical_duration: duration,
             timed,
         };
+        // The flight's workspace lease has returned to `VisionGraphPool`; turn
+        // its idle claim into evictable `CacheKind::GraphSlots` immediately.
+        self.idle_vision_slots();
         Ok((pending, bindings))
     }
 }

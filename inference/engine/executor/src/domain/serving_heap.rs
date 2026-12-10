@@ -1751,6 +1751,10 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                     self.conclude_chain()?;
                 }
                 let Some(quiet) = self.quiet() else {
+                    if self.resources.vision_graph().is_some_and(crate::VisionGraphPool::has_taken_idle_slots) {
+                        self.resources.release_idle_vision_slots_now();
+                        return Ok(Yielded::Released { released: 0, returned: 0 });
+                    }
                     self.wants_idle_class_gap.set(true);
                     return Ok(Yielded::Nothing);
                 };
@@ -1770,6 +1774,10 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                 true => Yielded::Pending,
                 false => Yielded::Released { released: 0, returned: 0 },
             });
+        }
+        if self.resources.vision_graph().is_some_and(crate::VisionGraphPool::has_taken_idle_slots) {
+            self.resources.release_idle_vision_slots_now();
+            return Ok(Yielded::Released { released: 0, returned: 0 });
         }
         Ok(Yielded::Nothing)
     }
@@ -1793,6 +1801,19 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
     /// Their weights' and binding's claims turn in place so the ledger may
     /// take them, worth least first, until a request that needs them opens
     /// again ([`Self::activate_components`]).
+    /// Transition any free (unlent) `VisionGraphPool` activation/output slots
+    /// into evictable `CacheKind::GraphSlots` backed by the `IdleClass`
+    /// synchronous reclaimers so ledger admission and relief can reclaim them
+    /// even when no prompt-group `IdleClass` is held.
+    pub(super) fn idle_vision_slots(&self) {
+        let Some(vision) = self.resources.vision_graph() else {
+            return;
+        };
+        let device_store = self.resources.ledgers().device().store();
+        let (device_reclaim, host_reclaim) = self.idle_class.reclaim_policies();
+        vision.idle_free_slots(&device_store, &device_reclaim, &host_reclaim);
+    }
+
     pub(super) fn idle_optional(&mut self) {
         let device_store = self.resources.ledgers().device().store();
         if self.optional_idle() {
@@ -1801,6 +1822,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         if self.vision_idle() {
             self.vision_component.idle(CacheKind::Vision, &device_store);
         }
+        self.idle_vision_slots();
     }
 
     /// As a request opens, in its change's keep phase, before its
@@ -1899,7 +1921,10 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             self.unbind(component);
             match component {
                 OptionalComponent::Drafter => self.head_component.unload(),
-                OptionalComponent::Vision => self.vision_component.unload(),
+                OptionalComponent::Vision => {
+                    self.vision_component.unload();
+                    self.resources.release_idle_vision_slots_now();
+                }
             }
             drop(held);
         });
