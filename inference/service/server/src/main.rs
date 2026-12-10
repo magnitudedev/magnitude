@@ -148,6 +148,11 @@ fn serve(command: Command) -> anyhow::Result<()> {
     }
 }
 
+/// How long shutdown waits for HTTP connections to drain and for the runtime to stop. Serving
+/// streams outlive the shutdown signal (only management streams watch it), so without a bound a
+/// wedged generation would hold the process open forever.
+const SHUTDOWN_GRACE: std::time::Duration = std::time::Duration::from_secs(10);
+
 async fn run(command: Command) -> anyhow::Result<()> {
     let mut parent_shutdown = if matches!(
         &command,
@@ -275,21 +280,50 @@ async fn run(command: Command) -> anyhow::Result<()> {
                     .on_response(DefaultOnResponse::new().level(tracing::Level::INFO)),
             );
             let graceful_shutdown_tx = Arc::clone(&shutdown_tx);
-            let served = axum::serve(listener, app)
-                .with_graceful_shutdown(async move {
-                    match parent_shutdown.as_mut() {
-                        Some(receiver) => tokio::select! {
-                            _ = interrupt_signal() => {},
-                            _ = receiver.wait_for(|shutdown| *shutdown) => {},
-                        },
-                        None => interrupt_signal().await,
+            let mut serve_task = tokio::spawn(async move {
+                axum::serve(listener, app)
+                    .with_graceful_shutdown(async move {
+                        match parent_shutdown.as_mut() {
+                            Some(receiver) => tokio::select! {
+                                _ = interrupt_signal() => {},
+                                _ = receiver.wait_for(|shutdown| *shutdown) => {},
+                            },
+                            None => interrupt_signal().await,
+                        }
+                        graceful_shutdown_tx.send_replace(true);
+                    })
+                    .await
+            });
+            // Either the server stops on its own, or a shutdown trigger fires and the drain
+            // gets SHUTDOWN_GRACE before its connections are dropped.
+            let mut drain_started = shutdown_tx.subscribe();
+            let drain = drain_started.wait_for(|shutdown| *shutdown);
+            tokio::pin!(drain);
+            let serve_outcome = tokio::select! {
+                result = &mut serve_task => result.context("inference server task failed")?,
+                _ = &mut drain => {
+                    match tokio::time::timeout(SHUTDOWN_GRACE, &mut serve_task).await {
+                        Ok(result) => result.context("inference server task failed")?,
+                        Err(_) => {
+                            tracing::warn!(
+                                "HTTP connections did not drain within {SHUTDOWN_GRACE:?}; dropping them"
+                            );
+                            serve_task.abort();
+                            Ok(())
+                        }
                     }
-                    graceful_shutdown_tx.send_replace(true);
-                })
-                .await;
+                }
+            };
             shutdown_tx.send_replace(true);
-            runtime.shutdown().await;
-            served?;
+            if tokio::time::timeout(SHUTDOWN_GRACE, runtime.shutdown())
+                .await
+                .is_err()
+            {
+                tracing::warn!(
+                    "inference runtime did not stop within {SHUTDOWN_GRACE:?}; exiting anyway"
+                );
+            }
+            serve_outcome?;
             tracing::info!("inference service stopped");
         }
         Command::Doctor => println!("inference engine loaded successfully"),
