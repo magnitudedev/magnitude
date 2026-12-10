@@ -838,6 +838,13 @@ impl<S> PrefixCache<S> {
             .map(|index| (self.entries[index].saved_tokens as u64, self.entries[index].hits))
     }
 
+    /// Expected prefill tokens saved on the next lookup by the least-valuable
+    /// retained entry ([`Self::worth`]): decays unhit entries as subsequent
+    /// lookups miss them so stale prefixes yield to `CacheKind::Bank`.
+    pub fn least_expected_tokens(&self) -> Option<f64> {
+        self.victim(|_| true).map(|index| self.worth(index))
+    }
+
     /// The ledger took the retained prefixes' cache: drop the entry worth
     /// least without submitted uses, preferring one no live request holds
     /// (`held`, see [`Self::held`]): such an entry's rows are the holders'
@@ -2664,6 +2671,21 @@ mod tests {
         assert_eq!(cache.deepest(prompt_a.path(), 128), 0);
         cache.end_submitted(id_b).unwrap();
         assert_eq!(cache.len(), 0, "tainted entry is removed on final end_submitted");
+    }
+
+    #[test]
+    fn least_expected_tokens_decays_unhit_entries_across_missed_lookups() {
+        let mut cache = PrefixCache::new(capacity(4));
+        let prompt_a = text(100, "a");
+        let prompt_b = text(100, "b");
+        assert!(retain(&mut cache, &prompt_a, 100, rows(0..1)));
+        // Freshly retained: 0 hits / 0 lookups -> chance = 1/2 -> 50 expected tokens.
+        assert!((cache.least_expected_tokens().unwrap() - 50.0).abs() < 1e-9);
+        // After 8 missed lookups on unrelated prompts: chance = 1/10 -> 10 expected tokens.
+        for _ in 0..8 {
+            assert!(lookup_any(&mut cache, &prompt_b).is_none());
+        }
+        assert!((cache.least_expected_tokens().unwrap() - 10.0).abs() < 1e-9);
     }
 }
 

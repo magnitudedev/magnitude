@@ -1379,6 +1379,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         let mut places = chunks;
         let mut last_refused: (ResourceKind, u64, u64) = (ResourceKind::DeviceMemory, 0, 0);
         let mut partial_idle: Vec<crate::memory::ledger::Claim> = Vec::new();
+        let open_started = std::time::Instant::now();
         let outcome = 'try_places: {
             while places >= min_places {
                 let grown = std::num::NonZeroUsize::new(places).expect("a class of one place or more");
@@ -1505,7 +1506,6 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                 // The class's allocations and their record are one change: the
                 // pools' slots and the group's buffers are made, each charged to
                 // the claim of its store.
-                let alloc_started = std::time::Instant::now();
                 let mut class = ledgers.holding(crate::memory::ledger::CommittedKind::GroupClass, claims);
                 let held = class.allocate(&device, |charges| {
                     self.resources
@@ -1515,7 +1515,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                 });
                 match held {
                     Ok(()) => {
-                        self.idle_class.record_rebuild(alloc_started.elapsed().as_secs_f64(), idle_places.is_some());
+                        self.idle_class.record_rebuild(open_started.elapsed().as_secs_f64(), idle_places.is_some());
                         self.served.borrow_mut().prompt_groups += 1;
                         // Claimed at the class's priced demand: each claim now
                         // holds what its allocations charged, so its graphs'

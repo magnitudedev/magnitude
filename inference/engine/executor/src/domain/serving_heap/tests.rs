@@ -3362,3 +3362,119 @@ fn idle_optional_strips_and_restores_binding_runtime_scratch_reserve() {
     drop(domain);
     let _ = directory;
 }
+
+/// Regression test (BUG-T4-2): once decode steps have been observed
+/// (`decode_steps > 0`), `value_cache` must price `CacheKind::Bank` over the
+/// observed `decode_steps` rather than pinning to `prompt_groups * prior.decode_steps()`
+/// (`context / 2`), and must price `CacheKind::Prefix`'s marginal bank
+/// counterfactual on a commensurate per-prompt horizon (`bank_uses / prompt_groups`)
+/// so retained multi-turn prefixes are not wiped as `prompt_groups` grows.
+#[test]
+fn observed_decode_steps_and_per_prompt_prefix_horizon_prevent_bank_sawtooth() {
+    use crate::domain::fixtures::{misses_at, price_growth};
+    use crate::memory::ledger::{CacheKind, CommittedKind, Reclaim};
+
+    for backend in bank_backends() {
+        let (mut domain, mut bindings) = banked(backend, 6, 4);
+        let row = bank_row(&domain);
+        let ledger = domain.resources.ledgers().device().clone();
+        let start = Instant::now();
+        read(&ledger, start + Duration::from_millis(100));
+        read(&ledger, start + Duration::from_millis(200));
+
+        // Price bank step savings.
+        price_growth(&mut domain, &mut bindings, misses_at(2, 10));
+
+        // 1. Hold `IdleClass` (`GraphSlots`) with a realistic 0.5 s rebuild cost
+        //    and fill free room so growing the bank would require evicting
+        //    `IdleClass` (or `Prefix`).
+        let idle_bytes = row * 2;
+        let prefix_bytes = row;
+        let fill_bytes = ledger
+            .estimate()
+            .bank_free()
+            .saturating_sub(idle_bytes + prefix_bytes);
+        let filler = ledger
+            .change(|keeping| ledger.claim_at(&keeping.claims(), None, CommittedKind::Load, fill_bytes))
+            .expect("filler fits");
+        ledger
+            .change(|_| filler.entry().take(&filler.entry().change(), fill_bytes, seismic::memory::Wiring::Pageable))
+            .expect("filler allocates");
+
+        let claim = ledger
+            .change(|keeping| ledger.claim_at(&keeping.claims(), None, CommittedKind::GroupClass, idle_bytes))
+            .expect("idle class claim fits");
+        ledger
+            .change(|_| claim.entry().take(&claim.entry().change(), idle_bytes, seismic::memory::Wiring::Pageable))
+            .expect("idle class allocates");
+        ledger.change(|_| domain.idle_class.idle(None, [claim]));
+        domain.idle_class.record_rebuild(0.5, false);
+
+        // With 10 prompt groups and only 50 observed decode steps total
+        // (5 steps/prompt, far below `10 * prior.decode_steps()`), `IdleClass`
+        // must NOT yield to `Bank`.
+        domain.served.borrow_mut().prompt_groups = 10;
+        domain.served.borrow_mut().decode_steps = 50;
+        domain.value_cache(None).unwrap();
+        assert!(
+            !ledger.estimate().graph_slots_yield_to_bank(),
+            "{backend:?}: warm IdleClass must not yield when observed decode_steps is small"
+        );
+
+        // 2. Compare `Prefix` (`hits = 1`) against per-prompt `prefix_bank_uses`
+        //    (`decode_steps / prompt_groups = 5` steps/prompt) as `prompt_groups`
+        //    grows large (`100` prompts, `500` total decode steps -> still `5`
+        //    steps/prompt). Even as cumulative `decode_steps` scales 10x, a
+        //    fresh Turn-1 prefix's marginal comparison must stay invariant per
+        //    prompt and never yield simply because many prior prompts ran.
+        let prefix = ledger
+            .cache(CacheKind::Prefix, prefix_bytes, Reclaim::Unbacked)
+            .expect("prefix fits");
+        // Measure the bank's single-step per-byte savings (`bank_value` at
+        // `prompt_groups = 1, decode_steps = 1`).
+        domain.served.borrow_mut().prompt_groups = 1;
+        domain.served.borrow_mut().decode_steps = 1;
+        domain.value_cache(None).unwrap();
+        let single_step_per_byte = ledger.estimate().bank_value().seconds_per_byte();
+        assert!(single_step_per_byte > 0.0, "{backend:?}: bank must save positive seconds/byte per step");
+
+        // At 20x single-step per-byte savings, a fresh Turn-1 Prefix beats
+        // 5 steps/prompt (`prompt_groups = 100, decode_steps = 500`) even
+        // though cumulative `500 * single_step_per_byte` would falsely evict it!
+        prefix.value(crate::memory::ledger::Value::recompute(
+            single_step_per_byte * (prefix_bytes as f64) * 20.0,
+            1,
+            std::num::NonZeroU64::new(prefix_bytes).unwrap(),
+        ));
+        domain.served.borrow_mut().prompt_groups = 100;
+        domain.served.borrow_mut().decode_steps = 500;
+        domain.value_cache(None).unwrap();
+        assert!(
+            !ledger.estimate().prefix_yields_to_bank(),
+            "{backend:?}: fresh Turn-1 Prefix must be compared against per-prompt bank uses (5), not cumulative (500)"
+        );
+
+        // Conversely, a cold Prefix worth only 1x single-step per-byte savings
+        // DOES yield to 5 steps/prompt (`prompt_groups = 100, decode_steps = 500`).
+        prefix.value(crate::memory::ledger::Value::recompute(
+            single_step_per_byte * (prefix_bytes as f64),
+            1,
+            std::num::NonZeroU64::new(prefix_bytes).unwrap(),
+        ));
+        domain.value_cache(None).unwrap();
+        assert!(
+            ledger.estimate().prefix_yields_to_bank(),
+            "{backend:?}: cold Prefix worth < 5 steps/prompt must still yield to Bank"
+        );
+
+        let released = domain.idle_class.release();
+        for cached in &released {
+            let bytes = cached.bytes();
+            ledger.change(|_| cached.entry().freed(&cached.entry().change(), bytes, seismic::memory::Wiring::Pageable));
+        }
+        drop(released);
+        drop(prefix);
+        ledger.change(|_| filler.entry().freed(&filler.entry().change(), fill_bytes, seismic::memory::Wiring::Pageable));
+        drop(filler);
+    }
+}

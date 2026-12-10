@@ -5892,3 +5892,70 @@ fn releasable_prefix_respects_pinned_multi_granule_state_pool_block_floor() {
         pools.records.freed(&pools.records.change(), GB, Pageable);
     });
 }
+
+/// Regression test: `Entry::take_unclaimed` on a device's own `CommittedKind::Device`
+/// entry must admit strictly from unclaimed free room (`free - guarantee`,
+/// bounded by `budget - held_now - credited`), never logically yielding
+/// `CacheKind::Bank` and never consuming `allocatable` reserved for an
+/// unallocated `CommittedKind::GroupClass` claim.
+#[test]
+fn take_unclaimed_never_yields_bank_or_starves_committed_group_class_claim() {
+    const MIB: u64 = 1 << 20;
+    let (_scope, ledger, _pools) = host();
+    let mut clock = Clock::new();
+    let total = 32 * GB;
+    read(&ledger, &mut clock, total, total, None);
+    let own = seismic::memory::Store::own(&ledger);
+
+    // Resident load (5 GiB) + elastic Bank (25 GiB + 500 MiB) + GroupClass
+    // committed claim (1 GiB + 514 MiB), leaving only 10 MiB genuinely
+    // unclaimed free room while `allocatable` is `1 GiB + 524 MiB`.
+    let load_bytes = 5 * GB;
+    let load = commit(&ledger, load_bytes);
+
+    let bank_bytes = 25 * GB + 500 * MIB;
+    let bank = ledger.cached(CacheKind::Bank, bank_bytes).expect("bank fits");
+
+    let group_bytes = GB + 514 * MIB;
+    let group = ledger
+        .change(|keeping| ledger.claim_at(&keeping.claims(), None, CommittedKind::GroupClass, group_bytes))
+        .expect("group claim fits");
+    assert_eq!(ledger.estimate().cache_of(CacheKind::Bank), bank_bytes);
+    assert_eq!(ledger.estimate().free(), 10 * MIB);
+    assert_eq!(ledger.estimate().allocatable(), group_bytes + 10 * MIB);
+
+    // Speculative 128 MiB slack on `own` via `take_unclaimed` MUST be refused
+    // with `available == 10 MiB` — neither yielding `CacheKind::Bank` nor
+    // stealing `allocatable` from `group`.
+    let refused = ledger
+        .change(|_| own.take_unclaimed(&own.change(), 128 * MIB, Pageable))
+        .expect_err("speculative 128 MiB slack must not steal GroupClass room or yield Bank");
+    assert_eq!(refused.available, 10 * MIB);
+    assert_eq!(ledger.estimate().cache_of(CacheKind::Bank), bank_bytes);
+
+    // Stepping down to 8 MiB slack succeeds strictly within the 10 MiB
+    // unclaimed room, and `group` still allocates 100% of its committed claim
+    // (including a final 300 MiB buffer) with zero refusals.
+    let slack = ledger
+        .change(|_| seismic::memory::Charge::take_unclaimed(&own.change(), &own, 8 * MIB, Pageable))
+        .expect("8 MiB fits unclaimed room");
+    assert_eq!(ledger.estimate().cache_of(CacheKind::Bank), bank_bytes);
+
+    let first_part = group_bytes - 300 * MIB;
+    let c1 = ledger
+        .change(|_| seismic::memory::Charge::take(&group.entry().change(), &group.entry(), first_part, Pageable))
+        .expect("first GroupClass allocations fit");
+    let c2 = ledger
+        .change(|_| seismic::memory::Charge::take(&group.entry().change(), &group.entry(), 300 * MIB, Pageable))
+        .expect("final 300 MiB GroupClass buffer must not be starved by block slack");
+
+    ledger.change(|_| {
+        drop(c2);
+        drop(c1);
+        drop(slack);
+        drop(group);
+        drop(bank);
+        load.entry().freed(&load.entry().change(), load_bytes, Pageable);
+        drop(load);
+    });
+}

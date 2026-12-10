@@ -125,6 +125,15 @@ impl seismic::memory::Entry for Record {
         self.charge(|state| state.entry_take(&self.ledger.store.identity, self.id, bytes, wiring))
     }
 
+    fn take_unclaimed(
+        &self,
+        _change: &seismic::memory::Change,
+        bytes: u64,
+        wiring: seismic::memory::Wiring,
+    ) -> Result<(), seismic::memory::Refused> {
+        self.charge(|state| state.entry_take_unclaimed(&self.ledger.store.identity, self.id, bytes, wiring))
+    }
+
     fn took(&self, _change: &seismic::memory::Change, bytes: u64, wiring: seismic::memory::Wiring) {
         self.charge(|state| state.entry_took(self.id, bytes, wiring));
     }
@@ -238,6 +247,63 @@ impl State {
                         available: bytes.saturating_sub(lacks).saturating_add(free),
                     });
                 }
+                self.resize(id, entry.bytes + lacks);
+            }
+        }
+        self.allocate(id, entry.allocated + bytes);
+        self.wire(id, bytes, wiring);
+        Ok(())
+    }
+
+    /// Like [`Self::entry_take`], but admits `lacks` strictly from genuinely
+    /// unclaimed free room (`free_for` bounded by `budget - held_now - credited`),
+    /// never yielding any cache and never consuming physical `allocatable` room
+    /// already claimed by another entry.
+    fn entry_take_unclaimed(
+        &mut self,
+        store: &seismic::StoreIdentity,
+        id: EntryId,
+        bytes: u64,
+        wiring: seismic::memory::Wiring,
+    ) -> Result<(), seismic::memory::Refused> {
+        let entry = *self.entry(id);
+        assert!(!entry.holding.pooled(), "invariant violated: {:?} is charged; the pool's entry allocates its granules", entry.holding);
+        assert!(
+            !matches!(self.reclaim.get(&id), Some(super::admission::Reclaim::Unbacked)),
+            "invariant violated: Reclaim::Unbacked cache entry {id} allocates physical memory"
+        );
+        let Some(folded) = self.folded else {
+            assert!(
+                entry.holding == Holding::Committed(CommittedKind::Device),
+                "invariant violated: {:?} of {store:?} is charged before the store's first reading; only a device's own entries are",
+                entry.holding
+            );
+            self.entry_took(id, bytes, wiring);
+            return Ok(());
+        };
+        let at = folded.read;
+        let lacks = match entry.holding {
+            Holding::Pool(_) => {
+                let key = self.entry_pool_key(id, entry.holding).expect("pool entry has a pool key");
+                self.spare_at(key, entry.allocated.checked_add(bytes).expect("a store's bytes fit u64")) - entry.bytes
+            }
+            _ => bytes.saturating_sub(entry.bytes - entry.allocated),
+        };
+        let est = self.estimate_at(at, 0);
+        let allocatable = est.allocatable();
+        if bytes > allocatable {
+            return Err(seismic::memory::Refused { required: bytes, available: allocatable });
+        }
+        if lacks > 0 {
+            let free = self.free_for(at, entry.holding, lacks, 0);
+            let unclaimed = free.min(est.budget().saturating_sub(est.held_now().saturating_add(est.credited())));
+            if lacks > unclaimed {
+                return Err(seismic::memory::Refused {
+                    required: bytes,
+                    available: bytes.saturating_sub(lacks).saturating_add(unclaimed),
+                });
+            }
+            if !matches!(entry.holding, Holding::Pool(_)) {
                 self.resize(id, entry.bytes + lacks);
             }
         }

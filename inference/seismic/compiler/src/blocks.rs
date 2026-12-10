@@ -384,12 +384,13 @@ pub fn charge_block(
 ) -> Result<Charge, ExecutionError> {
     let size = block_bytes(largest, cap, bytes, granularity);
     let needed = bytes.next_multiple_of(granularity);
-    Charge::take(change, own, size, Wiring::Pageable)
-        .or_else(|refused| match size > needed {
-            true => Charge::take(change, own, needed, Wiring::Pageable),
-            false => Err(refused),
-        })
-        .map_err(ExecutionError::from)
+    if size > needed {
+        Charge::take_unclaimed(change, own, size, Wiring::Pageable)
+            .or_else(|_| Charge::take(change, own, needed, Wiring::Pageable))
+            .map_err(ExecutionError::from)
+    } else {
+        Charge::take(change, own, needed, Wiring::Pageable).map_err(ExecutionError::from)
+    }
 }
 
 /// Like [`charge_block`], but charges the first allocation's `bytes` directly
@@ -419,7 +420,7 @@ pub fn charge_block_for(
         if slack == 0 {
             Ok(Charge::took(change, own, 0, Wiring::Pageable))
         } else {
-            Charge::take(change, own, slack, Wiring::Pageable)
+            Charge::take_unclaimed(change, own, slack, Wiring::Pageable)
         }
     };
     let mut candidate = size;
@@ -880,5 +881,98 @@ mod tests {
         assert_eq!(err, needed);
         assert_eq!(entry_tally.held(), 0);
         assert_eq!(own_tally.held(), 0);
+    }
+
+    /// Regression test: speculative block slack in `charge_block_for` and
+    /// `charge_block` must go through `Entry::take_unclaimed`, stepping down
+    /// to fit unclaimed free room without invoking `Entry::take` on `own`
+    /// (which would yield caches or borrow another entry's committed claim).
+    #[test]
+    fn speculative_block_slack_uses_take_unclaimed_and_steps_down() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        struct UnclaimedOnly {
+            store: seismic_topology::StoreIdentity,
+            unclaimed_limit: u64,
+            held: AtomicU64,
+            take_calls: AtomicU64,
+            take_unclaimed_calls: AtomicU64,
+        }
+
+        impl Entry for UnclaimedOnly {
+            fn store(&self) -> &seismic_topology::StoreIdentity {
+                &self.store
+            }
+            fn change(&self) -> Change {
+                Change::held(())
+            }
+            fn on_close(&self, _closed: Box<dyn FnOnce() + Send>) {}
+            fn closed(&self) -> bool {
+                false
+            }
+            fn take(&self, _change: &Change, bytes: u64, _wiring: Wiring) -> Result<(), seismic_memory::entry::Refused> {
+                self.take_calls.fetch_add(1, Ordering::Relaxed);
+                self.held.fetch_add(bytes, Ordering::Relaxed);
+                Ok(())
+            }
+            fn take_unclaimed(
+                &self,
+                _change: &Change,
+                bytes: u64,
+                _wiring: Wiring,
+            ) -> Result<(), seismic_memory::entry::Refused> {
+                self.take_unclaimed_calls.fetch_add(1, Ordering::Relaxed);
+                let held = self.held.load(Ordering::Relaxed);
+                let available = self.unclaimed_limit.saturating_sub(held);
+                if bytes > available {
+                    return Err(seismic_memory::entry::Refused { required: bytes, available });
+                }
+                self.held.fetch_add(bytes, Ordering::Relaxed);
+                Ok(())
+            }
+            fn took(&self, _change: &Change, bytes: u64, _wiring: Wiring) {
+                self.held.fetch_add(bytes, Ordering::Relaxed);
+            }
+            fn freed(&self, _change: &Change, bytes: u64, _wiring: Wiring) {
+                self.held.fetch_sub(bytes, Ordering::Relaxed);
+            }
+        }
+
+        let g = 2 * MIB;
+        let identity = seismic_topology::StoreIdentity::HostRam;
+        let own_inner = Arc::new(UnclaimedOnly {
+            store: identity.clone(),
+            unclaimed_limit: 10 * MIB,
+            held: AtomicU64::new(0),
+            take_calls: AtomicU64::new(0),
+            take_unclaimed_calls: AtomicU64::new(0),
+        });
+        let own: Arc<dyn Entry> = own_inner.clone();
+        let entry_tally = seismic_memory::entry::Tally::unbounded(identity);
+        let entry: Arc<dyn Entry> = Arc::new(entry_tally.clone());
+
+        let change = own.change();
+        let (remainder, first) = charge_block_for(
+            &change,
+            &own,
+            &entry,
+            Some(128 * MIB),
+            BLOCK_CAP_BYTES,
+            1 * MIB,
+            g,
+        )
+        .unwrap();
+        // `block_bytes` proposes 256 MiB, which steps down via `take_unclaimed`
+        // until slack <= 10 MiB (`8 MiB` total -> `7 MiB` slack). `own.take`
+        // is never invoked.
+        assert_eq!(first.bytes(), 1 * MIB);
+        assert!(remainder.bytes() <= 10 * MIB, "slack {} must fit unclaimed 10 MiB", remainder.bytes());
+        assert_eq!(own_inner.take_calls.load(Ordering::Relaxed), 0);
+        assert!(own_inner.take_unclaimed_calls.load(Ordering::Relaxed) >= 1);
+        drop(remainder);
+        drop(first);
+        drop(change);
+        assert_eq!(own_inner.held.load(Ordering::Relaxed), 0);
+        assert_eq!(entry_tally.held(), 0);
     }
 }

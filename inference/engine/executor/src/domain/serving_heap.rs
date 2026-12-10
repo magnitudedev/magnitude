@@ -1276,15 +1276,35 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         let mut held_step_seconds = None;
         if let Some(bank) = self.family.expert_bank() {
             let device_ledger = self.resources.ledgers().device().clone();
-            // Value the bank over at least the workload prior's expected
-            // decode steps for the prompt groups already admitted, so at
-            // decode start (`decode_steps == 0`, `prompt_groups >= 1`) and
-            // during early drafted decode `CacheKind::Bank` is compared to
-            // `CacheKind::GraphSlots` (`IdleClass`) on a commensurate
-            // per-request horizon instead of `0` uses.
+            // Value the bank over the session's observed decode steps so it is
+            // compared against `CacheKind::GraphSlots` (`IdleClass`, priced over
+            // `prompt_groups`) on the actual observed workload rather than
+            // permanently pinning to `prompt_groups * (context / 2)` (which on
+            // 64K-262K models overvalues the bank by 100x-500x). Only at decode
+            // start before the first decode step (`decode_steps == 0` with
+            // `prompt_groups > 0`) fall back to a bounded single-turn prior so
+            // `Bank` is not priced at `Value::NONE`.
             let served_snapshot = *self.served.borrow();
-            let prior_steps = served_snapshot.prompt_groups.saturating_mul(self.prior()?.decode_steps());
-            let bank_uses = served_snapshot.decode_steps.max(prior_steps);
+            let prior = self.prior()?;
+            let prior_turn_steps = prior.decode_steps().min(prior.region_rows).max(1);
+            let bank_uses = if served_snapshot.decode_steps > 0 {
+                served_snapshot.decode_steps
+            } else if served_snapshot.prompt_groups > 0 {
+                prior_turn_steps
+            } else {
+                0
+            };
+            // `CacheKind::Prefix` is valued per retained entry (`hits.max(1)`),
+            // not cumulatively across all prompt groups, so its marginal bank
+            // counterfactual must be priced over a commensurate per-request
+            // decode horizon (`bank_uses / prompt_groups`) rather than lifetime
+            // cumulative `bank_uses`.
+            let prefix_bank_uses = if served_snapshot.prompt_groups == 0 {
+                bank_uses
+            } else {
+                bank_uses.div_ceil(served_snapshot.prompt_groups).max(1)
+            };
+            let mut bank_whole_saved: Option<(f64, std::num::NonZeroU64)> = None;
             if let Some(bytes) = std::num::NonZeroU64::new(device_ledger.estimate().cache_of(CacheKind::Bank)) {
                 if let Some(held) = self.held_slots()? {
                     let live_steps = bank.live_steps();
@@ -1295,6 +1315,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                             && c.live_steps == live_steps
                     }) {
                         held_step_seconds = cached.held_step_seconds;
+                        bank_whole_saved = Some((cached.saved.max(0.0), bytes));
                         bank.value(Value::recompute(cached.saved.max(0.0), bank_uses, bytes));
                     } else if let Some(price) = self.decode_price()? {
                         let floor_held = match self.expert_bank_plan() {
@@ -1314,6 +1335,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                             held_step_seconds = Some(at_held);
                             price.step(&floor_held).total_seconds - at_held
                         };
+                        bank_whole_saved = Some((saved.max(0.0), bytes));
                         bank.value(Value::recompute(saved.max(0.0), bank_uses, bytes));
                         self.bank_value_cache = Some(super::BankValueCache {
                             measures_generation,
@@ -1387,7 +1409,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                     // - `Prefix` (`evicts_graph_slots = false`) uses `Reclaim::Deferred`
                     //   and drops whole retained prefix entries (`release_unit`), so even
                     //   a 1-byte shortfall pays at least one full `release_unit`!
-                    let marginal_for = |victim_bytes: u64, release_unit: u64, evicts_graph_slots: bool| -> Value {
+                    let marginal_for = |victim_bytes: u64, release_unit: u64, evicts_graph_slots: bool, uses: u64| -> Value {
                         if victim_bytes == 0 {
                             return Value::NONE;
                         }
@@ -1426,21 +1448,23 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                         };
                         let victim_held = plan.held_slots_runtime(hi_slots, host_slots);
                         let saved = (at_lo - price.step(&victim_held).total_seconds).max(0.0);
-                        Value::recompute(saved, bank_uses.max(1), bytes)
+                        Value::recompute(saved, uses.max(1), bytes)
                     };
                     let releasable_gs = self.idle_class.bytes().min(est.cache_of(CacheKind::GraphSlots));
                     let prefix_total = est.releasable_prefix();
                     let prefix_entry = self.retained_entry_bytes().min(prefix_total);
                     let prefix_unit = if prefix_entry > 0 { prefix_entry } else { prefix_total };
                     (
-                        Some(marginal_for(releasable_gs, releasable_gs, true)),
-                        Some(marginal_for(prefix_total, prefix_unit, false)),
+                        Some(marginal_for(releasable_gs, releasable_gs, true, bank_uses)),
+                        Some(marginal_for(prefix_total, prefix_unit, false, prefix_bank_uses)),
                     )
                 } else {
                     (Some(Value::NONE), Some(Value::NONE))
                 }
             } else {
-                (None, None)
+                let prefix_fallback = bank_whole_saved
+                    .map(|(saved, bytes)| Value::recompute(saved, prefix_bank_uses, bytes));
+                (None, prefix_fallback)
             };
             device_ledger.set_bank_marginal_values(gs_marginal, prefix_marginal);
             let host_ledger = self.resources.ledgers().host();
@@ -1522,13 +1546,19 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         }
         self.value_idle_class();
         if let (Some((tokens, hits)), Some(bytes)) = (prefix, std::num::NonZeroU64::new(self.retained_entry_bytes())) {
+            let prefix_held = self.resources.ledgers().device().estimate().cache_of(CacheKind::Prefix);
+            let entry_bytes = if prefix_held > 0 {
+                std::num::NonZeroU64::new(bytes.get().min(prefix_held)).unwrap_or(bytes)
+            } else {
+                bytes
+            };
             let rates = match held_step_seconds {
                 Some(seconds) => self.serving_prior_at(Some(seconds))?,
                 None => self.serving_prior()?,
             };
             if let Some(rates) = rates {
                 let seconds = tokens as f64 / rates.prefill_tokens_per_s;
-                self.state_slabs.value_prefix(Value::recompute(seconds, hits.max(1), bytes));
+                self.state_slabs.value_prefix(Value::recompute(seconds, hits.max(1), entry_bytes));
             }
         }
         let read = self.expert_measures().and_then(|measures| measures.read.measured().copied());
