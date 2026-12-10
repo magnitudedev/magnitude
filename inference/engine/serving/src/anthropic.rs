@@ -51,7 +51,9 @@ mod schema {
 
     #[derive(Debug, Deserialize, ToSchema)]
     pub struct MessagesRequest {
-        pub model: String,
+        #[serde(default)]
+        #[schema(nullable = false)]
+        pub model: Option<String>,
         pub messages: Vec<Message>,
         #[serde(default)]
         #[schema(nullable = false)]
@@ -84,7 +86,9 @@ mod schema {
     /// such as `max_tokens` belong to Messages alone.
     #[derive(Debug, Deserialize, ToSchema)]
     pub struct CountTokensRequest {
-        pub model: String,
+        #[serde(default)]
+        #[schema(nullable = false)]
+        pub model: Option<String>,
         pub messages: Vec<Message>,
         #[serde(default)]
         #[schema(nullable = false)]
@@ -317,7 +321,7 @@ mod schema {
 }
 
 pub struct AdaptedRequest {
-    pub model: String,
+    pub model: Option<String>,
     pub request: GenerationRequest,
     pub stream: bool,
 }
@@ -329,7 +333,7 @@ fn invalid(error: magnitude_chat::ChatError) -> ApiError {
 /// The model input a request renders, shared by Messages and `count_tokens`
 /// so counting renders exactly as generation does.
 struct AdaptedInput {
-    model: String,
+    model: Option<String>,
     input: ChatInput,
     reasoning_budget: Option<NonZeroU32>,
 }
@@ -383,9 +387,7 @@ pub fn adapt(request: MessagesRequest) -> Result<AdaptedRequest, ApiError> {
 }
 
 fn adapt_input(request: CountTokensRequest) -> Result<AdaptedInput, ApiError> {
-    if request.model.is_empty() {
-        return Err(ApiError::invalid("model is required"));
-    }
+    let model = crate::source::normalize_model(request.model);
     if request.messages.is_empty() {
         return Err(ApiError::invalid("messages must not be empty"));
     }
@@ -447,7 +449,7 @@ fn adapt_input(request: CountTokensRequest) -> Result<AdaptedInput, ApiError> {
         (Some(Thinking::Adaptive) | None, None) => ReasoningIntent::ModelDefault,
     };
     Ok(AdaptedInput {
-        model: request.model,
+        model,
         input: ChatInput {
             conversation,
             tools,
@@ -1258,7 +1260,7 @@ pub async fn anthropic_count_tokens(
         let adapted = adapt_input(request)?;
         let host = state
             .models
-            .host(&adapted.model)
+            .host(crate::source::ModelLookup::Inference(adapted.model.as_deref()))
             .await
             .map_err(ApiError::from)?;
         let input = adapted.input;
@@ -1319,19 +1321,19 @@ async fn messages(
     request_id: String,
 ) -> Result<Response, ApiError> {
     let adapted = adapt(request)?;
+    let bound = state
+        .models
+        .invoke(adapted.model.as_deref(), None)
+        .await
+        .map_err(ApiError::from)?;
     let response_model = headers
         .get("Magnitude-Gateway-Model")
         .and_then(|value| value.to_str().ok())
         .filter(|value| !value.is_empty())
         .map(str::to_owned)
-        .unwrap_or_else(|| adapted.model.clone());
-    let invocation = state
-        .models
-        .invoke(&adapted.model, None)
-        .await
-        .map_err(ApiError::from)?;
+        .unwrap_or(bound.model);
     let id = state.next_id("msg_icn_");
-    let mut stream = invocation.generate(adapted.request);
+    let mut stream = bound.invocation.generate(adapted.request);
     if !adapted.stream {
         let (output, completion) = collect(stream).await.map_err(ApiError::from)?;
         return Ok(Json(message(&id, &response_model, &output, &completion)).into_response());

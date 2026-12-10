@@ -28,8 +28,8 @@ use crate::chat::{
 };
 use crate::error::{ModelUnavailable, ServingError};
 use crate::source::{
-    GenerationEvent, GenerationStream, HostChat, LoadProgress, ModelInvocation, ModelLoadProgress,
-    ModelLoadStage, ServedModels,
+    BoundInvocation, GenerationEvent, GenerationStream, HostChat, LoadProgress, ModelInvocation,
+    ModelLoadProgress, ModelLoadStage, ModelLookup, ServedModels,
 };
 use crate::{Serving, anthropic, responses, router};
 
@@ -221,15 +221,16 @@ impl Drop for DropFlag {
 impl ServedModels for Scripted {
     fn invoke(
         &self,
-        model: &str,
+        model: Option<&str>,
         progress: Option<LoadProgress>,
-    ) -> BoxFuture<'_, Result<Box<dyn ModelInvocation>, ServingError>> {
-        let model = model.to_owned();
+    ) -> BoxFuture<'_, Result<BoundInvocation, ServingError>> {
+        let model = model.map(str::to_owned);
         Box::pin(async move {
             self.observed.invocations.fetch_add(1, Ordering::Relaxed);
-            if model != self.model {
+            if model.as_deref() != Some(self.model) {
+                let name = model.as_deref().unwrap_or("<omitted>");
                 return Err(ServingError::Model(ModelUnavailable::NotFound(format!(
-                    "model `{model}` is not served"
+                    "model `{name}` is not served"
                 ))));
             }
             if let Some(progress) = progress {
@@ -246,22 +247,34 @@ impl ServedModels for Scripted {
             if let Some(error) = &self.binding_failure {
                 return Err(error.clone());
             }
-            Ok(Box::new(ScriptedInvocation {
-                script: self.script.clone(),
-                model,
-                observed: self.observed.clone(),
-            }) as Box<dyn ModelInvocation>)
+            let resolved = self.model.to_owned();
+            Ok(BoundInvocation {
+                model: resolved.clone(),
+                invocation: Box::new(ScriptedInvocation {
+                    script: self.script.clone(),
+                    model: resolved,
+                    observed: self.observed.clone(),
+                }) as Box<dyn ModelInvocation>,
+            })
         })
     }
 
-    fn host(&self, model: &str) -> BoxFuture<'_, Result<Arc<dyn HostChat>, ServingError>> {
-        let result = if model == self.model {
+    fn host(
+        &self,
+        lookup: ModelLookup<'_>,
+    ) -> BoxFuture<'_, Result<Arc<dyn HostChat>, ServingError>> {
+        let requested = match lookup {
+            ModelLookup::Inference(model) => model,
+            ModelLookup::Exact(model) => Some(model),
+        };
+        let result = if requested == Some(self.model) {
             Ok(Arc::new(ScriptedHost {
                 observed: self.observed.clone(),
             }) as Arc<dyn HostChat>)
         } else {
+            let name = requested.unwrap_or("<omitted>");
             Err(ServingError::Model(ModelUnavailable::NotFound(format!(
-                "model `{model}` is not installed"
+                "model `{name}` is not installed"
             ))))
         };
         Box::pin(std::future::ready(result))
@@ -3155,4 +3168,170 @@ async fn responses_end_a_call_cut_off_by_the_output_limit_incomplete_in_both_mod
         Value::Array(stream.concluded.await.unwrap()),
         terminal["output"]
     );
+}
+
+/// A model source that resolves omitted or non-canonical model names to its canonical model ID
+/// for inference requests while keeping `ModelLookup::Exact` strict.
+struct ResolvingSource {
+    canonical: String,
+    script: Script,
+    observed: Arc<Observed>,
+}
+
+impl ResolvingSource {
+    fn new(canonical: &str, script: Script) -> Self {
+        Self {
+            canonical: canonical.to_owned(),
+            script,
+            observed: Arc::default(),
+        }
+    }
+}
+
+impl ServedModels for ResolvingSource {
+    fn invoke(
+        &self,
+        model: Option<&str>,
+        _progress: Option<LoadProgress>,
+    ) -> BoxFuture<'_, Result<BoundInvocation, ServingError>> {
+        let requested = model.map(str::to_owned);
+        Box::pin(async move {
+            if let Some(raw) = requested.as_deref() {
+                if raw != self.canonical
+                    && (raw.starts_with("hf:") || raw.starts_with("local:"))
+                {
+                    return Err(ServingError::Model(ModelUnavailable::NotFound(format!(
+                        "Model '{raw}' is not installed. Currently loaded: {}.",
+                        self.canonical
+                    ))));
+                }
+            }
+            Ok(BoundInvocation {
+                model: self.canonical.clone(),
+                invocation: Box::new(ScriptedInvocation {
+                    script: self.script.clone(),
+                    model: self.canonical.clone(),
+                    observed: self.observed.clone(),
+                }) as Box<dyn ModelInvocation>,
+            })
+        })
+    }
+
+    fn host(
+        &self,
+        lookup: ModelLookup<'_>,
+    ) -> BoxFuture<'_, Result<Arc<dyn HostChat>, ServingError>> {
+        let result = match lookup {
+            ModelLookup::Exact(model) if model != self.canonical => {
+                Err(ServingError::Model(ModelUnavailable::NotFound(format!(
+                    "model not found: {model}"
+                ))))
+            }
+            ModelLookup::Inference(Some(raw))
+                if raw != self.canonical
+                    && (raw.starts_with("hf:") || raw.starts_with("local:")) =>
+            {
+                Err(ServingError::Model(ModelUnavailable::NotFound(format!(
+                    "Model '{raw}' is not installed. Currently loaded: {}.",
+                    self.canonical
+                ))))
+            }
+            _ => Ok(Arc::new(ScriptedHost {
+                observed: self.observed.clone(),
+            }) as Arc<dyn HostChat>),
+        };
+        Box::pin(std::future::ready(result))
+    }
+}
+
+#[tokio::test]
+async fn omitted_and_aliased_models_echo_resolved_canonical_id_across_protocols() {
+    let canonical = "hf:unsloth/Qwen3.5-0.8B-GGUF/Qwen3.5-0.8B-Q4_K_M.gguf";
+    let app = || router(Serving::new(Arc::new(ResolvingSource::new(canonical, Script::text("ok")))));
+
+    // Chat completions: omitted model, empty model, generic alias.
+    for body in [
+        json!({ "messages": [{"role": "user", "content": "hi"}] }),
+        json!({ "model": "", "messages": [{"role": "user", "content": "hi"}] }),
+        json!({ "model": "local-model", "messages": [{"role": "user", "content": "hi"}] }),
+    ] {
+        let reply = send(app(), "/v1/chat/completions", &[], body).await;
+        assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+        let parsed: Value = serde_json::from_str(&reply.body).unwrap();
+        assert_eq!(parsed["model"], canonical);
+    }
+
+    // Responses (non-streaming and SSE): omitted model and generic alias.
+    for (body, stream) in [
+        (json!({ "input": "hi" }), false),
+        (json!({ "model": "auto", "input": "hi", "stream": true }), true),
+    ] {
+        let reply = send(app(), "/v1/responses", &[], body).await;
+        assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+        if stream {
+            let events = stream_json(&reply.body);
+            let completed = events.iter().find(|e| e["type"] == "response.completed").unwrap();
+            assert_eq!(completed["response"]["model"], canonical);
+        } else {
+            let parsed: Value = serde_json::from_str(&reply.body).unwrap();
+            assert_eq!(parsed["model"], canonical);
+        }
+    }
+
+    // Anthropic messages: omitted model and third-party Claude name echo canonical model,
+    // while Magnitude-Gateway-Model still takes precedence when set by the gateway proxy.
+    for body in [
+        json!({ "max_tokens": 8, "messages": [{"role": "user", "content": "hi"}] }),
+        json!({ "model": "claude-sonnet-4-5", "max_tokens": 8, "messages": [{"role": "user", "content": "hi"}] }),
+    ] {
+        let reply = send(app(), "/anthropic/v1/messages", ANTHROPIC, body).await;
+        assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+        let parsed: Value = serde_json::from_str(&reply.body).unwrap();
+        assert_eq!(parsed["model"], canonical);
+    }
+    let gateway_override = format!("anthropic-local/{canonical}");
+    let reply = send(
+        app(),
+        "/anthropic/v1/messages",
+        &[
+            ("anthropic-version", "2023-06-01"),
+            ("Magnitude-Gateway-Model", &gateway_override),
+        ],
+        json!({ "model": canonical, "max_tokens": 8, "messages": [{"role": "user", "content": "hi"}] }),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    let parsed: Value = serde_json::from_str(&reply.body).unwrap();
+    assert_eq!(parsed["model"], gateway_override);
+
+    // Anthropic count_tokens accepts omitted and aliased models.
+    let reply = send(
+        app(),
+        "/anthropic/v1/messages/count_tokens",
+        ANTHROPIC,
+        json!({ "model": "claude-sonnet-4-5", "messages": [{"role": "user", "content": "hi"}] }),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+
+    // Internal explicit endpoints remain strict (`Exact`).
+    let reply = send(
+        app(),
+        "/api/v1/chat/templates/apply",
+        &[],
+        json!({ "model": "local-model", "messages": [{"role": "user", "content": "hi"}] }),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::NOT_FOUND, "{}", reply.body);
+
+    // Explicit `hf:` miss does not silently fall back.
+    let reply = send(
+        app(),
+        "/v1/chat/completions",
+        &[],
+        json!({ "model": "hf:missing/repo/file.gguf", "messages": [{"role": "user", "content": "hi"}] }),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::NOT_FOUND, "{}", reply.body);
+    assert!(reply.body.contains("Currently loaded:"), "{}", reply.body);
 }

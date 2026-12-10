@@ -879,7 +879,7 @@ export type ContextRungPreviewEncoded = S.Schema.Encoded<typeof ContextRungPrevi
 
 export const CountTokensRequest = S.Struct({
   messages: S.Array(S.suspend((): S.Schema<Message, MessageEncoded> => Message)),
-  model: S.String,
+  model: S.optionalWith(S.String, { exact: true, as: "Option" }),
   output_config: S.optionalWith(
     S.Union(
       S.Null,
@@ -2247,7 +2247,7 @@ export const MessagesRequest = S.Struct({
   max_tokens: S.Number.pipe(S.int(), S.greaterThanOrEqualTo(0)),
   messages: S.Array(S.suspend((): S.Schema<Message, MessageEncoded> => Message)),
   metadata: S.optionalWith(JsonValue, { exact: true, as: "Option" }),
-  model: S.String,
+  model: S.optionalWith(S.String, { exact: true, as: "Option" }),
   output_config: S.optionalWith(
     S.Union(
       S.Null,
@@ -3390,7 +3390,7 @@ export const ResponseCreateRequest = S.Struct({
     exact: true,
     as: "Option",
   }),
-  model: S.String,
+  model: S.optionalWith(S.String, { exact: true, as: "Option" }),
   parallel_tool_calls: S.optionalWith(S.Union(S.Boolean, S.Null), { exact: true, as: "Option" }),
   previous_response_id: S.optionalWith(S.Union(S.String, S.Null), { exact: true, as: "Option" }),
   prompt_cache_key: S.optionalWith(S.Union(S.String, S.Null), { exact: true, as: "Option" }),

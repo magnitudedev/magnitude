@@ -12,12 +12,12 @@ use magnitude_service_contracts::InventoryError;
 use magnitude_service_contracts::models::ModelLoadStage;
 use magnitude_serving::engine::{EngineHost, EngineInvocation};
 use magnitude_serving::{
-    HostChat, LoadProgress, ModelInvocation, ModelLoadProgress,
-    ModelLoadStage as ProtocolLoadStage, ModelUnavailable, ServedModels, ServingError,
+    BoundInvocation, HostChat, LoadProgress, ModelInvocation, ModelLoadProgress,
+    ModelLoadStage as ProtocolLoadStage, ModelLookup, ModelUnavailable, ServedModels, ServingError,
 };
 
 use crate::residency::LoadingObserver;
-use crate::residency::controller::ModelInstances;
+use crate::residency::controller::{InferenceResolutionError, ModelInstances};
 
 /// Output batches buffered per request on each side of the worker, and the parsed output bound.
 const SESSION_LIMITS: SessionLimits = SessionLimits {
@@ -39,10 +39,10 @@ impl ServiceModels {
 impl ServedModels for ServiceModels {
     fn invoke(
         &self,
-        model: &str,
+        model: Option<&str>,
         progress: Option<LoadProgress>,
-    ) -> BoxFuture<'_, Result<Box<dyn ModelInvocation>, ServingError>> {
-        let model = model.to_owned();
+    ) -> BoxFuture<'_, Result<BoundInvocation, ServingError>> {
+        let model = model.map(str::to_owned);
         let observer = progress.map(|progress| -> LoadingObserver {
             Arc::new(move |stage, fraction, details| {
                 progress(ModelLoadProgress {
@@ -53,25 +53,48 @@ impl ServedModels for ServiceModels {
             })
         });
         Box::pin(async move {
-            let lease = self
+            let (resolved_model, lease) = self
                 .instances
-                .acquire_for_inference(&model, observer)
+                .acquire_for_inference(model.as_deref(), observer)
                 .await
-                .map_err(unavailable)?;
+                .map_err(unavailable_resolution)?;
             let (resident, release) = lease.into_parts();
             let invocation = Invocation {
                 host: resident.host,
                 engine: resident.client,
                 release: ReleaseGuard::new(release),
             };
-            Ok(Box::new(EngineInvocation::new(invocation, SESSION_LIMITS)) as Box<dyn ModelInvocation>)
+            Ok(BoundInvocation {
+                model: resolved_model.to_string(),
+                invocation: Box::new(EngineInvocation::new(invocation, SESSION_LIMITS))
+                    as Box<dyn ModelInvocation>,
+            })
         })
     }
 
-    fn host(&self, model: &str) -> BoxFuture<'_, Result<Arc<dyn HostChat>, ServingError>> {
-        let model = model.to_owned();
+    fn host(
+        &self,
+        lookup: ModelLookup<'_>,
+    ) -> BoxFuture<'_, Result<Arc<dyn HostChat>, ServingError>> {
+        enum OwnedLookup {
+            Inference(Option<String>),
+            Exact(String),
+        }
+        let lookup = match lookup {
+            ModelLookup::Inference(model) => OwnedLookup::Inference(model.map(str::to_owned)),
+            ModelLookup::Exact(model) => OwnedLookup::Exact(model.to_owned()),
+        };
         Box::pin(async move {
-            let host = self.instances.host(&model).await.map_err(unavailable)?;
+            let host = match lookup {
+                OwnedLookup::Inference(model) => self
+                    .instances
+                    .host_for_inference(model.as_deref())
+                    .await
+                    .map_err(unavailable_resolution)?,
+                OwnedLookup::Exact(model) => {
+                    self.instances.host(&model).await.map_err(unavailable)?
+                }
+            };
             Ok(Arc::new(EngineHost::new(host)) as Arc<dyn HostChat>)
         })
     }
@@ -90,19 +113,27 @@ fn protocol_stage(stage: ModelLoadStage) -> ProtocolLoadStage {
     }
 }
 
+fn unavailable_resolution(error: InferenceResolutionError) -> ServingError {
+    match error {
+        InferenceResolutionError::NotFound(message) => {
+            ServingError::Model(ModelUnavailable::NotFound(message))
+        }
+        InferenceResolutionError::Inventory(error) => unavailable(error),
+    }
+}
+
 /// Why the service could not bind a model, in the protocol layer's terms.
 fn unavailable(error: InventoryError) -> ServingError {
+    let formatted = error.to_string();
     ServingError::Model(match error {
-        InventoryError::InvalidId(message) | InventoryError::InvalidRequest(message) => {
-            ModelUnavailable::InvalidModel(message)
+        InventoryError::InvalidId(_) | InventoryError::InvalidRequest(_) => {
+            ModelUnavailable::InvalidModel(formatted)
         }
-        InventoryError::NotFound(message) => ModelUnavailable::NotFound(message),
-        InventoryError::NotReady(message) => ModelUnavailable::NotReady(message),
-        InventoryError::Busy(message) | InventoryError::Loaded(message) => {
-            ModelUnavailable::Busy(message)
-        }
-        InventoryError::Unsupported(message) => ModelUnavailable::Unsupported(message),
-        InventoryError::Integrity(message) => ModelUnavailable::Integrity(message),
+        InventoryError::NotFound(_) => ModelUnavailable::NotFound(formatted),
+        InventoryError::NotReady(_) => ModelUnavailable::NotReady(formatted),
+        InventoryError::Busy(_) | InventoryError::Loaded(_) => ModelUnavailable::Busy(formatted),
+        InventoryError::Unsupported(_) => ModelUnavailable::Unsupported(formatted),
+        InventoryError::Integrity(_) => ModelUnavailable::Integrity(formatted),
         InventoryError::DoesNotFit(message) => ModelUnavailable::DoesNotFit(message),
         InventoryError::ModelUnsupported { message, .. } => ModelUnavailable::Operation {
             code: "model_unsupported".to_owned(),
@@ -121,11 +152,11 @@ fn unavailable(error: InventoryError) -> ServingError {
             message,
             retryable,
         },
-        error @ (InventoryError::DeletionUnsafe(_)
+        InventoryError::DeletionUnsafe(_)
         | InventoryError::Io(_)
         | InventoryError::Upstream(_)
         | InventoryError::ConcurrentMutation(_)
-        | InventoryError::Internal(_)) => ModelUnavailable::Internal(error.to_string()),
+        | InventoryError::Internal(_) => ModelUnavailable::Internal(formatted),
     })
 }
 
@@ -157,7 +188,7 @@ mod tests {
         );
         assert_eq!(
             unavailable(InventoryError::NotFound("absent".to_owned())),
-            ServingError::Model(ModelUnavailable::NotFound("absent".to_owned()))
+            ServingError::Model(ModelUnavailable::NotFound("model not found: absent".to_owned()))
         );
     }
 

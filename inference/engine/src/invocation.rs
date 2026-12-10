@@ -94,6 +94,28 @@ impl SingleEngine {
     pub fn name(&self) -> &str {
         &self.name
     }
+
+    /// Resolve an inference protocol model request against this standalone
+    /// engine's single served model: exact matches succeed, explicit canonical
+    /// (`hf:` / `local:`) mismatches fail with `UnknownModel`, and omitted or
+    /// generic/third-party names route to the served model.
+    pub fn resolve_inference(&self, model: Option<&str>) -> Result<Invocation, InvocationError> {
+        let requested = model.map(str::trim).filter(|value| !value.is_empty());
+        if let Some(requested) = requested {
+            if requested != self.name
+                && (requested.starts_with("hf:") || requested.starts_with("local:"))
+            {
+                return Err(InvocationError::UnknownModel {
+                    model: requested.to_owned(),
+                });
+            }
+        }
+        Ok(Invocation {
+            host: self.host.clone(),
+            engine: self.engine.clone(),
+            release: ReleaseGuard::none(),
+        })
+    }
 }
 
 impl InvocationSource for SingleEngine {

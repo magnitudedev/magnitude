@@ -86,21 +86,47 @@ pub struct ModelLoadProgress {
 /// Observes model loading.
 pub type LoadProgress = Arc<dyn Fn(ModelLoadProgress) + Send + Sync>;
 
+/// How a caller names the model it wants to reach.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ModelLookup<'a> {
+    /// Inference protocol request: explicit canonical/legacy model IDs resolve
+    /// strictly; omitted, empty, or non-canonical names resolve to the active
+    /// model (currently loaded/loading, or sole servable installed model).
+    Inference(Option<&'a str>),
+    /// Explicit identity lookup (properties, template application): must match
+    /// a canonical or legacy model ID strictly and never fall back.
+    Exact(&'a str),
+}
+
+/// One bound model generation paired with the canonical model ID serving it.
+pub struct BoundInvocation {
+    pub model: String,
+    pub invocation: Box<dyn ModelInvocation>,
+}
+
+/// Normalize a protocol `model` field: trim whitespace and treat empty values as omitted.
+pub(crate) fn normalize_model(model: Option<String>) -> Option<String> {
+    model.and_then(|value| {
+        let trimmed = value.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_owned())
+    })
+}
+
 /// The models a router serves.
 pub trait ServedModels: Send + Sync + 'static {
-    /// Bind a generation to the model `model` names, loading it if the source
-    /// manages residency. The binding is to one exact model generation and
-    /// releases its guard when the returned invocation (and every generation
-    /// it started) ends.
+    /// Bind a generation to the model `model` names (or the active model when
+    /// omitted or non-canonical), loading it if the source manages residency.
+    /// The binding is to one exact model generation and releases its guard when
+    /// the returned invocation (and every generation it started) ends.
     fn invoke(
         &self,
-        model: &str,
+        model: Option<&str>,
         progress: Option<LoadProgress>,
-    ) -> BoxFuture<'_, Result<Box<dyn ModelInvocation>, ServingError>>;
+    ) -> BoxFuture<'_, Result<BoundInvocation, ServingError>>;
 
     /// The model's host chat semantics for operations that never lease or
-    /// load: counting, template application.
-    fn host(&self, model: &str) -> BoxFuture<'_, Result<Arc<dyn HostChat>, ServingError>>;
+    /// load: counting, template application, properties.
+    fn host(&self, lookup: ModelLookup<'_>) -> BoxFuture<'_, Result<Arc<dyn HostChat>, ServingError>>;
 }
 
 /// One bound model generation.

@@ -377,6 +377,9 @@ enum ResidencyCommand<R> {
     Snapshot {
         reply: tokio::sync::oneshot::Sender<ModelInstancesSnapshot>,
     },
+    ActiveModel {
+        reply: tokio::sync::oneshot::Sender<Option<ModelId>>,
+    },
     ReleasePackages {
         package_ids: Vec<ModelPackageId>,
         loaded: LoadedPackages,
@@ -547,6 +550,16 @@ impl<R: Send + 'static> ResidencyClient<R> {
         let (reply, response) = tokio::sync::oneshot::channel();
         self.commands
             .send(ResidencyCommand::Snapshot { reply })
+            .map_err(|_| owner_stopped())?;
+        response.await.map_err(|_| owner_stopped())
+    }
+
+    /// The currently active model ID for inference fallback: the `Ready` or `Loading` model, or
+    /// the next queued replacement if one is pending.
+    pub async fn active_model(&self) -> Result<Option<ModelId>, InventoryError> {
+        let (reply, response) = tokio::sync::oneshot::channel();
+        self.commands
+            .send(ResidencyCommand::ActiveModel { reply })
             .map_err(|_| owner_stopped())?;
         response.await.map_err(|_| owner_stopped())
     }
@@ -891,6 +904,9 @@ impl<D: ModelResidencyDriver> ModelResidency<D> {
             }
             ResidencyCommand::Snapshot { reply } => {
                 let _ = reply.send(self.snapshot());
+            }
+            ResidencyCommand::ActiveModel { reply } => {
+                let _ = reply.send(self.active_model());
             }
             ResidencyCommand::ReleasePackages { package_ids, loaded, reply } => {
                 self.release_packages(&package_ids, loaded, reply);
@@ -1923,6 +1939,22 @@ impl<D: ModelResidencyDriver> ModelResidency<D> {
             .send(ModelInstancesInvalidation {
                 revision: self.revision,
             });
+    }
+
+    fn active_model(&self) -> Option<ModelId> {
+        match &self.state {
+            ResidencyState::Ready(ready) => self
+                .queue
+                .front()
+                .map(|waiter| waiter.target.model_id.clone())
+                .or_else(|| Some(ready.instance.model_id.clone())),
+            ResidencyState::Loading(loading) => Some(loading.instance.model_id.clone()),
+            ResidencyState::Releasing(_) => self
+                .queue
+                .front()
+                .map(|waiter| waiter.target.model_id.clone()),
+            ResidencyState::Vacant => None,
+        }
     }
 
     fn snapshot(&self) -> ModelInstancesSnapshot {
@@ -3821,4 +3853,66 @@ mod tests {
         actor.abort();
     }
 
+    #[tokio::test]
+    async fn active_model_tracks_loading_ready_and_queued_replacement() {
+        let (client, mut loads, _, actor) = test_residency(false);
+
+        // Vacant -> None.
+        assert_eq!(client.active_model().await.unwrap(), None);
+
+        // Loading model-a -> Some(model-a).
+        let target_a = test_target("model-a");
+        let target_b = test_target("model-b");
+        let model_a = target_a.model_id.clone();
+        let model_b = target_b.model_id.clone();
+        let load_a = tokio::spawn({
+            let client = client.clone();
+            let target_a = target_a.clone();
+            async move { client.acquire(target_a, ResidencyAcquisition::Warm).await }
+        });
+        let (instance_a, _) = loads.recv().await.expect("model-a load started");
+        assert_eq!(client.active_model().await.unwrap(), Some(model_a.clone()));
+
+        // Ready model-a -> Some(model-a).
+        let worker_a = Arc::new(TestResidencyWorker::default());
+        client.load_completion().finish(
+            instance_a.clone(),
+            Ok(PreparedResidency {
+                package_ids: vec![ModelPackageId("pkg-model-a".to_owned())],
+                allocation: allocation(1),
+                device: test_device(),
+                devices: Vec::new(),
+                mesh: None,
+                worker: worker_a,
+                resident: "model-a".to_owned(),
+            }),
+        );
+        let _ = load_a.await.unwrap().expect("model-a ready");
+        assert_eq!(client.active_model().await.unwrap(), Some(model_a.clone()));
+
+        // Hold a lease on model-a and queue replacement for model-b -> active_model switches to incoming model-b.
+        let ResidencyGrant::Lease(lease_a) = client
+            .acquire(target_a, ResidencyAcquisition::Inference { progress: None })
+            .await
+            .expect("lease model-a")
+        else {
+            panic!("expected lease");
+        };
+        let load_b = tokio::spawn({
+            let client = client.clone();
+            async move { client.acquire(target_b, ResidencyAcquisition::Warm).await }
+        });
+        // Give the actor a turn to enqueue model-b while model-a is still leased.
+        tokio::task::yield_now().await;
+        assert_eq!(client.active_model().await.unwrap(), Some(model_b.clone()));
+
+        // Drop lease -> model-a releases and model-b starts loading -> active_model remains model-b.
+        drop(lease_a);
+        let (instance_b, _) = loads.recv().await.expect("model-b load started");
+        assert_eq!(client.active_model().await.unwrap(), Some(model_b.clone()));
+
+        client.stop(instance_b).await.expect("cleanup stop");
+        let _ = load_b.await;
+        actor.abort();
+    }
 }

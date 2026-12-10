@@ -2243,8 +2243,8 @@ mod tests {
         ModelAssessmentsInvalidation, ModelInstanceAllocation, ModelInstanceLifecycle,
     };
     use magnitude_serving::{
-        HostChat, LoadProgress, ModelInvocation, ModelUnavailable, ServedModels, Serving,
-        ServingError,
+        BoundInvocation, HostChat, LoadProgress, ModelLookup, ModelUnavailable, ServedModels,
+        Serving, ServingError,
     };
     use serde_json::{Value, json};
     use tower::ServiceExt;
@@ -2255,15 +2255,21 @@ mod tests {
     impl ServedModels for NoModels {
         fn invoke(
             &self,
-            model: &str,
+            model: Option<&str>,
             _progress: Option<LoadProgress>,
-        ) -> BoxFuture<'_, Result<Box<dyn ModelInvocation>, ServingError>> {
-            let model = model.to_owned();
+        ) -> BoxFuture<'_, Result<BoundInvocation, ServingError>> {
+            let model = model.unwrap_or_default().to_owned();
             Box::pin(async move { Err(ServingError::Model(ModelUnavailable::NotFound(model))) })
         }
 
-        fn host(&self, model: &str) -> BoxFuture<'_, Result<Arc<dyn HostChat>, ServingError>> {
-            let model = model.to_owned();
+        fn host(
+            &self,
+            lookup: ModelLookup<'_>,
+        ) -> BoxFuture<'_, Result<Arc<dyn HostChat>, ServingError>> {
+            let model = match lookup {
+                ModelLookup::Inference(model) => model.unwrap_or_default().to_owned(),
+                ModelLookup::Exact(model) => model.to_owned(),
+            };
             Box::pin(async move { Err(ServingError::Model(ModelUnavailable::NotFound(model))) })
         }
     }

@@ -13,7 +13,7 @@ use axum::routing::{get, post};
 use futures_util::future::BoxFuture;
 use magnitude_engine::chat::SessionLimits;
 use magnitude_engine::composition::{EngineConfiguration, start_in_process};
-use magnitude_engine::invocation::{InvocationSource, SingleEngine};
+use magnitude_engine::invocation::SingleEngine;
 use magnitude_engine::options::{
     DraftPolicy, ExecutionManifest, ModelMethod, ModelPolicy, PackageOptions, ProjectorSelection,
     standard_service_limits,
@@ -25,7 +25,8 @@ use magnitude_executor::platform::{DeviceRequest, ReleaseRate};
 use magnitude_executor::{ExecutionPath, WeightBound, TuningSettings};
 use magnitude_serving::engine::{EngineHost, EngineInvocation};
 use magnitude_serving::{
-    HostChat, LoadProgress, ModelInvocation, ServedModels, Serving, ServingError,
+    BoundInvocation, HostChat, LoadProgress, ModelInvocation, ModelLookup, ModelUnavailable,
+    ServedModels, Serving, ServingError,
 };
 use magnitude_state::KvCodec;
 use serde_json::json;
@@ -232,23 +233,58 @@ struct Standalone {
 impl ServedModels for Standalone {
     fn invoke(
         &self,
-        model: &str,
+        model: Option<&str>,
         _progress: Option<LoadProgress>,
-    ) -> BoxFuture<'_, Result<Box<dyn ModelInvocation>, ServingError>> {
-        let model = model.to_owned();
+    ) -> BoxFuture<'_, Result<BoundInvocation, ServingError>> {
+        let model = model.map(str::to_owned);
         Box::pin(async move {
-            let invocation = self.engine.resolve(&model).await?;
-            Ok(Box::new(EngineInvocation::new(invocation, self.limits))
-                as Box<dyn ModelInvocation>)
+            let invocation = self.engine.resolve_inference(model.as_deref()).map_err(|error| {
+                match error {
+                    magnitude_engine::invocation::InvocationError::UnknownModel { model } => {
+                        ServingError::Model(ModelUnavailable::NotFound(format!(
+                            "Model '{model}' is not served. Available model: '{}'.",
+                            self.engine.name()
+                        )))
+                    }
+                    other => ServingError::from(other),
+                }
+            })?;
+            Ok(BoundInvocation {
+                model: self.engine.name().to_owned(),
+                invocation: Box::new(EngineInvocation::new(invocation, self.limits))
+                    as Box<dyn ModelInvocation>,
+            })
         })
     }
 
-    fn host(&self, model: &str) -> BoxFuture<'_, Result<Arc<dyn HostChat>, ServingError>> {
-        let model = model.to_owned();
-        Box::pin(async move {
-            let invocation = self.engine.resolve(&model).await?;
-            Ok(Arc::new(EngineHost::new(invocation.host)) as Arc<dyn HostChat>)
-        })
+    fn host(
+        &self,
+        lookup: ModelLookup<'_>,
+    ) -> BoxFuture<'_, Result<Arc<dyn HostChat>, ServingError>> {
+        let result = match lookup {
+            ModelLookup::Inference(model) => self.engine.resolve_inference(model),
+            ModelLookup::Exact(model) => {
+                // SingleEngine::resolve is synchronous.
+                if model == self.engine.name() {
+                    self.engine.resolve_inference(Some(model))
+                } else {
+                    Err(magnitude_engine::invocation::InvocationError::UnknownModel {
+                        model: model.to_owned(),
+                    })
+                }
+            }
+        }
+        .map(|invocation| Arc::new(EngineHost::new(invocation.host)) as Arc<dyn HostChat>)
+        .map_err(|error| match error {
+            magnitude_engine::invocation::InvocationError::UnknownModel { model } => {
+                ServingError::Model(ModelUnavailable::NotFound(format!(
+                    "Model '{model}' is not served. Available model: '{}'.",
+                    self.engine.name()
+                )))
+            }
+            other => ServingError::from(other),
+        });
+        Box::pin(std::future::ready(result))
     }
 }
 

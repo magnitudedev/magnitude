@@ -46,7 +46,7 @@ use magnitude_service_models::{
     ManagedModelStore, ModelDomainResolver, ReleaseCatalog, managed_model_services,
 };
 use magnitude_service_utils::owner::Owner;
-use magnitude_serving::{HostChat, LoadProgress, ModelInvocation, ServedModels, ServingError};
+use magnitude_serving::{BoundInvocation, HostChat, LoadProgress, ModelLookup, ServedModels, ServingError};
 use tokio::sync::{Mutex, watch};
 
 use crate::assessment::assessor::{EngineHeaderVerdicts, ModelAssessor};
@@ -1357,18 +1357,34 @@ impl ModelInstanceController for SwappableRuntime {
 impl ServedModels for SwappableRuntime {
     fn invoke(
         &self,
-        model: &str,
+        model: Option<&str>,
         progress: Option<LoadProgress>,
-    ) -> BoxFuture<'_, Result<Box<dyn ModelInvocation>, ServingError>> {
+    ) -> BoxFuture<'_, Result<BoundInvocation, ServingError>> {
         let active = self.active();
-        let model = model.to_owned();
-        Box::pin(async move { active.serving.invoke(&model, progress).await })
+        let model = model.map(str::to_owned);
+        Box::pin(async move { active.serving.invoke(model.as_deref(), progress).await })
     }
 
-    fn host(&self, model: &str) -> BoxFuture<'_, Result<Arc<dyn HostChat>, ServingError>> {
+    fn host(
+        &self,
+        lookup: ModelLookup<'_>,
+    ) -> BoxFuture<'_, Result<Arc<dyn HostChat>, ServingError>> {
+        enum OwnedLookup {
+            Inference(Option<String>),
+            Exact(String),
+        }
         let active = self.active();
-        let model = model.to_owned();
-        Box::pin(async move { active.serving.host(&model).await })
+        let owned = match lookup {
+            ModelLookup::Inference(model) => OwnedLookup::Inference(model.map(str::to_owned)),
+            ModelLookup::Exact(model) => OwnedLookup::Exact(model.to_owned()),
+        };
+        Box::pin(async move {
+            let lookup = match &owned {
+                OwnedLookup::Inference(model) => ModelLookup::Inference(model.as_deref()),
+                OwnedLookup::Exact(model) => ModelLookup::Exact(model.as_str()),
+            };
+            active.serving.host(lookup).await
+        })
     }
 }
 

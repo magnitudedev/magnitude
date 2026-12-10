@@ -97,7 +97,9 @@ mod schema {
 
     #[derive(Debug, Deserialize, ToSchema)]
     pub struct ResponseCreateRequest {
-        pub model: String,
+        #[serde(default)]
+        #[schema(nullable = false)]
+        pub model: Option<String>,
         pub input: ResponseInput,
         pub instructions: Option<String>,
         pub max_output_tokens: Option<u32>,
@@ -755,6 +757,10 @@ impl StreamProjector {
         }
     }
 
+    pub(crate) fn set_model(&mut self, model: String) {
+        self.model = model;
+    }
+
     fn next_output_index(&mut self) -> usize {
         let index = self.next_output_index;
         self.next_output_index += 1;
@@ -1338,7 +1344,7 @@ impl ToSchema for ResponseTool {
 }
 
 pub struct AdaptedResponseRequest {
-    pub model: String,
+    pub model: Option<String>,
     pub request: GenerationRequest,
     pub projection: ResponseProjection,
 }
@@ -1349,9 +1355,7 @@ fn invalid(error: magnitude_chat::ChatError) -> ApiError {
 
 pub fn adapt(request: ResponseCreateRequest) -> Result<AdaptedResponseRequest, ApiError> {
     let mut projection = response_projection(&request);
-    if request.model.is_empty() {
-        return Err(ApiError::invalid("model is required"));
-    }
+    let model = crate::source::normalize_model(request.model);
     if request.store == Some(true) {
         return Err(ApiError::invalid(
             "store is not supported by this local runtime",
@@ -1457,7 +1461,7 @@ pub fn adapt(request: ResponseCreateRequest) -> Result<AdaptedResponseRequest, A
         ..SamplingRequest::default()
     })?;
     Ok(AdaptedResponseRequest {
-        model: request.model,
+        model,
         request: GenerationRequest {
             input: ChatInput {
                 conversation,
@@ -1882,18 +1886,18 @@ pub async fn responses(
     let adapted = adapt(request)?;
     let id = state.next_id("resp_icn_");
     let created_at = unix_timestamp();
-    let invocation = state
+    let bound = state
         .models
-        .invoke(&adapted.model, None)
+        .invoke(adapted.model.as_deref(), None)
         .await
         .map_err(|error| ApiError::from(error).with_param("model"))?;
-    let (output, completion) = collect(invocation.generate(adapted.request))
+    let (output, completion) = collect(bound.invocation.generate(adapted.request))
         .await
         .map_err(|error| ApiError::from(error).with_param("input"))?;
     let response = Json(from_result(
         &id,
         created_at,
-        &adapted.model,
+        &bound.model,
         &adapted.projection,
         &output,
         &completion,
@@ -1963,20 +1967,20 @@ pub(crate) async fn start_response_stream(
     let include_progress = include_progress(headers);
     let (sender, events) = mpsc::channel::<Map<String, Value>>(32);
     let (concluded_sender, concluded) = oneshot::channel();
-    let projector = StreamProjector::new(
-        id.clone(),
-        created_at,
-        adapted.model.clone(),
-        sender.clone(),
-        adapted.projection,
-        concluded_sender,
-    );
     let response = ResponseStream {
         id: id.clone(),
         events: ResponseEvents::new(events),
         concluded,
     };
     if include_progress {
+        let mut projector = StreamProjector::new(
+            id.clone(),
+            created_at,
+            adapted.model.clone().unwrap_or_else(|| "default".to_owned()),
+            sender.clone(),
+            adapted.projection,
+            concluded_sender,
+        );
         let progress_id = id.clone();
         let progress: LoadProgress = Arc::new(move |load| {
             send_loading_progress(&sender, &progress_id, load);
@@ -1985,13 +1989,14 @@ pub(crate) async fn start_response_stream(
             if projector.created().await.is_err() {
                 return;
             }
-            let invocation = tokio::select! {
-                result = state.models.invoke(&adapted.model, Some(progress)) => result,
+            let bound = tokio::select! {
+                result = state.models.invoke(adapted.model.as_deref(), Some(progress)) => result,
                 _ = projector.sender.closed() => return,
             };
-            match invocation {
-                Ok(invocation) => {
-                    let stream = invocation.generate(adapted.request);
+            match bound {
+                Ok(bound) => {
+                    projector.set_model(bound.model);
+                    let stream = bound.invocation.generate(adapted.request);
                     project(stream, Vec::new(), projector, true).await;
                 }
                 Err(error) => projector.fail(&ApiError::from(error).body).await,
@@ -1999,12 +2004,20 @@ pub(crate) async fn start_response_stream(
         });
         return Ok(response);
     }
-    let invocation = state
+    let bound = state
         .models
-        .invoke(&adapted.model, None)
+        .invoke(adapted.model.as_deref(), None)
         .await
         .map_err(|error| ApiError::from(error).with_param("model"))?;
-    let mut stream = invocation.generate(adapted.request);
+    let projector = StreamProjector::new(
+        id.clone(),
+        created_at,
+        bound.model,
+        sender,
+        adapted.projection,
+        concluded_sender,
+    );
+    let mut stream = bound.invocation.generate(adapted.request);
     let (_, before) = admitted(&mut stream)
         .await
         .map_err(|error| ApiError::from(error).with_param("input"))?;
