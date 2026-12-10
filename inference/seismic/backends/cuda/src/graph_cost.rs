@@ -35,9 +35,9 @@ use crate::CudaPtxPrograms;
 use seismic_compiler::errors::ExecutionError;
 use seismic_native_target::{ProgramEntry, ProgramSource};
 use seismic_compiler::graph_cost::{GraphCensus, GraphCost};
-use std::collections::BTreeMap;
-use std::ffi::c_void;
-use std::sync::Mutex;
+use std::collections::{BTreeMap, HashMap};
+use std::ffi::{c_int, c_void};
+use std::sync::{Mutex, OnceLock};
 
 /// The granules each measurement spans at least: each term is resolved to
 /// a granule in this many, what the free memory's granular readings allow.
@@ -64,6 +64,140 @@ pub const UNMEASURED: GraphCost = GraphCost::Pooled { graph: 256 << 10, launch: 
 
 /// Each device's measured cost ([`graph_cost`]), by ordinal.
 static COSTS: Mutex<BTreeMap<u32, GraphCost>> = Mutex::new(BTreeMap::new());
+
+/// `CUDA_ERROR_NOT_SUPPORTED`.
+const CUDA_ERROR_NOT_SUPPORTED: i32 = 801;
+
+/// Why a CUDA device's driver failed the minimal graph-support probe required
+/// for execution and graph-memory measurement.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum GraphSupportError {
+    /// A required CUDA graph driver entry point is absent from the loaded library.
+    MissingSymbol(&'static str),
+    /// The driver returned `CUDA_ERROR_NOT_SUPPORTED` (801) for a required
+    /// graph operation (for example ZLUDA shims that stub `cuGraphAddKernelNode`
+    /// or `cuGraphCreate`).
+    Unsupported(driver::DriverError),
+    /// Another driver or JIT error prevented the minimal graph lifecycle from
+    /// completing.
+    ProbeFailed(String),
+    /// The device is transiently busy; never cached across discovery refreshes.
+    Busy(String),
+}
+
+/// Process-wide cache of permanent CUDA graph-support probe outcomes per device
+/// ordinal. Transient `Busy` results are not cached so a later discovery retry
+/// can re-probe once the device becomes free.
+static GRAPH_SUPPORT: OnceLock<Mutex<HashMap<u32, Result<(), GraphSupportError>>>> =
+    OnceLock::new();
+
+/// Verify that `driver` exposes every CUDA graph entry point that execution
+/// and graph-memory measurement unconditionally call.
+fn required_graph_symbols(driver: &driver::Driver) -> Result<(), &'static str> {
+    let required: [(&'static str, bool); 9] = [
+        ("cuGraphCreate", driver.graph_create.is_some()),
+        ("cuGraphAddKernelNode_v2", driver.graph_add_kernel_node.is_some()),
+        ("cuGraphInstantiateWithFlags", driver.graph_instantiate.is_some()),
+        ("cuGraphDestroy", driver.graph_destroy.is_some()),
+        ("cuGraphExecDestroy", driver.graph_exec_destroy.is_some()),
+        (
+            "cuGraphExecKernelNodeSetParams_v2",
+            driver.graph_exec_kernel_node_set_params.is_some(),
+        ),
+        ("cuGraphNodeSetEnabled", driver.graph_node_set_enabled.is_some()),
+        ("cuGraphUpload", driver.graph_upload.is_some()),
+        ("cuGraphLaunch", driver.enqueue.has_graph_launch()),
+    ];
+    for (symbol, present) in required {
+        if !present {
+            return Err(symbol);
+        }
+    }
+    Ok(())
+}
+
+fn classify_driver_error(error: driver::DriverError) -> GraphSupportError {
+    if error.code == CUDA_ERROR_NOT_SUPPORTED {
+        GraphSupportError::Unsupported(error)
+    } else if error.is_busy() {
+        GraphSupportError::Busy(error.to_string())
+    } else {
+        GraphSupportError::ProbeFailed(error.to_string())
+    }
+}
+
+/// Exercise the minimal CUDA graph lifecycle on `ordinal` in a temporary
+/// primary context: module load of the empty calibration kernel, graph create,
+/// kernel node add, instantiate, kernel-node param update, node enable toggle,
+/// upload, launch, and synchronize. Releasing the temporary context tears down
+/// the probe's resources when no live context is held.
+fn probe_graph_support_live(ordinal: u32) -> Result<(), GraphSupportError> {
+    let driver = driver::Driver::load().map_err(GraphSupportError::ProbeFailed)?;
+    required_graph_symbols(&driver).map_err(GraphSupportError::MissingSymbol)?;
+    let ordinal_c = c_int::try_from(ordinal)
+        .map_err(|_| GraphSupportError::ProbeFailed(format!("ordinal {ordinal} exceeds the driver ABI")))?;
+    let context = driver::Context::retain(driver, ordinal_c).map_err(classify_driver_error)?;
+    let (source, entry) = KERNEL;
+    let (_module, functions) = driver::load_module(&context, source.as_bytes(), &[entry]).map_err(|error| {
+        match error {
+            driver::JitError::Driver(err) | driver::JitError::Toolchain { error: err, .. } => {
+                classify_driver_error(err)
+            }
+            driver::JitError::MalformedImage(detail) => GraphSupportError::ProbeFailed(detail),
+        }
+    })?;
+    let mut word = [0u8; 8];
+    let mut parameters = [word.as_mut_ptr().cast::<c_void>()];
+    let launch = node(functions[0], &mut parameters);
+    let mut graph = driver::Graph::new(&context).map_err(classify_driver_error)?;
+    graph
+        .push_kernel(&launch, Edge::Complete, &[])
+        .map_err(classify_driver_error)?;
+    let exec = graph.instantiate().map_err(classify_driver_error)?;
+    exec.set_kernel(graph.node(0), &launch)
+        .map_err(classify_driver_error)?;
+    exec.set_enabled(graph.node(0), false)
+        .map_err(classify_driver_error)?;
+    exec.set_enabled(graph.node(0), true)
+        .map_err(classify_driver_error)?;
+    let stream = driver::Stream::new(&context).map_err(classify_driver_error)?;
+    exec.upload(&stream).map_err(classify_driver_error)?;
+    exec.launch(&stream).map_err(classify_driver_error)?;
+    stream.synchronize_direct().map_err(classify_driver_error)?;
+    Ok(())
+}
+
+/// Probe and cache whether `ordinal`'s CUDA driver supports the graph
+/// operations required by Magnitude's CUDA backend. Runs at most once per
+/// process per ordinal for any permanent outcome (`Ok` or unsupported/failed),
+/// so discovery rejects incomplete CUDA shims (such as ZLUDA returning
+/// `CUDA_ERROR_NOT_SUPPORTED` 801) before automatic selection commits to CUDA.
+pub(crate) fn probe_graph_support(ordinal: u32) -> Result<(), GraphSupportError> {
+    probe_graph_support_cached(ordinal, probe_graph_support_live)
+}
+
+fn probe_graph_support_cached(
+    ordinal: u32,
+    probe: impl FnOnce(u32) -> Result<(), GraphSupportError>,
+) -> Result<(), GraphSupportError> {
+    let cache = GRAPH_SUPPORT.get_or_init(Mutex::default);
+    {
+        let guard = cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(cached) = guard.get(&ordinal) {
+            return cached.clone();
+        }
+    }
+    let outcome = probe(ordinal);
+    if !matches!(outcome, Err(GraphSupportError::Busy(_))) {
+        let mut guard = cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.insert(ordinal, outcome.clone());
+    }
+    outcome
+}
 
 /// What graphs instantiated on `device` hold, measured on its first call
 /// in the process and kept for the device's ordinal after.
@@ -972,5 +1106,77 @@ mod tests {
             with_measured * 3 < with_fallback * 2,
             "measured cost ({with_measured}) must stay far below UNMEASURED fallback ({with_fallback})"
         );
+    }
+
+    #[test]
+    fn graph_support_probe_classifies_not_supported_and_caches_permanent_outcomes() {
+        let not_supported = driver::DriverError {
+            operation: "kernel graph node",
+            code: CUDA_ERROR_NOT_SUPPORTED,
+            description: "operation not supported".into(),
+        };
+        assert_eq!(
+            classify_driver_error(not_supported.clone()),
+            GraphSupportError::Unsupported(not_supported.clone())
+        );
+
+        let busy_ordinal = u32::MAX - 101;
+        let mut calls = 0u32;
+        assert!(matches!(
+            probe_graph_support_cached(busy_ordinal, |_| {
+                calls += 1;
+                Err(GraphSupportError::Busy("busy".into()))
+            }),
+            Err(GraphSupportError::Busy(_))
+        ));
+        // Transient Busy must NOT be cached so the next discovery retries.
+        assert_eq!(
+            probe_graph_support_cached(busy_ordinal, |_| {
+                calls += 1;
+                Ok(())
+            }),
+            Ok(())
+        );
+        // Permanent Ok IS cached so subsequent discovery refreshes do not re-probe.
+        assert_eq!(
+            probe_graph_support_cached(busy_ordinal, |_| {
+                calls += 1;
+                panic!("cached Ok outcome must not re-run probe")
+            }),
+            Ok(())
+        );
+        assert_eq!(calls, 2);
+
+        // Permanent Unsupported (e.g. ZLUDA error 801) IS cached.
+        let zluda_ordinal = u32::MAX - 102;
+        let mut zluda_calls = 0u32;
+        assert_eq!(
+            probe_graph_support_cached(zluda_ordinal, |_| {
+                zluda_calls += 1;
+                Err(GraphSupportError::Unsupported(not_supported.clone()))
+            }),
+            Err(GraphSupportError::Unsupported(not_supported.clone()))
+        );
+        assert_eq!(
+            probe_graph_support_cached(zluda_ordinal, |_| {
+                zluda_calls += 1;
+                panic!("cached Unsupported outcome must not re-run probe")
+            }),
+            Err(GraphSupportError::Unsupported(not_supported))
+        );
+        assert_eq!(zluda_calls, 1);
+    }
+
+    /// On a live CUDA device, the graph-support probe completes cleanly end to
+    /// end (module load, graph create, kernel node, instantiate, set_kernel,
+    /// set_enabled, upload, launch, synchronize).
+    #[test]
+    fn live_cuda_device_passes_graph_support_probe() {
+        let Some((_exclusive, opened)) = crate::test_device() else {
+            return;
+        };
+        let ordinal = opened.service.ordinal();
+        probe_graph_support_live(ordinal).expect("healthy CUDA device must pass graph probe");
+        probe_graph_support(ordinal).expect("cached CUDA graph probe must succeed");
     }
 }

@@ -873,3 +873,52 @@ fn vulkan_vmm_vision_and_q3k_form_for_amd_proprietary() {
         requests.len()
     );
 }
+
+/// Regression check for Issue #458: Vulkan `readout_project_rows` with `I = 1`
+/// (`readout_project_rows_gather_choice`) must honor `SEISMIC_TUNE_GATHER_LANES`
+/// (never hardcode 32 lanes) and form valid SPIR-V under default,
+/// `AMD_PROPRIETARY`, and `MESA_RADV` formation targets.
+#[test]
+fn vulkan_readout_project_rows_gather_choice_forms_with_gather_lanes() {
+    let source = include_str!("../kernels/vulkan/readout_project_rows.comp");
+    assert!(
+        source.contains("SEISMIC_TUNE_GATHER_LANES")
+            && !source.contains("projection_gemv_first_row(r_rows, 32u"),
+        "vulkan/readout_project_rows.comp must use SEISMIC_TUNE_GATHER_LANES in gather_choice"
+    );
+
+    let module = magnitude_kernels::module().unwrap();
+    let toolchain = Toolchain::open(BackendName::Vulkan).expect("Vulkan forms on every host");
+    let b = Element::bf16();
+    let q4k = Element::named("q4k@rows16").unwrap();
+    let requests = vec![
+        request(
+            "readout_project_rows",
+            &[("A", b), ("OW", b)],
+            &[("V", 32000), ("D", 2048), ("S", 512), ("I", 1), ("WS", 0)],
+        ),
+        request(
+            "readout_project_rows",
+            &[("A", b), ("OW", q4k)],
+            &[("V", 32000), ("D", 2048), ("S", 512), ("I", 1), ("WS", 1)],
+        ),
+    ];
+    let results = form_requests(
+        &module,
+        &toolchain,
+        &InProcess,
+        &requests,
+        &Progress::default(),
+    );
+    let failed = requests
+        .iter()
+        .zip(results)
+        .filter_map(|(request, result)| result.err().map(|error| format!("{request}: {error:?}")))
+        .collect::<Vec<_>>();
+    assert!(
+        failed.is_empty(),
+        "{} of {} readout_project_rows requests failed Vulkan SPIR-V formation: {failed:#?}",
+        failed.len(),
+        requests.len()
+    );
+}

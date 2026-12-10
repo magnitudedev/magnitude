@@ -343,40 +343,6 @@ pub(crate) struct BlockAttnResStepOutput {
     pub taps: Vec<Tensor>,
 }
 
-/// Clone a `Charges` handle preserving each store's ledger entry across every
-/// contract (including `Words`) and single-store confinement, so embedded
-/// devices never fall back to `Charges::tally` or cross-store entries.
-pub(crate) fn clone_charges(charges: &Charges) -> Charges {
-    let device = charges.device();
-    let by_contract: Vec<(seismic::Contract, Arc<dyn seismic::memory::Entry>)> =
-        seismic::Contract::ALL
-            .into_iter()
-            .filter_map(|c| charges.entry(c).map(|e| (c, e)))
-            .collect();
-    if by_contract.is_empty() {
-        return Charges::none(&device);
-    }
-    if by_contract.len() < seismic::Contract::ALL.len() {
-        let (contract, entry) = by_contract[0].clone();
-        debug_assert!(
-            by_contract.iter().all(|(_, e)| e.store() == entry.store()),
-            "partial Charges spans multiple stores"
-        );
-        return device.charges_in(contract, entry);
-    }
-    let entries: Vec<Arc<dyn seismic::memory::Entry>> =
-        by_contract.into_iter().map(|(_, e)| e).collect();
-    device.charges(move |id| {
-        entries
-            .iter()
-            .find(|e| e.store() == id)
-            .cloned()
-            .unwrap_or_else(|| {
-                panic!("invariant violated: Charges missing entry for store {id:?}")
-            })
-    })
-}
-
 /// Shared 1-node `NativeGraphFamily` builder for `BlockAttnRes` target and
 /// RNN DSpark draft programs so they satisfy `NativeGraphFamily`'s non-empty
 /// family invariant without sealing per-block graphs.
@@ -2283,7 +2249,7 @@ impl BoundBlockAttnRes {
             families: std::sync::Mutex::new(super::block_attn_res_graph::BarFamilyCache::new()),
             fused_proj_cache: std::sync::Mutex::new(fused_proj_cache_map),
             empty_tensor_cache: std::sync::Mutex::new(HashMap::new()),
-            charges: clone_charges(charges),
+            charges: charges.share(),
         })
     }
 

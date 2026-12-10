@@ -86,6 +86,11 @@ impl Enqueue {
         self.stream_wait_value_32.is_some() && self.stream_write_value_32.is_some()
     }
 
+    /// Whether the driver exposes `cuGraphLaunch`.
+    pub(crate) fn has_graph_launch(&self) -> bool {
+        self.graph_launch.is_some()
+    }
+
     /// `cuLaunchKernel`, or `cuLaunchCooperativeKernel` where `cooperative`.
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn launch(

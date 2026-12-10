@@ -12,6 +12,11 @@ pub struct OpenedCuda {
 /// Device `ordinal`, what it holds that no caller names charged to its
 /// `stores`' own entries.
 pub fn open(ordinal: u32, stores: CudaStores) -> Result<OpenedCuda, TargetError> {
+    // Verify admission (including the one-time CUDA graph probe) before
+    // retaining the live primary context so the probe's temporary primary
+    // context is released cleanly and leaves the live context's graph pool
+    // pristine for graph-cost measurement.
+    crate::profile::describe(ordinal)?.admission()?;
     let service = Device::open(ordinal, stores)?;
     let device = crate::profile::device_for_opened(ordinal).map_err(|error| {
         TargetError::DeviceUnavailable(ExecutionError::SubmissionFailed(error.to_string()).to_string())

@@ -14,7 +14,7 @@
 
 use super::{HeadOutput, HeadSelected, HeadSelections};
 use crate::programs::native_target_graph::block_attn_res::{
-    BoundWeight, clone_charges, prepare_kernel,
+    BoundWeight, prepare_kernel,
 };
 use crate::{
     HeadLaunchCore, InvariantError, ResidentHead, ResidentOutput, SubmitError,
@@ -1070,7 +1070,7 @@ impl PreparedRnnDraft {
                 layers: (0..num_layers).map(|_| HashMap::new()).collect(),
                 f_rnn: FRnnStore::new(),
             }),
-            charges: clone_charges(charges),
+            charges: charges.share(),
         })
     }
 }

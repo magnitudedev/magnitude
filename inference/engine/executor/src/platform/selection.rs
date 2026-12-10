@@ -451,4 +451,43 @@ mod tests {
             );
         }
     }
+
+    /// Issue #458: when a ZLUDA shim exposes an AMD GPU as a CUDA device whose
+    /// driver rejects CUDA graphs (`CUDA_ERROR_NOT_SUPPORTED` 801 on
+    /// `cuGraphAddKernelNode_v2`), discovery rejects CUDA admission and
+    /// `DeviceRequest::Automatic` falls back cleanly to the Vulkan GPU while an
+    /// explicit `cuda` request surfaces the exact graph-support error.
+    #[test]
+    fn automatic_selection_falls_back_from_zluda_without_cuda_graphs_to_vulkan() {
+        let reason = "AMD Radeon 780M Graphics [ZLUDA]: CUDA driver does not support required \
+                      CUDA graph operations (CUDA kernel graph node: operation not supported (801))";
+        let mut reports = seismic::fixtures::gb10();
+        reports.cuda[0].name = "AMD Radeon 780M Graphics [ZLUDA]".into();
+        reports.cuda[0].uuid = [0; 16];
+        reports.cuda[0].admission = Err(reason.to_owned());
+        reports.vulkan[0].name = "AMD Radeon 780M Graphics".into();
+
+        let topology = seismic::fixtures::topology(&reports);
+        seismic::fixtures::assert_consistent(&topology);
+
+        let auto = select(&topology, ExecutionPath::Native, DeviceRequest::Automatic)
+            .expect("automatic selection must skip ZLUDA and select Vulkan");
+        assert_eq!(auto.backend(), BackendName::Vulkan);
+        assert_eq!(auto.name(), "AMD Radeon 780M Graphics");
+
+        let explicit_cuda = select(
+            &topology,
+            ExecutionPath::Native,
+            DeviceRequest::Backend(BackendName::Cuda),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                &explicit_cuda,
+                SelectionError::NoCandidate { evidence, .. }
+                    if evidence.iter().any(|item| item.contains("801") && item.contains("CUDA graph operations"))
+            ),
+            "explicit CUDA request must report ZLUDA graph error, got {explicit_cuda:?}"
+        );
+    }
 }

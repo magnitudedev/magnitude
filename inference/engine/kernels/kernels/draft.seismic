@@ -166,7 +166,7 @@ native readout_project_rows for cuda from "cuda/readout_project_rows.cu":
 # floor.
 native readout_project_rows for vulkan from "vulkan/readout_project_rows.comp":
     static (V, D, S, I, WS)
-    where (I > 0 or ceil_div(S, SIMDGROUPS * ROWS * 32 / LANES) <= device.max_grid_x) and (I == 0 or ceil_div(S, GATHER_SIMDGROUPS * GATHER_ROWS) <= device.max_grid_x)
+    where (I > 0 or ceil_div(S, SIMDGROUPS * ROWS * 32 / LANES) <= device.max_grid_x) and (I == 0 or ceil_div(S, GATHER_SIMDGROUPS * GATHER_ROWS * 32 / GATHER_LANES) <= device.max_grid_x)
     project dense single (weight) gathered token_rows
 
 native readout_project_rows for cpu from "cpu/readout_project_rows.rs":

@@ -1295,3 +1295,121 @@ fn prepared_full_and_indexed_share_projection_and_mask_invalid_ids() {
         }
     }
 }
+
+/// Issue #458: Vulkan `readout_project_rows_gather_choice` (`I = 1`) must honor
+/// `GATHER_LANES` (both default `16` and `32`) and `GATHER_ROWS` across
+/// multi-workgroup shortlist widths rather than hardcoding 32 lanes (which
+/// left the upper half of `S` unwritten under `GATHER_LANES = 16`).
+#[test]
+fn prepared_indexed_gather_choice_matches_oracle_across_gather_lanes() {
+    let devices = seismic_native_tests::devices(&[
+        BackendName::Vulkan,
+        BackendName::Cuda,
+        BackendName::Metal,
+    ]);
+    if devices.is_empty() {
+        return;
+    }
+    for device in devices {
+        let charges = seismic::Charges::tally(&device);
+        for (o, v, d, s) in [(1usize, 64usize, 64usize, 37usize), (2, 19, 64, 5)] {
+            let features = (0..o * d)
+                .map(|i| bf16_round(((i * 13 % 31) as f32 - 15.0) / 32.0))
+                .collect::<Vec<_>>();
+            let weights = (0..v * d)
+                .map(|i| bf16_round(((i * 7 % 43) as f32 - 21.0) / 64.0))
+                .collect::<Vec<_>>();
+            let ids = (0..o * s)
+                .map(|idx| {
+                    if idx % 11 == 5 {
+                        -1i32
+                    } else if idx % 13 == 9 {
+                        v as i32
+                    } else {
+                        ((idx * 7 + 3) % v) as i32
+                    }
+                })
+                .collect::<Vec<_>>();
+            let features_tensor = tensor(&device, Element::bf16(), &[o, d], bf16_bytes(&features));
+            let weight_tensor = tensor(&device, Element::bf16(), &[v, d], bf16_bytes(&weights));
+            let tokens = tensor(
+                &device,
+                Element::i32(),
+                &[o, 1, s],
+                ids.iter().flat_map(|id| id.to_le_bytes()).collect(),
+            );
+            let scale_tensor = tensor(&device, Element::f32(), &[1], f32s(&[-0.75]));
+            let configs: Vec<(u64, u64)> = if device.backend() == BackendName::Vulkan {
+                vec![(16, 1), (16, 2), (32, 1), (32, 2)]
+            } else {
+                vec![(0, 0)]
+            };
+            for (gather_lanes, gather_rows) in configs {
+                let mut spec = NativeSpecialization::new()
+                    .with_static("V", v as u64)
+                    .with_static("D", d as u64)
+                    .with_static("S", s as u64)
+                    .with_static("I", 1)
+                    .with_static("WS", 1);
+                if device.backend() == BackendName::Vulkan {
+                    spec = spec
+                        .with_param("GATHER_LANES", gather_lanes)
+                        .with_param("GATHER_ROWS", gather_rows)
+                        .with_param("GATHER_SIMDGROUPS", 2);
+                }
+                let kernel = declared::prepared(
+                    &device,
+                    &magnitude_kernels::readout_project_rows::native_entry_with(
+                        magnitude_kernels::readout_project_rows::Elements {
+                            A: Element::bf16(),
+                            OW: Element::bf16(),
+                        },
+                    ),
+                    &spec,
+                )
+                .unwrap();
+                let actual = read_f32(
+                    &kernel
+                        .call(
+                            &charges,
+                            magnitude_kernels::readout_project_rows::Args {
+                                features: &features_tensor,
+                                weight: &weight_tensor,
+                                token_rows: &tokens,
+                                weight_scale: &scale_tensor,
+                                softcap: 30.0,
+                            },
+                        )
+                        .unwrap()
+                        .value,
+                );
+                assert_eq!(actual.len(), o * s);
+                for row in 0..o {
+                    for col in 0..s {
+                        let id = ids[row * s + col];
+                        let got = actual[row * s + col];
+                        if id < 0 || id as usize >= v {
+                            assert_eq!(
+                                got,
+                                f32::NEG_INFINITY,
+                                "{:?} S={s} GATHER_LANES={gather_lanes} GATHER_ROWS={gather_rows} ({row},{col})",
+                                device.backend()
+                            );
+                            continue;
+                        }
+                        let sum = (0..d)
+                            .map(|k| features[row * d + k] * weights[id as usize * d + k])
+                            .sum::<f32>()
+                            * -0.75;
+                        let expected = 30.0 * (sum / 30.0).tanh();
+                        assert!(
+                            (got - expected).abs() <= 2e-5,
+                            "{:?} S={s} GATHER_LANES={gather_lanes} GATHER_ROWS={gather_rows} ({row},{col}): got {got}, expected {expected}",
+                            device.backend()
+                        );
+                    }
+                }
+            }
+        }
+    }
+}

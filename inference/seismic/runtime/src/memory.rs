@@ -592,5 +592,20 @@ mod tests {
         assert_eq!(device_stores.kinds(Contract::Upload), &[1]);
         assert_eq!(device_stores.kinds(Contract::Shared), &[2]);
         assert_eq!(device_stores.kinds(Contract::Words), &[2]);
+        // Regression for #458: on Windows Radeon 780M iGPU, every Contract in
+        // Contract::ALL resolves to DeviceMemory(gpu) while DeviceStores::stores
+        // also contains HostRam for transfer staging/driver objects. Rebuilding
+        // Charges by iterating Contract::ALL loses the HostRam entry; Charges
+        // must be shared directly instead.
+        let device_mem = StoreIdentity::DeviceMemory(gpu);
+        for contract in Contract::ALL {
+            assert_eq!(
+                device_stores.store(contract).identity(),
+                &device_mem,
+                "{contract:?} lands in DeviceMemory on Windows Radeon 780M"
+            );
+        }
+        assert_eq!(device_stores.host_store().identity(), &StoreIdentity::HostRam);
+        assert_eq!(device_stores.stores.len(), 2);
     }
 }

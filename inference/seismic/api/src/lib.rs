@@ -659,12 +659,11 @@ pub struct Device {
 /// allocates nothing ([`Charges::none`]). Every allocating call takes the
 /// charges it allocates through, which carry their device, so no
 /// allocation is made that names no entry. Not `Clone`: a caller cannot
-/// keep lent charges past the lender's change ([`Device::charges`]'s
+/// accidentally keep lent charges past the lender's change ([`Device::charges`]'s
 /// minter); what allocates later is handed charges at its allocating call.
-/// What seismic forms from charges (a [`Kernel`], a `Workflow`, a
-/// feedback campaign, a `PoolCharges`) keeps a share of them for its own
-/// later allocations, so it is formed within the change it allocates for
-/// and dropped with it.
+/// Bound holders formed within a change and dropped with it (a [`Kernel`], a
+/// `Workflow`, a feedback campaign, a `PoolCharges`, or a bound executor
+/// program) explicitly retain a handle via [`Charges::share`].
 pub struct Charges {
     inner: seismic_runtime::memory::Charges,
 }
@@ -718,10 +717,10 @@ impl Charges {
         &self.inner
     }
 
-    /// The same charges, for what Seismic itself keeps that allocates
-    /// later (a kernel's calls, a workflow's runs, a campaign's): never
-    /// handed out of Seismic but inside what keeps them.
-    pub(crate) fn share(&self) -> Self {
+    /// Share these exact charges (all reached store entries, single-store
+    /// confinement, and kind confinement intact) with a bound holder formed
+    /// within the lender's change and dropped with it.
+    pub fn share(&self) -> Self {
         Self { inner: self.inner.clone() }
     }
 }
@@ -7274,6 +7273,45 @@ mod transfer_tests {
             matches!(err, TransferError::Run(_)),
             "expected TransferError::Run, got {err:?}"
         );
+    }
+
+    #[test]
+    fn charges_share_preserves_entries_and_confinement() {
+        let devices = Devices::discover(&[]).expect("devices are discovered");
+        let device = devices
+            .open_backend(BackendName::Cpu)
+            .expect("cpu device opens");
+
+        // `Charges::none` stays unallocating when shared.
+        let none = Charges::none(&device);
+        let shared_none = none.share();
+        for contract in Contract::ALL {
+            assert!(shared_none.entry(contract).is_none());
+        }
+
+        // `device.charges` preserves every minted entry when shared.
+        let tally = Arc::new(memory::Tally::unbounded(StoreIdentity::HostRam));
+        let full = device.charges(|_| tally.clone());
+        let shared_full = full.share();
+        for contract in Contract::ALL {
+            assert_eq!(
+                shared_full.entry(contract).map(|e| e.store().clone()),
+                full.entry(contract).map(|e| e.store().clone()),
+            );
+        }
+
+        // Single-store `charges_in` preserves its entry when shared.
+        let single = device.charges_in(Contract::DeviceOnly, tally);
+        let shared_single = single.share();
+        assert_eq!(
+            shared_single
+                .entry(Contract::DeviceOnly)
+                .map(|e| e.store().clone()),
+            Some(StoreIdentity::HostRam)
+        );
+        let alloc = Tensor::zeros(&shared_single, Element::f32(), &[4])
+            .expect("shared charges allocate through the preserved entry");
+        assert!(alloc.extents() == [4]);
     }
 }
 
