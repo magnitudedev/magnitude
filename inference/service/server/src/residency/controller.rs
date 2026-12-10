@@ -32,8 +32,9 @@ use magnitude_engine::worker::protocol::{LoadProgress, MemoryObservation, RoomAn
 use magnitude_service_contracts::models::{
     ContextChoice, DrafterChoice, InstalledModelPackages as _, LoadedPackages, MemoryShortage,
     ModelAssessment, ModelAssessmentDomainSnapshot, ModelAssessmentEntryState, ModelAssessments,
-    ModelAssessmentsSnapshot, ModelId, ModelInstance, ModelInstanceId, ModelInstancesInvalidation,
-    ModelInstancesSnapshot, ModelLoadDevice, ModelLoadPlan, ModelLoadStage,
+    ModelAssessmentsSnapshot, ModelId, ModelInstance, ModelInstanceId, ModelInstanceLifecycle,
+    ModelInstancesInvalidation, ModelInstancesSnapshot, ModelLoadDevice, ModelLoadPlan,
+    ModelLoadStage,
     ModelOptimizationProgress, ModelOptimizer, ModelPackageId, ModelServingConfiguration,
     PackageRemover, ServableModelBundle, ServingProfile,
 };
@@ -219,7 +220,18 @@ impl ModelInstances {
     /// it would serve. A model whose assessment failed, or a service without an assessment pool,
     /// serves the full context, guarded only by the engine's own resource plan.
     async fn serving_target(&self, model_id: &str) -> Result<ResolvedResidencyTarget, InventoryError> {
-        let (target, _) = self.target(model_id)?;
+        let model_id = self
+            .environment
+            .model_variants
+            .resolve_model_id(model_id)?;
+        self.serving_target_for_id(model_id).await
+    }
+
+    async fn serving_target_for_id(
+        &self,
+        model_id: ModelId,
+    ) -> Result<ResolvedResidencyTarget, InventoryError> {
+        let (target, _) = self.target_for_id(&model_id)?;
         let Some(assessments) = self.assessments.get() else {
             return Ok(target);
         };
@@ -241,7 +253,7 @@ impl ModelInstances {
                     // Re-read the serving configuration after assessment settles so any
                     // automatic drafter shedding/restoration for `expected_choice` that landed
                     // while waiting is reflected in the loaded bundle.
-                    let (fresh_target, fresh_drafter_choice) = self.target(model_id)?;
+                    let (fresh_target, fresh_drafter_choice) = self.target_for_id(&model_id)?;
                     if self
                         .environment
                         .model_variants
@@ -345,12 +357,18 @@ impl ModelInstances {
     }
 
     /// Lease `model_id` for inference, loading it if needed.
+    ///
+    /// Exact canonical or legacy IDs resolve strictly; an unmatched non-canonical
+    /// name (such as `local-model`, `default`, or `auto`) falls back to the single
+    /// active (`Ready`/`Loading`) instance or, when none is active, the single ready
+    /// local model.
     pub async fn acquire_for_inference(
         &self,
         model_id: &str,
         progress: Option<LoadingObserver>,
     ) -> Result<ResidencyLease<ResidentEngine>, InventoryError> {
-        let target = self.serving_target(model_id).await?;
+        let resolved_id = self.resolve_serving_model_id(model_id).await?;
+        let target = self.serving_target_for_id(resolved_id).await?;
         let _request = self.requested(&target);
         match self
             .residency
@@ -400,7 +418,8 @@ impl ModelInstances {
 
     /// The model's host chat semantics, for operations that never lease or load (§8.5).
     pub async fn host(&self, model_id: &str) -> Result<Arc<HostArtifacts>, InventoryError> {
-        let (target, _) = self.target(model_id)?;
+        let resolved_id = self.resolve_serving_model_id(model_id).await?;
+        let (target, _) = self.target_for_id(&resolved_id)?;
         Ok(Arc::clone(
             &self
                 .environment
@@ -411,21 +430,106 @@ impl ModelInstances {
         ))
     }
 
-    fn target(
-        &self,
-        model_id: &str,
-    ) -> Result<(ResolvedResidencyTarget, DrafterChoice), InventoryError> {
-        let model_id = self
+    /// Resolve a serving request's `model` field to a canonical [`ModelId`].
+    async fn resolve_serving_model_id(&self, raw: &str) -> Result<ModelId, InventoryError> {
+        let exact = match self.environment.model_variants.resolve_model_id(raw) {
+            Ok(id) => {
+                // Fast path: if the named model exists in local inventory (even if withheld or
+                // failing), return it immediately without querying residency or listing models.
+                let installed = !matches!(
+                    self.environment.model_variants.serving_configuration(&id),
+                    Err(InventoryError::NotFound(_))
+                );
+                if installed {
+                    return Ok(id);
+                }
+                Some(id)
+            }
+            Err(InventoryError::NotFound(_)) => None,
+            Err(error) => return Err(error),
+        };
+        let available = self
             .environment
             .model_variants
-            .resolve_model_id(model_id)?;
-        let configuration = self.environment.model_variants.serving_configuration(&model_id)?;
-        let drafter_choice = self.environment.model_variants.drafter_choice(&model_id)?;
+            .servable_local_model_ids()?;
+        if exact.is_some() {
+            return Err(not_found_with_available(raw, &available));
+        }
+        let snapshot = self.residency.snapshot().await?;
+        resolve_fallback_model_id(raw, &snapshot.instances, &available)
+    }
+
+    fn target_for_id(
+        &self,
+        model_id: &ModelId,
+    ) -> Result<(ResolvedResidencyTarget, DrafterChoice), InventoryError> {
+        let configuration = self
+            .environment
+            .model_variants
+            .serving_configuration(model_id)?;
+        let drafter_choice = self.environment.model_variants.drafter_choice(model_id)?;
         Ok((
-            residency_target(model_id, configuration, drafter_choice.clone()),
+            residency_target(model_id.clone(), configuration, drafter_choice.clone()),
             drafter_choice,
         ))
     }
+}
+
+/// Maximum number of available model identifiers included in a `model_not_found` message.
+const MAX_AVAILABLE_MODELS_IN_ERROR: usize = 8;
+
+/// Resolve an unmatched non-canonical serving model name (e.g. `local-model`, `default`, `auto`)
+/// to a single unambiguous candidate:
+/// 1. The single active (`Ready` or `Loading`) model instance, if exactly one model is active.
+/// 2. Otherwise, the single ready servable local model, if exactly one is installed.
+/// 3. Otherwise, `InventoryError::NotFound` listing available models so clients can self-correct.
+fn resolve_fallback_model_id(
+    raw: &str,
+    instances: &[ModelInstance],
+    available_models: &[ModelId],
+) -> Result<ModelId, InventoryError> {
+    let mut active_models = Vec::new();
+    for instance in instances {
+        if matches!(
+            instance.lifecycle,
+            ModelInstanceLifecycle::Ready { .. } | ModelInstanceLifecycle::Loading { .. }
+        ) && !active_models.contains(&instance.model_id)
+        {
+            active_models.push(instance.model_id.clone());
+        }
+    }
+    if active_models.len() == 1 {
+        return Ok(active_models.remove(0));
+    }
+    if active_models.is_empty() && available_models.len() == 1 {
+        return Ok(available_models[0].clone());
+    }
+    Err(not_found_with_available(raw, available_models))
+}
+
+/// Format a `NotFound` error for `raw` that includes the installed servable model IDs (when any)
+/// so callers and agent harnesses can see which models are available.
+fn not_found_with_available(raw: &str, available_models: &[ModelId]) -> InventoryError {
+    if available_models.is_empty() {
+        return InventoryError::NotFound(format!(
+            "model `{raw}` not found (no local models are installed)"
+        ));
+    }
+    let shown: Vec<&str> = available_models
+        .iter()
+        .take(MAX_AVAILABLE_MODELS_IN_ERROR)
+        .map(ModelId::as_str)
+        .collect();
+    let remaining = available_models.len().saturating_sub(shown.len());
+    let suffix = if remaining > 0 {
+        format!(", and {remaining} more")
+    } else {
+        String::new()
+    };
+    InventoryError::NotFound(format!(
+        "model `{raw}` not found; available models: {}{suffix}",
+        shown.join(", ")
+    ))
 }
 
 impl magnitude_service_api::ModelInstanceController for ModelInstances {
@@ -2932,5 +3036,108 @@ mod tests {
         );
         assert_eq!(outcome.0, "standalone-measured");
         assert_eq!(*loaded_bundle.lock().unwrap(), "standalone-measured");
+    }
+
+    fn test_loading_instance(id: &str, model: &ModelId) -> ModelInstance {
+        ModelInstance {
+            id: ModelInstanceId(id.to_owned()),
+            model_id: model.clone(),
+            lifecycle: ModelInstanceLifecycle::Loading {
+                stage: ModelLoadStage::LoadingWeights,
+                fraction: 0.5,
+                planned_allocation: None,
+            },
+        }
+    }
+
+    fn test_stopped_instance(id: &str, model: &ModelId) -> ModelInstance {
+        ModelInstance {
+            id: ModelInstanceId(id.to_owned()),
+            model_id: model.clone(),
+            lifecycle: ModelInstanceLifecycle::Stopped {
+                reason: magnitude_service_contracts::models::ModelReleaseReason::UserStop,
+            },
+        }
+    }
+
+    #[test]
+    fn fallback_model_resolution_prefers_single_active_instance_even_with_multiple_installed() {
+        let model_a = model_id("hf:org/repo-a/model-a.gguf");
+        let model_b = model_id("hf:org/repo-b/model-b.gguf");
+        let instances = vec![
+            test_stopped_instance("inst-old", &model_a),
+            test_loading_instance("inst-active", &model_b),
+        ];
+        let available = vec![model_a, model_b.clone()];
+        assert_eq!(
+            resolve_fallback_model_id("local-model", &instances, &available).unwrap(),
+            model_b
+        );
+        assert_eq!(
+            resolve_fallback_model_id("auto", &instances, &available).unwrap(),
+            model_b
+        );
+    }
+
+    #[test]
+    fn fallback_model_resolution_uses_single_installed_model_when_none_active() {
+        let sole = model_id("hf:org/repo/sole.gguf");
+        let instances = vec![test_stopped_instance("inst-stopped", &sole)];
+        let available = vec![sole.clone()];
+        assert_eq!(
+            resolve_fallback_model_id("default", &instances, &available).unwrap(),
+            sole
+        );
+    }
+
+    #[test]
+    fn fallback_model_resolution_reports_available_models_when_ambiguous_or_empty() {
+        let model_a = model_id("hf:org/repo-a/model-a.gguf");
+        let model_b = model_id("hf:org/repo-b/model-b.gguf");
+
+        let InventoryError::NotFound(empty_msg) =
+            resolve_fallback_model_id("local-model", &[], &[]).unwrap_err()
+        else {
+            panic!("expected NotFound when no local models are installed");
+        };
+        assert_eq!(
+            empty_msg,
+            "model `local-model` not found (no local models are installed)"
+        );
+
+        let InventoryError::NotFound(ambiguous_msg) =
+            resolve_fallback_model_id("local-model", &[], &[model_a.clone(), model_b.clone()])
+                .unwrap_err()
+        else {
+            panic!("expected NotFound when multiple local models are installed and none active");
+        };
+        assert_eq!(
+            ambiguous_msg,
+            format!("model `local-model` not found; available models: {model_a}, {model_b}")
+        );
+
+        // Two distinct active models are also ambiguous and must not pick arbitrarily.
+        let dual_active = vec![
+            test_loading_instance("inst-a", &model_a),
+            test_loading_instance("inst-b", &model_b),
+        ];
+        assert!(matches!(
+            resolve_fallback_model_id("local-model", &dual_active, &[model_a, model_b]),
+            Err(InventoryError::NotFound(msg)) if msg.contains("available models:")
+        ));
+    }
+
+    #[test]
+    fn not_found_with_available_caps_listed_models_cleanly() {
+        let models: Vec<ModelId> = (0..10)
+            .map(|idx| model_id(&format!("hf:org/repo-{idx}/model-{idx}.gguf")))
+            .collect();
+        let InventoryError::NotFound(message) = not_found_with_available("missing", &models) else {
+            panic!("expected NotFound");
+        };
+        assert!(message.contains("hf:org/repo-0/model-0.gguf"));
+        assert!(message.contains("hf:org/repo-7/model-7.gguf"));
+        assert!(!message.contains("hf:org/repo-8/model-8.gguf"));
+        assert!(message.ends_with(", and 2 more"));
     }
 }

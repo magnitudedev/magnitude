@@ -354,6 +354,21 @@ impl ModelDomainResolver {
         self.custom_serving_configuration(model_id)
     }
 
+    /// Canonical identifiers of every visible, ready, servable local model, in projection order.
+    pub fn servable_local_model_ids(&self) -> Result<Vec<ModelId>, InventoryError> {
+        let projection = self.local_projection()?;
+        Ok(projection
+            .models
+            .into_iter()
+            .filter(|projected| {
+                matches!(projected.model.state, LocalModelState::Ready { .. })
+                    && projected.withheld.is_none()
+                    && projected.configuration.is_ok()
+            })
+            .map(|projected| projected.model.model_id)
+            .collect())
+    }
+
     /// The configured drafter choice for `model_id` (`DrafterChoice::Auto` when unconfigured).
     pub fn drafter_choice(&self, model_id: &ModelId) -> Result<DrafterChoice, InventoryError> {
         let configuration = self.inventory.local_models_configuration()?;
