@@ -6,8 +6,8 @@
 
 use crate::Metal;
 use objc2::rc::Retained;
+use objc2::runtime::{AnyClass, NSObjectProtocol, ProtocolObject};
 use objc2::Message;
-use objc2::runtime::ProtocolObject;
 use objc2_foundation::{NSError, NSRange};
 use objc2_metal::{
     MTLBlitCommandEncoder, MTLBuffer, MTLCommandBuffer, MTLCommandBufferError,
@@ -41,26 +41,41 @@ unsafe impl Sync for DeviceHandle {}
 impl DeviceHandle {
     /// Cheap enumeration of unopened physical Metal devices. This performs no
     /// queue creation, native compilation, or profiling.
-    pub fn discover() -> Vec<Self> {
+    pub fn discover() -> Result<Vec<Self>, TargetError> {
         seismic_lang::registry::test_device_reached("discovers the Metal devices");
-        crate::pooled(|| {
+        crate::try_pooled(|| {
             MTLCopyAllDevices()
                 .into_iter()
                 .map(|device| Self { device })
                 .collect()
+        })
+        .map_err(|error| {
+            TargetError::DeviceUnavailable(format!(
+                "Metal device enumeration threw an Objective-C exception: {error}"
+            ))
         })
     }
 
     /// The system default Metal device.
     pub fn system_default() -> Result<Self, TargetError> {
         seismic_lang::registry::test_device_reached("opens the default Metal device");
-        let device = crate::pooled(|| MTLCreateSystemDefaultDevice())
+        let device = crate::try_pooled(|| MTLCreateSystemDefaultDevice())
+            .map_err(|error| {
+                TargetError::DeviceUnavailable(format!(
+                    "MTLCreateSystemDefaultDevice threw an Objective-C exception: {error}"
+                ))
+            })?
             .ok_or_else(|| TargetError::DeviceUnavailable("no Metal device".into()))?;
         Ok(Self { device })
     }
 
     pub fn registry_id(&self) -> u64 {
         self.device.registryID()
+    }
+
+    /// `MTLDevice.registryID`, catching any Objective-C exception.
+    pub fn try_registry_id(&self) -> Result<u64, String> {
+        crate::try_pooled(|| self.device.registryID())
     }
 
     pub fn name(&self) -> String {
@@ -81,20 +96,16 @@ impl DeviceHandle {
     }
 
     /// Whether this device supports Metal residency sets (`MTLResidencySet`).
-    /// Devices without them (e.g. Intel Mac GPUs) run with per-encoder
-    /// resource declarations (`Residency::Declared`).
+    /// Devices without them (e.g. Intel Mac GPUs or legacy OCLP drivers) run
+    /// with per-encoder resource declarations (`Residency::Declared`).
     pub(crate) fn supports_residency_sets(&self) -> bool {
-        crate::pooled(|| {
-            self.device
-                .newResidencySetWithDescriptor_error(&MTLResidencySetDescriptor::new())
-                .is_ok()
-        })
+        try_new_residency_set(&self.device).is_some()
     }
 
     /// Whether this device can sample GPU timestamps at stage boundaries,
     /// which every timed and observed batch requires ([`MetalDevice::open`]).
     pub fn supports_stage_boundary_timestamps(&self) -> bool {
-        crate::pooled(|| timestamp_counters(self).is_some())
+        timestamp_counters(self).is_some()
     }
 
     /// `MTLDevice.recommendedMaxWorkingSetSize`: Metal's advisory ceiling for
@@ -110,6 +121,17 @@ impl DeviceHandle {
     /// beyond the recommended working set, M4 Pro, 2026-10-27).
     pub fn current_allocated_bytes(&self) -> u64 {
         self.device.currentAllocatedSize() as u64
+    }
+
+    /// `(recommendedMaxWorkingSetSize, currentAllocatedSize)`, catching any
+    /// Objective-C exception so live status sampling never aborts.
+    pub fn try_working_set_bytes(&self) -> Result<(u64, u64), String> {
+        crate::try_pooled(|| {
+            (
+                self.device.recommendedMaxWorkingSetSize(),
+                self.device.currentAllocatedSize() as u64,
+            )
+        })
     }
 
     /// The device's refusal of `bytes` it did not allocate, its working set
@@ -1002,16 +1024,48 @@ unsafe fn host_read(base: *mut u8, length: u64, offset: u64, into: &mut [u8]) {
     unsafe { std::ptr::copy_nonoverlapping(source, into.as_mut_ptr(), into.len()) };
 }
 
+/// Try to create a Metal residency set on `device`. Returns `None` where the
+/// runtime lacks `MTLResidencySetDescriptor`, the device does not implement
+/// `newResidencySetWithDescriptor:error:`, the driver refuses creation, or
+/// Metal throws an Objective-C exception (e.g. legacy drivers on OpenCore
+/// Legacy Patcher or older macOS frameworks).
+fn try_new_residency_set(
+    device: &ProtocolObject<dyn MTLDevice>,
+) -> Option<Retained<ProtocolObject<dyn MTLResidencySet>>> {
+    crate::try_pooled(|| {
+        if AnyClass::get(c"MTLResidencySetDescriptor").is_none() {
+            return None;
+        }
+        if !device.respondsToSelector(objc2::sel!(newResidencySetWithDescriptor:error:)) {
+            return None;
+        }
+        device
+            .newResidencySetWithDescriptor_error(&MTLResidencySetDescriptor::new())
+            .ok()
+    })
+    .ok()
+    .flatten()
+}
+
 /// `handle`'s timestamp counter set, when it samples counters at stage
 /// boundaries.
 fn timestamp_counters(handle: &DeviceHandle) -> Option<Retained<ProtocolObject<dyn MTLCounterSet>>> {
-    let raw = handle.raw();
-    if !raw.supportsCounterSampling(MTLCounterSamplingPoint::AtStageBoundary) {
-        return None;
-    }
-    // SAFETY: a static Metal string constant.
-    let wanted = unsafe { MTLCommonCounterSetTimestamp };
-    raw.counterSets()?.iter().find(|set| &*set.name() == wanted)
+    crate::try_pooled(|| {
+        let raw = handle.raw();
+        if !raw.respondsToSelector(objc2::sel!(supportsCounterSampling:))
+            || !raw.respondsToSelector(objc2::sel!(counterSets))
+        {
+            return None;
+        }
+        if !raw.supportsCounterSampling(MTLCounterSamplingPoint::AtStageBoundary) {
+            return None;
+        }
+        // SAFETY: a static Metal string constant.
+        let wanted = unsafe { MTLCommonCounterSetTimestamp };
+        raw.counterSets()?.iter().find(|set| &*set.name() == wanted)
+    })
+    .ok()
+    .flatten()
 }
 
 /// Refusal reason shared by discovery (`crate::topology::describe`) and open
@@ -1059,14 +1113,23 @@ impl MetalDevice {
     /// allocates of its own (the order buffer, its profile's probe) is
     /// charged to the store's own entry.
     pub fn open(handle: DeviceHandle, store: Arc<dyn Store>) -> Result<Self, TargetError> {
-        crate::pooled(|| Self::form(handle, store))
+        crate::try_pooled(|| Self::form(handle, store)).map_err(|error| {
+            TargetError::DeviceUnavailable(format!(
+                "opening Metal device threw an Objective-C exception: {error}"
+            ))
+        })?
     }
 
     fn form(handle: DeviceHandle, store: Arc<dyn Store>) -> Result<Self, TargetError> {
         // Compilation is shared by every native entry formed on this device.
         // Metal defaults to a small compiler pool; allow the system to scale
         // compilation concurrency to the machine before forming any kernels.
-        handle.raw().setShouldMaximizeConcurrentCompilation(true);
+        if handle
+            .raw()
+            .respondsToSelector(objc2::sel!(setShouldMaximizeConcurrentCompilation:))
+        {
+            handle.raw().setShouldMaximizeConcurrentCompilation(true);
+        }
         let timestamps = timestamp_counters(&handle)
             .ok_or_else(|| TargetError::DeviceUnavailable(no_stage_boundary_timestamps(&handle)))?;
         let raw_queue = handle.raw().newCommandQueue().ok_or_else(|| {
@@ -1074,12 +1137,16 @@ impl MetalDevice {
         })?;
         // A GPU that cannot create a residency set runs all the same, its
         // buffers declared to each encoder instead ([`Residency::Declared`]).
-        let residency = match handle.raw().newResidencySetWithDescriptor_error(&MTLResidencySetDescriptor::new()) {
-            Ok(set) => {
-                raw_queue.addResidencySet(&set);
-                Residency::set(set)
+        let residency = if raw_queue.respondsToSelector(objc2::sel!(addResidencySet:)) {
+            match try_new_residency_set(handle.raw()) {
+                Some(set) => {
+                    raw_queue.addResidencySet(&set);
+                    Residency::set(set)
+                }
+                None => Residency::declared(),
             }
-            Err(_) => Residency::declared(),
+        } else {
+            Residency::declared()
         };
         // Metal rejects a zero-length buffer; nothing reads or writes it. It
         // stays outside the residency set: pageable.
@@ -1134,7 +1201,7 @@ impl MetalDevice {
         if queue.capacity.is_some_and(|current| current >= count) {
             return Ok(());
         }
-        crate::pooled(|| {
+        crate::try_pooled(|| {
             let replacement = self
                 .handle
                 .raw()
@@ -1153,6 +1220,11 @@ impl MetalDevice {
             queue.capacity = Some(count);
             Ok(())
         })
+        .map_err(|error| {
+            ExecutionError::AllocationFailed(format!(
+                "Metal command queue creation threw an Objective-C exception: {error}"
+            ))
+        })?
     }
 
     /// The explicit `maxCommandBufferCount` the queue was sized to, or `None`

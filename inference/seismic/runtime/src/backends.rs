@@ -299,8 +299,9 @@ pub(crate) fn open(
         #[cfg(target_os = "macos")]
         ExecutorSelector::Metal { registry_id } => {
             let handle = seismic_metal::DeviceHandle::discover()
+                .map_err(OpenError::Backend)?
                 .into_iter()
-                .find(|handle| handle.registry_id() == registry_id)
+                .find(|handle| handle.try_registry_id().ok() == Some(registry_id))
                 .ok_or(OpenError::IdentityChanged(selector))?;
             let service =
                 seismic_metal::MetalDevice::open(handle.clone(), memory.store(Contract::DeviceOnly))

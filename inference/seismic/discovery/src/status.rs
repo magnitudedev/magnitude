@@ -262,12 +262,14 @@ fn metal_left(
     let handle = natives
         .metal
         .iter()
-        .find(|handle| handle.registry_id() == registry_id)
+        .find(|handle| handle.try_registry_id().ok() == Some(registry_id))
         .ok_or_else(|| ObservationError::Failed(format!("Metal device {registry_id:x} is gone")))?;
-    let working_set = [(
-        handle.recommended_working_set_bytes(),
-        handle.current_allocated_bytes(),
-    )];
+    let (recommended, allocated) = handle.try_working_set_bytes().map_err(|error| {
+        ObservationError::Failed(format!(
+            "Metal device {registry_id:x} working set query failed: {error}"
+        ))
+    })?;
+    let working_set = [(recommended, allocated)];
     Ok(Reported::new(
         attributed(&working_set, &[0], before, grant),
         ReportedBy::MetalWorkingSetUnallocated,

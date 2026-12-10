@@ -93,6 +93,33 @@ pub(crate) fn pooled<R>(work: impl FnOnce() -> R) -> R {
     objc2::rc::autoreleasepool(|_| work())
 }
 
+/// Format an Objective-C exception caught across FFI (`objc2::exception::catch`).
+fn format_exception(
+    exception: Option<objc2::rc::Retained<objc2::exception::Exception>>,
+) -> String {
+    match exception {
+        Some(exception) => {
+            let reason = exception.to_string();
+            if reason != "unknown exception" {
+                reason
+            } else {
+                format!("{exception:?}")
+            }
+        }
+        None => "nil Objective-C exception".into(),
+    }
+}
+
+/// Run `work`, which calls into Metal or Foundation, inside an autorelease pool
+/// while catching any Objective-C exception before it can unwind across FFI into
+/// Rust (where Rust's runtime aborts on foreign exceptions with SIGABRT). Rust
+/// panics still unwind unchanged.
+pub(crate) fn try_pooled<R>(work: impl FnOnce() -> R) -> Result<R, String> {
+    pooled(|| {
+        objc2::exception::catch(std::panic::AssertUnwindSafe(work)).map_err(format_exception)
+    })
+}
+
 /// Metal requires `setThreadgroupMemoryLength:atIndex:` lengths to be
 /// multiples of 16 bytes.
 pub(crate) const THREADGROUP_MEMORY_ALIGNMENT: u64 = 16;
@@ -351,6 +378,36 @@ mod plane_tests;
 
 #[cfg(test)]
 mod intrinsic_plane_tests;
+
+#[cfg(test)]
+mod exception_tests {
+    use super::try_pooled;
+    use objc2::rc::Retained;
+    use objc2::runtime::NSObject;
+
+    #[test]
+    fn try_pooled_catches_objc_exception_without_aborting() {
+        let obj = NSObject::new();
+        let error = try_pooled(|| {
+            // SAFETY: `NSObject` does not implement `copy`, so the Objective-C
+            // runtime throws `NSInvalidArgumentException` (`unrecognized selector`).
+            let _: Retained<NSObject> = unsafe { objc2::msg_send![&obj, copy] };
+        })
+        .expect_err("unrecognized selector must be caught as an Objective-C exception");
+        assert!(
+            error.contains("unrecognized selector"),
+            "unexpected exception message: {error}"
+        );
+    }
+
+    #[test]
+    fn try_pooled_propagates_rust_panics() {
+        let outcome = std::panic::catch_unwind(|| {
+            let _ = try_pooled(|| -> () { panic!("rust invariant") });
+        });
+        assert!(outcome.is_err(), "Rust panics must not be swallowed by try_pooled");
+    }
+}
 
 #[cfg(test)]
 mod threadgroup_memory_tests {
