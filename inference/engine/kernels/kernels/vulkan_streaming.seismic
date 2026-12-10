@@ -90,7 +90,7 @@ native routed_round for vulkan from "vulkan/routed_round.comp":
         threadgroups (LAND_GROUPS, 1, 1)
         grid (grid)
         threads_per_threadgroup (WINDOW_THREADS, 1, 1)
-        shared_bytes (LAND_WINDOW_AT + max(packed(UG), max(packed(UU), packed(UD))) * WINDOW_BYTES)
+        shared_bytes (LAND_WINDOW_AT)
 
 native routed_scratch_grids for vulkan from "vulkan/routed_scratch_grids.comp":
     launch routed_scratch_grids:
@@ -121,7 +121,7 @@ native routed_land for vulkan from "vulkan/routed_land.comp":
         grid (grid)
         unless (policy[POLICY_RESOLVED])
         threads_per_threadgroup (WINDOW_THREADS, 1, 1)
-        shared_bytes (LAND_WINDOW_AT + max(packed(UG), max(packed(UU), packed(UD))) * WINDOW_BYTES)
+        shared_bytes (LAND_WINDOW_AT)
 
 # One workgroup reads the list's count into its group memory, then commits.
 native routed_seed_commit for vulkan from "vulkan/routed_seed_commit.comp":

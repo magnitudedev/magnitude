@@ -196,18 +196,22 @@ fn vulkan_attention_worklist_forms_without_maximal_reconvergence() {
 /// 1. Every Vulkan shader opts into `#pragma use_vulkan_memory_model`.
 /// 2. `streaming_atomic_load` uses device-scope buffer-storage acquire
 ///    semantics (never `gl_StorageSemanticsNone, gl_SemanticsRelaxed`).
-/// 3. `routed_output`, `routed_round`, and `routed_land` form cleanly under
-///    both `AMD_PROPRIETARY` (`merge_maximal_reconvergence_returns: true`,
-///    `inline_calls: false`) and `MESA_RADV` (`inline_calls: true`).
+/// 3. `routed_output`, `routed_round`, `routed_land`, and `routed_copy` form
+///    cleanly under both `AMD_PROPRIETARY`
+///    (`merge_maximal_reconvergence_returns: true`, `inline_calls: false`) and
+///    `MESA_RADV` (`inline_calls: true`).
 /// 4. On Vulkan (`SEISMIC_PARKS_IN_KERNELS == 0`), `routed_round` and
-///    `routed_land` opt into `#pragma seismic_inline_calls` (0 `OpFunctionCall`s
-///    even when `inline_calls: false`), use the uniform scalar grid-stride
-///    landing loop (no spin-wait on `LAND_LEAD` / `LAND_HEARD`), unify onto a
-///    single Workgroup block (`seismic_shared_i32`), emit standard VMM
-///    `barrier()` (`0x108`), and use `devicecoherent` (`Device` scope) PSB
-///    loads. Meanwhile `routed_output` does NOT run `InlineExhaustive` under
-///    `AMD_PROPRIETARY` (`inline_calls: false`) and inlines its arrival
-///    barrier via macro.
+///    `routed_land` convert packed records directly via `NAME_place` (no
+///    20 KiB LDS `streaming_window_copy`, no `_place_shared`, no inner loop
+///    barriers or `LAND_ITEMS` atomics), macro-inline `streaming_land` so its
+///    two `barrier()` (`0x108`) calls live directly in `main()` without
+///    `#pragma seismic_inline_calls` / `InlineExhaustive` bloat under
+///    `AMD_PROPRIETARY`, unify onto a single Workgroup block
+///    (`seismic_shared_i32`), and — along with `routed_copy` — read their
+///    indirect dispatch dimensions from `SEISMIC_BUFFER_GRID` rather than
+///    `BuiltIn NumWorkgroups`. Meanwhile `routed_output` also keeps
+///    `inline_calls: false` under `AMD_PROPRIETARY` and macro-inlines its
+///    arrival barrier.
 #[test]
 fn vulkan_vmm_routed_output_and_streaming_land_form_for_amd_and_radv() {
     use seismic::coverage::{Formation, Forming, Target, Verdict};
@@ -257,6 +261,12 @@ fn vulkan_vmm_routed_output_and_streaming_land_form_for_amd_and_radv() {
                 .entries
                 .iter()
                 .any(|entry| entry.symbol == "routed_round" || entry.symbol == "routed_land");
+            let is_indirect_streaming = is_landing
+                || formation
+                    .program
+                    .entries
+                    .iter()
+                    .any(|entry| entry.symbol == "routed_copy");
             if is_landing {
                 if !formation.program.text.contains("#define SEISMIC_PARKS_IN_KERNELS 0") {
                     return Verdict::Failed("expected `#define SEISMIC_PARKS_IN_KERNELS 0` on Vulkan".into());
@@ -264,7 +274,9 @@ fn vulkan_vmm_routed_output_and_streaming_land_form_for_amd_and_radv() {
                 for entry in &formation.program.entries {
                     // Verify preprocessed GLSL for Vulkan landing kernels drops
                     // the cross-WG spin-wait (`streaming_land_await` /
-                    // `streaming_land_poll` / `LAND_LEAD` / `LAND_HEARD`).
+                    // `streaming_land_poll` / `LAND_LEAD` / `LAND_HEARD`), the
+                    // 20 KiB LDS window (`streaming_window_copy` /
+                    // `_place_shared`), and per-item `LAND_ITEMS` atomics.
                     let preprocessed = match seismic_vulkan::formation::preprocess(
                         &formation.program.text,
                         &entry.symbol,
@@ -277,10 +289,12 @@ fn vulkan_vmm_routed_output_and_streaming_land_form_for_amd_and_radv() {
                         "streaming_land_poll",
                         "streaming_land_cache_entries",
                         "streaming_land_entry_cached",
+                        "streaming_window_copy",
+                        "seismic_inline_calls",
                     ] {
                         if preprocessed.contains(forbidden) {
                             return Verdict::Failed(format!(
-                                "Vulkan `{}` unexpectedly contains `{forbidden}` spin-wait path",
+                                "Vulkan `{}` unexpectedly contains `{forbidden}`",
                                 entry.symbol
                             ));
                         }
@@ -318,16 +332,13 @@ fn vulkan_vmm_routed_output_and_streaming_land_form_for_amd_and_radv() {
                 const OP_FUNCTION_END: u32 = 56;
                 const OP_FUNCTION_CALL: u32 = 57;
                 const OP_VARIABLE: u32 = 59;
-                const OP_LOAD: u32 = 61;
-                const OP_ACCESS_CHAIN: u32 = 65;
-                const OP_IN_BOUNDS_ACCESS_CHAIN: u32 = 66;
-                const OP_PTR_ACCESS_CHAIN: u32 = 67;
+                const OP_DECORATE: u32 = 71;
                 const OP_CONTROL_BARRIER: u32 = 224;
                 const OP_MEMORY_BARRIER: u32 = 225;
+                const DECORATION_BUILT_IN: u32 = 11;
+                const BUILT_IN_NUM_WORKGROUPS: u32 = 24;
                 const MEMORY_MODEL_VULKAN: u32 = 3;
                 const STORAGE_WORKGROUP: u32 = 4;
-                const STORAGE_PHYSICAL_STORAGE_BUFFER: u32 = 5349;
-                const SCOPE_DEVICE: u32 = 1;
                 const SCOPE_WORKGROUP: u32 = 2;
                 const SCOPE_QUEUE_FAMILY: u32 = 5;
                 const SEM_ACQUIRE_RELEASE: u32 = 0x8;
@@ -336,11 +347,6 @@ fn vulkan_vmm_routed_output_and_streaming_land_form_for_amd_and_radv() {
                 const SEM_MAKE_AVAILABLE: u32 = 0x2000;
                 const SEM_MAKE_VISIBLE: u32 = 0x4000;
                 const WORKGROUP_BARRIER_SEMANTICS: u32 = SEM_ACQUIRE_RELEASE | SEM_WORKGROUP_MEMORY;
-                const MEM_ALIGNED: u32 = 0x02;
-                const MEM_MAKE_POINTER_AVAILABLE: u32 = 0x08;
-                const MEM_MAKE_POINTER_VISIBLE: u32 = 0x10;
-                const MEM_NON_PRIVATE_POINTER: u32 = 0x20;
-                const COHERENT_LOAD_OPERANDS: u32 = MEM_MAKE_POINTER_VISIBLE | MEM_NON_PRIVATE_POINTER;
                 let decode_spv_str = |words: &[u32]| -> String {
                     let bytes: Vec<u8> = words
                         .iter()
@@ -371,17 +377,15 @@ fn vulkan_vmm_routed_output_and_streaming_land_form_for_amd_and_radv() {
                     let mut entry_interfaces = std::collections::HashSet::<u32>::new();
                     let mut ptr_types = std::collections::HashMap::<u32, (u32, u32)>::new();
                     let mut workgroup_vars = Vec::<(u32, u32)>::new();
-                    let mut psb_ptrs = std::collections::HashSet::<u32>::new();
                     let mut int32_types = std::collections::HashSet::new();
                     let mut u32_constants = std::collections::HashMap::new();
                     let mut at = 5;
                     let mut saw_vmm = false;
+                    let mut saw_num_workgroups = false;
                     let mut control_barriers = 0usize;
+                    let mut helper_control_barriers = 0usize;
                     let mut function_calls = 0usize;
-                    let mut in_window_copy = false;
-                    let mut in_main = false;
-                    let mut window_copy_psb_loads = 0usize;
-                    let mut main_device_coherent_psb_loads = 0usize;
+                    let mut in_entry = false;
                     while at < module.len() {
                         let words = (module[at] >> 16) as usize;
                         let opcode = module[at] & 0xffff;
@@ -425,8 +429,12 @@ fn vulkan_vmm_routed_output_and_streaming_land_form_for_amd_and_radv() {
                             }
                             OP_FUNCTION if words >= 5 => {
                                 let fn_id = module[at + 2];
-                                in_main = entry_fn_id == Some(fn_id);
-                                if let Some(name) = names.get(&fn_id) {
+                                let fn_name = names.get(&fn_id).map(String::as_str);
+                                in_entry = entry_fn_id == Some(fn_id)
+                                    || fn_name.is_some_and(|n| {
+                                        n.starts_with(&format!("{}(", entry.symbol))
+                                    });
+                                if let Some(name) = fn_name {
                                     if is_landing
                                         && (name.starts_with("streaming_barrier(")
                                             || name.starts_with("streaming_device_barrier(")
@@ -443,58 +451,31 @@ fn vulkan_vmm_routed_output_and_streaming_land_form_for_amd_and_radv() {
                                             entry.symbol
                                         ));
                                     }
-                                    in_window_copy = name.starts_with("streaming_window_copy(");
+                                    if is_landing
+                                        && (name.starts_with("streaming_window_copy(")
+                                            || name.starts_with("land_gate_place_shared(")
+                                            || name.starts_with("land_up_place_shared(")
+                                            || name.starts_with("land_down_place_shared("))
+                                    {
+                                        return Verdict::Failed(format!(
+                                            "[{label}] {} unexpectedly retains LDS window helper `{name}`",
+                                            entry.symbol
+                                        ));
+                                    }
                                 }
                             }
                             OP_FUNCTION_CALL => {
                                 function_calls += 1;
                             }
                             OP_FUNCTION_END => {
-                                in_window_copy = false;
-                                in_main = false;
+                                in_entry = false;
                             }
-                            OP_ACCESS_CHAIN | OP_IN_BOUNDS_ACCESS_CHAIN | OP_PTR_ACCESS_CHAIN
-                                if words >= 4 =>
+                            OP_DECORATE
+                                if words >= 4
+                                    && module[at + 2] == DECORATION_BUILT_IN
+                                    && module[at + 3] == BUILT_IN_NUM_WORKGROUPS =>
                             {
-                                if ptr_types
-                                    .get(&module[at + 1])
-                                    .is_some_and(|&(sc, _)| sc == STORAGE_PHYSICAL_STORAGE_BUFFER)
-                                {
-                                    psb_ptrs.insert(module[at + 2]);
-                                }
-                            }
-                            OP_LOAD if words >= 4 && is_landing && (in_window_copy || in_main) => {
-                                if psb_ptrs.contains(&module[at + 3]) {
-                                    let mem_operands = if words >= 5 { module[at + 4] } else { 0 };
-                                    let has_coherent = (mem_operands & COHERENT_LOAD_OPERANDS) == COHERENT_LOAD_OPERANDS;
-                                    let visible_scope = if has_coherent {
-                                        let mut op_idx = at + 5;
-                                        if (mem_operands & MEM_ALIGNED) != 0 {
-                                            op_idx += 1;
-                                        }
-                                        if (mem_operands & MEM_MAKE_POINTER_AVAILABLE) != 0 {
-                                            op_idx += 1;
-                                        }
-                                        if op_idx < at + words {
-                                            u32_constants.get(&module[op_idx]).copied()
-                                        } else {
-                                            None
-                                        }
-                                    } else {
-                                        None
-                                    };
-                                    if in_window_copy {
-                                        window_copy_psb_loads += 1;
-                                        if !has_coherent || visible_scope != Some(SCOPE_DEVICE) {
-                                            return Verdict::Failed(format!(
-                                                "[{label}] {} streaming_window_copy PhysicalStorageBuffer OpLoad missing Device-scope MakePointerVisible|NonPrivatePointer (operands={mem_operands:#x}, scope={visible_scope:?})",
-                                                entry.symbol
-                                            ));
-                                        }
-                                    } else if has_coherent && visible_scope == Some(SCOPE_DEVICE) {
-                                        main_device_coherent_psb_loads += 1;
-                                    }
-                                }
+                                saw_num_workgroups = true;
                             }
                             OP_MEMORY_BARRIER if words >= 3 => {
                                 let scope = u32_constants.get(&module[at + 1]).copied();
@@ -519,6 +500,9 @@ fn vulkan_vmm_routed_output_and_streaming_land_form_for_amd_and_radv() {
                             }
                             OP_CONTROL_BARRIER if words >= 4 && is_landing => {
                                 control_barriers += 1;
+                                if !in_entry {
+                                    helper_control_barriers += 1;
+                                }
                                 let exec_scope = u32_constants.get(&module[at + 1]).copied();
                                 let mem_scope = u32_constants.get(&module[at + 2]).copied();
                                 let sem = u32_constants.get(&module[at + 3]).copied();
@@ -545,6 +529,12 @@ fn vulkan_vmm_routed_output_and_streaming_land_form_for_amd_and_radv() {
                     if is_landing && control_barriers == 0 {
                         return Verdict::Failed(format!(
                             "[{label}] {} expected at least one Workgroup OpControlBarrier",
+                            entry.symbol
+                        ));
+                    }
+                    if is_indirect_streaming && saw_num_workgroups {
+                        return Verdict::Failed(format!(
+                            "[{label}] {} unexpectedly reads BuiltIn NumWorkgroups on vkCmdDispatchIndirect instead of SEISMIC_BUFFER_GRID",
                             entry.symbol
                         ));
                     }
@@ -580,19 +570,21 @@ fn vulkan_vmm_routed_output_and_streaming_land_form_for_amd_and_radv() {
                                 entry.symbol
                             ));
                         }
-                        if function_calls != 0 {
+                        if entry.symbol == "routed_round" && helper_control_barriers != 0 {
                             return Verdict::Failed(format!(
-                                "[{label}] {} expected streaming landing kernel to inline all calls via `#pragma seismic_inline_calls`, found {function_calls} OpFunctionCall(s)",
+                                "[{label}] {} expected all OpControlBarrier instructions directly in `{}`/main(), found {helper_control_barriers} in helper functions",
+                                entry.symbol,
                                 entry.symbol
                             ));
                         }
-                        if main_device_coherent_psb_loads == 0 && window_copy_psb_loads == 0 {
+                        if entry.symbol == "routed_round" && control_barriers != 2 {
                             return Verdict::Failed(format!(
-                                "[{label}] {} expected Device-scope coherent PhysicalStorageBuffer OpLoads in inlined main",
+                                "[{label}] {} expected exactly 2 OpControlBarrier instructions (broadcast + arrival, zero inside conversion loop), found {control_barriers}",
                                 entry.symbol
                             ));
                         }
-                    } else if !target.inline_calls && function_calls == 0 {
+                    }
+                    if !target.inline_calls && function_calls == 0 {
                         return Verdict::Failed(format!(
                             "[{label}] {} unexpectedly ran InlineExhaustive when target.inline_calls is false",
                             entry.symbol
@@ -667,6 +659,7 @@ fn vulkan_vmm_routed_output_and_streaming_land_form_for_amd_and_radv() {
             &[("SG", g), ("SU", g), ("SD", g), ("UG", w), ("UU", w), ("UD", w), ("A", b)],
             &[("K", 8)],
         ),
+        request("routed_copy", &[("U", w)], &[]),
     ];
     let results = form_requests(
         &module,
@@ -712,7 +705,6 @@ fn vulkan_vmm_vision_and_q3k_form_for_amd_proprietary() {
             const OP_FUNCTION_CALL: u32 = 57;
             const MEMORY_MODEL_VULKAN: u32 = 3;
             for entry in &formation.program.entries {
-                let is_landing = entry.symbol == "routed_round" || entry.symbol == "routed_land";
                 let began = Instant::now();
                 let module = match seismic_vulkan::formation::form(
                     &formation.program.text,
@@ -749,15 +741,9 @@ fn vulkan_vmm_vision_and_q3k_form_for_amd_proprietary() {
                         entry.symbol
                     ));
                 }
-                if is_landing && function_calls != 0 {
+                if function_calls == 0 {
                     return Verdict::Failed(format!(
-                        "[AMD_PROPRIETARY] {} expected 0 OpFunctionCalls in landing kernel, found {function_calls}",
-                        entry.symbol
-                    ));
-                }
-                if !is_landing && function_calls == 0 {
-                    return Verdict::Failed(format!(
-                        "[AMD_PROPRIETARY] {} unexpectedly inlined all calls on non-landing kernel (Issues #469/#473)",
+                        "[AMD_PROPRIETARY] {} unexpectedly ran InlineExhaustive when inline_calls is false (Issues #355/#469/#473)",
                         entry.symbol
                     ));
                 }

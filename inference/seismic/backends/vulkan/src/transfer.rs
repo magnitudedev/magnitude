@@ -363,23 +363,21 @@ impl Drop for TransferQueue {
         }
         let state = self.state.get_mut().expect("transfer lock is never poisoned");
         let last = state.flying.iter().map(|(value, _, _)| *value).max().unwrap_or(0);
-        let semaphores = [self.semaphore.raw()];
-        let values = [last];
         let raw = &self.device.inner.device;
-        unsafe {
-            if raw
-                .wait_semaphores(
-                    &vk::SemaphoreWaitInfo::default().semaphores(&semaphores).values(&values),
-                    u64::MAX,
-                )
-                .is_ok()
-            {
+        let drained = last == 0
+            || self
+                .device
+                .inner
+                .wait_timeline_bounded(self.semaphore.raw(), last, false)
+                .is_ok();
+        if drained {
+            unsafe {
                 raw.destroy_command_pool(state.pool, None);
-            } else {
-                // Keep the semaphore alive if waiting failed so a still-running
-                // batch cannot signal a destroyed handle.
-                std::mem::forget(Arc::clone(&self.semaphore));
             }
+        } else {
+            // Keep the semaphore alive if waiting failed or stalled so a
+            // still-running batch cannot signal a destroyed handle.
+            std::mem::forget(Arc::clone(&self.semaphore));
         }
     }
 }

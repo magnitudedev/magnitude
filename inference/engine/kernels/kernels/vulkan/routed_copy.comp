@@ -21,9 +21,12 @@
 #endif
 
 void routed_copy() {
+    const uint64_t grid_ptr = SEISMIC_PTR(SEISMIC_BUFFER_GRID);
+    const uint gx = uint(streaming_load(STREAMING_AT(grid_ptr, 0ul * SEISMIC_GRID_STRIDE_0)));
+    const uint gy = uint(streaming_load(STREAMING_AT(grid_ptr, 1ul * SEISMIC_GRID_STRIDE_0)));
     streaming_list_copy(SEISMIC_PTR(SEISMIC_BUFFER_SOURCE), SEISMIC_PTR(SEISMIC_BUFFER_LIST),
         streaming_load(SEISMIC_PTR(SEISMIC_BUFFER_STEP)), SEISMIC_PTR(SEISMIC_BUFFER_DESTINATION),
         uint64_t(SEISMIC_SOURCE_STRIDE_0) * COPY_STRIDE_BYTES,
-        gl_WorkGroupID.x + gl_NumWorkGroups.x * gl_WorkGroupID.y, gl_NumWorkGroups.x * gl_NumWorkGroups.y, 0u,
+        gl_WorkGroupID.x + gx * gl_WorkGroupID.y, max(gx * gy, 1u), 0u,
         gl_LocalInvocationIndex, gl_WorkGroupSize.x);
 }

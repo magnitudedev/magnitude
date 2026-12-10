@@ -770,6 +770,67 @@ fn clean_dirty_fence(
     Ok(())
 }
 
+/// Poll interval for bounded Vulkan waits (`vkWaitSemaphores` /
+/// `vkWaitForFences`): short enough that device loss observed by another
+/// thread or a silent Windows WDDM `Kernel_141` TDR (where `amdvlk64.dll`
+/// spins inside `vkWaitSemaphores(..., u64::MAX)` without returning
+/// `VK_ERROR_DEVICE_LOST`) is noticed promptly, while normal sub-second
+/// completions return on the first wait with zero extra driver calls.
+const WAIT_POLL_CHUNK: Duration = Duration::from_secs(1);
+
+/// Maximum zero-progress duration while not parked on a host gate before a
+/// Vulkan timeline/fence wait declares the device lost. Far above the Windows
+/// WDDM TDR delay (2 s default) and Linux `amdgpu` lockup timeout (10 s), and
+/// reset whenever the timeline counter makes forward progress, so long
+/// multi-submission pipelines never trip it while a silently TDR-wedged queue
+/// exits cleanly instead of burning 100% CPU forever.
+const WAIT_STALL_LIMIT: Duration = Duration::from_secs(60);
+
+/// Poll a bounded Vulkan wait until it completes, fails, sees device loss, or
+/// makes no forward progress for `stall_limit` while not parked on a host gate.
+#[allow(clippy::too_many_arguments)]
+fn poll_bounded_wait(
+    chunk: Duration,
+    stall_limit: Duration,
+    mut check_lost: impl FnMut() -> Result<(), ExecutionError>,
+    mut wait_chunk: impl FnMut(Duration) -> Result<bool, ExecutionError>,
+    mut progress: impl FnMut() -> Result<Option<u64>, ExecutionError>,
+    mut parked_on_host: impl FnMut() -> bool,
+    mut now: impl FnMut() -> Instant,
+    on_stall: impl FnOnce(Duration) -> ExecutionError,
+) -> Result<(), ExecutionError> {
+    check_lost()?;
+    let mut stalled_since = now();
+    let mut last_progress: Option<u64> = None;
+    loop {
+        if wait_chunk(chunk)? {
+            return Ok(());
+        }
+        check_lost()?;
+        let current_time = now();
+        if parked_on_host() {
+            stalled_since = current_time;
+            last_progress = None;
+            continue;
+        }
+        if let Some(value) = progress()? {
+            match last_progress {
+                None => last_progress = Some(value),
+                Some(prev) if value > prev => {
+                    last_progress = Some(value);
+                    stalled_since = current_time;
+                    continue;
+                }
+                Some(_) => {}
+            }
+        }
+        let elapsed = current_time.saturating_duration_since(stalled_since);
+        if elapsed >= stall_limit {
+            return Err(on_stall(elapsed));
+        }
+    }
+}
+
 impl Inner {
     /// Whether any Vulkan call on this logical device has observed
     /// `VK_ERROR_DEVICE_LOST`.
@@ -896,6 +957,84 @@ impl Inner {
         }
     }
 
+    /// Wait for timeline `semaphore` to reach `target`, polling in bounded
+    /// chunks so device loss or a silent Windows WDDM `Kernel_141` TDR (where
+    /// `amdvlk64.dll` spins inside `vkWaitSemaphores(..., u64::MAX)` without
+    /// returning `VK_ERROR_DEVICE_LOST`) cannot wedge the worker forever.
+    pub(crate) fn wait_timeline_bounded(
+        &self,
+        semaphore: vk::Semaphore,
+        target: u64,
+        may_park_on_host: bool,
+    ) -> Result<(), ExecutionError> {
+        poll_bounded_wait(
+            WAIT_POLL_CHUNK,
+            WAIT_STALL_LIMIT,
+            || self.check_lost(),
+            |timeout| self.wait_semaphore(semaphore, target, timeout),
+            || {
+                let current = self.vk("vkGetSemaphoreCounterValue", |device| unsafe {
+                    device.get_semaphore_counter_value(semaphore)
+                })?;
+                Ok(Some(current))
+            },
+            || {
+                may_park_on_host
+                    && self
+                        .queue
+                        .lock()
+                        .expect("queue lock is never poisoned")
+                        .waiting
+                        .is_some()
+            },
+            Instant::now,
+            |elapsed| {
+                self.lose(ExecutionError::DeviceLost(format!(
+                    "vkWaitSemaphores: timeline semaphore stalled at target {target} for {}s with no GPU progress (possible silent driver TDR / device reset)",
+                    elapsed.as_secs()
+                )))
+            },
+        )
+    }
+
+    /// Wait for `fence` to signal in bounded chunks, detecting device loss or
+    /// a silent driver TDR instead of spinning forever on `u64::MAX`.
+    fn wait_fence_bounded(&self, fence: vk::Fence) -> Result<(), ExecutionError> {
+        poll_bounded_wait(
+            WAIT_POLL_CHUNK,
+            WAIT_STALL_LIMIT,
+            || self.check_lost(),
+            |timeout| {
+                self.check_lost()?;
+                let nanoseconds = u64::try_from(timeout.as_nanos()).unwrap_or(u64::MAX);
+                match unsafe { self.device.wait_for_fences(&[fence], true, nanoseconds) } {
+                    Ok(()) => Ok(true),
+                    Err(vk::Result::TIMEOUT) => {
+                        self.check_lost()?;
+                        Ok(false)
+                    }
+                    Err(vk::Result::ERROR_DEVICE_LOST) => {
+                        let error = ExecutionError::DeviceLost(format!(
+                            "vkWaitForFences: {}",
+                            vk::Result::ERROR_DEVICE_LOST
+                        ));
+                        Err(self.lose(error))
+                    }
+                    Err(other) => Err(self.classify(other, "vkWaitForFences")),
+                }
+            },
+            || Ok(None),
+            || false,
+            Instant::now,
+            |elapsed| {
+                self.lose(ExecutionError::DeviceLost(format!(
+                    "vkWaitForFences: fence stalled for {}s with no GPU progress (possible silent driver TDR / device reset)",
+                    elapsed.as_secs()
+                )))
+            },
+        )
+    }
+
     /// Wait for the submission that took `value` to end, run or refused,
     /// so the device uses nothing it used any more.
     pub(crate) fn ended(&self, value: u64) -> Result<(), ExecutionError> {
@@ -923,14 +1062,7 @@ impl Inner {
         if target == 0 {
             return Ok(());
         }
-        let semaphores = [self.timeline];
-        let values = [target];
-        let info = vk::SemaphoreWaitInfo::default()
-            .semaphores(&semaphores)
-            .values(&values);
-        self.vk("vkWaitSemaphores", |device| unsafe {
-            device.wait_semaphores(&info, u64::MAX)
-        })
+        self.wait_timeline_bounded(self.timeline, target, true)
     }
 
     /// Give the queue every held submission, in order, up to and including
@@ -2686,11 +2818,7 @@ impl Inner {
         let fence = side.fence;
         if let Err(error) = clean_dirty_fence(
             &mut side.fence_dirty,
-            || {
-                self.vk("vkWaitForFences", |device| unsafe {
-                    device.wait_for_fences(&[fence], true, u64::MAX)
-                })
-            },
+            || self.wait_fence_bounded(fence),
             || self.vk("vkResetFences", |device| unsafe { device.reset_fences(&[fence]) }),
         ) {
             return Err(match error {
@@ -2729,11 +2857,7 @@ impl Inner {
         side.fence_dirty = true;
         clean_dirty_fence(
             &mut side.fence_dirty,
-            || {
-                self.vk("vkWaitForFences", |device| unsafe {
-                    device.wait_for_fences(&[fence], true, u64::MAX)
-                })
-            },
+            || self.wait_fence_bounded(fence),
             || self.vk("vkResetFences", |device| unsafe { device.reset_fences(&[fence]) }),
         )
     }
@@ -3500,5 +3624,129 @@ mod reconcile_tests {
         );
         assert_eq!(err, Err(OpenError::Missing));
         assert_eq!(calls, vec![false]);
+    }
+
+    /// Regression checks for Issue #355: bounded Vulkan waits complete on the
+    /// fast path with zero extra progress queries, exit immediately when
+    /// another thread records device loss, reset their stall deadline while
+    /// timeline progress or a host gate park is active, and trip `DeviceLost`
+    /// after `stall_limit` of zero GPU progress (preventing an infinite 100%
+    /// CPU spin inside `amdvlk64.dll` after a silent Windows `Kernel_141` TDR).
+    #[test]
+    fn poll_bounded_wait_handles_fast_path_progress_host_park_loss_and_stall() {
+        let base = Instant::now();
+        let chunk = Duration::from_secs(1);
+        let limit = Duration::from_secs(5);
+
+        // 1. Fast path: completes on first wait chunk without querying progress.
+        let mut progress_queries = 0usize;
+        let mut chunks_seen = Vec::new();
+        poll_bounded_wait(
+            chunk,
+            limit,
+            || Ok(()),
+            |c| {
+                chunks_seen.push(c);
+                Ok(true)
+            },
+            || {
+                progress_queries += 1;
+                Ok(Some(0))
+            },
+            || false,
+            || base,
+            |_| panic!("fast path must not stall"),
+        )
+        .expect("fast path succeeds");
+        assert_eq!(chunks_seen, vec![chunk]);
+        assert_eq!(progress_queries, 0);
+
+        // 2. Mid-wait device loss observed by another thread exits on the next chunk.
+        let step = std::cell::Cell::new(0usize);
+        let err = poll_bounded_wait(
+            chunk,
+            limit,
+            || {
+                if step.get() >= 2 {
+                    Err(ExecutionError::DeviceLost("observed elsewhere".into()))
+                } else {
+                    Ok(())
+                }
+            },
+            |_| {
+                step.set(step.get() + 1);
+                Ok(false)
+            },
+            || Ok(Some(10)),
+            || false,
+            || base + Duration::from_secs(step.get() as u64),
+            |_| panic!("device loss must surface before stall"),
+        )
+        .unwrap_err();
+        assert!(matches!(err, ExecutionError::DeviceLost(ref m) if m == "observed elsewhere"), "{err:?}");
+
+        // 3. Steady forward timeline progress resets the stall deadline across
+        //    more than `stall_limit` total elapsed time.
+        let tick = std::cell::Cell::new(0u64);
+        poll_bounded_wait(
+            chunk,
+            limit,
+            || Ok(()),
+            |_| {
+                tick.set(tick.get() + 1);
+                Ok(tick.get() >= 12)
+            },
+            || Ok(Some(tick.get() / 3)),
+            || false,
+            || base + Duration::from_secs(tick.get()),
+            |_| panic!("forward timeline progress must never stall"),
+        )
+        .expect("steady progress completes");
+        assert_eq!(tick.get(), 12);
+
+        // 4. Time spent parked on an unraised host gate does not count toward
+        //    the GPU stall deadline; once unparked with zero progress, stall
+        //    trips after `stall_limit`.
+        let tick = std::cell::Cell::new(0u64);
+        let mut stalled_for = None;
+        let err = poll_bounded_wait(
+            chunk,
+            limit,
+            || Ok(()),
+            |_| {
+                tick.set(tick.get() + 1);
+                Ok(false)
+            },
+            || Ok(Some(3144)),
+            || tick.get() <= 10,
+            || base + Duration::from_secs(tick.get()),
+            |elapsed| {
+                stalled_for = Some(elapsed);
+                ExecutionError::DeviceLost(format!("stalled {}s", elapsed.as_secs()))
+            },
+        )
+        .unwrap_err();
+        assert_eq!(tick.get(), 15, "10s parked on host gate + 5s unparked zero-progress stall");
+        assert_eq!(stalled_for, Some(Duration::from_secs(5)));
+        assert!(matches!(err, ExecutionError::DeviceLost(ref m) if m == "stalled 5s"), "{err:?}");
+
+        // 5. Fence-style wait (`progress` returns `None`) trips after `stall_limit`.
+        let tick = std::cell::Cell::new(0u64);
+        let err = poll_bounded_wait(
+            chunk,
+            limit,
+            || Ok(()),
+            |_| {
+                tick.set(tick.get() + 1);
+                Ok(false)
+            },
+            || Ok(None),
+            || false,
+            || base + Duration::from_secs(tick.get()),
+            |elapsed| ExecutionError::DeviceLost(format!("fence stalled {}s", elapsed.as_secs())),
+        )
+        .unwrap_err();
+        assert_eq!(tick.get(), 5);
+        assert!(matches!(err, ExecutionError::DeviceLost(ref m) if m == "fence stalled 5s"), "{err:?}");
     }
 }
