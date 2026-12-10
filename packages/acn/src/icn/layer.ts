@@ -170,11 +170,25 @@ const resolveDevicePreference = Effect.gen(function* () {
   );
 });
 
+const resolveModelIdleTimeout = Effect.gen(function* () {
+  const storage = yield* MagnitudeStorage;
+  return yield* storage.config.load().pipe(
+    Effect.map((loaded) => loaded.modelIdleTimeoutMinutes),
+    Effect.tapError((error) =>
+      Effect.logWarning("Could not read modelIdleTimeoutMinutes from config.json; using one hour").pipe(
+        Effect.annotateLogs({ cause: error.message }),
+      ),
+    ),
+    Effect.orElseSucceed(() => Option.none<number>()),
+  );
+});
+
 const makeProcess = (
   dataDir: string,
   modelStore: string,
   localModels: LocalModelsConfiguration,
   devices: Option.Option<{ readonly mode: "automatic" | "custom"; readonly deviceIds: readonly string[] }>,
+  modelIdleTimeoutMinutes: Option.Option<number>,
   container: boolean,
 ) =>
   makeIcnProcess(
@@ -207,6 +221,7 @@ const makeProcess = (
             }
           : {}),
       }),
+      modelIdleTimeoutMinutes,
       host: "127.0.0.1",
       startupTimeout: Duration.seconds(150),
       gracefulShutdownTimeout: Duration.millis(500),
@@ -337,10 +352,11 @@ export const makeAcnIcn = (dataDir: string = defaultDataDir()) => {
       resolveModelStore(dataDir),
       resolveLocalModelsSnapshot,
       resolveDevicePreference,
+      resolveModelIdleTimeout,
       isContainerInstallation(),
     ]).pipe(
-      Effect.map(([modelStore, localModels, devices, container]) =>
-        makeProcess(dataDir, modelStore, localModels, devices, container).pipe(Layer.provide(preparation)))
+      Effect.map(([modelStore, localModels, devices, modelIdleTimeoutMinutes, container]) =>
+        makeProcess(dataDir, modelStore, localModels, devices, modelIdleTimeoutMinutes, container).pipe(Layer.provide(preparation)))
     )
   );
   const supervisedProcess = Layer.provideMerge(makeSupervision(), process);

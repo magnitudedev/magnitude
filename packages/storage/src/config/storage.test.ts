@@ -80,4 +80,20 @@ describe("authored configuration boundary", () => {
     }).pipe(Effect.provide(dependencies())))
     expect(recovered.pinnedVersion).toEqual(Option.none())
   })
+
+  it("decodes modelIdleTimeoutMinutes and recovers from values the engine cannot take", async () => {
+    const paths = makeGlobalStoragePaths(root)
+    const load = () => Effect.runPromise(Effect.gen(function* () {
+      const config = yield* makeConfigStorage()
+      return yield* config.load()
+    }).pipe(Effect.provide(dependencies())))
+
+    await Bun.write(paths.configFile, JSON.stringify({ modelIdleTimeoutMinutes: 15 }))
+    expect((await load()).modelIdleTimeoutMinutes).toEqual(Option.some(15))
+
+    for (const invalid of [0, 1.5, 65_536]) {
+      await Bun.write(paths.configFile, JSON.stringify({ modelIdleTimeoutMinutes: invalid }))
+      expect((await load()).modelIdleTimeoutMinutes).toEqual(Option.none())
+    }
+  })
 })

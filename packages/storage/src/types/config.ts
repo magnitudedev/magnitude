@@ -52,6 +52,8 @@ export const MagnitudeConfigSchema = Schema.Struct({
   appearance: SerializableOptional(Schema.Literal("system", "light", "dark")),
   modelsDirectory: SerializableOptional(Schema.NonEmptyTrimmedString.pipe(Schema.maxLength(4_096))),
   devices: SerializableOptional(GpuDevicesConfigSchema),
+  // The inference engine takes the minutes as a 16-bit nonzero count.
+  modelIdleTimeoutMinutes: SerializableOptional(Schema.Int.pipe(Schema.between(1, 65_535))),
   network: SerializableOptional(NetworkAccessConfigSchema),
   models: SerializableOptional(CustomModelsConfigSchema),
   chatModelDefaults: SerializableOptional(ChatModelDefaultsConfigSchema),
