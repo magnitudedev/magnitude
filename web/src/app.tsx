@@ -431,7 +431,7 @@ function AutomaticUpdatesRow() {
     hint={status._tag === "Reading" ? <SkeletonLine className="h-4 text-xs" width="200px" />
       : status._tag === "Known" && Option.isSome(pinned) ? `Paused while pinned to ${pinned.value}.`
       : status._tag === "Known" ? "Download updates in the background when they are available."
-      : status._tag === "NotInThisBuild" ? `Automatic updates aren’t available in this build. ${status.reason}`
+      : status._tag === "NotInThisBuild" ? status.reason
       : undefined}
     alert={(Result.isFailure(saving) && !saving.waiting) || (Result.isFailure(unpinning) && !unpinning.waiting)
       ? <ErrorNotice title="Update preferences weren’t saved" description="Your previous preference is still in use." />

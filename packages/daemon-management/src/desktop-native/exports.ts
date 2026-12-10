@@ -79,7 +79,16 @@ export {
 } from "./proxy-environment"
 export { makeUnixProcessContinuation, ForegroundContinuationFailed } from "./unix-continuation"
 
-export { acquireMacApplicationInstallationLease, nativeMacUpdateAdmission } from "./mac-update-lease"
+export {
+  acquireMacApplicationInstallationLease,
+  nativeMacUpdateAdmission,
+  MacUpdateAdmissionFailed,
+  MacUpdateInstallationBusy,
+  macReadOnlyUpdateMessage,
+  macReadOnlyLogMessage,
+  type MacInstallationLeaseStatus,
+  type MacInstallationReadOnlyReason,
+} from "./mac-update-lease"
 export type { OwnerAgent } from "./owned-service"
 export { ownerDone, ownerResult, ownerUnsupported } from "./owner-agent"
 export * from "./legacy-server"

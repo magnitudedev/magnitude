@@ -5,13 +5,11 @@ import { basename, dirname, join, resolve } from "node:path"
 import { promisify } from "node:util"
 import { exchangeMacUpdate, publishMacInstallation, type MacUpdateVersions } from "./mac-update-transaction"
 import type { MacBundleExpectation } from "./mac-update-validation"
-import { MacUpdateAdmission, type MacExclusiveInstallationLease } from "./mac-update-lease"
+import { MacUpdateAdmission, MacUpdateInstallationBusy, type MacExclusiveInstallationLease } from "./mac-update-lease"
 import { MacUpdateFilesystem, MacUpdateFilesystemFailed } from "./mac-update-filesystem"
 import { MacUpdateRepairRequired, recoverMacUpdateTransaction, retireMacUpdateBundle } from "./mac-update-recovery"
 
-export class MacUpdateInstallationBusy extends Schema.TaggedError<MacUpdateInstallationBusy>()("MacUpdateInstallationBusy", {}) {
-  override get message() { return "Magnitude is using this installation. Stop the running application before installing an update." }
-}
+export { MacUpdateInstallationBusy }
 
 /** Staging left by another account can't be recovered or removed by this one; only an administrator can remove it. */
 export class MacUpdateForeignStaging extends Schema.TaggedError<MacUpdateForeignStaging>()("MacUpdateForeignStaging", { staging: Schema.String }) {
