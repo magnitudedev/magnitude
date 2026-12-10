@@ -8,6 +8,15 @@
 
 namespace jinja {
 
+#ifndef JINJA_RECURSIVE_LIMIT
+#define JINJA_RECURSIVE_LIMIT 128
+#endif
+
+static constexpr size_t JINJA_DEFAULT_MAX_STEPS           = 2000000;           // 2M AST evals / loop steps
+static constexpr size_t JINJA_DEFAULT_MAX_OUTPUT_BYTES    = 64 * 1024 * 1024;  // 64 MiB
+static constexpr size_t JINJA_DEFAULT_MAX_COLLECTION_SIZE = 1000000;           // 1M items per collection op
+static constexpr int    JINJA_MAX_JSON_INDENT             = 128;               // max spaces per JSON indent level
+
 static void string_replace_all(std::string & s, const std::string & search, const std::string & replace) {
     if (search.empty()) {
         return;
@@ -30,6 +39,7 @@ static std::string peak_source(const std::string & source, size_t pos, size_t ma
     if (source.empty()) {
         return "(no source available)";
     }
+    pos = std::min(pos, source.length());
     std::string output;
     size_t start = (pos >= max_peak_chars) ? (pos - max_peak_chars) : 0;
     size_t end = std::min(pos + max_peak_chars, source.length());

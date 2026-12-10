@@ -40,6 +40,11 @@ static void caps_try_execute(jinja::program & prog,
     context ctx;
     ctx.current_time = 946684800; // Frozen capability inspection context.
     ctx.is_get_stats = track_stats;
+    // Capability probes run on tiny synthetic conversations at model-inspection time.
+    // Use tight execution budgets so crafted templates fail fast without exhausting memory or CPU.
+    ctx.state->max_steps = 200000;
+    ctx.state->max_output_bytes = 4 * 1024 * 1024;
+    ctx.state->max_collection_size = 10000;
     jinja::global_from_json(ctx, input, track_stats);
 
     if (ctx_fn) {
@@ -54,7 +59,7 @@ static void caps_try_execute(jinja::program & prog,
     try {
         jinja::runtime runtime(ctx);
         auto results = runtime.execute(prog);
-        auto parts = jinja::runtime::gather_string_parts(results);
+        auto parts = jinja::runtime::gather_string_parts(results, ctx.state->max_output_bytes);
         result = parts->as_string().str();
         success = true;
     } catch (const std::exception & e) {

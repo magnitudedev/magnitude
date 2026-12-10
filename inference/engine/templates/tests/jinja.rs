@@ -281,3 +281,190 @@ fn string_methods_negative_indexing_and_char_loops() {
         "oh 2,4,2 a|b|c 2 val,val True,True a|b|c [a|b  c  ] [  a  b|c] bba,aaa x,y,z a-b-c [x][y][z]"
     );
 }
+
+fn try_render(source: &str) -> Result<String, magnitude_templates::Error> {
+    let tmpl = Template::new(source, &Default::default())?;
+    tmpl.render(&Default::default(), 0)
+}
+
+#[test]
+fn arithmetic_traps_and_overflows_return_errors_instead_of_crashing() {
+    // Issue #482 PoC #1: division/modulo by zero in `is divisibleby`
+    assert!(try_render("{{ 7 is divisibleby 0 }}").is_err());
+    // INT64_MIN % -1 would trap with SIGFPE on x86_64 if unguarded
+    assert_eq!(
+        render("{{ -9223372036854775808 is divisibleby(-1) }}"),
+        "True"
+    );
+
+    // Binary `/` and `%` by zero
+    assert!(try_render("{{ 1 / 0 }}").is_err());
+    assert!(try_render("{{ 1 % 0 }}").is_err());
+
+    // Signed integer negation / abs overflow on INT64_MIN
+    assert!(try_render("{{ -(-9223372036854775808) }}").is_err());
+    assert!(try_render("{{ abs(-9223372036854775808) }}").is_err());
+    assert!(try_render("{{ (-9223372036854775808) | abs }}").is_err());
+
+    // Extreme slice steps must not overflow `i += step` into an infinite loop
+    assert_eq!(
+        render("{{ [1, 2, 3][0:3:9223372036854775807] | join(',') }}"),
+        "1"
+    );
+    assert_eq!(
+        render("{{ [1, 2, 3][2:0:-9223372036854775808] | join(',') }}"),
+        "3"
+    );
+}
+
+#[test]
+fn deeply_nested_and_malformed_templates_are_rejected_at_parse_time() {
+    // Issue #482 PoC #3: deeply nested parentheses
+    let deep_parens = format!("{{{{ {}1{} }}}}", "(".repeat(5000), ")".repeat(5000));
+    assert!(Template::new(&deep_parens, &Default::default()).is_err());
+
+    // Other recursive / chained AST depth vectors
+    let deep_lists = format!("{{{{ {}1{} }}}}", "[".repeat(500), "]".repeat(500));
+    let deep_dicts = format!("{{{{ {}1{} }}}}", "{'a':".repeat(500), "}".repeat(500));
+    let deep_ifs = format!(
+        "{}ok{}",
+        "{% if true %}".repeat(500),
+        "{% endif %}".repeat(500)
+    );
+    let deep_elifs = format!(
+        "{{% if false %}}0{}1{{% endif %}}",
+        "{% elif false %}0".repeat(500)
+    );
+    let deep_not = format!("{{{{ {}true }}}}", "not ".repeat(500));
+    let deep_ternary = format!("{{{{ {}1 }}}}", "0 if false else ".repeat(500));
+    let deep_add = format!("{{{{ 1{} }}}}", " + 1".repeat(5000));
+    let deep_calls = format!("{{{{ f{} }}}}", "()".repeat(500));
+    let deep_members = format!("{{{{ a{} }}}}", ".b".repeat(500));
+
+    for payload in [
+        deep_lists,
+        deep_dicts,
+        deep_ifs,
+        deep_elifs,
+        deep_not,
+        deep_ternary,
+        deep_add,
+        deep_calls,
+        deep_members,
+    ] {
+        assert!(
+            Template::new(&payload, &Default::default()).is_err(),
+            "expected parse rejection for payload of len {}",
+            payload.len()
+        );
+    }
+
+    // Malformed AST constructs must return errors instead of aborting on debug assertions
+    for malformed in [
+        "{% for 1 in [1] %}{% endfor %}",
+        "{% macro 1() %}{% endmacro %}",
+        "{{ 1 | 2 }}",
+        "{{ 1 is 2 }}",
+        "{{ f(1 = 2) }}",
+        "{{ 1 | f().x }}",
+        "{% filter 1 %}{% endfilter %}",
+        "{{ 'unterminated",
+        "{# unterminated comment",
+        "{{ } }}",
+    ] {
+        assert!(
+            Template::new(malformed, &Default::default()).is_err(),
+            "expected error for malformed template: {malformed}"
+        );
+    }
+}
+
+#[test]
+fn cyclic_values_and_runtime_recursion_return_errors_cleanly() {
+    // Issue #482 PoC #2: cyclic list rendered via gather_string_parts_recursive
+    assert!(try_render("{% set a = [1] %}{% do a.append(a) %}{{ a }}").is_err());
+    // Cyclic list/dict serialized via tojson / string / str (also exercises mark_used in caps_get)
+    assert!(try_render("{% set a = [1] %}{% do a.append(a) %}{{ a | tojson }}").is_err());
+    assert!(try_render("{% set a = [1] %}{% do a.append(a) %}{{ a | string }}").is_err());
+    assert!(try_render("{% set a = [1] %}{% do a.append(a) %}{{ str(a) }}").is_err());
+    assert!(try_render("{% set d = {} %}{% set d.self = d %}{{ d | tojson }}").is_err());
+    assert!(try_render("{% set d = {} %}{% set d.self = d %}{{ d | string }}").is_err());
+    assert!(try_render("{% set d = {} %}{% set d.self = d %}{{ str(d) }}").is_err());
+
+    // Self-recursive macro and mutual recursion through {% call %} / caller()
+    assert!(try_render("{% macro f() %}{{ f() }}{% endmacro %}{{ f() }}").is_err());
+    assert!(try_render(
+        "{% macro a() %}{{ caller() }}{% endmacro %}\
+         {% macro b() %}{% call a() %}{{ b() }}{% endcall %}{% endmacro %}\
+         {{ b() }}"
+    )
+    .is_err());
+
+    // Deeply nested non-cyclic tuple constructed iteratively via namespace:
+    // serialization fails cleanly and dropping the deep value chain does not overflow the stack.
+    assert!(try_render(
+        "{% set ns = namespace(t=(1, 0)) %}\
+         {% for i in range(400) %}{% set ns.t = (ns.t, 0) %}{% endfor %}\
+         {{ ns.t | tojson }}"
+    )
+    .is_err());
+    assert!(try_render(
+        "{% set ns = namespace(t=(1, 0)) %}\
+         {% for i in range(400) %}{% set ns.t = (ns.t, 0) %}{% endfor %}\
+         {{ ns.t }}"
+    )
+    .is_err());
+    assert_eq!(
+        render(
+            "{% set ns = namespace(t=(1, 0)) %}\
+             {% for i in range(400) %}{% set ns.t = (ns.t, 0) %}{% endfor %}\
+             {{ ns.t == ns.t }}"
+        ),
+        "False"
+    );
+
+    // Deeply nested JSON passed to from_json must be rejected before nlohmann builds a deep tree
+    assert!(try_render("{{ ('[' * 5000 + ']' * 5000) | from_json }}").is_err());
+
+    // Mutating probe inputs during caps_get inspection must not crash
+    assert!(Template::new("{% do messages.clear() %}", &Default::default()).is_err());
+}
+
+#[test]
+fn memory_and_cpu_exhaustion_payloads_are_bounded() {
+    // Issue #482 PoC #4: tojson with huge indent (32-bit overflow / multi-GB allocation)
+    assert!(try_render("{{ [[1]] | tojson(indent=2000000000) }}").is_err());
+    // Issue #482 item 4: huge range allocation
+    assert!(try_render("{{ range(0, 50000000) }}").is_err());
+
+    // Huge string repetition & exponential doubling
+    assert!(try_render("{{ 'a' * 1000000000 }}").is_err());
+    assert_eq!(render("{{ '' * 9000000000000 }}"), "");
+    assert!(try_render(
+        "{% set ns = namespace(s='a') %}\
+         {% for i in range(40) %}{% set ns.s = ns.s + ns.s %}{% endfor %}\
+         {{ ns.s }}"
+    )
+    .is_err());
+
+    // Exponential array doubling
+    assert!(try_render(
+        "{% set ns = namespace(a=[1]) %}\
+         {% for i in range(40) %}{% set ns.a = ns.a + ns.a %}{% endfor %}\
+         {{ ns.a | length }}"
+    )
+    .is_err());
+
+    // indent filter with huge or negative width
+    assert!(try_render("{{ 'a' | indent(2000000000) }}").is_err());
+    assert_eq!(render("{{ 'a' | indent(-5, first=true) }}"), "a");
+
+    // Quadratic replace expansion
+    assert!(try_render("{{ ('a' * 10000) | replace('a', 'b' * 10000) }}").is_err());
+
+    // Nested loop CPU exhaustion hits step budget
+    assert!(try_render(
+        "{% for i in range(5000) %}{% for j in range(5000) %}{% endfor %}{% endfor %}"
+    )
+    .is_err());
+}

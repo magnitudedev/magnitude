@@ -52,8 +52,35 @@ void enable_debug(bool enable);
 using visitor_pair = std::pair<std::string, std::vector<statement *>>;
 using visitor_fn = std::function<void(bool, statement *, std::vector<visitor_pair>)>;
 
+struct exec_state {
+    size_t depth = 0;
+    size_t steps = 0;
+    size_t max_depth = JINJA_RECURSIVE_LIMIT;
+    size_t max_steps = JINJA_DEFAULT_MAX_STEPS;
+    size_t max_output_bytes = JINJA_DEFAULT_MAX_OUTPUT_BYTES;
+    size_t max_collection_size = JINJA_DEFAULT_MAX_COLLECTION_SIZE;
+
+    void check_step(size_t cost = 1) {
+        if (cost > max_steps || steps > max_steps - cost) {
+            throw std::runtime_error("template execution exceeded step limit (" + std::to_string(max_steps) + ")");
+        }
+        steps += cost;
+    }
+    void check_output_bytes(size_t bytes) const {
+        if (bytes > max_output_bytes) {
+            throw std::runtime_error("template output exceeded byte limit (" + std::to_string(max_output_bytes) + ")");
+        }
+    }
+    void check_collection_size(size_t count) const {
+        if (count > max_collection_size) {
+            throw std::runtime_error("template collection exceeded size limit (" + std::to_string(max_collection_size) + ")");
+        }
+    }
+};
+
 struct context {
     std::shared_ptr<std::string> src; // for debugging; use shared_ptr to avoid copying on scope creation
+    std::shared_ptr<exec_state> state; // shared across child/macro/caller scopes for unified depth & budget limits
     std::time_t current_time; // for functions that need current time
 
     bool is_get_stats = false; // whether to collect stats
@@ -61,7 +88,9 @@ struct context {
     visitor_fn visitor;
 
     // src is optional, used for error reporting
-    context(std::string src = "") : src(std::make_shared<std::string>(std::move(src))) {
+    context(std::string src = "")
+        : src(std::make_shared<std::string>(std::move(src))),
+          state(std::make_shared<exec_state>()) {
         env.reserve(16);
         auto v_true  = mk_val<value_bool>(true);
         auto v_false = mk_val<value_bool>(false);
@@ -78,6 +107,7 @@ struct context {
 
     context(const context & parent)
         : src(parent.src),
+          state(parent.state),
           current_time(parent.current_time),
           is_get_stats(parent.is_get_stats),
           env(parent.env) {}
@@ -169,13 +199,17 @@ private:
 template<typename T>
 static void chk_type(const statement_ptr & ptr) {
     if (!ptr) return; // Allow null for optional fields
-    assert(dynamic_cast<T *>(ptr.get()) != nullptr);
+    if (dynamic_cast<T *>(ptr.get()) == nullptr) {
+        throw std::runtime_error("Unexpected AST node type: " + ptr->type());
+    }
 }
 
 template<typename T, typename U>
 static void chk_type(const statement_ptr & ptr) {
     if (!ptr) return;
-    assert(dynamic_cast<T *>(ptr.get()) != nullptr || dynamic_cast<U *>(ptr.get()) != nullptr);
+    if (dynamic_cast<T *>(ptr.get()) == nullptr && dynamic_cast<U *>(ptr.get()) == nullptr) {
+        throw std::runtime_error("Unexpected AST node type: " + ptr->type());
+    }
 }
 
 // Base Types
@@ -586,11 +620,11 @@ struct select_expression : public expression {
     }
     std::string type() const override { return "SelectExpression"; }
     value execute_impl(context & ctx) override {
-        auto predicate = test->execute_impl(ctx);
+        auto predicate = test->execute(ctx);
         if (!predicate->as_bool()) {
             return mk_val<value_undefined>();
         }
-        return lhs->execute_impl(ctx);
+        return lhs->execute(ctx);
     }
     void visit(context & ctx) override {
         ctx.visitor(false, this, {
@@ -771,20 +805,38 @@ struct rethrown_exception : public std::exception {
 
 //////////////////////
 
-static void gather_string_parts_recursive(const value & val, value_string & parts) {
+static void gather_string_parts_recursive(const value & val, value_string & parts, size_t & total_bytes, size_t max_bytes, int depth = 0) {
+    if (depth > JINJA_RECURSIVE_LIMIT) {
+        throw std::runtime_error("maximum recursion depth exceeded");
+    }
     // TODO: probably allow print value_none as "None" string? currently this breaks some templates
     if (is_val<value_string>(val)) {
         const auto & str_val = cast_val<value_string>(val)->val_str;
+        const size_t add = str_val.length();
+        if (add > max_bytes || total_bytes > max_bytes - add) {
+            throw std::runtime_error("template output exceeded byte limit (" + std::to_string(max_bytes) + ")");
+        }
+        total_bytes += add;
         parts->val_str.append(str_val);
     } else if (is_val<value_int>(val) || is_val<value_float>(val) || is_val<value_bool>(val)) {
         std::string str_val = val->as_string().str();
+        const size_t add = str_val.size();
+        if (add > max_bytes || total_bytes > max_bytes - add) {
+            throw std::runtime_error("template output exceeded byte limit (" + std::to_string(max_bytes) + ")");
+        }
+        total_bytes += add;
         parts->val_str.append(str_val);
     } else if (is_val<value_array>(val)) {
         const auto & items = cast_val<value_array>(val)->as_array();
         for (const auto & item : items) {
-            gather_string_parts_recursive(item, parts);
+            gather_string_parts_recursive(item, parts, total_bytes, max_bytes, depth + 1);
         }
     }
+}
+
+static void gather_string_parts_recursive(const value & val, value_string & parts) {
+    size_t total_bytes = parts->val_str.length();
+    gather_string_parts_recursive(val, parts, total_bytes, JINJA_DEFAULT_MAX_OUTPUT_BYTES, 0);
 }
 
 static std::string render_string_parts(const value_string & parts) {
@@ -808,9 +860,10 @@ struct runtime {
         return results;
     }
 
-    static value_string gather_string_parts(const value & val) {
+    static value_string gather_string_parts(const value & val, size_t max_bytes = JINJA_DEFAULT_MAX_OUTPUT_BYTES) {
         value_string parts = mk_val<value_string>();
-        gather_string_parts_recursive(val, parts);
+        size_t total_bytes = 0;
+        gather_string_parts_recursive(val, parts, total_bytes, max_bytes, 0);
         // join consecutive parts with the same type
         auto & p = parts->val_str.parts;
         if (p.empty()) {

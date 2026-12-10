@@ -7,6 +7,7 @@
 #include <vector>
 #include <memory>
 #include <cmath>
+#include <limits>
 
 #define FILENAME "jinja-runtime"
 
@@ -20,9 +21,11 @@ void enable_debug(bool enable) {
 
 static value_string exec_statements(const statements & stmts, context & ctx) {
     value_string str = mk_val<value_string>();
+    size_t total_bytes = 0;
+    const size_t max_bytes = ctx.state->max_output_bytes;
     for (const auto & stmt : stmts) {
         JJ_DEBUG("Executing statement of type %s", stmt->type().c_str());
-        gather_string_parts_recursive(stmt->execute(ctx), str);
+        gather_string_parts_recursive(stmt->execute(ctx), str, total_bytes, max_bytes, 0);
     }
     return str;
 }
@@ -49,7 +52,19 @@ static void ensure_key_type_allowed(const value & val) {
 
 // execute with error handling
 value statement::execute(context & ctx) {
+    struct exec_depth_guard {
+        exec_state * state;
+        explicit exec_depth_guard(exec_state * s) : state(s) {
+            if (state->depth >= state->max_depth) {
+                throw std::runtime_error("maximum recursion depth exceeded (" + std::to_string(state->max_depth) + ")");
+            }
+            ++state->depth;
+        }
+        ~exec_depth_guard() { --state->depth; }
+    };
     try {
+        exec_depth_guard dg(ctx.state.get());
+        ctx.state->check_step();
         return execute_impl(ctx);
     } catch (const continue_statement::signal & /* ex */) {
         throw;
@@ -192,18 +207,30 @@ value binary_expression::execute_impl(context & ctx) {
             if (is_float) {
                 return mk_val<value_float>(res);
             } else {
+                if (!std::isfinite(res) || res < -9223372036854775808.0 || res >= 9223372036854775808.0) {
+                    throw std::overflow_error("integer overflow");
+                }
                 return mk_val<value_int>(static_cast<int64_t>(res));
             }
         } else if (op.value == "/") {
             JJ_DEBUG("Division operation: %f / %f", a, b);
+            if (b == 0.0) {
+                throw std::runtime_error("division by zero");
+            }
             return mk_val<value_float>(a / b);
         } else if (op.value == "%") {
+            if (b == 0.0) {
+                throw std::runtime_error("modulo by zero");
+            }
             double rem = std::fmod(a, b);
             JJ_DEBUG("Modulo operation: %f %% %f = %f", a, b, rem);
             bool is_float = is_val<value_float>(left_val) || is_val<value_float>(right_val);
             if (is_float) {
                 return mk_val<value_float>(rem);
             } else {
+                if (!std::isfinite(rem) || rem < -9223372036854775808.0 || rem >= 9223372036854775808.0) {
+                    throw std::overflow_error("integer overflow");
+                }
                 return mk_val<value_int>(static_cast<int64_t>(rem));
             }
         } else if (op.value == "<") {
@@ -226,6 +253,10 @@ value binary_expression::execute_impl(context & ctx) {
         if (op.value == "+") {
             auto & left_arr = left_val->as_array();
             auto & right_arr = right_val->as_array();
+            const size_t max_coll = ctx.state->max_collection_size;
+            if (left_arr.size() > max_coll || right_arr.size() > max_coll - left_arr.size()) {
+                ctx.state->check_collection_size(max_coll + 1);
+            }
             auto result = mk_val<value_array>();
             for (const auto & item : left_arr) {
                 result->push_back(item);
@@ -249,7 +280,15 @@ value binary_expression::execute_impl(context & ctx) {
     if ((is_val<value_string>(left_val) || is_val<value_string>(right_val)) &&
             (op.value == "~" || op.value == "+")) {
         JJ_DEBUG("String concatenation with %s operator", op.value.c_str());
-        auto output = left_val->as_string().append(right_val->as_string());
+        const size_t max_bytes = ctx.state->max_output_bytes;
+        string left_str = left_val->as_string_depth(0, max_bytes);
+        string right_str = right_val->as_string_depth(0, max_bytes);
+        const size_t left_len = left_str.length();
+        const size_t right_len = right_str.length();
+        if (left_len > max_bytes || right_len > max_bytes - left_len) {
+            ctx.state->check_output_bytes(max_bytes + 1);
+        }
+        auto output = left_str.append(right_str);
         auto res = mk_val<value_string>();
         res->val_str = std::move(output);
         return res;
@@ -263,8 +302,13 @@ value binary_expression::execute_impl(context & ctx) {
         const auto & str = is_val<value_string>(left_val) ? left_val->as_string() : right_val->as_string();
         const int64_t repeat = is_val<value_int>(right_val) ? right_val->as_int() : left_val->as_int();
         auto res = mk_val<value_string>();
-        if (repeat <= 0) {
+        const size_t str_len = str.length();
+        if (repeat <= 0 || str_len == 0) {
             return res;
+        }
+        const size_t max_bytes = ctx.state->max_output_bytes;
+        if (static_cast<size_t>(repeat) > max_bytes / str_len) {
+            ctx.state->check_output_bytes(max_bytes + 1);
         }
         for (int64_t i = 0; i < repeat; ++i) {
             res->val_str.append(str);
@@ -395,7 +439,8 @@ value filter_statement::execute_impl(context & ctx) {
     // eval body as string, then apply filter without mutating the shared AST
     auto body_val = exec_statements(body, ctx);
     value_string parts = mk_val<value_string>();
-    gather_string_parts_recursive(body_val, parts);
+    size_t total_bytes = 0;
+    gather_string_parts_recursive(body_val, parts, total_bytes, ctx.state->max_output_bytes, 0);
 
     JJ_DEBUG("FilterStatement: applying filter to body string of length %zu", parts->val_str.length());
     return apply_filter_node(ctx, std::move(parts), filter);
@@ -458,7 +503,11 @@ value unary_expression::execute_impl(context & ctx) {
         return mk_val<value_bool>(!operand_val->as_bool());
     } else if (op.value == "-") {
         if (is_val<value_int>(operand_val)) {
-            return mk_val<value_int>(-operand_val->as_int());
+            int64_t v = operand_val->as_int();
+            if (v == std::numeric_limits<int64_t>::min()) {
+                throw std::overflow_error("integer overflow");
+            }
+            return mk_val<value_int>(-v);
         } else if (is_val<value_float>(operand_val)) {
             return mk_val<value_float>(-operand_val->as_float());
         } else {
@@ -473,15 +522,17 @@ value if_statement::execute_impl(context & ctx) {
     value test_val = test->execute(ctx);
 
     value_string str = mk_val<value_string>();
+    size_t total_bytes = 0;
+    const size_t max_bytes = ctx.state->max_output_bytes;
     if (test_val->as_bool()) {
         for (auto & stmt : body) {
             JJ_DEBUG("IF --> Executing THEN body, current block: %s", stmt->type().c_str());
-            gather_string_parts_recursive(stmt->execute(ctx), str);
+            gather_string_parts_recursive(stmt->execute(ctx), str, total_bytes, max_bytes, 0);
         }
     } else {
         for (auto & stmt : alternate) {
             JJ_DEBUG("IF --> Executing ELSE body, current block: %s", stmt->type().c_str());
-            gather_string_parts_recursive(stmt->execute(ctx), str);
+            gather_string_parts_recursive(stmt->execute(ctx), str, total_bytes, max_bytes, 0);
         }
     }
     return str;
@@ -525,6 +576,7 @@ value for_statement::execute_impl(context & ctx) {
     if (is_val<value_object>(iterable_val)) {
         JJ_DEBUG("%s", "For loop over object keys");
         auto & obj = iterable_val->as_ordered_object();
+        ctx.state->check_collection_size(obj.size());
         items.reserve(obj.size());
         for (auto & p : obj) {
             auto tuple = mk_val<value_tuple>(p);
@@ -537,6 +589,7 @@ value for_statement::execute_impl(context & ctx) {
         JJ_DEBUG("%s", "For loop over string characters");
         const auto & jstr = iterable_val->as_string();
         const std::string s = jstr.str();
+        ctx.state->check_collection_size(s.size());
         items.reserve(s.size());
         for (char ch : s) {
             auto c = mk_val<value_string>(std::string(1, ch));
@@ -549,6 +602,7 @@ value for_statement::execute_impl(context & ctx) {
     } else {
         JJ_DEBUG("%s", "For loop over array items");
         auto & arr = iterable_val->as_array();
+        ctx.state->check_collection_size(arr.size());
         items.reserve(arr.size());
         for (const auto & item : arr) {
             items.push_back(item);
@@ -622,10 +676,13 @@ value for_statement::execute_impl(context & ctx) {
     JJ_DEBUG("For loop: %zu items after filtering", filtered_items.size());
 
     value_string str = mk_val<value_string>();
+    size_t total_bytes = 0;
+    const size_t max_bytes = ctx.state->max_output_bytes;
 
     std::vector<std::pair<std::string, value>> iteration_assignments;
     bool noIteration = true;
     for (size_t i = 0; i < filtered_items.size(); i++) {
+        ctx.state->check_step(8);
         JJ_DEBUG("For loop iteration %zu/%zu", i + 1, filtered_items.size());
         value_object loop_obj = mk_val<value_object>();
         loop_obj->has_builtins = false; // loop object has no builtins
@@ -645,7 +702,7 @@ value for_statement::execute_impl(context & ctx) {
         bool broken = false;
         try {
             for (auto & stmt : body) {
-                gather_string_parts_recursive(stmt->execute(scope), str);
+                gather_string_parts_recursive(stmt->execute(scope), str, total_bytes, max_bytes, 0);
             }
         } catch (const continue_statement::signal &) {
         } catch (const break_statement::signal &) {
@@ -661,7 +718,7 @@ value for_statement::execute_impl(context & ctx) {
     JJ_DEBUG("For loop complete, total iterations: %zu", filtered_items.size());
     if (noIteration) {
         for (auto & stmt : default_block) {
-            gather_string_parts_recursive(stmt->execute(ctx), str);
+            gather_string_parts_recursive(stmt->execute(ctx), str, total_bytes, max_bytes, 0);
         }
     }
 

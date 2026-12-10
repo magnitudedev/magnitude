@@ -179,6 +179,18 @@ Patch 0041 ports Qwen4's chat format from upstream llama.cpp PR #33626 to `qwen3
 Qwen4's compact `<think>...</think>` layout (no newlines around the tags) by probing
 `enable_thinking = false` only when `inputs.has_continuation()` is set.
 
+Patch 0042 hardens the vendored Jinja lexer, parser, runtime, and value operations against
+denial-of-service crashes from crafted `tokenizer.chat_template` strings (#482): enforces a
+128-level recursion limit (`JINJA_RECURSIVE_LIMIT`) across parser descent, left-leaning AST
+chains, runtime execution (including recursive macros and `{% call %}`/`caller()`), string
+gathering, JSON serialization, `from_json`, string/repr conversion, hashing/equality, and stats
+marking; guards integer division/modulo by zero (`is divisibleby`, `/`, `%`), `INT64_MIN % -1`,
+and signed integer overflow traps (`-`, `abs`, `slice`, `range`, float-to-int conversions);
+replaces `assert()` in AST node validation (`chk_type` and `mk_stmt`) with catchable exceptions;
+adds iterative O(1)-stack `value_t` destruction for deeply nested values; and bounds per-render
+execution steps, output bytes, `tojson`/`indent` widths, and collection sizes (with tighter
+budgets during `caps_get` model-inspection probes).
+
 To refresh the extraction, use the provenance record and patch series in a maintainer workflow,
 then check in the resulting patched sources. Source preparation is deliberately not part of a
 consumer build.

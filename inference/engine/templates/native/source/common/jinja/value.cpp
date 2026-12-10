@@ -12,6 +12,7 @@
 #include <vector>
 #include <optional>
 #include <algorithm>
+#include <limits>
 #include <unordered_set>
 #ifdef _MSC_VER
 #include <cstdint>
@@ -21,6 +22,91 @@
 #define FILENAME "jinja-value"
 
 namespace jinja {
+
+void drain_value_children(std::vector<value> & children) noexcept {
+    if (children.empty()) {
+        return;
+    }
+    thread_local bool draining = false;
+    thread_local std::vector<value> queue;
+    if (draining) {
+        queue.insert(queue.end(), std::make_move_iterator(children.begin()), std::make_move_iterator(children.end()));
+        children.clear();
+        return;
+    }
+    draining = true;
+    struct drain_guard {
+        bool & flag;
+        ~drain_guard() { flag = false; }
+    } guard{draining};
+    queue.insert(queue.end(), std::make_move_iterator(children.begin()), std::make_move_iterator(children.end()));
+    children.clear();
+    while (!queue.empty()) {
+        value next = std::move(queue.back());
+        queue.pop_back();
+    }
+}
+
+void drain_value_child(value & child) noexcept {
+    if (!child) {
+        return;
+    }
+    std::vector<value> one;
+    one.push_back(std::move(child));
+    drain_value_children(one);
+}
+
+value_t::~value_t() {
+    if (!val_arr.empty()) {
+        drain_value_children(val_arr);
+    }
+    if (!val_obj.empty()) {
+        std::vector<value> children;
+        children.reserve(val_obj.size() * 2);
+        for (auto & pair : val_obj) {
+            if (pair.first) children.push_back(std::move(pair.first));
+            if (pair.second) children.push_back(std::move(pair.second));
+        }
+        val_obj.clear();
+        drain_value_children(children);
+    }
+}
+
+static int64_t safe_double_to_int64(double v, const char * fn_name) {
+    if (!std::isfinite(v) || v < -9223372036854775808.0 || v >= 9223372036854775808.0) {
+        throw raised_exception(std::string(fn_name) + ": float value out of integer range");
+    }
+    return static_cast<int64_t>(v);
+}
+
+static void check_json_nesting_depth(const std::string & text, size_t max_depth) {
+    size_t depth = 0;
+    bool in_string = false;
+    bool escaped = false;
+    for (char ch : text) {
+        if (in_string) {
+            if (escaped) {
+                escaped = false;
+            } else if (ch == '\\') {
+                escaped = true;
+            } else if (ch == '"') {
+                in_string = false;
+            }
+            continue;
+        }
+        if (ch == '"') {
+            in_string = true;
+        } else if (ch == '[' || ch == '{') {
+            if (++depth > max_depth) {
+                throw raised_exception("from_json: JSON is nested more than " + std::to_string(max_depth) + " levels deep");
+            }
+        } else if (ch == ']' || ch == '}') {
+            if (depth > 0) {
+                --depth;
+            }
+        }
+    }
+}
 
 // func_args method implementations
 
@@ -111,12 +197,28 @@ static T slice(const T & array, int64_t start, int64_t stop, int64_t step = 1) {
         }
     }
     T result;
-    if (direction == 0) {
-        return result;
-    }
-    for (int64_t i = start_val; direction * i < direction * stop_val; i += step) {
-        if (i >= 0 && i < len) {
-            result.push_back(array[static_cast<size_t>(i)]);
+    if (step > 0) {
+        for (int64_t i = start_val; i < stop_val; ) {
+            if (i >= 0 && i < len) {
+                result.push_back(array[static_cast<size_t>(i)]);
+            }
+            const uint64_t dist = static_cast<uint64_t>(stop_val) - static_cast<uint64_t>(i);
+            if (static_cast<uint64_t>(step) >= dist) {
+                break;
+            }
+            i += step;
+        }
+    } else if (step < 0) {
+        const uint64_t ustep = static_cast<uint64_t>(-(step + 1)) + 1;
+        for (int64_t i = start_val; i > stop_val; ) {
+            if (i >= 0 && i < len) {
+                result.push_back(array[static_cast<size_t>(i)]);
+            }
+            const uint64_t dist = static_cast<uint64_t>(i) - static_cast<uint64_t>(stop_val);
+            if (ustep >= dist) {
+                break;
+            }
+            i += step;
         }
     }
     return result;
@@ -147,7 +249,7 @@ static value test_compare_fn(const func_args & args) {
     return mk_val<value_bool>(value_compare(args.get_pos(0), args.get_pos(1), op));
 }
 
-static value from_json(const common_json & j, bool mark_input);
+static value from_json(const common_json & j, bool mark_input, int depth = 0);
 
 // The value an item is compared by in `sort`, `unique`, `min`, `max` and `dictsort`, as Jinja's
 // `make_attrgetter(..., postprocess=ignore_case)`: the item's `attribute` (an index of an array or a
@@ -246,15 +348,22 @@ static void dict_update_from_args(value_object_t & obj, const func_args & args, 
     }
 }
 
-static value sum_values(const std::vector<value> & items, const value & start_val, const value & attribute) {
+static value sum_values(const std::vector<value> & items, const value & start_val, const value & attribute, size_t max_collection_size) {
     if (!start_val->is_undefined() && is_val<value_array>(start_val)) {
         auto out = mk_val<value_array>(start_val->as_array());
+        if (out->val_arr.size() > max_collection_size) {
+            throw raised_exception("sum: collection exceeded size limit");
+        }
         for (const auto & item : items) {
             value v = comparison_key(item, attribute, true);
             if (!is_val<value_array>(v)) {
                 throw raised_exception("sum: expected array item, got " + v->type());
             }
-            for (const auto & elem : v->as_array()) {
+            const auto & arr = v->as_array();
+            if (arr.size() > max_collection_size - out->val_arr.size()) {
+                throw raised_exception("sum: collection exceeded size limit");
+            }
+            for (const auto & elem : arr) {
                 out->push_back(elem);
             }
         }
@@ -345,14 +454,28 @@ static value round_value(const func_args & args) {
         if (is_val<value_int>(v) || is_val<value_bool>(v)) {
             return mk_val<value_int>(v->as_int());
         }
-        return mk_val<value_int>(static_cast<int64_t>(std::llrint(v->as_float())));
+        return mk_val<value_int>(safe_double_to_int64(std::rint(v->as_float()), "round"));
     }
     int64_t n = ndigits->as_int();
+    if (is_val<value_int>(v) || is_val<value_bool>(v)) {
+        if (n >= 0) {
+            return mk_val<value_int>(v->as_int());
+        }
+        if (n < -308) {
+            return mk_val<value_int>(0);
+        }
+        double scale = std::pow(10.0, static_cast<double>(n));
+        double r = std::rint(v->as_float() * scale) / scale;
+        return mk_val<value_int>(safe_double_to_int64(r, "round"));
+    }
+    if (n > 308) {
+        return mk_val<value_float>(v->as_float());
+    }
+    if (n < -308) {
+        return mk_val<value_float>(0.0);
+    }
     double scale = std::pow(10.0, static_cast<double>(n));
     double r = std::rint(v->as_float() * scale) / scale;
-    if (is_val<value_int>(v) || is_val<value_bool>(v)) {
-        return n >= 0 ? mk_val<value_int>(v->as_int()) : mk_val<value_int>(static_cast<int64_t>(r));
-    }
     return mk_val<value_float>(r);
 }
 
@@ -373,7 +496,7 @@ static void append_codepoint_as_ascii_json_escape(std::string & out, uint32_t co
     append_u16(0xDC00 + (codepoint & 0x3FF));
 }
 
-static std::string json_ensure_ascii_preserving_format(const std::string & json_str) {
+static std::string json_ensure_ascii_preserving_format(const std::string & json_str, size_t max_bytes) {
     std::string output;
     output.reserve(json_str.size());
 
@@ -427,6 +550,9 @@ static std::string json_ensure_ascii_preserving_format(const std::string & json_
         }
 
         append_codepoint_as_ascii_json_escape(output, parsed.codepoint);
+        if (output.size() > max_bytes) {
+            throw std::runtime_error("tojson: output exceeded byte limit (" + std::to_string(max_bytes) + ")");
+        }
         pos += parsed.bytes_consumed;
     }
 
@@ -446,16 +572,21 @@ static value tojson(const func_args & args) {
         value_t::stats_t::mark_used(const_cast<value&>(val_input), true);
     }
     if (is_val<value_int>(val_indent)) {
-        indent = static_cast<int>(val_indent->as_int());
+        const int64_t raw_indent = val_indent->as_int();
+        if (raw_indent > JINJA_MAX_JSON_INDENT) {
+            throw raised_exception("tojson: indent exceeds maximum (" + std::to_string(JINJA_MAX_JSON_INDENT) + ")");
+        }
+        indent = raw_indent < 0 ? -1 : static_cast<int>(raw_indent);
     }
     const bool sort_keys = val_sort->as_bool(); // undefined == false
     const bool ensure_ascii = val_ascii->as_bool(); // undefined == false
     auto separators = (is_val<value_array>(val_separators) ? val_separators : mk_val<value_array>())->as_array();
     std::string item_sep = separators.size() > 0 ? separators[0]->as_string().str() : (indent < 0 ? ", " : ",");
     std::string key_sep = separators.size() > 1 ? separators[1]->as_string().str() : ": ";
-    std::string json_str = value_to_json(args.get_pos(0), indent, item_sep, key_sep, sort_keys);
+    const size_t max_bytes = args.ctx.state->max_output_bytes;
+    std::string json_str = value_to_json(args.get_pos(0), indent, item_sep, key_sep, sort_keys, max_bytes);
     if (ensure_ascii) {
-        json_str = json_ensure_ascii_preserving_format(json_str);
+        json_str = json_ensure_ascii_preserving_format(json_str, max_bytes);
     }
     return mk_val<value_string>(json_str);
 }
@@ -613,13 +744,33 @@ const func_builtins & global_builtins() {
             if (step == 0) {
                 throw raised_exception("range() step argument must not be zero");
             }
+            uint64_t count = 0;
             if (step > 0) {
-                for (int64_t i = start; i < stop; i += step) {
-                    out->push_back(mk_val<value_int>(i));
+                if (start < stop) {
+                    const uint64_t diff = static_cast<uint64_t>(stop) - static_cast<uint64_t>(start);
+                    const uint64_t ustep = static_cast<uint64_t>(step);
+                    count = (diff - 1) / ustep + 1;
                 }
             } else {
-                for (int64_t i = start; i > stop; i += step) {
-                    out->push_back(mk_val<value_int>(i));
+                if (start > stop) {
+                    const uint64_t diff = static_cast<uint64_t>(start) - static_cast<uint64_t>(stop);
+                    const uint64_t ustep = static_cast<uint64_t>(-(step + 1)) + 1;
+                    count = (diff - 1) / ustep + 1;
+                }
+            }
+            if (count > args.ctx.state->max_collection_size) {
+                throw raised_exception("range() size exceeds limit (" + std::to_string(args.ctx.state->max_collection_size) + ")");
+            }
+            if (count > args.ctx.state->max_steps || args.ctx.state->steps > args.ctx.state->max_steps - count) {
+                throw std::runtime_error("template execution exceeded step limit (" + std::to_string(args.ctx.state->max_steps) + ")");
+            }
+            args.ctx.state->steps += static_cast<size_t>(count);
+            out->val_arr.reserve(static_cast<size_t>(count));
+            int64_t curr = start;
+            for (uint64_t k = 0; k < count; ++k) {
+                out->push_back(mk_val<value_int>(curr));
+                if (k + 1 < count) {
+                    curr += step;
                 }
             }
             return out;
@@ -688,7 +839,7 @@ const func_builtins & global_builtins() {
             if (args.count() == 0 || args.get_pos(0)->is_undefined()) {
                 return mk_val<value_string>("");
             }
-            return mk_val<value_string>(args.get_pos(0)->as_string());
+            return mk_val<value_string>(args.get_pos(0)->as_string_depth(0, args.ctx.state->max_output_bytes));
         }},
         {"int", [](const func_args & args) -> value {
             args.ensure_count(0, 2);
@@ -698,11 +849,11 @@ const func_builtins & global_builtins() {
             value v = args.get_pos(0);
             value val_base = args.get_kwarg_or_pos("base", 1);
             if (is_val<value_string>(v)) {
-                const int base = val_base->is_undefined() ? 10 : static_cast<int>(val_base->as_int());
+                const int64_t base = val_base->is_undefined() ? 10 : val_base->as_int();
                 if (base != 0 && (base < 2 || base > 36)) {
                     throw raised_exception("int() base must be 0 or between 2 and 36");
                 }
-                return mk_val<value_int>(std::stoll(v->as_string().str(), nullptr, base));
+                return mk_val<value_int>(std::stoll(v->as_string().str(), nullptr, static_cast<int>(base)));
             }
             if (!val_base->is_undefined()) {
                 throw raised_exception("int() can't convert non-string with explicit base");
@@ -711,7 +862,7 @@ const func_builtins & global_builtins() {
                 return mk_val<value_int>(v->as_int());
             }
             if (is_val<value_float>(v)) {
-                return mk_val<value_int>(static_cast<int64_t>(v->as_float()));
+                return mk_val<value_int>(safe_double_to_int64(v->as_float(), "int"));
             }
             throw raised_exception("int(): cannot convert " + v->type());
         }},
@@ -749,13 +900,16 @@ const func_builtins & global_builtins() {
             args.ensure_count(1, 2);
             const auto items = to_iterable_items(args.get_pos(0), "sum");
             value start_val = args.get_kwarg_or_pos("start", 1);
-            return sum_values(items, start_val, mk_val<value_undefined>());
+            return sum_values(items, start_val, mk_val<value_undefined>(), args.ctx.state->max_collection_size);
         }},
         {"abs", [](const func_args & args) -> value {
             args.ensure_count(1, 1);
             value v = args.get_pos(0);
             if (is_val<value_int>(v) || is_val<value_bool>(v)) {
                 int64_t n = v->as_int();
+                if (n == std::numeric_limits<int64_t>::min()) {
+                    throw raised_exception("abs(): integer overflow");
+                }
                 return mk_val<value_int>(n < 0 ? -n : n);
             }
             if (is_val<value_float>(v)) {
@@ -820,7 +974,12 @@ const func_builtins & global_builtins() {
         }},
         {"test_is_divisibleby", [](const func_args & args) -> value {
             args.ensure_vals<value_int, value_int>();
-            bool res = args.get_pos(0)->val_int % args.get_pos(1)->val_int == 0;
+            const int64_t a = args.get_pos(0)->val_int;
+            const int64_t b = args.get_pos(1)->val_int;
+            if (b == 0) {
+                throw raised_exception("divisibleby: division by zero");
+            }
+            bool res = b == -1 || a % b == 0;
             return mk_val<value_bool>(res);
         }},
         {"test_is_string", test_type_fn<value_string>},
@@ -921,6 +1080,9 @@ const func_builtins & value_int_t::get_builtins() const {
         {"abs", [](const func_args & args) -> value {
             args.ensure_vals<value_int>();
             int64_t val = args.get_pos(0)->as_int();
+            if (val == std::numeric_limits<int64_t>::min()) {
+                throw raised_exception("abs(): integer overflow");
+            }
             return mk_val<value_int>(val < 0 ? -val : val);
         }},
         {"int", [](const func_args & args) -> value {
@@ -951,7 +1113,7 @@ const func_builtins & value_float_t::get_builtins() const {
         }},
         {"int", [](const func_args & args) -> value {
             args.ensure_vals<value_float>();
-            int64_t val = static_cast<int64_t>(args.get_pos(0)->as_float());
+            int64_t val = safe_double_to_int64(args.get_pos(0)->as_float(), "int");
             return mk_val<value_int>(val);
         }},
         {"float", [](const func_args & args) -> value {
@@ -1166,15 +1328,22 @@ const func_builtins & value_string_t::get_builtins() const {
             std::string new_str = args.get_pos(2)->as_string().str();
             int64_t count = args.count() > 3 ? args.get_pos(3)->as_int() : -1;
             if (count != 0 && old_str != new_str) {
+                const size_t max_bytes = args.ctx.state->max_output_bytes;
                 int64_t remaining = count;
                 if (old_str.empty()) {
                     std::string new_res;
                     for (size_t i = 0; i <= str.length(); ++i) {
                         if (remaining != 0) {
+                            if (new_str.size() > max_bytes || new_res.size() > max_bytes - new_str.size()) {
+                                throw raised_exception("replace(): output exceeded byte limit");
+                            }
                             new_res += new_str;
                             if (remaining > 0) --remaining;
                         }
                         if (i < str.length()) {
+                            if (new_res.size() >= max_bytes) {
+                                throw raised_exception("replace(): output exceeded byte limit");
+                            }
                             new_res.push_back(str[i]);
                         }
                     }
@@ -1182,6 +1351,12 @@ const func_builtins & value_string_t::get_builtins() const {
                 } else {
                     size_t pos = 0;
                     while (remaining != 0 && (pos = str.find(old_str, pos)) != std::string::npos) {
+                        if (new_str.length() > old_str.length()) {
+                            const size_t growth = new_str.length() - old_str.length();
+                            if (growth > max_bytes || str.size() > max_bytes - growth) {
+                                throw raised_exception("replace(): output exceeded byte limit");
+                            }
+                        }
                         str.replace(pos, old_str.length(), new_str);
                         pos += new_str.length();
                         if (remaining > 0) --remaining;
@@ -1231,7 +1406,7 @@ const func_builtins & value_string_t::get_builtins() const {
             value val_input   = args.get_pos(0);
             value val_default = args.get_kwarg_or_pos("default", 1);
             value val_base    = args.get_kwarg_or_pos("base",    2);
-            const int base = val_base->is_undefined() ? 10 : val_base->as_int();
+            const int64_t base = val_base->is_undefined() ? 10 : val_base->as_int();
             if (base != 0 && (base < 2 || base > 36)) {
                 // an out-of-range base makes std::stoi fail fast on the MSVC CRT instead of throwing
                 throw raised_exception("int() base must be 0 or between 2 and 36");
@@ -1241,7 +1416,7 @@ const func_builtins & value_string_t::get_builtins() const {
             }
             std::string str = val_input->as_string().str();
             try {
-                return mk_val<value_int>(std::stoi(str, nullptr, base));
+                return mk_val<value_int>(std::stoi(str, nullptr, static_cast<int>(base)));
             } catch (...) {
                 return mk_val<value_int>(val_default->is_undefined() ? 0 : val_default->as_int());
             }
@@ -1307,31 +1482,50 @@ const func_builtins & value_string_t::get_builtins() const {
             if (!is_val<value_string>(val_input)) {
                 throw raised_exception("indent() first argument must be a string");
             }
+            const size_t max_bytes = args.ctx.state->max_output_bytes;
             std::string indent;
             if (is_val<value_int>(val_width)) {
-                indent.assign(val_width->as_int(), ' ');
+                const int64_t width = val_width->as_int();
+                if (width > 0) {
+                    if (static_cast<uint64_t>(width) > max_bytes) {
+                        throw raised_exception("indent(): width exceeds byte limit");
+                    }
+                    indent.assign(static_cast<size_t>(width), ' ');
+                }
             } else if (is_val<value_string>(val_width)) {
                 indent = val_width->as_string().str();
             } else {
                 indent = "    ";
             }
+            auto append_bounded = [&](std::string & dst, const std::string & src) {
+                if (src.size() > max_bytes || dst.size() > max_bytes - src.size()) {
+                    throw raised_exception("indent(): output exceeded byte limit");
+                }
+                dst += src;
+            };
             std::string indented;
             std::string input = val_input->as_string().str();
             std::istringstream iss = std::istringstream(input);
             std::string line;
             while (std::getline(iss, line)) {
                 if (!indented.empty()) {
+                    if (indented.size() >= max_bytes) {
+                        throw raised_exception("indent(): output exceeded byte limit");
+                    }
                     indented.push_back('\n');
                 }
                 if ((indented.empty() ? first : (!line.empty() || blank))) {
-                    indented += indent;
+                    append_bounded(indented, indent);
                 }
-                indented += line;
+                append_bounded(indented, line);
             }
             if (!input.empty() && input.back() == '\n') {
+                if (indented.size() >= max_bytes) {
+                    throw raised_exception("indent(): output exceeded byte limit");
+                }
                 indented.push_back('\n');
                 if (blank) {
-                    indented += indent;
+                    append_bounded(indented, indent);
                 }
             }
 
@@ -1342,21 +1536,31 @@ const func_builtins & value_string_t::get_builtins() const {
         {"join", [](const func_args & args) -> value {
             args.ensure_count(2, 2);
             args.ensure_vals<value_string>();
+            const size_t max_bytes = args.ctx.state->max_output_bytes;
             const std::string delim = args.get_pos(0)->as_string().str();
             const auto items = to_iterable_items(args.get_pos(1), "join");
             std::string result;
             for (size_t i = 0; i < items.size(); ++i) {
                 if (i > 0) {
+                    if (delim.size() > max_bytes || result.size() > max_bytes - delim.size()) {
+                        throw raised_exception("join(): output exceeded byte limit");
+                    }
                     result += delim;
                 }
-                result += items[i]->as_string().str();
+                const std::string item_str = items[i]->as_string_depth(0, max_bytes).str();
+                if (item_str.size() > max_bytes || result.size() > max_bytes - item_str.size()) {
+                    throw raised_exception("join(): output exceeded byte limit");
+                }
+                result += item_str;
             }
             return mk_val<value_string>(result);
         }},
         {"from_json", [](const func_args & args) -> value {
             args.ensure_vals<value_string>();
             const jinja::string & str = args.get_pos(0)->as_string();
-            return from_json(common_json::parse(str.str()), str.all_parts_are_input());
+            const std::string raw = str.str();
+            check_json_nesting_depth(raw, JINJA_RECURSIVE_LIMIT);
+            return from_json(common_json::parse(raw), str.all_parts_are_input(), 0);
         }},
         {"list", [](const func_args & args) -> value {
             args.ensure_vals<value_string>();
@@ -1572,6 +1776,7 @@ const func_builtins & value_array_t::get_builtins() const {
             }
             const int64_t attr_int = attr_is_int ? attribute->as_int() : 0;
             const std::string delim = val_delim->is_undefined() ? "" : val_delim->as_string().str();
+            const size_t max_bytes = args.ctx.state->max_output_bytes;
             std::string result;
             for (size_t i = 0; i < arr.size(); ++i) {
                 value val_arr = arr[i];
@@ -1585,8 +1790,15 @@ const func_builtins & value_array_t::get_builtins() const {
                 if (!is_val<value_string>(val_arr) && !is_val<value_int>(val_arr) && !is_val<value_float>(val_arr)) {
                     throw raised_exception("join() can only join arrays of strings or numerics");
                 }
-                result += val_arr->as_string().str();
+                const std::string item_str = val_arr->as_string().str();
+                if (item_str.size() > max_bytes || result.size() > max_bytes - item_str.size()) {
+                    throw raised_exception("join(): output exceeded byte limit");
+                }
+                result += item_str;
                 if (i < arr.size() - 1) {
+                    if (delim.size() > max_bytes || result.size() > max_bytes - delim.size()) {
+                        throw raised_exception("join(): output exceeded byte limit");
+                    }
                     result += delim;
                 }
             }
@@ -1599,7 +1811,7 @@ const func_builtins & value_array_t::get_builtins() const {
                 auto val_input = args.get_pos(0);
                 value_t::stats_t::mark_used(const_cast<value&>(val_input), true);
             }
-            return mk_val<value_string>(args.get_pos(0)->as_string());
+            return mk_val<value_string>(args.get_pos(0)->as_string_depth(0, args.ctx.state->max_output_bytes));
         }},
         {"tojson", tojson},
         {"map", [](const func_args & args) -> value {
@@ -1637,6 +1849,7 @@ const func_builtins & value_array_t::get_builtins() const {
                 throw raised_exception("append: first argument must be an array");
             }
             const value_array_t * arr = cast_val<value_array>(args.get_pos(0));
+            args.ctx.state->check_collection_size(arr->val_arr.size() + 1);
             // need to use const_cast here to modify the array
             value_array_t * arr_editable = const_cast<value_array_t *>(arr);
             arr_editable->push_back(args.get_pos(1));
@@ -1744,13 +1957,18 @@ const func_builtins & value_array_t::get_builtins() const {
             args.ensure_vals<value_array>();
             value attribute = args.get_kwarg_or_pos("attribute", 1);
             value start_val = args.get_kwarg_or_pos("start",     2);
-            return sum_values(args.get_pos(0)->as_array(), start_val, attribute);
+            return sum_values(args.get_pos(0)->as_array(), start_val, attribute, args.ctx.state->max_collection_size);
         }},
         {"extend", [](const func_args & args) -> value {
             args.ensure_count(2, 2);
             args.ensure_vals<value_array>();
             auto * arr = const_cast<value_array_t *>(cast_val<value_array>(args.get_pos(0)));
-            for (const auto & item : to_iterable_items(args.get_pos(1), "extend")) {
+            const auto items = to_iterable_items(args.get_pos(1), "extend");
+            const size_t max_coll = args.ctx.state->max_collection_size;
+            if (arr->val_arr.size() > max_coll || items.size() > max_coll - arr->val_arr.size()) {
+                args.ctx.state->check_collection_size(max_coll + 1);
+            }
+            for (const auto & item : items) {
                 arr->push_back(item);
             }
             return mk_val<value_none>();
@@ -1762,6 +1980,7 @@ const func_builtins & value_array_t::get_builtins() const {
             if (arr->is_immutable()) {
                 throw std::runtime_error("Attempting to modify immutable type");
             }
+            args.ctx.state->check_collection_size(arr->val_arr.size() + 1);
             int64_t n = static_cast<int64_t>(arr->val_arr.size());
             int64_t idx = args.get_pos(1)->as_int();
             if (idx < 0) idx += n;
@@ -1955,11 +2174,11 @@ const func_builtins & value_object_t::get_filters() const {
                 auto val_input = args.get_pos(0);
                 value_t::stats_t::mark_used(const_cast<value&>(val_input), true);
             }
-            return mk_val<value_string>(args.get_pos(0)->as_string());
+            return mk_val<value_string>(args.get_pos(0)->as_string_depth(0, args.ctx.state->max_output_bytes));
         }},
         {"safe", [](const func_args & args) -> value {
             args.ensure_vals<value_object>();
-            return mk_val<value_string>(args.get_pos(0)->as_string());
+            return mk_val<value_string>(args.get_pos(0)->as_string_depth(0, args.ctx.state->max_output_bytes));
         }},
         {"length", [](const func_args & args) -> value {
             args.ensure_vals<value_object>();
@@ -2055,7 +2274,10 @@ const func_builtins & value_undefined_t::get_builtins() const {
 //////////////////////////////////
 
 
-static value from_json(const common_json & j, bool mark_input) {
+static value from_json(const common_json & j, bool mark_input, int depth) {
+    if (depth > JINJA_RECURSIVE_LIMIT) {
+        throw std::runtime_error("from_json: maximum recursion depth exceeded");
+    }
     if (j.is_null()) {
         return mk_val<value_none>();
     } else if (j.is_boolean()) {
@@ -2073,13 +2295,13 @@ static value from_json(const common_json & j, bool mark_input) {
     } else if (j.is_array()) {
         auto arr = mk_val<value_array>();
         for (const auto & item : j) {
-            arr->push_back(from_json(item, mark_input));
+            arr->push_back(from_json(item, mark_input, depth + 1));
         }
         return arr;
     } else if (j.is_object()) {
         auto obj = mk_val<value_object>();
         for (auto it = j.begin(); it != j.end(); ++it) {
-            obj->insert(it.key(), from_json(it.value(), mark_input));
+            obj->insert(it.key(), from_json(it.value(), mark_input, depth + 1));
         }
         return obj;
     } else {
@@ -2192,49 +2414,80 @@ static void append_json_string(std::string & out, const std::string & text) {
 }
 
 // recursively convert value to JSON string
-// TODO: avoid circular references
-static void value_to_json_internal(std::string & out, const value & val, int curr_lvl, int indent, const std::string_view item_sep, const std::string_view key_sep, bool sort_keys) {
+static void value_to_json_internal(std::string & out, const value & val, int curr_lvl, int indent, const std::string_view item_sep, const std::string_view key_sep, bool sort_keys, size_t max_bytes) {
+    if (curr_lvl > JINJA_RECURSIVE_LIMIT) {
+        throw std::runtime_error("tojson: maximum recursion depth exceeded");
+    }
+    auto check_growth = [&](size_t add) {
+        if (add > max_bytes || out.size() > max_bytes - add) {
+            throw std::runtime_error("tojson: output exceeded byte limit (" + std::to_string(max_bytes) + ")");
+        }
+    };
     auto append_indent = [&](int extra) {
         if (indent > 0) {
-            out.append(static_cast<size_t>((curr_lvl + extra) * indent), ' ');
+            const size_t level = static_cast<size_t>(curr_lvl + extra);
+            const size_t uindent = static_cast<size_t>(indent);
+            if (level > max_bytes / uindent) {
+                throw std::runtime_error("tojson: output exceeded byte limit (" + std::to_string(max_bytes) + ")");
+            }
+            const size_t spaces = level * uindent;
+            check_growth(spaces);
+            out.append(spaces, ' ');
         }
     };
     auto append_newline = [&]() {
         if (indent >= 0) {
+            check_growth(1);
             out.push_back('\n');
         }
     };
 
     if (is_val<value_none>(val) || val->is_undefined()) {
+        check_growth(4);
         out.append("null");
     } else if (is_val<value_bool>(val)) {
-        out.append(val->as_bool() ? "true" : "false");
+        const bool b = val->as_bool();
+        check_growth(b ? 4 : 5);
+        out.append(b ? "true" : "false");
     } else if (is_val<value_int>(val)) {
-        out.append(std::to_string(val->as_int()));
+        std::string s = std::to_string(val->as_int());
+        check_growth(s.size());
+        out.append(s);
     } else if (is_val<value_float>(val)) {
         std::ostringstream oss;
         oss << val->as_float();
-        out.append(oss.str());
+        std::string s = oss.str();
+        check_growth(s.size());
+        out.append(s);
     } else if (is_val<value_string>(val)) {
-        append_json_string(out, val->as_string().str());
+        std::string s = val->as_string().str();
+        check_growth(s.size() + 2);
+        append_json_string(out, s);
+        if (out.size() > max_bytes) {
+            throw std::runtime_error("tojson: output exceeded byte limit (" + std::to_string(max_bytes) + ")");
+        }
     } else if (is_val<value_array>(val)) {
         const auto & arr = val->as_array();
+        check_growth(2);
         out.push_back('[');
         if (!arr.empty()) {
             append_newline();
             for (size_t i = 0; i < arr.size(); ++i) {
                 append_indent(1);
-                value_to_json_internal(out, arr[i], curr_lvl + 1, indent, item_sep, key_sep, sort_keys);
+                value_to_json_internal(out, arr[i], curr_lvl + 1, indent, item_sep, key_sep, sort_keys, max_bytes);
                 if (i < arr.size() - 1) {
+                    check_growth(item_sep.size());
                     out.append(item_sep);
                 }
                 append_newline();
             }
             append_indent(0);
         }
+        check_growth(1);
         out.push_back(']');
     } else if (is_val<value_object>(val)) {
         const auto & obj = val->as_ordered_object(); // IMPORTANT: need to keep exact order unless sort_keys
+        check_growth(2);
         out.push_back('{');
         if (!obj.empty()) {
             append_newline();
@@ -2250,57 +2503,73 @@ static void value_to_json_internal(std::string & out, const value & val, int cur
             for (size_t i = 0; i < order.size(); ++i) {
                 const auto & pair = obj[order[i]];
                 append_indent(1);
-                append_json_string(out, pair.first->as_string().str());
+                std::string k = pair.first->as_string().str();
+                check_growth(k.size() + 2 + key_sep.size());
+                append_json_string(out, k);
                 out.append(key_sep);
-                value_to_json_internal(out, pair.second, curr_lvl + 1, indent, item_sep, key_sep, sort_keys);
+                if (out.size() > max_bytes) {
+                    throw std::runtime_error("tojson: output exceeded byte limit (" + std::to_string(max_bytes) + ")");
+                }
+                value_to_json_internal(out, pair.second, curr_lvl + 1, indent, item_sep, key_sep, sort_keys, max_bytes);
                 if (i < order.size() - 1) {
+                    check_growth(item_sep.size());
                     out.append(item_sep);
                 }
                 append_newline();
             }
             append_indent(0);
         }
+        check_growth(1);
         out.push_back('}');
     } else {
+        check_growth(4);
         out.append("null");
     }
 }
 
-std::string value_to_json(const value & val, int indent, const std::string_view item_sep, const std::string_view key_sep, bool sort_keys) {
+std::string value_to_json(const value & val, int indent, const std::string_view item_sep, const std::string_view key_sep, bool sort_keys, size_t max_bytes) {
+    if (indent > JINJA_MAX_JSON_INDENT) {
+        throw std::runtime_error("tojson: indent exceeds maximum (" + std::to_string(JINJA_MAX_JSON_INDENT) + ")");
+    }
     std::string out;
     out.reserve(64);
-    value_to_json_internal(out, val, 0, indent, item_sep, key_sep, sort_keys);
+    value_to_json_internal(out, val, 0, indent, item_sep, key_sep, sort_keys, max_bytes);
     JJ_DEBUG("value_to_json: result=%s", out.c_str());
     return out;
 }
 
-// TODO: avoid circular references
-std::string value_to_string_repr(const value & val) {
+std::string value_to_string_repr(const value & val, int depth, size_t max_bytes) {
+    if (depth > JINJA_RECURSIVE_LIMIT) {
+        throw std::runtime_error("maximum recursion depth exceeded");
+    }
     if (is_val<value_string>(val)) {
         const std::string val_str = val->as_string().str();
 
         if (val_str.find('\'') != std::string::npos) {
-            return value_to_json(val);
+            return value_to_json(val, -1, ", ", ": ", false, max_bytes);
         } else {
             return "'" + val_str + "'";
         }
     } else {
-        return val->as_repr();
+        return val->as_repr_depth(depth, max_bytes);
     }
 }
 
 // stats utility
-void value_t::stats_t::mark_used(value & val, bool deep) {
+void value_t::stats_t::mark_used(value & val, bool deep, int depth) {
+    if (!val || depth > JINJA_RECURSIVE_LIMIT) {
+        return;
+    }
     val->stats.used = true;
     if (deep) {
         if (is_val<value_array>(val)) {
             for (auto & item : val->val_arr) {
-                mark_used(item, deep);
+                mark_used(item, deep, depth + 1);
             }
         } else if (is_val<value_object>(val)) {
             for (auto & pair : val->val_obj) {
-                mark_used(pair.first, deep);
-                mark_used(pair.second, deep);
+                mark_used(pair.first, deep, depth + 1);
+                mark_used(pair.second, deep, depth + 1);
             }
         }
     }

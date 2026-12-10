@@ -65,7 +65,7 @@ lexer_result lexer::tokenize(const std::string & source) {
     using pred = std::function<bool(char)>;
     auto consume_while = [&](const pred & predicate) -> std::string {
         std::string str;
-        while (predicate(src[pos])) {
+        while (pos < src.size() && predicate(src[pos])) {
             // check for escape char
             if (src[pos] == '\\') {
                 // consume backslash
@@ -85,9 +85,6 @@ lexer_result lexer::tokenize(const std::string & source) {
             }
 
             str += src[pos++];
-            if (pos > src.size()) {
-                throw lexer_exception("unexpected end of input during consume_while", source, pos);
-            }
         }
         return str;
     };
@@ -160,7 +157,7 @@ lexer_result lexer::tokenize(const std::string & source) {
             }
 
             // equivalent to hf.js code: template.replace(/^[ \t]*({[#%-])/gm, "$1");
-            if (opt_lstrip_blocks && src[pos] == '{' && next_pos_is({'%', '#', '-'})) {
+            if (opt_lstrip_blocks && pos < src.size() && src[pos] == '{' && next_pos_is({'%', '#', '-'})) {
                 size_t current = end;
                 while (current > start) {
                     char c = src[current - 1];
@@ -195,7 +192,7 @@ lexer_result lexer::tokenize(const std::string & source) {
                 string_lstrip(text, " \t\r\n");
             }
 
-            is_lstrip_block = src[pos] == '{' && next_pos_is({'{', '%', '#'}) && next_pos_is({'-'}, 2);
+            is_lstrip_block = pos < src.size() && src[pos] == '{' && next_pos_is({'{', '%', '#'}) && next_pos_is({'-'}, 2);
             if (is_lstrip_block) {
                 // example: text[space]{current_block}
                 // doing rstrip on text, effectively lstrip the CURRENT block
@@ -212,15 +209,18 @@ lexer_result lexer::tokenize(const std::string & source) {
 
         // Possibly consume a comment
         // TODO: handle lstrip/rstrip for comments? (not important for now)
-        if (src[pos] == '{' && next_pos_is( {'#'} )) {
+        if (pos < src.size() && src[pos] == '{' && next_pos_is( {'#'} )) {
             start_pos = pos;
             pos += 2; // Skip the opening {#
             std::string comment;
-            while (!(src[pos] == '#' && next_pos_is( {'}'} ))) {
+            while (pos < src.size() && !(src[pos] == '#' && next_pos_is( {'}'} ))) {
                 if (pos + 2 >= src.size()) {
                     throw lexer_exception("missing end of comment tag", source, pos);
                 }
                 comment += src[pos++];
+            }
+            if (pos + 1 >= src.size() || src[pos] != '#' || src[pos + 1] != '}') {
+                throw lexer_exception("missing end of comment tag", source, pos);
             }
             JJ_DEBUG("consumed comment: '%s'", comment.c_str());
             tokens.push_back({token::comment, comment, start_pos});
@@ -294,7 +294,9 @@ lexer_result lexer::tokenize(const std::string & source) {
                 } else if (typ == token::open_curly_bracket) {
                     ++curly_bracket_depth;
                 } else if (typ == token::close_curly_bracket) {
-                    --curly_bracket_depth;
+                    if (curly_bracket_depth > 0) {
+                        --curly_bracket_depth;
+                    }
                 }
 
                 pos += seq.size();
@@ -309,6 +311,9 @@ lexer_result lexer::tokenize(const std::string & source) {
             start_pos = pos;
             ++pos; // Skip opening quote
             std::string str = consume_while([ch](char c) { return c != ch; });
+            if (pos >= src.size() || src[pos] != ch) {
+                throw lexer_exception("unterminated string literal", source, start_pos);
+            }
             // JJ_DEBUG("consumed string literal: '%s'", str.c_str());
             tokens.push_back({token::string_literal, str, start_pos});
             ++pos; // Skip closing quote
