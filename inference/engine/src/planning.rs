@@ -1563,22 +1563,129 @@ fn estimated_unit_rates(
     }
 }
 
-/// Derive a cost-model [`magnitude_cost_model::ModelGeometry`] from
-/// `manifest.definition` and `manifest.package`, pricing non-routed decoder
-/// matrices, routed experts, extra replicated MoE metadata (routers, per-expert
-/// output norms), and rank-0 auxiliary components (drafter, vision projector)
-/// from actual tensor byte sizes rather than a single diluted global average.
-pub fn model_geometry_from_manifest(
-    definition: &magnitude_family_contracts::ModelDefinition,
-    package: &magnitude_artifacts::PackageManifest,
-) -> magnitude_cost_model::ModelGeometry {
-    use std::collections::HashSet;
+fn is_hyper_connection_weight(kind: magnitude_family_contracts::WeightKind) -> bool {
+    use magnitude_family_contracts::WeightKind;
+    matches!(
+        kind,
+        WeightKind::HyperConnectionNorm
+            | WeightKind::HyperConnectionDown
+            | WeightKind::HyperConnectionUp
+            | WeightKind::HyperConnectionInject
+            | WeightKind::HyperConnectionFunction
+            | WeightKind::HyperConnectionBase
+            | WeightKind::HyperConnectionScale
+    )
+}
 
-    let mut routed_names: HashSet<&str> = HashSet::new();
-    let mut replicated_moe_names: HashSet<&str> = HashSet::new();
+/// Replace parameter-average `GatedDelta` weight-byte estimates on `geom.recurrent`
+/// with exact tensor byte sizes looked up via `tensor_bytes(name)` when all
+/// sharded tensors of every `GatedDelta` layer resolve to non-zero byte sizes.
+fn apply_exact_recurrent_weight_bytes(
+    definition: &magnitude_family_contracts::ModelDefinition,
+    geom: &mut magnitude_cost_model::ModelGeometry,
+    mut tensor_bytes: impl FnMut(&str) -> Option<u64>,
+) {
+    use std::collections::HashSet;
+    let Some(rec) = geom.recurrent.as_mut() else {
+        return;
+    };
+    let mut seen: HashSet<WeightStorageKey<'_>> = HashSet::new();
+    let mut total_bytes = 0u64;
+    let mut step_bytes = 0u64;
+    let mut all_resolved = true;
+    let mut saw_any = false;
     for block in &definition.decoder.blocks {
         visit_block_operators(block, |op| {
-            if let magnitude_family_contracts::Operator::RoutedFfn(r) = op {
+            if let magnitude_family_contracts::Operator::GatedDelta(delta) = op {
+                saw_any = true;
+                let tiled = matches!(
+                    delta.head_mapping,
+                    magnitude_family_contracts::RecurrentHeadMapping::Tiled
+                );
+                let Some(qkv_full) = tensor_bytes(delta.query_key_value.name.as_str()) else {
+                    all_resolved = false;
+                    return;
+                };
+                let qkv_bytes = if tiled {
+                    let denom = 2 * delta.key_heads + delta.value_heads;
+                    if denom == 0 {
+                        0
+                    } else {
+                        ((u128::from(qkv_full) * u128::from(delta.value_heads)) / u128::from(denom))
+                            as u64
+                    }
+                } else {
+                    qkv_full
+                };
+                let Some(out_bytes) = tensor_bytes(delta.output.name.as_str()) else {
+                    all_resolved = false;
+                    return;
+                };
+                let Some(beta_bytes) = tensor_bytes(delta.beta.name.as_str()) else {
+                    all_resolved = false;
+                    return;
+                };
+                let gate_name = match &delta.output_gate.projection {
+                    magnitude_family_contracts::GateProjection::Full(w) => w.name.as_str(),
+                    magnitude_family_contracts::GateProjection::LowRank(lr) => lr.up.name.as_str(),
+                };
+                let Some(gate_bytes) = tensor_bytes(gate_name) else {
+                    all_resolved = false;
+                    return;
+                };
+                let decay_name = match &delta.decay {
+                    magnitude_family_contracts::RecurrentDecay::PerHead { alpha, .. } => {
+                        alpha.name.as_str()
+                    }
+                    magnitude_family_contracts::RecurrentDecay::PerChannel {
+                        projection, ..
+                    } => projection.up.name.as_str(),
+                };
+                let Some(decay_bytes) = tensor_bytes(decay_name) else {
+                    all_resolved = false;
+                    return;
+                };
+                let layer_bytes = qkv_bytes
+                    .saturating_add(out_bytes)
+                    .saturating_add(beta_bytes)
+                    .saturating_add(gate_bytes)
+                    .saturating_add(decay_bytes);
+                if layer_bytes == 0 {
+                    all_resolved = false;
+                    return;
+                }
+                step_bytes = step_bytes.saturating_add(layer_bytes);
+                if seen.insert(descriptor_key(&delta.output)) {
+                    total_bytes = total_bytes.saturating_add(layer_bytes);
+                }
+            }
+        });
+    }
+    if saw_any && all_resolved && total_bytes > 0 {
+        rec.total_sharded_weight_bytes = total_bytes;
+        rec.step_sharded_weight_bytes = (step_bytes != total_bytes).then_some(step_bytes);
+    }
+}
+
+/// Derive a cost-model [`magnitude_cost_model::ModelGeometry`] from
+/// `manifest.definition` and `manifest.package`, pricing non-routed decoder
+/// matrices, routed experts, extra replicated MoE/HyperConnection weights,
+/// exact `GatedDelta` sharded tensor bytes, and rank-0 auxiliary components
+/// (drafter, vision projector) from actual tensor byte sizes rather than a
+/// single diluted global average (and excluding streamed `NGramInput` host/SSD
+/// tables from resident VRAM BPE).
+pub fn model_geometry_from_manifest<'a>(
+    definition: &'a magnitude_family_contracts::ModelDefinition,
+    package: &magnitude_artifacts::PackageManifest,
+) -> magnitude_cost_model::ModelGeometry {
+    use std::collections::{HashMap, HashSet};
+
+    let mut routed_names: HashSet<&str> = HashSet::new();
+    let mut replicated_extra_names: HashSet<&str> = HashSet::new();
+    let mut streamed_table_names: HashSet<&str> = HashSet::new();
+    for block in &definition.decoder.blocks {
+        visit_block_operators(block, |op| match op {
+            magnitude_family_contracts::Operator::RoutedFfn(r) => {
                 match &r.expert_up {
                     magnitude_family_contracts::FeedForwardUp::Gated { gate, up, .. } => {
                         routed_names.insert(gate.name.as_str());
@@ -1589,28 +1696,77 @@ pub fn model_geometry_from_manifest(
                     }
                 }
                 routed_names.insert(r.expert_down.name.as_str());
-                replicated_moe_names.insert(r.router.weight.name.as_str());
+                replicated_extra_names.insert(r.router.weight.name.as_str());
                 if let magnitude_family_contracts::ExpertSelection::TopK { bias: Some(b) } =
                     &r.router.selection
                 {
-                    replicated_moe_names.insert(b.name.as_str());
+                    replicated_extra_names.insert(b.name.as_str());
                 }
                 if let Some(norm) = &r.expert_output_norm {
-                    replicated_moe_names.insert(norm.weight.name.as_str());
+                    replicated_extra_names.insert(norm.weight.name.as_str());
                 }
                 if let Some(scale) = &r.expert_scale {
-                    replicated_moe_names.insert(scale.name.as_str());
+                    replicated_extra_names.insert(scale.name.as_str());
                 }
             }
+            magnitude_family_contracts::Operator::NGramInput(ngram) => {
+                // `NGramInput.table` is a streamed host/SSD `StoredTable`, never
+                // resident in device VRAM.
+                streamed_table_names.insert(ngram.table.name.as_str());
+            }
+            _ => {}
         });
     }
+    let insert_low_rank_site = |site: &'a magnitude_family_contracts::LowRankGatedSite,
+                                set: &mut HashSet<&'a str>| {
+        set.insert(site.norm.weight.name.as_str());
+        set.insert(site.down.name.as_str());
+        set.insert(site.up.name.as_str());
+        if let Some(inj) = &site.inject {
+            set.insert(inj.name.as_str());
+        }
+    };
+    let insert_hc_weights = |hc: &'a magnitude_family_contracts::HyperConnectionWeights,
+                             set: &mut HashSet<&'a str>| {
+        match hc {
+            magnitude_family_contracts::HyperConnectionWeights::LowRankGated(site) => {
+                insert_low_rank_site(site, set);
+            }
+            magnitude_family_contracts::HyperConnectionWeights::Sinkhorn(site) => {
+                set.insert(site.function.name.as_str());
+                set.insert(site.base.name.as_str());
+                set.insert(site.scale.name.as_str());
+            }
+        }
+    };
+    for block in &definition.decoder.blocks {
+        for sublayer in &block.sublayers {
+            if let magnitude_family_contracts::InputNorm::HyperConnectionMix(hc_in) =
+                &sublayer.input
+            {
+                insert_hc_weights(&hc_in.site, &mut replicated_extra_names);
+            }
+        }
+    }
+    if let magnitude_family_contracts::ExitNorm::HyperConnectionHead(hc_exit) =
+        &definition.decoder.exit.norm
+    {
+        if let magnitude_family_contracts::ExitSite::Own(site) = &hc_exit.site {
+            insert_low_rank_site(site, &mut replicated_extra_names);
+        }
+    }
 
+    let mut tensor_nbytes: HashMap<&str, u64> = HashMap::with_capacity(package.target.tensors.len());
     let mut routed_bytes: u128 = 0;
     let mut non_routed_bytes: u128 = 0;
     let mut non_routed_elems: u128 = 0;
     let mut extra_replicated_bytes: u64 = 0;
     for t in &package.target.tensors {
         if t.nbytes == 0 {
+            continue;
+        }
+        tensor_nbytes.insert(t.name.as_str(), t.nbytes);
+        if streamed_table_names.contains(t.name.as_str()) {
             continue;
         }
         let elems: u128 = t
@@ -1623,7 +1779,7 @@ pub fn model_geometry_from_manifest(
         }
         if routed_names.contains(t.name.as_str()) {
             routed_bytes = routed_bytes.saturating_add(u128::from(t.nbytes));
-        } else if replicated_moe_names.contains(t.name.as_str()) {
+        } else if replicated_extra_names.contains(t.name.as_str()) {
             extra_replicated_bytes = extra_replicated_bytes.saturating_add(t.nbytes);
         } else {
             non_routed_bytes = non_routed_bytes.saturating_add(u128::from(t.nbytes));
@@ -1632,7 +1788,11 @@ pub fn model_geometry_from_manifest(
     }
 
     let global_bpe = weight_bytes_per_elem_from_package(package).unwrap_or(2.0);
-    let non_routed_bpe = if !routed_names.is_empty() && non_routed_bytes > 0 && non_routed_elems > 0
+    let non_routed_bpe = if (!routed_names.is_empty()
+        || !streamed_table_names.is_empty()
+        || !replicated_extra_names.is_empty())
+        && non_routed_bytes > 0
+        && non_routed_elems > 0
     {
         let r = (non_routed_bytes as f64) / (non_routed_elems as f64);
         if r.is_finite() && r > 0.0 {
@@ -1646,6 +1806,9 @@ pub fn model_geometry_from_manifest(
 
     let mut geom = model_geometry_from_definition(definition, non_routed_bpe);
     geom.extra_replicated_weight_bytes = extra_replicated_bytes;
+    apply_exact_recurrent_weight_bytes(definition, &mut geom, |name| {
+        tensor_nbytes.get(name).copied()
+    });
 
     let mut rank0_aux: u64 = 0;
     if let Some(draft) = &package.draft {
@@ -1680,9 +1843,10 @@ pub fn model_geometry_from_load(
     load: &magnitude_executor::ModelLoadPlan,
 ) -> magnitude_cost_model::ModelGeometry {
     use magnitude_family_contracts::{WeightKind, WeightScope};
-    use std::collections::HashSet;
+    use std::collections::{HashMap, HashSet};
 
     let mut seen_target: HashSet<&str> = HashSet::new();
+    let mut target_weight_bytes: HashMap<&str, u64> = HashMap::new();
     let mut routed_bytes: u128 = 0;
     let mut non_routed_bytes: u128 = 0;
     let mut non_routed_elems: u128 = 0;
@@ -1714,6 +1878,9 @@ pub fn model_geometry_from_load(
         if !seen_target.insert(w.descriptor.name.as_str()) {
             continue;
         }
+        if bytes > 0 {
+            target_weight_bytes.insert(w.descriptor.name.as_str(), bytes);
+        }
         if bytes > 0 && elems > 0 {
             total_target_bytes = total_target_bytes.saturating_add(u128::from(bytes));
             total_target_elems = total_target_elems.saturating_add(elems);
@@ -1726,6 +1893,9 @@ pub fn model_geometry_from_load(
             | WeightKind::RouterSelectionBias
             | WeightKind::ExpertOutputNorm
             | WeightKind::ExpertScale => {
+                extra_replicated_bytes = extra_replicated_bytes.saturating_add(w.resident_bytes);
+            }
+            kind if is_hyper_connection_weight(kind) => {
                 extra_replicated_bytes = extra_replicated_bytes.saturating_add(w.resident_bytes);
             }
             _ => {
@@ -1747,7 +1917,10 @@ pub fn model_geometry_from_load(
     } else {
         0.5625
     };
-    let non_routed_bpe = if routed_bytes > 0 && non_routed_bytes > 0 && non_routed_elems > 0 {
+    let non_routed_bpe = if (routed_bytes > 0 || extra_replicated_bytes > 0)
+        && non_routed_bytes > 0
+        && non_routed_elems > 0
+    {
         let r = (non_routed_bytes as f64) / (non_routed_elems as f64);
         if r.is_finite() && r > 0.05 && r <= 4.0 {
             r
@@ -1761,6 +1934,9 @@ pub fn model_geometry_from_load(
     let mut geom = model_geometry_from_definition(definition, non_routed_bpe);
     geom.extra_replicated_weight_bytes = extra_replicated_bytes;
     geom.rank0_auxiliary_weight_bytes = rank0_aux_bytes;
+    apply_exact_recurrent_weight_bytes(definition, &mut geom, |name| {
+        target_weight_bytes.get(name).copied()
+    });
     let routed_layers = geom.moe_routed_weight_layers();
     if let Some(moe) = geom.moe.as_mut() {
         let total_slots = routed_layers.saturating_mul(moe.routed_experts);
@@ -4065,11 +4241,26 @@ mod tests {
             );
         }
 
-        // Genuinely unsupported feature (`HyperConnections(LowRankGated)` on Qwen4Exp)
-        // must still enforce `sharded_mesh_unsupported_output_form`, collapse to P == 1
-        // on GPU 1, and reuse homogeneous GPU 0 standing costs.
-        let def = magnitude_executor::fixtures::qwen4exp_fixture_definition();
-        let label = "HyperConnections(LowRankGated)";
+        // Qwen4Exp (LowRankGated HyperConnections + GatedDelta) is now eligible.
+        let qwen4_def = magnitude_executor::fixtures::qwen4exp_fixture_definition();
+        assert_eq!(sharded_mesh_unsupported_output_form(&qwen4_def), None);
+
+        // Genuinely unsupported feature (`ShortConv`) must still enforce
+        // `sharded_mesh_unsupported_output_form`, collapse to P == 1 on GPU 1,
+        // and reuse homogeneous GPU 0 standing costs.
+        let mut def = base_def.clone();
+        def.decoder.blocks[0].sublayers[0].op = magnitude_family_contracts::Operator::ShortConv(
+            Box::new(magnitude_family_contracts::ShortConv {
+                channels: hidden,
+                width: 3,
+                input_gate: WeightDescriptor::stored("blk.0.shortconv.in_b", vec![hidden, hidden]),
+                output_gate: WeightDescriptor::stored("blk.0.shortconv.in_c", vec![hidden, hidden]),
+                value: WeightDescriptor::stored("blk.0.shortconv.in_x", vec![hidden, hidden]),
+                convolution: WeightDescriptor::stored("blk.0.shortconv.conv", vec![hidden, 3]),
+                output: WeightDescriptor::stored("blk.0.shortconv.out", vec![hidden, hidden]),
+            }),
+        );
+        let label = "ShortConv";
         assert_eq!(sharded_mesh_unsupported_output_form(&def), Some(label));
         let pkg = magnitude_executor::fixtures::streamed_experts_manifest(&def);
         let policy = crate::options::ModelPolicy::default().resolve(&def).unwrap();
