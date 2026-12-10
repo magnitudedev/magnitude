@@ -1216,10 +1216,19 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         if self.group_class.is_some() {
             return Ok(());
         }
-        let capacity = self
+        let bank_whole = self
+            .family
+            .expert_bank()
+            .is_some_and(super::ElasticBank::all_whole_published);
+        let mut capacity = self
             .chain_capacity()
             .get()
             .min(self.execution.load().pass(self.execution.policy().limits()).get());
+        if bank_whole {
+            if let Some(bank_plan) = self.execution.load().expert_bank() {
+                capacity = capacity.min(bank_plan.whole_pass_cap(self.execution.policy().limits().max_launch_rows as u64));
+            }
+        }
         let needs_prefill_arena = self.operations_need_prefill_arena(operations);
         let (chunks, min_places) = match (operations, self.behind_within(operations, capacity)) {
             ([_], super::queue::Behind::Chain { chunks }) => (chunks.len() + 1, if needs_prefill_arena { 1 } else { 2 }),
@@ -1268,6 +1277,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                 idle_arena_bytes,
                 quiet,
                 allow_park_drafter,
+                bank_whole,
             );
             match &mut self.group_class {
                 Some(class) => {
@@ -1374,6 +1384,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         idle_arena_bytes: u64,
         quiet: super::Quiet,
         allow_park_drafter: bool,
+        bank_whole: bool,
     ) -> Result<(), DomainError> {
         let device = self.domain.device().clone();
         let limits = self.execution.policy().limits();
@@ -1454,6 +1465,21 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                 {
                     places -= 1;
                     continue;
+                }
+                // When the expert bank is already wholly resident (`POLICY_WHOLE = 1`),
+                // prompt groups have zero streaming misses to amortize. Never open
+                // optional multi-place prompt chaining (`places > 1`) if it would
+                // exceed `bank_free()` (which would either evict `CacheKind::Bank`
+                // now or push `committed + other_cache + Bank` past `bank_budget()`
+                // on the next `follow_cache_targets` tick): step down `places` until
+                // the group class fits strictly within `bank_free()`.
+                if bank_whole && places > 1 {
+                    let est = ledgers.device().estimate();
+                    let non_bank_room = est.bank_free();
+                    if on_device.saturating_add(state_alloc) > non_bank_room {
+                        places -= 1;
+                        continue;
+                    }
                 }
                 let mut yielded = true;
                 let mut device_refused = false;

@@ -720,3 +720,68 @@ fn open_group_reclaims_elastic_bank_and_bank_growth_preserves_warm_graph_slots()
         drop((_spare_pin, _pin));
     }
 }
+
+/// When an elastic bank is already wholly resident (`all_whole_published()`),
+/// `open_group` has zero streaming misses to amortize: under tight headroom
+/// where multi-place chaining (`places > 1`) would otherwise evict
+/// `CacheKind::Bank`, `claim_group_class` steps down `places` instead of
+/// shrinking the bank out of `RunStage::Resident`.
+#[test]
+fn open_group_whole_bank_preserves_bank_slots_under_pressure() {
+    use crate::domain::ProgramFamily;
+    use crate::memory::ledger::{CacheKind, CommittedKind};
+
+    for backend in bank_backends() {
+        let (mut domain, mut bindings) = banked_chain(backend, 4, 3);
+        domain.shrink_state(&mut bindings, crate::CompletionWake::new(|| {})).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while (domain.resources.releasing_slots() || domain.state_pools().any(|pool| pool.releasing()))
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            let _ = domain.advance_slot_release();
+            let _ = domain.advance_state_pool_release();
+        }
+        let _ = domain.advance_slot_release();
+        let _ = domain.advance_state_pool_release();
+
+        crate::domain::fixtures::fake_bank(&domain).set_all_whole(true);
+
+        let ledger = domain.resources.ledgers().device().clone();
+        let slots_before = domain.family.expert_bank().expect("banked fixture").slots();
+        let bank_cache_before = ledger.estimate().cache_of(CacheKind::Bank);
+        assert!(slots_before > 1 && bank_cache_before > 0, "{backend:?}: bank starts above floor");
+
+        // Pin free room and spare granules so multi-place chaining would have
+        // to evict `CacheKind::Bank`.
+        let free_now = ledger.estimate().free();
+        let _pin = (free_now > 0).then(|| {
+            ledger
+                .change(|keeping| ledger.claim_at(&keeping.claims(), None, CommittedKind::Scratch, free_now))
+                .expect("pin free room")
+        });
+        let spare = ledger.estimate().cache_of(CacheKind::Spare);
+        let _spare_pin = (spare > 0).then(|| {
+            ledger.change(|keeping| {
+                ledger.claim_units(&keeping.claims(), CommittedKind::Scratch, std::num::NonZeroU64::MIN, spare)
+            })
+        });
+
+        let (places, claims) = opened(&mut domain, &mut bindings, 2);
+        assert_eq!(
+            places, 1,
+            "{backend:?}: whole bank skips optional multi-place GroupClass instead of evicting bank slots"
+        );
+        assert!(claims.is_empty(), "{backend:?}: no GroupClass claim should evict whole bank");
+        assert!(
+            domain.group_class.is_none(),
+            "{backend:?}: whole bank skips optional multi-place GroupClass instead of evicting bank slots"
+        );
+        assert_eq!(
+            domain.family.expert_bank().expect("banked fixture").slots(),
+            slots_before,
+            "{backend:?}: whole bank slots must remain untouched"
+        );
+        drop((_spare_pin, _pin));
+    }
+}

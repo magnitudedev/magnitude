@@ -60,10 +60,13 @@ pub(super) struct Pulsed {
     id: u64,
 }
 
-/// A live table: its words, and every lane's SLOT_PULSE among them.
+/// A live table: its words, and every lane's SLOT_PULSE among them, grouped
+/// contiguously by slot (`slot * lanes .. (slot + 1) * lanes`).
 struct Beaten {
     id: u64,
     words: Words,
+    slots: usize,
+    lanes: usize,
     pulses: Vec<usize>,
 }
 
@@ -74,6 +77,28 @@ impl Beaten {
         let words = self.words.in_place();
         for &pulse in &self.pulses {
             words[pulse].store(beat as u32, Ordering::Relaxed);
+        }
+    }
+
+    /// Store `beat` only in the `count` contiguous slots starting at
+    /// `first_slot` (wrapping modulo `self.slots`): avoids O(chain_places)
+    /// pinned-memory writes on the submission thread when activating a single
+    /// step or small prompt group on a high-context load.
+    fn beat_slots(&self, beat: i32, first_slot: usize, count: usize) {
+        if self.slots == 0 || count == 0 {
+            return;
+        }
+        if count >= self.slots {
+            self.beat(beat);
+            return;
+        }
+        let words = self.words.in_place();
+        for offset in 0..count {
+            let slot = (first_slot + offset) % self.slots;
+            let start = slot * self.lanes;
+            for &pulse in &self.pulses[start..start + self.lanes] {
+                words[pulse].store(beat as u32, Ordering::Relaxed);
+            }
         }
     }
 
@@ -298,6 +323,38 @@ impl Pulse {
         self.inner.changed.notify_all();
     }
 
+    /// Activate the pulse for `count` newly submitted slots starting at
+    /// `first_slot`, beating only those slots synchronously on the submitting
+    /// thread before waking the pulse thread so high-context loads with
+    /// thousands of chain places pay O(count) rather than O(chain_places)
+    /// activation latency.
+    pub(crate) fn activate_slots(&self, first_slot: usize, count: usize) {
+        let mut beating = self.inner.beating.lock().expect("a pulse never panics");
+        if matches!(beating.beater, Beater::Unread) {
+            return;
+        }
+        #[cfg(test)]
+        if matches!(beating.beater, Beater::Driven) {
+            return;
+        }
+        if beating.active {
+            return;
+        }
+        beating.active = true;
+        beating.beaten = Instant::now();
+        #[cfg(test)]
+        let starved = beating.starved.is_some();
+        #[cfg(not(test))]
+        let starved = false;
+        if !starved && !beating.tables.is_empty() {
+            beating.beat = beating.beat.wrapping_add(1);
+            for table in &beating.tables {
+                table.beat_slots(beating.beat, first_slot, count);
+            }
+        }
+        self.inner.changed.notify_all();
+    }
+
     /// How many beats have come late ([`late`]) since the pulse was made.
     pub(crate) fn late_beats(&self) -> u64 {
         self.inner.late.load(Ordering::Acquire)
@@ -312,11 +369,13 @@ impl Pulse {
         if let Beater::Unread = beating.beater {
             return Ok(Pulsed { inner: self.inner.clone(), id });
         }
+        let slots = table.slots() as usize;
+        let lanes = table.lanes() as usize;
         let pulses = (0..table.slots())
             .flat_map(|slot| (0..table.lanes()).map(move |lane| (slot, lane)))
             .map(|(slot, lane)| (table.lane(slot, lane) + constants::SLOT_PULSE) as usize)
             .collect();
-        let beaten = Beaten { id, words, pulses };
+        let beaten = Beaten { id, words, slots, lanes, pulses };
         beaten.beat(beating.beat);
         beating.tables.push(beaten);
         if let Beater::Stopped = beating.beater {
@@ -448,5 +507,33 @@ mod tests {
         let after_stop = beat_word();
         std::thread::sleep(Duration::from_millis(5 * constants::PULSE_MS));
         assert_eq!(beat_word(), after_stop, "deactivated pulse must stop beating");
+    }
+
+    /// `activate_slots` beats only the requested slot range synchronously
+    /// (leaving untouched slots unchanged until the periodic thread fires)
+    /// while waking the periodic thread cleanly.
+    #[test]
+    fn activate_slots_beats_only_requested_slots_synchronously() {
+        let device = crate::test_support::open_backend(&Devices::discover(&[]).unwrap(), BackendName::Cpu).unwrap();
+        let table = SlotTable::file(8, 1);
+        let words = Words::new(
+            Tensor::shared(&seismic::Charges::tally(&device), Element::i32(), &[table.words()]).unwrap(),
+            table.words(),
+            0,
+        )
+        .unwrap();
+        let pulse = Pulse::new();
+        pulse.set_active(false);
+        let _pulsed = pulse.join(words.clone(), table).unwrap();
+
+        let slot_word = |slot: u64, lane: u64| words.load((table.lane(slot, lane) + constants::SLOT_PULSE) as usize);
+        let initial = slot_word(0, 0);
+        // Wrap around the tail (slots 7 and 0) before the periodic timer elapses.
+        pulse.activate_slots(7, 2);
+        assert_ne!(slot_word(7, 0), initial, "slot 7 must be beaten immediately");
+        assert_ne!(slot_word(0, 0), initial, "wrapped slot 0 must be beaten immediately");
+        assert_eq!(slot_word(3, 0), initial, "unrequested slot 3 must not be touched synchronously");
+        assert_eq!(pulse.late_beats(), 0);
+        pulse.set_active(false);
     }
 }

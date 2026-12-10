@@ -966,6 +966,13 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         // sets it again only if synchronous reclaim at this boundary needs a
         // quiet gap to detach `IdleClass` (`CacheKind::GraphSlots`).
         self.wants_idle_class_gap.set(false);
+        // When an elastic bank has grown enough VRAM slots for a group to fit
+        // all of its experts and we are at a quiet step boundary, rehome and
+        // fill home slots BEFORE deriving targets so missing experts are copied
+        // from HostTier before HostTier shrinks to 0.
+        if bank.in_gap() {
+            let _ = bank.settle_homes(self.resources.ledgers())?;
+        }
         let next = self.next_bank_move(bank)?;
         match next {
             None => {
@@ -2191,6 +2198,9 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                 }
                 _ => break,
             }
+        }
+        if let Some(bank) = self.family.expert_bank() {
+            let _ = bank.settle_homes(self.resources.ledgers())?;
         }
         Ok(())
     }

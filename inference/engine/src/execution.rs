@@ -3621,9 +3621,41 @@ fn assemble_domain(
         } else {
             0
         };
-        elastic_kv
-            .saturating_add(prefill_floor_elastic)
-            .saturating_add(vision_headroom)
+        if let Some(bank) = execution_plan.load().expert_bank().filter(|b| b.may_hold_homes()) {
+            // An elastic bank whose ceiling holds every expert settles to whole
+            // residency at short contexts and shrinks toward `floor()` only if
+            // KV grows near max-context. Reserve enough room for BOTH:
+            // (a) growing the bank from `bank.slots` to `bank.ceiling` plus the
+            //     whole-bank prefill pass (`whole_pass_cap`) so short-context
+            //     prompts never evict whole residency, AND
+            // (b) full-context `elastic_kv` net of the bank's reclaimable cache
+            //     above `floor()`.
+            let bank_at_start = bank.resident_charge(bank.slots).unwrap_or(0);
+            let bank_at_ceiling = bank.resident_charge(bank.ceiling).unwrap_or(bank_at_start);
+            let bank_at_floor = bank.resident_charge(bank.floor()).unwrap_or(0);
+            let bank_to_ceiling = bank_at_ceiling.saturating_sub(bank_at_start);
+            let bank_reclaimable = bank_at_start.saturating_sub(bank_at_floor);
+            let whole_places = bank.whole_pass_cap(execution_plan.policy().limits().max_launch_rows as u64);
+            let prefill_whole_elastic = programs
+                .target_graphs()
+                .and_then(|tg| {
+                    let covered = tg.covered_workspace_bytes(resources.arena_bytes());
+                    tg.group_demand_beyond(whole_places, covered).ok()
+                })
+                .map_or(prefill_floor_elastic, |d| d.device.max(prefill_floor_elastic));
+            let short_context_reserve = bank_to_ceiling
+                .saturating_add(prefill_whole_elastic)
+                .saturating_add(vision_headroom);
+            let full_context_reserve = elastic_kv
+                .saturating_sub(bank_reclaimable)
+                .saturating_add(prefill_floor_elastic)
+                .saturating_add(vision_headroom);
+            short_context_reserve.max(full_context_reserve)
+        } else {
+            elastic_kv
+                .saturating_add(prefill_floor_elastic)
+                .saturating_add(vision_headroom)
+        }
     };
     resources.enable_decode_copies_if_headroom(&device, reserved_serving_device_bytes);
     let (mut domain, mut bindings) = ExecutorDomain::new(

@@ -1308,6 +1308,9 @@ pub struct FakeBank {
     /// The hook a test attaches to drive a live watcher through the
     /// domain's close path.
     pub(crate) on_closed: Option<Box<dyn Fn(crate::operation::RequestId) + Send + Sync>>,
+    /// Whether this fake bank reports `all_whole_published() == true`
+    /// (`RunStage::Resident` whole-bank state).
+    all_whole: std::sync::atomic::AtomicBool,
 }
 
 enum FakeResize {
@@ -1441,7 +1444,13 @@ impl FakeBank {
             discarded: std::sync::Mutex::new(Vec::new()),
             closed: std::sync::Mutex::new(Vec::new()),
             on_closed: None,
+            all_whole: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    /// Mark whether this fake bank reports `all_whole_published() == true`.
+    pub fn set_all_whole(&self, whole: bool) {
+        self.all_whole.store(whole, std::sync::atomic::Ordering::Release);
     }
 
     /// Put the fake bank into the pre-seal loading phase (`0`) to test the
@@ -1606,6 +1615,10 @@ impl FakeBank {
 impl ElasticBank for FakeBank {
     fn slots(&self) -> u64 {
         self.slots.backed().len() as u64
+    }
+
+    fn all_whole_published(&self) -> bool {
+        self.all_whole.load(std::sync::atomic::Ordering::Acquire)
     }
 
     fn hold_rises(&self) -> std::sync::MutexGuard<'_, ()> {

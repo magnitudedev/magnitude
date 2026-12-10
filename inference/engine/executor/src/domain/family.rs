@@ -48,6 +48,13 @@ pub trait ElasticBank {
     /// The slots each layer commits now: what its directory serves from.
     fn slots(&self) -> u64;
 
+    /// Whether every routed layer of the bank currently holds every expert in
+    /// home layout with `POLICY_WHOLE = 1` published (so prompt groups have
+    /// zero streaming misses to amortize and decode runs `RunStage::Resident`).
+    fn all_whole_published(&self) -> bool {
+        false
+    }
+
     /// Starve the bank's host for `duration` from now: its pulse does not
     /// beat and no answer is written meanwhile, so a step's waits that spin
     /// then end before their answers (a test's). Whether it has a host to
@@ -242,9 +249,17 @@ pub trait ElasticBank {
 
     /// Whether the bank waits for a gap between flights: residency staged
     /// policy words, written only where no step runs, at the next step's
-    /// begin (`Shared::stage_policy`). No step is queued behind another
-    /// meanwhile, so a pipeline of queued steps breaks for it.
+    /// begin (`Shared::stage_policy`), or full groups awaiting idle-boundary
+    /// home rehoming/filling (`Self::settle_homes`). No step is queued behind
+    /// another meanwhile, so a pipeline of queued steps breaks for it.
     fn wants_gap(&self) -> bool;
+
+    /// At a quiet step boundary (`in_gap()`), rehome displaced experts to
+    /// `home(stack) + expert` and fill missing experts for any full group,
+    /// publishing `POLICY_WHOLE = 1`. Returns `Ok(true)` if any group moved.
+    fn settle_homes(&self, _ledgers: &crate::memory::ledger::DeviceLedgers) -> Result<bool, super::DomainError> {
+        Ok(false)
+    }
 
     /// Whether any records pool backing `tier` currently has an asynchronous
     /// block release in flight.
