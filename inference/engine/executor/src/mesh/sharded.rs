@@ -13211,11 +13211,28 @@ impl ShardedMeshExecutor {
     }
 
     /// Grow each rank's streamed device expert bank from `plan.floor()` up to
-    /// what live post-load headroom admits after [`Self::seal_load`].
+    /// what live post-load headroom admits after [`Self::seal_load`],
+    /// reserving deferred runtime graph and startup KV slab headroom so the
+    /// first serving request never hits `DeviceRefused` right after load.
     pub fn settle_streamed_banks(&self) -> Result<(), String> {
-        for rank in self.ranks.iter() {
+        use crate::memory::ledger::Sample;
+
+        let catalog = self.cached_catalog().cloned();
+        let mesh_occupied = self.mesh_state.occupied_bytes();
+        for (rank_idx, rank) in self.ranks.iter().enumerate() {
             if let (Some(bank), Some(ledgers)) = (&rank.bank, &rank.resident.ledgers) {
-                bank.settle_device_bank_sync(ledgers)
+                if let Some(catalog) = catalog.as_ref() {
+                    if let Some(sample) = Sample::try_now(
+                        ledgers.changes(),
+                        &rank.device,
+                        std::time::Instant::now,
+                        || catalog.device_status(&rank.device),
+                    ) {
+                        let _ = ledgers.read(&rank.device, &sample);
+                    }
+                }
+                let reserve = self.rank_device_growth_reserve(rank_idx, mesh_occupied);
+                bank.settle_device_bank_sync(ledgers, reserve)
                     .map_err(|e| format!("rank {} settle_streamed_banks: {e}", rank.rank))?;
             }
         }
@@ -13260,12 +13277,94 @@ impl ShardedMeshExecutor {
         returned
     }
 
+    /// Deferred runtime VRAM headroom to withhold from elastic bank growth on
+    /// `rank_idx` while `rank.graphs` or startup KV slabs have not yet been
+    /// allocated on the device (and a single-slab tail-relocation cushion for
+    /// streamed banks so blocked-tail relocation never collides with an
+    /// over-expanded expert bank).
+    fn rank_device_growth_reserve(&self, rank_idx: usize, mesh_occupied: u64) -> u64 {
+        let Some(rank) = self.ranks.get(rank_idx) else {
+            return 0;
+        };
+        let Some(bank) = rank.bank.as_ref() else {
+            return 0;
+        };
+        let mut reserve = 0u64;
+        if rank.graphs.is_empty() {
+            // Reserve room for Request 1's decode + grouped prefill row-class
+            // workspaces and shared grouped split buffers (`SplitValues`), plus
+            // uncharged recorded-graph driver pool headroom.
+            let class_reserve = bank
+                .plan()
+                .prefill_idle_class_bytes
+                .clamp(64 << 20, 512 << 20);
+            let recorded_demand = crate::ResourcePlan::sharded_recorded_graph_demand(
+                &rank.definition.decoder,
+                rank.device.graph_cost(),
+            )
+            .map(|d| d.device.saturating_sub(rank.device.recorded_graph_bytes()))
+            .unwrap_or(0);
+            reserve = reserve
+                .saturating_add(class_reserve)
+                .saturating_add(recorded_demand);
+        }
+        let startup_state = rank.state_plan.startup_state_bytes().unwrap_or(0);
+        let p = self.ranks.len().max(1) as u64;
+        let per_rank_occupied = mesh_occupied / p;
+        let unallocated_startup = startup_state.saturating_sub(per_rank_occupied);
+        // Always retain at least one startup KV slab cushion (up to 256 MiB)
+        // against blocked-tail relocation / new-slab growth while streamed.
+        let tail_cushion = startup_state.min(256 << 20);
+        reserve.saturating_add(unallocated_startup.max(tail_cushion))
+    }
+
+    /// Synchronously reclaim at least `need_bytes` of evictable streamed
+    /// `ExpertBank` VRAM on every rank holding a bank via the single-owner
+    /// `DeviceLedgers::reclaim` (`BankReclaimer` -> `ShrinkRequest::SyncReclaim`)
+    /// authority, installing a brief per-rank growth backoff so background
+    /// bank polling does not immediately re-expand into the freed VRAM before
+    /// the caller's retrying allocation completes.
+    fn reclaim_streamed_banks_for(&mut self, need_bytes: u64) -> u64 {
+        if !self.has_any_streamed_bank || self.quarantined || need_bytes == 0 {
+            return 0;
+        }
+        let now = std::time::Instant::now();
+        let backoff_until = now + std::time::Duration::from_secs(8);
+        let mut total_reclaimed = 0u64;
+        for (rank_idx, rank) in self.ranks.iter().enumerate() {
+            let Some(ledgers) = rank.resident.ledgers.as_ref() else {
+                continue;
+            };
+            if rank.bank.is_none() {
+                continue;
+            }
+            let reclaimed = ledgers
+                .device()
+                .reclaim(need_bytes, crate::memory::ledger::ReliefBoundary::Idle);
+            if reclaimed > 0 {
+                total_reclaimed = total_reclaimed.saturating_add(reclaimed);
+                if let Some(slot) = self.rank_growth_backoff.get_mut(rank_idx) {
+                    *slot = Some((backoff_until, 1));
+                }
+                tracing::info!(
+                    rank = rank_idx,
+                    need = need_bytes,
+                    reclaimed,
+                    slots = rank.bank.as_ref().map_or(0, |b| b.slots()),
+                    "multi-GPU rank synchronously reclaimed streamed expert bank VRAM"
+                );
+            }
+        }
+        total_reclaimed
+    }
+
     /// Reclaim idle VRAM across all `P` ranks under memory pressure: drop idle
     /// pipelined prefill banks, evict non-decode (`rows != 1`) cached row
     /// classes (each releasing 100% of its isolated `Charges` device blocks),
-    /// shrink/return all empty KV & recurrent pool blocks synchronously, and
-    /// immediately poll streamed expert banks so per-rank VRAM & shared
-    /// `HostRam` tiers shed any excess slots.
+    /// shrink/return all empty KV & recurrent pool blocks synchronously,
+    /// synchronously reclaim evictable streamed expert bank slots through
+    /// `DeviceLedgers::reclaim`, and poll streamed banks with growth disabled
+    /// so pressure relief never triggers bank expansion.
     pub fn reclaim_under_pressure(&mut self) -> u64 {
         if self.quarantined {
             return 0;
@@ -13274,9 +13373,10 @@ impl ShardedMeshExecutor {
             rank.pipelined_banks = None;
             rank.graphs.retain(|k, _| k.rows == 1);
         }
-        let returned = self.reclaim_state_pools();
+        let mut returned = self.reclaim_state_pools();
         if self.has_any_streamed_bank {
-            let _ = self.poll_streamed_banks(&|| crate::CompletionWake::new(|| {}));
+            returned = returned.saturating_add(self.reclaim_streamed_banks_for(256 << 20));
+            let _ = self.poll_streamed_banks_inner(&|| crate::CompletionWake::new(|| {}), false);
         }
         returned
     }
@@ -13291,12 +13391,20 @@ impl ShardedMeshExecutor {
 
     /// Read live device & shared `HostRam` status across every rank holding a
     /// streamed `ExpertBank`, follow each rank's derived shrink/growth target
-    /// through the single-owner [`crate::experts::derived::derive`] +
-    /// [`ExpertBank::follow_live_target`] path, and return the aggregated
+    /// through the single-owner [`crate::experts::derived::derive_with_device_reserve`]
+    /// + [`ExpertBank::follow_live_target`] path, and return the aggregated
     /// [`crate::MemoryStanding`] for worker re-read scheduling.
     pub fn poll_streamed_banks(
         &mut self,
         make_wake: &dyn Fn() -> crate::CompletionWake,
+    ) -> crate::MemoryStanding {
+        self.poll_streamed_banks_inner(make_wake, true)
+    }
+
+    fn poll_streamed_banks_inner(
+        &mut self,
+        make_wake: &dyn Fn() -> crate::CompletionWake,
+        permit_growth: bool,
     ) -> crate::MemoryStanding {
         use crate::experts::LiveBankStep;
         use crate::memory::ledger::{Sample, Standing};
@@ -13305,6 +13413,7 @@ impl ShardedMeshExecutor {
             return crate::MemoryStanding::Settled;
         }
         let catalog = self.cached_catalog().cloned();
+        let mesh_occupied = self.mesh_state.occupied_bytes();
         let now = std::time::Instant::now();
         let mut active = false;
         let mut opportunity = false;
@@ -13324,11 +13433,13 @@ impl ShardedMeshExecutor {
                     let _ = ledgers.read(&rank.device, &sample);
                 }
             }
-            let allow_grow = match self.rank_growth_backoff.get(rank_idx).and_then(|b| *b) {
-                Some((until, _)) if now < until => false,
-                _ => true,
-            };
-            match bank.follow_live_target(ledgers, allow_grow, make_wake) {
+            let allow_grow = permit_growth
+                && match self.rank_growth_backoff.get(rank_idx).and_then(|b| *b) {
+                    Some((until, _)) if now < until => false,
+                    _ => true,
+                };
+            let reserve = self.rank_device_growth_reserve(rank_idx, mesh_occupied);
+            match bank.follow_live_target(ledgers, allow_grow, reserve, make_wake) {
                 Ok(LiveBankStep::GrowthRefused) => {
                     let streak = self
                         .rank_growth_backoff
@@ -14471,8 +14582,30 @@ impl ShardedMeshExecutor {
                     chunk_size,
                     collect_full_logits,
                     |this, forked| {
-                        let devices: Vec<&Device> = this.ranks.iter().map(|r| &r.device).collect();
-                        relocate_mesh_blocked_tails(&mut this.mesh_state, &devices, forked)
+                        let first = {
+                            let devices: Vec<&Device> =
+                                this.ranks.iter().map(|r| &r.device).collect();
+                            relocate_mesh_blocked_tails(&mut this.mesh_state, &devices, forked)
+                        };
+                        match first {
+                            Ok(relocated) => Ok(relocated),
+                            Err((seq_back, err)) => {
+                                if this.has_any_streamed_bank {
+                                    if let Some(need) = streamed_reclaim_need_for_error(&err) {
+                                        if this.reclaim_streamed_banks_for(need) > 0 {
+                                            let devices: Vec<&Device> =
+                                                this.ranks.iter().map(|r| &r.device).collect();
+                                            return relocate_mesh_blocked_tails(
+                                                &mut this.mesh_state,
+                                                &devices,
+                                                seq_back,
+                                            );
+                                        }
+                                    }
+                                }
+                                Err((seq_back, err))
+                            }
+                        }
                     },
                     |this, cur_seq, chunk_tokens, chunk_coords, chunk_full_logits| {
                         let chunk_start = chunk_offset;
@@ -14556,11 +14689,49 @@ impl ShardedMeshExecutor {
         }
 
         let seq = if !seq.blocked_tails().is_empty() {
-            let devices: Vec<&Device> = self.ranks.iter().map(|r| &r.device).collect();
-            match relocate_mesh_blocked_tails(&mut self.mesh_state, &devices, seq) {
+            let first_res = {
+                let devices: Vec<&Device> = self.ranks.iter().map(|r| &r.device).collect();
+                relocate_mesh_blocked_tails(&mut self.mesh_state, &devices, seq)
+            };
+            match first_res {
                 Ok(relocated) => relocated,
                 Err((seq_back, e)) => {
-                    return Err((seq_back, format!("mesh KV blocked-tail relocate: {e}")));
+                    if self.has_any_streamed_bank {
+                        if let Some(need) = streamed_reclaim_need_for_error(&e) {
+                            if self.reclaim_streamed_banks_for(need) > 0 {
+                                let retry_res = {
+                                    let devices: Vec<&Device> =
+                                        self.ranks.iter().map(|r| &r.device).collect();
+                                    relocate_mesh_blocked_tails(
+                                        &mut self.mesh_state,
+                                        &devices,
+                                        seq_back,
+                                    )
+                                };
+                                match retry_res {
+                                    Ok(relocated) => relocated,
+                                    Err((seq_back2, e2)) => {
+                                        return Err((
+                                            seq_back2,
+                                            format!("mesh KV blocked-tail relocate: {e2}"),
+                                        ));
+                                    }
+                                }
+                            } else {
+                                return Err((
+                                    seq_back,
+                                    format!("mesh KV blocked-tail relocate: {e}"),
+                                ));
+                            }
+                        } else {
+                            return Err((
+                                seq_back,
+                                format!("mesh KV blocked-tail relocate: {e}"),
+                            ));
+                        }
+                    } else {
+                        return Err((seq_back, format!("mesh KV blocked-tail relocate: {e}")));
+                    }
                 }
             }
         } else {
@@ -14580,7 +14751,22 @@ impl ShardedMeshExecutor {
                 Err(e) => return Err((seq, format!("mesh KV provision: {e}"))),
             }
         } else if let Err(e) = self.mesh_state.provision(&demands, 1) {
-            return Err((seq, format!("mesh KV provision: {e}")));
+            let msg = format!("mesh KV provision: {e}");
+            if self.has_any_streamed_bank {
+                if let Some(need) = streamed_reclaim_need_for_error(&msg) {
+                    if self.reclaim_streamed_banks_for(need) > 0 {
+                        if let Err(e2) = self.mesh_state.provision(&demands, 1) {
+                            return Err((seq, format!("mesh KV provision: {e2}")));
+                        }
+                    } else {
+                        return Err((seq, msg));
+                    }
+                } else {
+                    return Err((seq, msg));
+                }
+            } else {
+                return Err((seq, msg));
+            }
         }
         let advance = match advance_mode {
             StepAdvanceMode::CommitAll => self.mesh_state.prepare_advance(seq, tokens.len()),
@@ -14651,7 +14837,7 @@ impl ShardedMeshExecutor {
             .ranks
             .iter()
             .all(|r| r.graphs.contains_key(&class_key));
-        let admit_res = admit_row_class(
+        let mut admit_res = admit_row_class(
             &mut *self.ranks,
             class_key,
             all_ranks_have_class,
@@ -14672,6 +14858,39 @@ impl ShardedMeshExecutor {
                 }
             },
         );
+        if let Err(ref e) = admit_res {
+            if self.has_any_streamed_bank {
+                if let Some(need) = streamed_reclaim_need_for_error(e) {
+                    if self.reclaim_streamed_banks_for(need) > 0 {
+                        let all_ranks_have_class_retry = self
+                            .ranks
+                            .iter()
+                            .all(|r| r.graphs.contains_key(&class_key));
+                        admit_res = admit_row_class(
+                            &mut *self.ranks,
+                            class_key,
+                            all_ranks_have_class_retry,
+                            |ranks| {
+                                for (r_idx, rank) in ranks.iter_mut().enumerate() {
+                                    rank.ensure_graphs(class_key)?;
+                                    if rank.bar.is_some() {
+                                        let adv_bindings = advance.bindings(r_idx);
+                                        rank.ensure_bar_row_class(class_key, &adv_bindings)?;
+                                    }
+                                }
+                                Ok(())
+                            },
+                            |ranks| validate_rank_ffn_symmetry(ranks, class_key),
+                            |ranks, key| {
+                                for rank in ranks.iter_mut() {
+                                    rank.graphs.remove(&key);
+                                }
+                            },
+                        );
+                    }
+                }
+            }
+        }
         if let Err(e) = admit_res {
             let seq_back = self.mesh_state.abort(advance);
             return Err((seq_back, e));
@@ -18918,6 +19137,38 @@ fn decode_rank_logits_into(
         }
     }
     Ok((best_val, best_idx))
+}
+
+/// Extract the exact byte demand from a driver allocation refusal message
+/// (`"the driver refused an allocation of <N> bytes"`), or `None` when the
+/// error is not a device allocation refusal.
+fn extract_refused_allocation_bytes(err: &str) -> Option<u64> {
+    const MARKER: &str = "the driver refused an allocation of ";
+    let after = err.split_once(MARKER)?.1;
+    let digits_end = after
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(after.len());
+    after[..digits_end].parse::<u64>().ok()
+}
+
+/// Reclaim target for a streamed-bank refusal error: when the error carries a
+/// driver allocation refusal (or OOM/workspace pressure), returns the exact
+/// refused bytes plus a 64 MiB block/fragmentation margin (floored at 128 MiB)
+/// so a single synchronous bank reclaim frees enough whole pool blocks.
+fn streamed_reclaim_need_for_error(err: &str) -> Option<u64> {
+    const MARGIN_BYTES: u64 = 64 << 20;
+    const MIN_RECLAIM_BYTES: u64 = 128 << 20;
+    if let Some(required) = extract_refused_allocation_bytes(err) {
+        return Some(required.saturating_add(MARGIN_BYTES).max(MIN_RECLAIM_BYTES));
+    }
+    if err.contains("out of memory")
+        || err.contains("allocate grouped split")
+        || err.contains("workspace arena")
+        || err.contains("allocate output slot")
+    {
+        return Some(256 << 20);
+    }
+    None
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -26378,6 +26629,15 @@ mod tests {
             mesh.ranks.iter().all(|r| r.bank.is_some()),
             "both ranks must carry streamed ExpertBank"
         );
+        // Deferred runtime headroom reserve must be non-zero before Request 1
+        // builds row-class graphs and KV slabs, then shrink once graphs exist.
+        let initial_reserves: Vec<u64> = (0..mesh.ranks.len())
+            .map(|r| mesh.rank_device_growth_reserve(r, 0))
+            .collect();
+        assert!(
+            initial_reserves.iter().all(|&b| b >= (64 << 20)),
+            "streamed ranks must reserve deferred runtime headroom before Request 1: {initial_reserves:?}"
+        );
 
         let seq = mesh.create_sequence().expect("create_sequence");
 
@@ -26471,6 +26731,84 @@ mod tests {
                 "P=2 warm streamed decode max diff {max_warm_diff:.4e} >= 1e-3"
             );
             mesh.release_sequence(seq).expect("release_sequence");
+
+            // 2d. BUG-T3-5 regression: verify `reclaim_under_pressure` synchronously
+            //     evicts above-floor streamed bank slots via `DeviceLedgers::reclaim`
+            //     (`BankReclaimer` -> `ShrinkRequest::SyncReclaim`), arms per-rank
+            //     growth backoff so an immediate `poll_streamed_banks` does not
+            //     sawtooth-regrow, and preserves exact decode parity afterwards.
+            let after_graph_reserves: Vec<u64> = (0..mesh.ranks.len())
+                .map(|r| mesh.rank_device_growth_reserve(r, mesh.mesh_state.occupied_bytes()))
+                .collect();
+            for (r_idx, (&before, &after)) in initial_reserves.iter().zip(&after_graph_reserves).enumerate() {
+                assert!(
+                    after < before,
+                    "rank {r_idx} deferred reserve must drop once graphs are allocated ({after} < {before})"
+                );
+            }
+            let pre_reclaim_slots: Vec<(u64, u64)> = mesh
+                .ranks
+                .iter()
+                .map(|r| {
+                    let b = r.bank.as_ref().expect("bank");
+                    (b.slots(), b.plan().floor())
+                })
+                .collect();
+            let reclaimed_bytes = mesh.reclaim_under_pressure();
+            let post_reclaim_slots: Vec<u64> = mesh
+                .ranks
+                .iter()
+                .map(|r| r.bank.as_ref().expect("bank").slots())
+                .collect();
+            let any_above_floor = pre_reclaim_slots.iter().any(|&(slots, floor)| slots > floor);
+            if any_above_floor {
+                assert!(
+                    reclaimed_bytes > 0,
+                    "reclaim_under_pressure must synchronously reclaim evictable bank bytes when above floor (pre={pre_reclaim_slots:?}, post={post_reclaim_slots:?})"
+                );
+                assert!(
+                    pre_reclaim_slots
+                        .iter()
+                        .zip(&post_reclaim_slots)
+                        .any(|(&(before, floor), &after)| before > floor && after < before),
+                    "at least one rank above floor must shrink slots (pre={pre_reclaim_slots:?}, post={post_reclaim_slots:?})"
+                );
+                let _ = mesh.poll_streamed_banks(&|| crate::CompletionWake::new(|| {}));
+                let post_poll_slots: Vec<u64> = mesh
+                    .ranks
+                    .iter()
+                    .map(|r| r.bank.as_ref().expect("bank").slots())
+                    .collect();
+                for (r_idx, (&after_reclaim, &after_poll)) in
+                    post_reclaim_slots.iter().zip(&post_poll_slots).enumerate()
+                {
+                    assert!(
+                        after_poll <= after_reclaim,
+                        "rank {r_idx} growth backoff must prevent immediate sawtooth regrowth ({after_poll} <= {after_reclaim})"
+                    );
+                }
+            }
+            let seq_post = mesh.create_sequence().expect("create_sequence post-reclaim");
+            let (seq_post, post_reclaim_out) = mesh
+                .step_tokens(seq_post, &[cold_decode_tok as i32], true)
+                .expect("P=2 decode after synchronous bank reclaim");
+            assert_eq!(
+                post_reclaim_out.argmax_token,
+                argmax(&p1_cold_decode_logits),
+                "post-reclaim decode argmax mismatch vs P=1"
+            );
+            let post_reclaim_logits = post_reclaim_out.full_logits.expect("post-reclaim logits");
+            let post_diff = p1_cold_decode_logits
+                .iter()
+                .zip(&post_reclaim_logits)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                post_diff < 1e-3,
+                "post-reclaim decode logits diverged (max diff {post_diff:.4e} >= 1e-3)"
+            );
+            mesh.release_sequence(seq_post)
+                .expect("release_sequence post-reclaim");
         } else {
             mesh.release_sequence(seq).expect("release_sequence");
         }
@@ -28475,6 +28813,26 @@ mod tests {
 
         drop(seq_a);
         drop(seq_b);
+    }
+
+    #[test]
+    fn extract_refused_allocation_bytes_and_reclaim_need_parse_driver_refusals() {
+        let tail_err = "mesh tail relocation provision: the driver refused an allocation of 209715200 bytes: the device has 35323904 of its 25296044032 bytes free";
+        assert_eq!(extract_refused_allocation_bytes(tail_err), Some(209_715_200));
+        assert_eq!(
+            streamed_reclaim_need_for_error(tail_err),
+            Some(209_715_200 + (64 << 20))
+        );
+
+        let split_err = "allocate grouped split buffer: the driver refused an allocation of 20971520 bytes: the device has 1769472 of its 25296044032 bytes free";
+        assert_eq!(extract_refused_allocation_bytes(split_err), Some(20_971_520));
+        assert_eq!(
+            streamed_reclaim_need_for_error(split_err),
+            Some(128 << 20)
+        );
+
+        assert_eq!(extract_refused_allocation_bytes("unrelated error"), None);
+        assert_eq!(streamed_reclaim_need_for_error("unrelated error"), None);
     }
 
     #[test]

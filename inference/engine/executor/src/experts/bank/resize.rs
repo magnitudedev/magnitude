@@ -972,6 +972,7 @@ impl ExpertBank {
     pub(crate) fn settle_device_bank_sync(
         &self,
         ledgers: &crate::memory::ledger::DeviceLedgers,
+        device_growth_reserve: u64,
     ) -> Result<u64, DomainError> {
         self.cache.attach_ledgers(ledgers);
         if !self.is_serving() {
@@ -994,9 +995,12 @@ impl ExpertBank {
         let charge = |slots: u64| self.counts.resident_charge(slots);
         let est = ledger.estimate();
         let grow_room = if est.is_unwired_unified_host() {
-            est.unwired_uma_grow_room(self.plan.prefill_idle_class_bytes, 0)
+            est.unwired_uma_grow_room(
+                self.plan.prefill_idle_class_bytes.max(device_growth_reserve),
+                0,
+            )
         } else {
-            est.grow_room()
+            est.grow_room().saturating_sub(device_growth_reserve)
         };
         let target = crate::experts::derived::target_slots(grow_room, &shape, &charge);
         if target <= from {
@@ -1036,6 +1040,7 @@ impl ExpertBank {
         &self,
         ledgers: &crate::memory::ledger::DeviceLedgers,
         allow_grow: bool,
+        device_growth_reserve: u64,
         make_wake: &dyn Fn() -> CompletionWake,
     ) -> Result<LiveBankStep, DomainError> {
         if !self.is_serving() {
@@ -1135,7 +1140,11 @@ impl ExpertBank {
         if targets.is_empty() {
             return Ok(if changed { LiveBankStep::Changed } else { LiveBankStep::Idle });
         }
-        let derived = crate::experts::derived::derive(ledgers, &targets);
+        let derived = crate::experts::derived::derive_with_device_reserve(
+            ledgers,
+            &targets,
+            device_growth_reserve,
+        );
         // Shrinks always take priority over growths (matching P = 1 `select_bank_move`).
         for &(target, want) in &derived {
             if want < target.at {
