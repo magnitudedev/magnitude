@@ -2,6 +2,15 @@ import { createRequire } from "node:module"
 import { join } from "node:path"
 import { Context, Effect, Layer, Option, Schema, type Scope } from "effect"
 import { WindowsPipeName } from "@magnitudedev/utils/windows-native"
+import type { WindowsSystemProxySnapshot } from "./proxy-environment"
+
+const WindowsSystemProxySnapshotSchema = Schema.Struct({
+  kind: Schema.Literal("static", "pac", "winhttp-default"),
+  proxy: Schema.optional(Schema.String),
+  httpProxy: Schema.optional(Schema.String),
+  httpsProxy: Schema.optional(Schema.String),
+  proxyBypass: Schema.optional(Schema.String),
+})
 
 export class NativeHostUnavailable extends Schema.TaggedError<NativeHostUnavailable>()("NativeHostUnavailable", {
   message: Schema.String,
@@ -16,6 +25,10 @@ export interface NativeHost {
   readonly guardParent: (descriptor: number) => Effect.Effect<void, NativeHostUnavailable>
   readonly ownedEndpoint: (lock: object, directory: string) => Effect.Effect<string, NativeHostUnavailable>
   readonly inspectEndpoint: (directory: string) => Effect.Effect<Option.Option<string>, NativeHostUnavailable>
+  readonly resolveWindowsSystemProxy?: (
+    probeHttpUrl: string,
+    probeHttpsUrl: string,
+  ) => Effect.Effect<Option.Option<WindowsSystemProxySnapshot>, NativeHostUnavailable>
 }
 export const NativeHost = Context.GenericTag<NativeHost>("@magnitudedev/daemon-management/NativeHost")
 
@@ -28,6 +41,7 @@ interface NativeBindings {
   readonly guardParent: (descriptor: number) => void
   readonly lockEndpoint: (lock: object) => unknown
   readonly inspectApplicationEndpoint: (directory: string) => unknown
+  readonly resolveWindowsSystemProxy?: (probeHttpUrl: string, probeHttpsUrl: string) => Promise<unknown>
 }
 
 /** Privileged composition roots supply the installed, signed addon path. */
@@ -74,6 +88,17 @@ export const nativeHostLayerFromLoader = (load: () => unknown): Layer.Layer<Nati
       inspectEndpoint: directory => process.platform !== "win32" ? Effect.succeed(Option.some(join(directory, "application.sock"))) : Effect.try({
         try: () => bindings.inspectApplicationEndpoint(directory), catch: error => new NativeHostUnavailable({ message: String(error) }),
       }).pipe(Effect.flatMap(Schema.decodeUnknown(Schema.NullOr(WindowsPipeName))), Effect.map(Option.fromNullable), Effect.mapError(error => new NativeHostUnavailable({ message: String(error) }))),
+      resolveWindowsSystemProxy: (probeHttpUrl, probeHttpsUrl) =>
+        process.platform !== "win32" || typeof bindings.resolveWindowsSystemProxy !== "function"
+          ? Effect.succeed(Option.none<WindowsSystemProxySnapshot>())
+          : Effect.tryPromise({
+              try: () => bindings.resolveWindowsSystemProxy!(probeHttpUrl, probeHttpsUrl),
+              catch: error => new NativeHostUnavailable({ message: String(error) }),
+            }).pipe(
+              Effect.flatMap(Schema.decodeUnknown(Schema.NullOr(WindowsSystemProxySnapshotSchema))),
+              Effect.map(Option.fromNullable),
+              Effect.mapError(error => new NativeHostUnavailable({ message: String(error) })),
+            ),
     })
   }),
 )

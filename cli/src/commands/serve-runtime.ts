@@ -52,12 +52,23 @@ export const runServe = () => Effect.runPromise(Effect.scoped(Effect.gen(functio
     : Option.none()
   const updateHooks = Option.isSome(idle) ? { installWhenIdle: idle.value.installWhenIdle, startupFailed: idle.value.startupFailed }
     : runtime._tag === "Installed" && !container ? { updateReady: yield* makeDownloadedNotice(notify) } : {}
+  const windowsProxyResolver = process.platform === "win32"
+    ? (probeHttpUrl: string, probeHttpsUrl: string) => NativeHost.pipe(
+        Effect.flatMap(native => native.resolveWindowsSystemProxy
+          ? native.resolveWindowsSystemProxy(probeHttpUrl, probeHttpsUrl)
+          : Effect.succeed(Option.none())),
+        Effect.map(Option.getOrUndefined),
+        Effect.provide(bundledWindowsNative.host),
+        Effect.orElseSucceed(() => undefined),
+      )
+    : undefined
   const proxyResolution = yield* resolveServiceProxyEnvironment({
     environment: process.env,
     platform: process.platform,
     allowKeychain: owner !== "service" && !process.env.SSH_CONNECTION && !process.env.SSH_TTY,
+    ...(windowsProxyResolver ? { resolveWindowsSystemProxy: windowsProxyResolver } : {}),
   })
-  const updateFetchLayer = proxyResolution.source === "macos-system"
+  const updateFetchLayer = proxyResolution.source === "macos-system" || proxyResolution.source === "windows-system"
     ? Layer.succeed(FetchHttpClient.Fetch, Object.assign(
       ((input: RequestInfo | URL, init?: RequestInit) => {
         const target = typeof input === "string" || input instanceof URL ? input : input.url

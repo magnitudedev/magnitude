@@ -14,6 +14,7 @@ import {
 } from "./artifact-download"
 import type { ArtifactInstallationObserver } from "./installation-progress"
 import { ReleaseAcquisitionError } from "./errors"
+import { classifyNetworkError, type NetworkErrorCategory } from "./network-error"
 import {
   decodeReleaseManifest,
   releaseTag,
@@ -50,8 +51,14 @@ const NoArtifactInstallationObserver: InstallArtifactOptions = {
 const failure = (
   stage: ReleaseAcquisitionError["stage"],
   message: string,
-  transient = false
-) => new ReleaseAcquisitionError({ stage, message, transient })
+  transient = false,
+  category?: NetworkErrorCategory,
+) => new ReleaseAcquisitionError({
+  stage,
+  message,
+  transient,
+  ...(category !== undefined ? { category } : {}),
+})
 
 export const releaseBaseUrl = (): string => (
   process.env.MAGNITUDE_RELEASE_BASE_URL ??
@@ -112,9 +119,10 @@ const collectBounded = <E>(
   maximumBytes: number
 ): Effect.Effect<Uint8Array, ReleaseAcquisitionError> =>
   stream.pipe(
-    Stream.mapError(() =>
-      failure("download", "release response stream failed", true)
-    ),
+    Stream.mapError((error) => {
+      const classified = classifyNetworkError(error)
+      return failure("download", `release response stream failed (${classified.detail})`, true, classified.category)
+    }),
     Stream.runFoldEffect(
       { chunks: [] as Uint8Array[], bytes: 0 },
       (state, chunk) => {
@@ -149,10 +157,19 @@ const getBounded = (
     const response = yield* client
       .execute(HttpClientRequest.get(url))
       .pipe(
-        Effect.mapError(() =>
-          failure("download", "release request failed", true)
-        )
+        Effect.mapError((error) => {
+          const classified = classifyNetworkError(error)
+          return failure("download", `release ${classified.detail}`, true, classified.category)
+        })
       )
+    if (response.status === 407) {
+      return yield* failure(
+        "download",
+        "proxy authentication required (HTTP 407)",
+        true,
+        "proxy-auth",
+      )
+    }
     if (response.status < 200 || response.status >= 300) {
       return yield* failure(
         "download",
@@ -171,10 +188,10 @@ const getBounded = (
   }).pipe(
     Effect.timeoutFail({
       duration: "30 seconds",
-      onTimeout: () => failure("download", "release response timed out", true),
+      onTimeout: () => failure("download", "release response timed out", true, "network"),
     }),
     Effect.retry({
-      while: (error) => error.transient,
+      while: (error) => error.transient && error.category !== "tls" && error.category !== "proxy-auth",
       schedule: Schedule.exponential("500 millis").pipe(
         Schedule.jittered,
         Schedule.intersect(Schedule.recurs(2))
@@ -408,7 +425,7 @@ export const installArtifact = (
         ),
       }).pipe(
         Effect.mapError((error) =>
-          failure("download", error.message, error.transient)
+          failure("download", error.message, error.transient, error.category)
         )
       )
       const staging = yield* fs

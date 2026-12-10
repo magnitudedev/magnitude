@@ -356,8 +356,11 @@ impl RedactingHttpClient {
     fn new() -> Self {
         // The blocking client can't be built on a runtime thread.
         Self(seismic::threads::run("telemetry-client", || {
-            reqwest::blocking::Client::builder()
-                .timeout(Duration::from_secs(10))
+            let mut builder = reqwest::blocking::Client::builder().timeout(Duration::from_secs(10));
+            for cert in magnitude_service_models::extra_ca_certificates_from_env() {
+                builder = builder.add_root_certificate(cert);
+            }
+            builder
                 .build()
                 .unwrap_or_else(|_| reqwest::blocking::Client::new())
         }))

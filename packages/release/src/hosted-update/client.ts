@@ -6,6 +6,7 @@ import { newUpdateNonce, updateQuery, type UpdateSigningFailed } from "./request
 import { UpdateRequest, UpdateRequestFields, type UpdateCheckReason, type UpdateHardware, type UpdateOutcome } from "./request"
 import { acceptsUpdateRelease, verifyUpdateRelease, UpdateRelease, releaseTargetOf } from "./release"
 import { releaseChannelOf } from "../client-update/release-channels"
+import { classifyNetworkError } from "../network-error"
 
 export const UpdateClientMetadata = UpdateRequestFields.pipe(Schema.omit("protocol", "product", "channel", "ts", "nonce", "reason", "pinned", "outcome", "outcome_version", "outcome_reason", "outcome_from",
   "backend", "gpu_name", "gpu_kind", "gpu_memory_gb", "gpu_count", "gpu_unused_reason", "cpu_model", "cpu_cores", "memory_gb"))
@@ -60,7 +61,15 @@ const signedRequest = (options: HostedUpdateConnection, path: string, check: Opt
   const http = (yield* HttpClient.HttpClient).pipe(HttpClient.withTracerDisabledWhen(() => true))
   const response = yield* http.execute(HttpClientRequest.get(url.href, {
     headers: { authorization, "user-agent": options.userAgent, accept: "application/json" },
-  })).pipe(Effect.mapError(() => new HostedUpdateCheckFailed({ reason: "network" })))
+  })).pipe(
+    Effect.tapError(error => {
+      const classified = classifyNetworkError(error)
+      return Effect.logWarning(`Hosted update request to ${url.host} failed: ${classified.detail}`).pipe(
+        Effect.annotateLogs({ category: classified.category, host: url.host }),
+      )
+    }),
+    Effect.mapError(() => new HostedUpdateCheckFailed({ reason: "network" })),
+  )
   return { response, fields }
 })
 
@@ -70,6 +79,10 @@ export const checkHostedUpdate = (options: HostedUpdateConnection & {
 }, check: UpdateCheck) => Effect.gen(function* () {
   const { response, fields } = yield* signedRequest(options, "/api/update", Option.some(check))
   if (response.status === 204) return Option.none()
+  if (response.status === 407) {
+    yield* Effect.logWarning("Hosted update check failed: proxy authentication required (HTTP 407)")
+    return yield* new HostedUpdateCheckFailed({ reason: "network" })
+  }
   if (response.status !== 200) return yield* new HostedUpdateCheckFailed({ reason: "response" })
   const bytes = yield* response.stream.pipe(Stream.runFoldEffect({ chunks: [] as Uint8Array[], size: 0 }, (state, chunk) => {
     const size = state.size + chunk.byteLength
@@ -92,6 +105,10 @@ export const resolveHostedDownload = (options: HostedUpdateConnection & {
   readonly release: UpdateRelease
 }) => Effect.gen(function* () {
   const { response, fields } = yield* signedRequest(options, "/api/download", Option.none(), { release: options.release.version })
+  if (response.status === 407) {
+    yield* Effect.logWarning("Hosted update download resolution failed: proxy authentication required (HTTP 407)")
+    return yield* new HostedUpdateCheckFailed({ reason: "network" })
+  }
   if (!acceptsUpdateRelease(options.release, fields.version) || response.status !== 302) return yield* new HostedUpdateCheckFailed({ reason: "response" })
   return yield* Effect.try({ try: () => {
     const location = response.headers.location

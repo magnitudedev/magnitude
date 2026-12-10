@@ -3,6 +3,7 @@ import * as FileSystem from "@effect/platform/FileSystem"
 import { Effect, Runtime } from "effect"
 import { basename, resolve } from "node:path"
 import { sha256File } from "../../src/macos-app"
+import { BUN_COMPILE_EXEC_ARGV } from "../build/common"
 import { appleSigning, AppleDistributionFailed, signAppleCode } from "./signing"
 
 /**
@@ -36,7 +37,7 @@ export const compileAppleBun = (entry: string, output: string, target: string, k
     try: () => Bun.build({
       entrypoints: [entry],
       target: "bun",
-      compile: { target: target as Bun.Build.CompileTarget, outfile: output },
+      compile: { target: target as Bun.Build.CompileTarget, outfile: output, execArgv: [...BUN_COMPILE_EXEC_ARGV] },
       external: ["electron", "chromium-bidi"],
       define: {
         "process.platform": '"darwin"',

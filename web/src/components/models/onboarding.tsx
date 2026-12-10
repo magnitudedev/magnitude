@@ -76,6 +76,7 @@ export interface OnboardingProps {
   readonly machine: MachineView | null
   readonly gpuPicker?: MachineGpuPickerProps
   readonly preparation: readonly PreparationStep[] | null
+  readonly startupAlert?: ReactNode
   readonly discovered: readonly DiscoveredModel[]
   readonly unrunnable: readonly UnrunnableFile[]
   readonly recommendations: readonly Recommendation[]
@@ -96,6 +97,7 @@ export function OnboardingSurface({
   machine,
   gpuPicker,
   preparation,
+  startupAlert,
   discovered,
   recommendations,
   roomNote,
@@ -176,6 +178,7 @@ export function OnboardingSurface({
       <div ref={bodyRef} tabIndex={-1} className="min-h-0 flex-1 overflow-y-auto bg-slate-50 px-6 pb-6 pt-5 outline-none dark:bg-slate-900/40">
         <div>{machine ? <MachineCard machine={machine} gpuPicker={gpuPicker} /> : <MachineCardSkeleton />}</div>
         {roomNote && <p className="mt-3 flex items-center gap-2 px-1 text-sm text-slate-600 dark:text-slate-400"><InfoIcon className="size-4 shrink-0" />{roomNote}</p>}
+        {startupAlert && <div className="mt-3">{startupAlert}</div>}
         {preparation && <PreparationProgress steps={preparation} />}
 
         <section className="mt-5">

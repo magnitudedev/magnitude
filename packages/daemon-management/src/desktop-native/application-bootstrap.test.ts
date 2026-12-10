@@ -77,7 +77,7 @@ describe("application bootstrap selection", () => {
     const options = { output: "DiagnosticTail" as const, runtime: development, profile, platform: "darwin", architecture: "arm64" }
     const command = applicationServiceCommand({ ...options, environment: { MAGNITUDE_BUN_PATH: "/tools/bun" } })
     expect(command.executable).toBe("/tools/bun")
-    expect(command.arguments[0]).toBe("/work/Magnitude Source/packages/acn/src/binary.ts")
+    expect(command.arguments.slice(0, 2)).toEqual(["--use-system-ca", "/work/Magnitude Source/packages/acn/src/binary.ts"])
     expect(command.environment.MAGNITUDE_ICN_PATH).toBe("/work/Magnitude Source/inference/target/development/installation.json")
     expect(command.environment.MAGNITUDE_NATIVE_HOST).toBe("/work/Magnitude Source/packages/daemon-management/dist/native/darwin-arm64/desktop-host.node")
     expect(applicationServiceCommand({ ...options, environment: { MAGNITUDE_ICN_PATH: "/external/engine" } }).environment.MAGNITUDE_ICN_PATH).toBe("/external/engine")

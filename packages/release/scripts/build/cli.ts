@@ -1,7 +1,7 @@
 import { access, mkdir } from "node:fs/promises"
 import { resolve } from "node:path"
 import { getTargetInfo } from "../../../../scripts/release-target"
-import { patchWindowsExecutableMetadata, run, windowsExecutableResources } from "./common"
+import { bunCompileExecArgvFlag, patchWindowsExecutableMetadata, run, windowsExecutableResources } from "./common"
 import { compileAppleBun, runAppleBuild } from "../apple/compile-bun"
 import { signAppleCode } from "../apple/signing"
 import { signWindowsCode } from "./windows-signing"
@@ -44,6 +44,7 @@ export const buildCliBinary = async (target: string, bootstrapPublisherKey?: str
     "build",
     resolve(PROJECT_ROOT, "cli/src/index.ts"),
     "--compile",
+    bunCompileExecArgvFlag(),
     `--target=${target}`,
     `--outfile=${binary}`,
     "--external",

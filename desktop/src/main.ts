@@ -33,8 +33,8 @@ import { fileURLToPath } from "node:url"
 import { Cause, Context, Deferred, Duration, Effect, Either, Exit, Fiber, Layer, Option, Queue, Ref, Runtime, Schema, Schedule, Scope, Stream } from "effect"
 import { RpcServer } from "@effect/rpc"
 import {
-  acquireApplicationOwner, applicationStateDirectory, isUpdateInstallationActive, NativeHost, nativeHostLayer,
-  resolveApplicationProfile, applicationNativeHostPath, makeApplicationService, resolveServiceProxyEnvironment, type ApplicationRuntime, type OwnerAgent, ownerDone, ownerResult,
+  acquireApplicationOwner, applicationStateDirectory, firstNonEmptyCaseInsensitive, isUpdateInstallationActive, NativeHost, nativeHostLayer,
+  redactProxyUrl, resolveApplicationProfile, applicationNativeHostPath, makeApplicationService, resolveServiceProxyEnvironment, type ApplicationRuntime, type OwnerAgent, ownerDone, ownerResult,
   serveApplicationControl, serveWindowsApplicationControl, type ApplicationControlOptions,
   LinuxTrayHost, linuxTrayHostLayer,
   unixPrivateFilePermissions, windowsPrivateFilePermissions, recoverWindowsUpdateDirectory,
@@ -142,21 +142,43 @@ const program = Effect.scoped(Effect.gen(function* () {
   const run = (effect: Effect.Effect<unknown>) => { Runtime.runFork(runtime)(effect) }
   requestQuit = () => run(Queue.offer(quit, "Quit"))
   if (earlyQuitRequested) yield* Queue.offer(quit, "Quit")
-  // Resolve login-shell and OS/Keychain proxy settings in the background so tray, control socket,
-  // and window initialization never stall behind a slow shell rc file.
-  let resolveProxyConfigured!: () => void
-  const proxyConfigured = new Promise<void>(resolve => { resolveProxyConfigured = resolve })
-  const proxyReady = yield* Effect.gen(function* () {
+  // Resolve login-shell and OS/Keychain/WinHTTP proxy settings in the background so tray, control socket,
+  // and window initialization never stall behind a slow shell rc file or WPAD lookup.
+  const windowsProxyResolver = process.platform === "win32" && native.resolveWindowsSystemProxy
+    ? (probeHttpUrl: string, probeHttpsUrl: string) => native.resolveWindowsSystemProxy!(probeHttpUrl, probeHttpsUrl).pipe(
+        Effect.map(Option.getOrUndefined),
+        Effect.orElseSucceed(() => undefined),
+      )
+    : undefined
+  const resolveDesktopProxy = Effect.gen(function* () {
     const resolvedShellEnvironment = yield* Fiber.join(harnessEnvironment)
     const proxyResolution = yield* resolveServiceProxyEnvironment({
       environment: process.env,
       fallbackEnvironment: resolvedShellEnvironment,
       platform: process.platform,
       allowKeychain: true,
+      ...(windowsProxyResolver ? { resolveWindowsSystemProxy: windowsProxyResolver } : {}),
     })
-    yield* configureElectronProxy({ session: session.defaultSession, app, resolution: proxyResolution })
+    const httpProxy = firstNonEmptyCaseInsensitive(proxyResolution.environment, "HTTP_PROXY")
+    const httpsProxy = firstNonEmptyCaseInsensitive(proxyResolution.environment, "HTTPS_PROXY")
+    const allProxy = firstNonEmptyCaseInsensitive(proxyResolution.environment, "ALL_PROXY")
+    const noProxy = firstNonEmptyCaseInsensitive(proxyResolution.environment, "NO_PROXY")
+    yield* Effect.logInfo("Resolved outbound proxy environment").pipe(Effect.annotateLogs({
+      source: proxyResolution.source,
+      ...(httpProxy ? { httpProxy: redactProxyUrl(httpProxy) } : {}),
+      ...(httpsProxy ? { httpsProxy: redactProxyUrl(httpsProxy) } : {}),
+      ...(allProxy ? { allProxy: redactProxyUrl(allProxy) } : {}),
+      ...(noProxy ? { noProxy } : {}),
+    }))
     return proxyResolution
-  }).pipe(Effect.ensuring(Effect.sync(resolveProxyConfigured)), Effect.forkScoped)
+  })
+  let resolveProxyConfigured!: () => void
+  const proxyConfigured = new Promise<void>(resolve => { resolveProxyConfigured = resolve })
+  const proxyReady = yield* resolveDesktopProxy.pipe(
+    Effect.tap(proxyResolution => configureElectronProxy({ session: session.defaultSession, app, resolution: proxyResolution })),
+    Effect.ensuring(Effect.sync(resolveProxyConfigured)),
+    Effect.forkScoped,
+  )
   const netFetch = electronNetFetch(net)
   const updateFetch = Layer.succeed(FetchHttpClient.Fetch, (async (input: RequestInfo | URL, init?: RequestInit) => {
     await proxyConfigured
@@ -392,12 +414,36 @@ const program = Effect.scoped(Effect.gen(function* () {
       }
     },
   }
+  const spawnCount = yield* Ref.make(0)
   const service = yield* makeApplicationService({ owner: ownerAgent, output: "DiagnosticTail", admission: "Supervised", runtime: applicationRuntime, profile,
     takeOverPort: !profile.isolated, stateDirectory: stateDir, home: homedir(), environment: process.env,
-    resolveEnvironment: Fiber.join(proxyReady).pipe(Effect.map(resolution => resolution.environment)) }).pipe(Effect.provide([NodeSqliteDriverLayer, NodeContext.layer]))
+    resolveEnvironment: Ref.getAndUpdate(spawnCount, n => n + 1).pipe(
+      Effect.flatMap(attempt => attempt === 0
+        ? Fiber.join(proxyReady).pipe(Effect.map(resolution => resolution.environment))
+        : resolveDesktopProxy.pipe(Effect.map(resolution => resolution.environment))),
+    ) }).pipe(Effect.provide([NodeSqliteDriverLayer, NodeContext.layer]))
   const snapshot = Effect.all({ service: service.state, tray: tray.state }).pipe(Effect.map(value => ({ version: 1 as const, pid: process.pid, endpoint, service: value.service, owner: { _tag: "Desktop" as const, tray: value.tray } })))
   const snapshots = Stream.zipLatest(service.changes, tray.changes).pipe(Stream.map(([service, tray]) => ({ version: 1 as const, pid: process.pid, endpoint, service, owner: { _tag: "Desktop" as const, tray } })))
-  yield* service.changes.pipe(Stream.runForEach(current => Ref.set(state, current).pipe(Effect.zipRight(refreshTray))), Effect.forkScoped)
+  const lastLoggedStatus = yield* Ref.make<string>("")
+  yield* service.changes.pipe(Stream.runForEach(current => Effect.gen(function* () {
+    yield* Ref.set(state, current)
+    yield* refreshTray
+    const summary = current._tag === "Starting"
+      ? Option.match(
+          Option.flatMap(current.health, h => h.state._tag === "Starting" ? h.state.retry : Option.none()),
+          { onNone: () => "", onSome: retry => `retrying:${retry.message}` },
+        )
+      : current._tag === "Failed" || current._tag === "CleanupFailed"
+        ? `${current._tag}:${current.message}`
+        : current._tag === "Ready"
+          ? "Ready"
+          : ""
+    if (summary !== "" && (yield* Ref.getAndSet(lastLoggedStatus, summary)) !== summary) {
+      if (summary === "Ready") yield* Effect.logInfo("Magnitude service is ready")
+      else if (summary.startsWith("retrying:")) yield* Effect.logWarning(`Magnitude service startup retrying: ${summary.slice("retrying:".length)}`)
+      else yield* Effect.logError(`Magnitude service entered ${summary}`)
+    }
+  })), Effect.forkScoped)
   yield* service.changes.pipe(Stream.filter(current => current._tag === "Ready" || current._tag === "Failed"), Stream.take(1),
     Stream.runForEach(current => (current._tag === "Failed" ? startupFailure : Effect.void).pipe(Effect.zipRight(Deferred.succeed(serviceSettled, undefined)))),
     Effect.forkScoped)

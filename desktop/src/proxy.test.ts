@@ -25,6 +25,15 @@ describe("desktop proxy integration", () => {
     })
     expect(config?.proxyRules).not.toContain("alice")
     expect(config?.proxyRules).not.toContain("cret")
+
+    // Case-insensitive Windows env keys and socks5h normalization
+    expect(electronProxyConfigFromEnvironment({
+      All_Proxy: "socks5h://socks.corp:1080",
+      No_Proxy: ".corp",
+    })).toEqual({
+      proxyRules: "socks5://socks.corp:1080",
+      proxyBypassRules: ".corp,127.0.0.1,localhost,::1",
+    })
   })
 
   it("answers proxy login challenges once per request and cancels repeated failures", () => {
@@ -100,6 +109,21 @@ describe("desktop proxy integration", () => {
       expect(listeners).toHaveLength(1)
     })))
     expect(listeners).toHaveLength(0)
+
+    // Windows System Settings also leaves Chromium on native OS proxy discovery (WinINET/PAC/SSPI)
+    setProxy.mockClear()
+    await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
+      yield* configureElectronProxy({
+        session: { setProxy },
+        app,
+        resolution: {
+          source: "windows-system",
+          environment: { HTTPS_PROXY: "http://proxy.corp:8080", NO_PROXY: "127.0.0.1,localhost,::1" },
+        },
+      })
+      expect(setProxy).not.toHaveBeenCalled()
+      expect(listeners).toHaveLength(0)
+    })))
   })
 
   it("returns 302 Response with Location header for redirect: manual instead of throwing via net.fetch", async () => {

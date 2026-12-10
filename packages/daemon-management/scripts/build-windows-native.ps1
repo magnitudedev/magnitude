@@ -20,7 +20,8 @@ try {
     (Join-Path $packageRoot 'native\windows-pipe.c') (Join-Path $packageRoot 'native\windows-pipe-napi.c') `
     (Join-Path $packageRoot 'native\windows-job-napi.c') (Join-Path $packageRoot 'native\windows-security.c') `
     (Join-Path $packageRoot 'native\windows-update-signature.c') (Join-Path $packageRoot 'native\windows-update-napi.c') `
-    (Join-Path $packageRoot 'native\windows-process-napi.c') (Join-Path $packageRoot 'native\application-memory.c')
+    (Join-Path $packageRoot 'native\windows-process-napi.c') (Join-Path $packageRoot 'native\windows-proxy.c') `
+    (Join-Path $packageRoot 'native\application-memory.c')
   if ($LASTEXITCODE -ne 0) { throw 'Native Windows source compilation failed.' }
   & cl.exe /nologo /c /W4 /WX /O2 /MT /std:c++17 (Join-Path $packageRoot 'native\windows-delay-load.cc')
   if ($LASTEXITCODE -ne 0) { throw 'Native Windows host binding compilation failed.' }
@@ -29,7 +30,7 @@ try {
     -FileDescription 'Magnitude Desktop Host' -InternalName 'desktop-host' `
     -OriginalFilename 'desktop-host.node' -FileType dll -OutputRes $versionResource
   & link.exe /nologo /DLL /MACHINE:X64 /DYNAMICBASE /NXCOMPAT /DELAYLOAD:node.exe "/OUT:$Output" `
-    desktop-host.obj application-memory.obj windows-job.obj windows-job-napi.obj windows-security.obj windows-update-signature.obj windows-update-napi.obj windows-process-napi.obj windows-pipe.obj windows-pipe-napi.obj windows-delay-load.obj $versionResource $NodeLibrary delayimp.lib advapi32.lib shell32.lib ole32.lib user32.lib wintrust.lib crypt32.lib
+    desktop-host.obj application-memory.obj windows-job.obj windows-job-napi.obj windows-security.obj windows-update-signature.obj windows-update-napi.obj windows-process-napi.obj windows-proxy.obj windows-pipe.obj windows-pipe-napi.obj windows-delay-load.obj $versionResource $NodeLibrary delayimp.lib advapi32.lib shell32.lib ole32.lib user32.lib wintrust.lib crypt32.lib winhttp.lib
   if ($LASTEXITCODE -ne 0) { throw 'Native Windows addon linking failed.' }
 } finally {
   Pop-Location

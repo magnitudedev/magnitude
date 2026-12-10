@@ -387,7 +387,7 @@ pub(crate) const HUB_HTTP_REQUEST_TIMEOUT: std::time::Duration = std::time::Dura
 
 /// Build the HTTP client used for Hub/registry metadata and header-range requests.
 pub(crate) fn build_metadata_http_client() -> Result<reqwest::Client, InventoryError> {
-    reqwest::Client::builder()
+    crate::http_tls::with_extra_ca_certificates(reqwest::Client::builder())
         .connect_timeout(HUB_HTTP_CONNECT_TIMEOUT)
         .timeout(HUB_HTTP_REQUEST_TIMEOUT)
         .build()
@@ -399,6 +399,20 @@ pub(crate) fn build_metadata_http_client() -> Result<reqwest::Client, InventoryE
 /// token from the environment or the Hugging Face token file.
 fn hub_client(config: &InventoryConfig, token: Option<String>) -> Result<HFClient, InventoryError> {
     let mut builder = HFClient::builder().cache_dir(config.root.join("hub"));
+    let extra_certs = crate::http_tls::extra_ca_certificates_from_env();
+    if !extra_certs.is_empty() {
+        let mut client_builder = reqwest::Client::builder().user_agent(format!(
+            "magnitude-inference/{}",
+            env!("CARGO_PKG_VERSION")
+        ));
+        for cert in extra_certs {
+            client_builder = client_builder.add_root_certificate(cert);
+        }
+        let custom = client_builder
+            .build()
+            .map_err(|error| InventoryError::Upstream(error.to_string()))?;
+        builder = builder.client(custom);
+    }
     if let Some(endpoint) = &config.hub_endpoint {
         builder = builder.endpoint(endpoint.clone());
     }

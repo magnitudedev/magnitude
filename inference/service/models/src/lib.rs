@@ -19,6 +19,7 @@ mod download;
 mod download_service;
 pub mod gguf;
 mod header_cache;
+mod http_tls;
 mod hugging_face;
 mod identity;
 mod inventory;
@@ -59,6 +60,7 @@ pub use custom_models::{
 };
 pub use download_service::{ManagedModelDownloads, ModelAcquisition};
 pub use header_cache::HeaderSeed;
+pub use http_tls::{extra_ca_certificates_from_env, with_extra_ca_certificates};
 pub use inventory::{DownloadSpace, InventoryConfig, ManagedModelStore};
 pub use local_roots::llama_cpp_flat_prefix;
 pub use model_domains::{

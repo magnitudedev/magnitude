@@ -11,6 +11,9 @@ import {
   normalizeNoProxyEntry,
   parseScutilProxy,
   parseSecurityInternetPassword,
+  parseWinHttpPacProxyList,
+  parseWindowsProxyBypass,
+  parseWindowsProxyServer,
   redactProxyUrl,
   resolveServiceProxyEnvironment,
   selectProxyForUrl,
@@ -293,5 +296,72 @@ describe("proxy environment resolution", () => {
     expect(resolved.environment.HTTP_PROXY).toBe("http://shell:8080")
     expect(resolved.environment.HTTPS_PROXY).toBe("http://shell:8443")
     expect(resolved.environment.NO_PROXY).toBe("127.0.0.1,localhost,::1")
+  })
+
+  it("parses Windows ProxyServer static, per-scheme, PAC, and ProxyOverride formats", () => {
+    expect(parseWindowsProxyServer("proxy.corp:8080")).toEqual({
+      http: "http://proxy.corp:8080",
+      https: "http://proxy.corp:8080",
+    })
+    expect(parseWindowsProxyServer("http=http-proxy.corp:8080;https=https-proxy.corp:8443;ftp=ftp.corp:21")).toEqual({
+      http: "http://http-proxy.corp:8080",
+      https: "http://https-proxy.corp:8443",
+    })
+    expect(parseWindowsProxyServer("socks=socks.corp:1080")).toEqual({
+      all: "socks5://socks.corp:1080",
+    })
+    expect(parseWinHttpPacProxyList("PROXY pac1.corp:8080; PROXY pac2.corp:8080; DIRECT")).toBe("http://pac1.corp:8080")
+    expect(parseWinHttpPacProxyList("HTTPS secure-pac.corp:8443; DIRECT")).toBe("https://secure-pac.corp:8443")
+    expect(parseWinHttpPacProxyList("pac-bare.corp:3128;fallback.corp:3128")).toBe("http://pac-bare.corp:3128")
+    expect(parseWinHttpPacProxyList("DIRECT; PROXY fallback.corp:8080")).toBeUndefined()
+
+    expect(parseWindowsProxyBypass("*.corp.internal;10.*;192.168.*;<local>")).toEqual([
+      "*.corp.internal",
+      "10.*",
+      "192.168.*",
+      "<local>",
+    ])
+    expect(normalizeNoProxyEntry("10.*")).toBe("10.0.0.0/8")
+    expect(normalizeNoProxyEntry("192.168.*")).toBe("192.168.0.0/16")
+    expect(normalizeNoProxyEntry("192.168.1.*")).toBe("192.168.1.0/24")
+  })
+
+  it("resolves Windows WinINET/WinHTTP static and PAC proxies into canonical env vars with loopback NO_PROXY", async () => {
+    const staticResolved = await Effect.runPromise(resolveServiceProxyEnvironment({
+      environment: { Path: "C:\\Windows\\System32", no_proxy: "already.internal" },
+      platform: "win32",
+      resolveWindowsSystemProxy: () => Effect.succeed({
+        kind: "static",
+        proxy: "http=proxy-http.corp:8080;https=proxy-https.corp:8443",
+        proxyBypass: "*.corp.local;10.*;<local>",
+      }),
+    }))
+    expect(staticResolved.source).toBe("windows-system")
+    expect(staticResolved.environment.HTTP_PROXY).toBe("http://proxy-http.corp:8080")
+    expect(staticResolved.environment.HTTPS_PROXY).toBe("http://proxy-https.corp:8443")
+    expect(staticResolved.environment.NO_PROXY).toBe("already.internal,.corp.local,10.0.0.0/8,127.0.0.1,localhost,::1")
+    expect(Object.keys(staticResolved.environment).filter(k => k.toUpperCase() === "NO_PROXY")).toEqual(["NO_PROXY"])
+
+    const pacResolved = await Effect.runPromise(resolveServiceProxyEnvironment({
+      environment: { Path: "C:\\Windows\\System32" },
+      platform: "win32",
+      resolveWindowsSystemProxy: () => Effect.succeed({
+        kind: "pac",
+        httpProxy: "PROXY pac-http.corp:8080; DIRECT",
+        httpsProxy: "PROXY pac-https.corp:8443; DIRECT",
+        proxyBypass: "*.intranet;<local>",
+      }),
+    }))
+    expect(pacResolved.source).toBe("windows-system")
+    expect(pacResolved.environment.HTTP_PROXY).toBe("http://pac-http.corp:8080")
+    expect(pacResolved.environment.HTTPS_PROXY).toBe("http://pac-https.corp:8443")
+    expect(pacResolved.environment.NO_PROXY).toBe(".intranet,127.0.0.1,localhost,::1")
+
+    // Mixed-case Windows env credentials are extracted case-insensitively
+    expect(extractProxyCredentials({
+      Https_Proxy: "http://corp%5Calice:s%40cret@proxy.corp:8080",
+    })).toEqual([
+      { host: "proxy.corp", port: 8080, username: "corp\\alice", password: "s@cret" },
+    ])
   })
 })

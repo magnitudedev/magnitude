@@ -8,7 +8,7 @@ import {
 } from "@magnitudedev/client-common"
 import type { ModelInstanceAllocation, ModelLoadStage } from "@magnitudedev/sdk"
 import { useSession } from "../session"
-import { useReconnectAttempt, type ServiceObservation } from "../service-view"
+import { formatStartupRetryDescription, useReconnectAttempt, useRetryNowMillis, type ServiceObservation } from "../service-view"
 import { Button } from "./ui/button"
 import { ErrorNotice } from "./error-notice"
 import { ModelLogo } from "./model-logo"
@@ -39,6 +39,8 @@ export function SettingsStatus({ observation }: { observation: ServiceObservatio
   const reconnect = useAtomSet(reconnectAction)
   const reconnecting = useAtomValue(reconnectAction)
   const service = Result.isSuccess(observation.service) ? observation.service.value : null
+  const startupRetry = service?._tag === "Starting" ? service.retry : undefined
+  const retryNow = useRetryNowMillis(startupRetry !== undefined)
   const ready = service?._tag === "Ready"
   const unavailable = service?._tag === "Failed" || service?._tag === "CleanupFailed" || service?._tag === "Unreachable" || Result.isFailure(observation.service)
   const reading = (!service && !unavailable) || (ready && Result.isInitial(models))
@@ -119,6 +121,7 @@ export function SettingsStatus({ observation }: { observation: ServiceObservatio
       </div>
       <MemoryFigures allocation={allocation} hardware={Result.value(hardware)} reading={reading} pendingLabel={pendingLabel} {...(placement ? { placement } : {})} />
       <div className="empty:hidden space-y-2 px-4 pb-3">
+        {startupRetry && <ErrorNotice severity="warning" title="Magnitude is having trouble starting" description={formatStartupRetryDescription(startupRetry, retryNow)} />}
         {service && "message" in service && <ErrorNotice title={service._tag === "CleanupFailed" ? "Couldn’t confirm the service has stopped" : "The service couldn’t start"} description={service._tag === "CleanupFailed" ? "Some background work may still be running. Quit Magnitude to retry cleanup." : service.message} />}
         {Result.isFailure(observation.service) && <ErrorNotice title="Couldn’t read service status" description="Magnitude can’t confirm the service’s current state." />}
         {service?._tag === "Unreachable" && <ErrorNotice title="Can’t reach Magnitude" description="Check that Magnitude is running and this device can reach it. This page keeps trying to reconnect." />}

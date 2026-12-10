@@ -95,7 +95,7 @@ export const applicationServiceCommand = (options: {
     executable: runtime._tag === "Installed"
       ? path.join(runtime.resourcesDirectory, platform === "win32" ? "magnitude-service.exe" : "magnitude-service")
       : environment.MAGNITUDE_BUN_PATH ?? "bun",
-    arguments: [...(runtime._tag === "Installed" ? [] : [path.join(runtime.repository, "packages/acn/src/binary.ts")]),
+    arguments: [...(runtime._tag === "Installed" ? [] : ["--use-system-ca", path.join(runtime.repository, "packages/acn/src/binary.ts")]),
       "serve", "--data-dir", profile.dataDirectory, "--port", String(profile.port)],
     environment: ensureLoopbackNoProxy(mergedEnvironment, platform),
   }

@@ -2580,11 +2580,7 @@ async fn hub_api_metadata(
                 resumable: false,
             }
         })?;
-    let http = reqwest::Client::builder()
-        .connect_timeout(crate::inventory::HUB_HTTP_CONNECT_TIMEOUT)
-        .timeout(crate::inventory::HUB_HTTP_REQUEST_TIMEOUT)
-        .build()
-        .map_err(download_io)?;
+    let http = crate::inventory::build_metadata_http_client().map_err(download_io)?;
     let mut request = http.get(url).query(&[("blobs", "true")]);
     if let Some(token) = token {
         request = request.bearer_auth(token);

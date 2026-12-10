@@ -56,7 +56,7 @@ import {
 } from "@magnitudedev/client-common"
 import { appearanceReadError } from "./appearance"
 import { useNavigate, useServerPlatform, useSession } from "./session"
-import { useReconnectAttempt, useServiceObservation, type ServiceObservation, type ServiceView } from "./service-view"
+import { formatStartupRetryDescription, useReconnectAttempt, useRetryNowMillis, useServiceObservation, type ServiceObservation, type ServiceView, type StartupRetry } from "./service-view"
 import { signOut, useDisconnectWarning, useRemoteAccess, viewerPlatform } from "./remote-access"
 import { useNarrowViewport } from "./lib/viewport"
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from "./components/ui/alert-dialog"
@@ -703,6 +703,7 @@ export function App() {
       {service?._tag === "Unreachable" ? <CannotReachMagnitude />
       : service?._tag === "Reconnecting" ? <ReconnectingToMagnitude />
       : service?._tag === "Failed" || service?._tag === "CleanupFailed" ? <MagnitudeCouldNotStart service={service} canRetry={observation.canRetry} onOpenStatus={() => navigate("settings")} />
+      : service?._tag === "Starting" && service.retry ? <MagnitudeStartupRetrying retry={service.retry} onOpenStatus={() => navigate("settings")} />
       : main === "chat" ? <ChatPage observation={observation} />
       : main === "connections" ? <><h1 className={`${pageLayout.pageTitle} mb-6`}>Connections</h1><Connections serviceReady={service?._tag === "Ready"} selectedModel={Option.none()} /></>
       : <ModelsPage key={visit} observation={observation} occluded={onboarding} />}
@@ -714,6 +715,17 @@ export function App() {
 function ReconnectingToMagnitude() {
   return <ErrorNotice className="mt-8" severity="info" title="Reconnecting to Magnitude…"
     description="The connection to the Magnitude service was interrupted, as it is when Magnitude restarts." />
+}
+/** Shown while startup hit a retriable failure (e.g. corporate TLS CA or proxy error) instead of infinite skeletons. */
+export function MagnitudeStartupRetrying({ retry, onOpenStatus }: {
+  readonly retry: StartupRetry
+  readonly onOpenStatus: () => void
+}) {
+  const now = useRetryNowMillis(true)
+  return <ErrorNotice className="mt-8" severity="warning"
+    title="Magnitude is having trouble starting"
+    description={formatStartupRetryDescription(retry, now)}
+    actions={<NoticeAction onClick={onOpenStatus}>See status</NoticeAction>} />
 }
 /**
  * In place of the page when the desktop's service failed to start: every request would fail the same way, so one

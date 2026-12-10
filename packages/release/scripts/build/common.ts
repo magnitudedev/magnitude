@@ -55,6 +55,16 @@ export const windowsCompanyName = (): string => {
 }
 
 /**
+ * Runtime flags baked into every standalone Bun executable (`magnitude-service` and `magnitude-cli`)
+ * so corporate/enterprise root CAs installed in the OS trust store (Windows Root Store, macOS
+ * Keychain, Linux system CA bundle) are honored additively alongside Bun's bundled Mozilla CAs.
+ */
+export const BUN_COMPILE_EXEC_ARGV = ["--use-system-ca"] as const
+
+export const bunCompileExecArgvFlag = (): string =>
+  `--compile-exec-argv=${BUN_COMPILE_EXEC_ARGV.join(" ")}`
+
+/**
  * Bun arguments that name a Windows executable as Magnitude's instead of Bun's. Bun writes version
  * resources and icons only when compiling on Windows. The version is read when compiling because
  * release builds stamp the generated version file after this module loads.

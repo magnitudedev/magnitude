@@ -55,6 +55,10 @@ export const acquisitionError = (baseUrl: string) => (cause: ReleaseAcquisitionE
   const detail = cause.message.replace(/^release endpoint returned /, "").replace(/^release /, "")
   const host = URL.canParse(baseUrl) ? ` from ${new URL(baseUrl).host}` : ""
   const advice = /^HTTP (404|410)$/.test(detail) ? "This release isn't available for download. Update Magnitude, or try again later."
+    : cause.category === "tls" ? "If you're on a corporate network, ensure your organization's root CA is trusted by the system or set NODE_EXTRA_CA_CERTS."
+    : cause.category === "proxy-auth" ? "Your network proxy requires authentication. Check your system proxy credentials or HTTPS_PROXY settings."
+    : cause.category === "proxy" ? "Check your system proxy or HTTPS_PROXY settings."
+    : cause.category === "dns" ? "Check your internet connection, VPN, or proxy settings."
     : cause.transient ? "Check your internet connection."
     : "The release host refused the download. Try again later."
   // The download already retried what was transient; what remains won't change on a restart.
