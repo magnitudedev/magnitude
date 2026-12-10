@@ -1743,7 +1743,7 @@ pub(crate) fn indexer_history(
 /// the first that many, every block complete through the row (the
 /// model's `(position + 1) / rate` visible blocks less the accepted ones),
 /// and the block it completes, the last it reads, if any.
-fn advance_blocks(rate: usize, start: usize, position: usize) -> (usize, Option<usize>) {
+pub(crate) fn advance_blocks(rate: usize, start: usize, position: usize) -> (usize, Option<usize>) {
     let read = (position + 1) / rate - start / rate;
     (read, ((position + 1) % rate == 0).then(|| read - 1))
 }

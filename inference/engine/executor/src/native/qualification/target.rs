@@ -1641,25 +1641,40 @@ pub(super) fn qualify_general_routed(
         };
         let mut routes = zeros(Element::i32(), &[rows, k])?;
         let mut weights = zeros(Element::f32(), &[rows, k])?;
-        let normalized = kernels
-            .select
-            .call(charges, routed_select::Args {
-                residual: &residual,
-                norm: &norm,
-                router_norm: &router_norm,
-                router: &router,
-                bias: &bias,
-                expert_scale: &unit_scale(charges, &kernels.select, "ES", "routed_select", &label)?,
-                routes: &mut routes,
-                weights: &mut weights,
-                epsilon: 1.0e-5,
-                score: shape.score,
-                normalization: shape.normalization,
-                normalization_epsilon: f32::from_bits(shape.normalization_epsilon),
-                scale: f32::from_bits(shape.scale),
-            })
-            .map_err(failed!("routed_select"))?
-            .value;
+        let normalized = match &kernels.select {
+            GeneralRoutedSelectKernel::Select(select) => select
+                .call(charges, routed_select::Args {
+                    residual: &residual,
+                    norm: &norm,
+                    router_norm: &router_norm,
+                    router: &router,
+                    bias: &bias,
+                    expert_scale: &unit_scale(charges, select, "ES", "routed_select", &label)?,
+                    routes: &mut routes,
+                    weights: &mut weights,
+                    epsilon: 1.0e-5,
+                    score: shape.score,
+                    normalization: shape.normalization,
+                    normalization_epsilon: f32::from_bits(shape.normalization_epsilon),
+                    scale: f32::from_bits(shape.scale),
+                })
+                .map_err(failed!("routed_select"))?
+                .value,
+            GeneralRoutedSelectKernel::PlainRoute(route) => route
+                .call(charges, routed_route::Args {
+                    residual: &residual,
+                    norm: &zeros(Element::f32(), &[0])?,
+                    router: &router,
+                    shared_router: &zeros(Element::f32(), &[h])?,
+                    routes: &mut routes,
+                    scores: &mut weights,
+                    eps: 1.0e-5,
+                    normalize: i32::from(shape.normalization != 0),
+                    expert_scale: &unit_scale(charges, route, "ES", "routed_route", &label)?,
+                })
+                .map_err(failed!("routed_route"))?
+                .r0,
+        };
         let (input, sum_base) = match (&kernels.latent, binding.latent) {
             (Some((project, _)), Some((down, _))) => (
                 project
@@ -2620,6 +2635,7 @@ mod tests {
                 input_basis: false,
             },
             norm: bf16,
+            plain_input: false,
             router_norm: bf16,
             router: bf16,
             expert_gate: None,
@@ -2634,7 +2650,7 @@ mod tests {
             scales: Default::default(),
         };
         let general_kernels = GeneralRoutedKernels {
-            select: prepare(&device, routed_select::native_entry_with(routed_select::Elements { NW: bf16, RNW: bf16, RW: bf16, A: bf16 }), &statics, &[]),
+            select: GeneralRoutedSelectKernel::Select(prepare(&device, routed_select::native_entry_with(routed_select::Elements { NW: bf16, RNW: bf16, RW: bf16, A: bf16 }), &statics, &[])),
             experts: ExpertKernels::Plain {
                 decode: every_row(prepare(
                     &device,
@@ -2792,6 +2808,7 @@ mod tests {
                 input_basis: false,
             },
             norm: bf16,
+            plain_input: false,
             router_norm: bf16,
             router: bf16,
             expert_gate: Some(iq2xxs),
@@ -2806,7 +2823,7 @@ mod tests {
             scales: Default::default(),
         };
         let kernels = GeneralRoutedKernels {
-            select: prepare(
+            select: GeneralRoutedSelectKernel::Select(prepare(
                 &device,
                 routed_select::native_entry_with(routed_select::Elements {
                     NW: bf16,
@@ -2816,7 +2833,7 @@ mod tests {
                 }),
                 &statics,
                 &[],
-            ),
+            )),
             experts: ExpertKernels::Gated {
                 decode: every_row(prepare(
                     &device,

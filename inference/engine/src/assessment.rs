@@ -5109,10 +5109,28 @@ mod tests {
             );
         }
 
-        // Genuinely unsupported feature (`HyperConnections(LowRankGated)` on Qwen4Exp)
-        // MUST still disable mesh pooling and report an honest single-GPU fallback summary.
-        let def = magnitude_executor::fixtures::qwen4exp_fixture_definition();
-        let label = "HyperConnections(LowRankGated)";
+        // Qwen4Exp (LowRankGated HyperConnections + GatedDelta) is now eligible.
+        let qwen4_def = magnitude_executor::fixtures::qwen4exp_fixture_definition();
+        assert_eq!(
+            crate::planning::sharded_mesh_unsupported_output_form(&qwen4_def),
+            None
+        );
+
+        // Genuinely unsupported feature (`ShortConv`) MUST still disable mesh
+        // pooling and report an honest single-GPU fallback summary.
+        let mut def = base_def.clone();
+        def.decoder.blocks[0].sublayers[0].op = magnitude_family_contracts::Operator::ShortConv(
+            Box::new(magnitude_family_contracts::ShortConv {
+                channels: hidden,
+                width: 3,
+                input_gate: WeightDescriptor::stored("blk.0.shortconv.in_b", vec![hidden, hidden]),
+                output_gate: WeightDescriptor::stored("blk.0.shortconv.in_c", vec![hidden, hidden]),
+                value: WeightDescriptor::stored("blk.0.shortconv.in_x", vec![hidden, hidden]),
+                convolution: WeightDescriptor::stored("blk.0.shortconv.conv", vec![hidden, 3]),
+                output: WeightDescriptor::stored("blk.0.shortconv.out", vec![hidden, hidden]),
+            }),
+        );
+        let label = "ShortConv";
         assert_eq!(
             crate::planning::sharded_mesh_unsupported_output_form(&def),
             Some(label)

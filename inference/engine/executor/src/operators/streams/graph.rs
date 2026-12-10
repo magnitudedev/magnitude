@@ -75,11 +75,14 @@ impl<'a, G: GraphDraft + 'a> Clone for SiteEntry<'a, G> {
     }
 }
 
-/// The kernel entries of a block's streams: its mix sites', and the
-/// widening (`repeat`).
+/// The kernel entries of a block's streams: its mix sites', the widening
+/// (`repeat`), the stream join (`join`, `H, SN=S, IN=join_width()`), and the
+/// single-stream extractor (`extract`, `stream_collapse` at `H, S, P=1`).
 pub(crate) struct StreamsEntries<'a, G: GraphDraft + 'a> {
     pub mixing: MixingEntries<'a, G>,
     pub repeat: G::Binding<'a, repeat_rows::Entry>,
+    pub join: G::Binding<'a, stream_join::Entry>,
+    pub extract: G::Binding<'a, stream_collapse::Entry>,
 }
 
 impl<'a, G: GraphDraft + 'a> Copy for StreamsEntries<'a, G> {}
@@ -136,6 +139,8 @@ impl<'a> From<&'a StreamsKernels> for StreamsEntries<'a, NativeGraph> {
                 }),
             },
             repeat: &kernels.repeat,
+            join: &kernels.join,
+            extract: &kernels.extract,
         }
     }
 }
@@ -160,6 +165,8 @@ enum CheckedMixing {
 pub(crate) struct CheckedStreamsEntries {
     mixing: CheckedMixing,
     repeat: [(&'static str, Element); 0],
+    join: [(&'static str, Element); 0],
+    extract: [(&'static str, Element); 0],
 }
 
 impl CheckedStreamsEntries {
@@ -175,6 +182,8 @@ impl CheckedStreamsEntries {
                 BlockStreams::Sinkhorn(_) => CheckedMixing::Sinkhorn([]),
             },
             repeat: [],
+            join: [],
+            extract: [],
         }
     }
 
@@ -194,6 +203,8 @@ impl CheckedStreamsEntries {
                 }),
             },
             repeat: G::bind(&self.repeat),
+            join: G::bind(&self.join),
+            extract: G::bind(&self.extract),
         }
     }
 }

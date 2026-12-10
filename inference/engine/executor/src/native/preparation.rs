@@ -1390,20 +1390,24 @@ impl<'a> Preparation<'a> {
             }
         }
         let mut sites = Vec::new();
+        let mut low_rank = Vec::new();
         let mut sinkhorn = Vec::new();
         for (index, block) in target.blocks().iter().enumerate() {
             match block.block_streams() {
                 None => {}
-                Some(BlockStreams::LowRank(binding)) => sites.extend(binding.entries().scoped([
-                    sublayer_scope(index, 0),
-                    sublayer_scope(index, 1),
-                    WeightScope::Target,
-                ])),
+                Some(BlockStreams::LowRank(binding)) => {
+                    low_rank.push(binding.geometry);
+                    sites.extend(binding.entries().scoped([
+                        sublayer_scope(index, 0),
+                        sublayer_scope(index, 1),
+                        WeightScope::Target,
+                    ]));
+                }
                 Some(BlockStreams::Sinkhorn(binding)) => sinkhorn.push(binding),
             }
         }
         let mut streams = std::mem::take(&mut self.target.streams);
-        self.streams(&mut streams, &sites, &sinkhorn)?;
+        self.streams(&mut streams, &sites, &low_rank, &sinkhorn)?;
         self.target.streams = streams;
         let b = target.readout();
         let bindings = format!("{b:?}");
@@ -2621,9 +2625,10 @@ impl<'a> Preparation<'a> {
         &mut self,
         prepared: &mut StreamsEntryKernels,
         sites: &[(SiteEntryBindings, WeightScope)],
+        low_rank: &[crate::operators::streams::LowRankGeometry],
         sinkhorn: &[SinkhornBinding],
     ) -> Result<(), CatalogFailure> {
-        if sites.is_empty() && sinkhorn.is_empty() {
+        if sites.is_empty() && low_rank.is_empty() && sinkhorn.is_empty() {
             return Ok(());
         }
         for &binding in sinkhorn {
@@ -2632,6 +2637,7 @@ impl<'a> Preparation<'a> {
             }
             let SinkhornBinding { hidden, streams, exit, .. } = binding;
             let carried = binding.carried();
+            let join_width = streams + streams * streams;
             let label = format!("H={hidden} S={streams} P={carried}");
             let spec = &mut self.spec;
             let site = spec.at_defaults(
@@ -2645,12 +2651,52 @@ impl<'a> Preparation<'a> {
                 stream_collapse::native_entry(),
             )?;
             let join = spec.fixed(
-                &label,
-                &[("H", hidden), ("SN", streams), ("IN", streams + streams * streams)],
+                &format!("H={hidden} SN={streams} IN={join_width}"),
+                &[("H", hidden), ("SN", streams), ("IN", join_width)],
                 stream_join::native_entry(),
             )?;
+            let extract = if exit.previous() == 1 {
+                collapse.clone()
+            } else if let Some(existing) = prepared.extract.get(&(hidden, streams)) {
+                Some(existing.clone())
+            } else {
+                spec.fixed(
+                    &format!("H={hidden} S={streams} P=1"),
+                    &[("H", hidden), ("S", streams), ("P", 1)],
+                    stream_collapse::native_entry(),
+                )?
+            };
+            if let Some(extract) = extract {
+                prepared.extract.insert((hidden, streams), extract);
+            }
             if let (Some(site), Some(collapse), Some(join)) = (site, collapse, join) {
+                prepared.join.insert((hidden, streams, join_width), join.clone());
                 prepared.sinkhorn.insert(binding, SinkhornKernels { site, collapse, join });
+            }
+        }
+        let mut seen_low_rank = HashSet::new();
+        for &geom in low_rank {
+            if !seen_low_rank.insert((geom.hidden, geom.streams)) {
+                continue;
+            }
+            let (hidden, streams) = (geom.hidden, geom.streams);
+            if !prepared.join.contains_key(&(hidden, streams, streams)) {
+                if let Some(join) = self.spec.fixed(
+                    &format!("H={hidden} SN={streams} IN={streams}"),
+                    &[("H", hidden), ("SN", streams), ("IN", streams)],
+                    stream_join::native_entry(),
+                )? {
+                    prepared.join.insert((hidden, streams, streams), join);
+                }
+            }
+            if !prepared.extract.contains_key(&(hidden, streams)) {
+                if let Some(extract) = self.spec.fixed(
+                    &format!("H={hidden} S={streams} P=1"),
+                    &[("H", hidden), ("S", streams), ("P", 1)],
+                    stream_collapse::native_entry(),
+                )? {
+                    prepared.extract.insert((hidden, streams), extract);
+                }
             }
         }
         let downs = ordered_layers(sites.iter().map(|(site, scope)| (site.down, *scope)));
@@ -3682,13 +3728,39 @@ impl<'a> Preparation<'a> {
         let shape = binding.shape;
         let activation = binding.activation;
         let epsilon = self.epsilon;
-        let resident_select = RoutedSelectTuning {
-            binding,
-            scopes: scopes.clone(),
-            epsilon,
+        let select = if binding.plain_input {
+            let route_shape = RoutedShape {
+                hidden: shape.hidden,
+                experts: shape.experts,
+                selected: shape.selected,
+                features: shape.intermediate,
+                shared: 0,
+            };
+            let route_tuning = RoutedRouteTuning {
+                norm: Element::f32(),
+                router: binding.router,
+                activation,
+                shape: route_shape,
+                scopes: scopes.clone(),
+                epsilon,
+                decode: true,
+            };
+            self.spec
+                .tuned(&mut self.tuning, &route_tuning)?
+                .map(GeneralRoutedSelectKernel::PlainRoute)
+        } else {
+            let resident_select = RoutedSelectTuning {
+                binding,
+                scopes: scopes.clone(),
+                epsilon,
+            };
+            let select = self
+                .spec
+                .tuned(&mut self.tuning, &resident_select)?
+                .map(GeneralRoutedSelectKernel::Select);
+            self.resident_selects.insert(binding, resident_select);
+            select
         };
-        let select = self.spec.tuned(&mut self.tuning, &resident_select)?;
-        self.resident_selects.insert(binding, resident_select);
         let (up_experts, down_experts) = self.decode_reads(&scopes, shape.local_experts);
         let decode = || RoutedExpandDecodeTuning {
             binding,
@@ -4509,7 +4581,7 @@ impl<'a> Preparation<'a> {
                             head_scope(head_index),
                         ])
                         .collect::<Vec<_>>();
-                    self.streams(&mut prepared, &sites, &[])?;
+                    self.streams(&mut prepared, &sites, &[streams.geometry], &[])?;
                     prepared.kernels(BlockStreams::LowRank(streams))
                 }
                 None => None,
@@ -5019,7 +5091,7 @@ impl<'a> Preparation<'a> {
         if let Some(binding) = draft_plan.streams() {
             let mut streams = std::mem::take(&mut self.draft_kernels().streams);
             let result = self.with_served_rows(block_served.clone(), |this| {
-                this.streams(&mut streams, &[], &[binding])
+                this.streams(&mut streams, &[], &[], &[binding])
             });
             self.draft_kernels().streams = streams;
             result?;

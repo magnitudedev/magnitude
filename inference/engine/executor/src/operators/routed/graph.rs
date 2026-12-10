@@ -25,7 +25,7 @@ use crate::planning::{BankPart, RecordTensors};
 use crate::programs::graph::facts::Numbers;
 use crate::native::{
     DenseExpansionKernel, ExpertKernels, ExpertOutputNormKernels, GeneralRoutedKernels,
-    GeneralRoutedTailKernel,
+    GeneralRoutedSelectKernel, GeneralRoutedTailKernel,
 };
 use crate::programs::graph::{GraphError, draft::GraphDraft};
 use crate::programs::native_constants::GraphConstant;
@@ -38,7 +38,7 @@ use magnitude_kernels::{
     block_fwht_256, dense_expand, dense_output, dense_up, gated_post_norm_residual,
     post_norm_residual, project_rows, routed_down, routed_down_norm_combine, routed_down_project,
     routed_down_sited, routed_expert_norm, routed_experts, routed_experts_up, routed_gate_up,
-    routed_group, routed_scatter, routed_select, routed_select_streamed, routed_up,
+    routed_group, routed_route, routed_scatter, routed_select, routed_select_streamed, routed_up,
 };
 use seismic::{Dim, Element, NativeGraph, NativePort, WorkflowTensor};
 
@@ -144,6 +144,69 @@ impl<'a, G: GraphDraft + 'a> Clone for ExpertOutputNormEntries<'a, G> {
     }
 }
 
+/// Routing/selection entry of a general routed feed-forward: `routed_select`
+/// when normalized, or `routed_route` (`PT = 1, NM = 0`) when reading directly
+/// from a normless HyperConnection mix site (`InputForm::PLAIN`).
+pub(crate) enum GeneralRoutedSelectEntry<'a, G: GraphDraft + 'a> {
+    Select(G::Binding<'a, routed_select::Entry>),
+    PlainRoute(G::Binding<'a, routed_route::Entry>),
+}
+
+impl<'a, G: GraphDraft + 'a> Copy for GeneralRoutedSelectEntry<'a, G> {}
+impl<'a, G: GraphDraft + 'a> Clone for GeneralRoutedSelectEntry<'a, G> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<'a, G: GraphDraft + 'a> GeneralRoutedSelectEntry<'a, G> {
+    fn is_plain(&self) -> bool {
+        matches!(self, Self::PlainRoute(_))
+    }
+
+    fn local_routes(
+        self,
+        graph: &mut G,
+        dimensions: &[(&'static str, Dim)],
+    ) -> Result<NativePort, GraphError> {
+        match self {
+            Self::Select(entry) => graph.local_for(entry, "routes", dimensions),
+            Self::PlainRoute(entry) => graph.local_for(entry, "routes", dimensions),
+        }
+    }
+
+    fn local_weights(
+        self,
+        graph: &mut G,
+        dimensions: &[(&'static str, Dim)],
+    ) -> Result<NativePort, GraphError> {
+        match self {
+            Self::Select(entry) => graph.local_for(entry, "weights", dimensions),
+            Self::PlainRoute(entry) => graph.local_for(entry, "scores", dimensions),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_probe(
+        self,
+        graph: &mut G,
+        dimensions: &[(&'static str, Dim)],
+        routes: &NativePort,
+        weights: &NativePort,
+        probe: Option<super::RoutedProbeHook>,
+        probe_out: Option<&mut Option<super::RoutedProbePorts>>,
+    ) -> Result<(WorkflowTensor, WorkflowTensor), GraphError> {
+        match self {
+            Self::Select(entry) => super::apply_routed_probe(
+                graph, entry, dimensions, routes, weights, "weights", probe, probe_out,
+            ),
+            Self::PlainRoute(entry) => super::apply_routed_probe(
+                graph, entry, dimensions, routes, weights, "scores", probe, probe_out,
+            ),
+        }
+    }
+}
+
 /// Post-norm or gated post-norm tail entry applied to a general routed branch's F32 output.
 pub(crate) enum GeneralRoutedTailEntry<'a, G: GraphDraft + 'a> {
     PostNorm(G::Binding<'a, post_norm_residual::Entry>),
@@ -159,7 +222,7 @@ impl<'a, G: GraphDraft + 'a> Clone for GeneralRoutedTailEntry<'a, G> {
 
 /// A general routed layer's entries; each projection's by row range.
 pub(crate) struct GeneralRoutedGraphEntries<'a, G: GraphDraft + 'a> {
-    pub select: G::Binding<'a, routed_select::Entry>,
+    pub select: GeneralRoutedSelectEntry<'a, G>,
     pub experts: ExpertEntries<'a, G>,
     pub down: G::Ranged<'a, routed_down::Entry>,
     pub group: G::Binding<'a, routed_group::Entry>,
@@ -196,7 +259,14 @@ impl<'a, G: GraphDraft + 'a> Clone for ExpansionEntry<'a, G> {
 impl<'a> From<&'a GeneralRoutedKernels> for GeneralRoutedGraphEntries<'a, NativeGraph> {
     fn from(kernels: &'a GeneralRoutedKernels) -> Self {
         Self {
-            select: &kernels.select,
+            select: match &kernels.select {
+                GeneralRoutedSelectKernel::Select(kernel) => {
+                    GeneralRoutedSelectEntry::Select(kernel)
+                }
+                GeneralRoutedSelectKernel::PlainRoute(kernel) => {
+                    GeneralRoutedSelectEntry::PlainRoute(kernel)
+                }
+            },
             experts: match &kernels.experts {
                 ExpertKernels::Gated { decode, grouped } => {
                     ExpertEntries::Gated { decode, grouped }
@@ -242,10 +312,16 @@ enum CheckedGeneralRoutedTail {
     GatedPostNorm([(&'static str, Element); 2]),
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum CheckedGeneralRoutedSelect {
+    Select([(&'static str, Element); 4]),
+    PlainRoute([(&'static str, Element); 4]),
+}
+
 /// Entry element assignments from the program binding.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct CheckedGeneralRoutedEntries {
-    select: [(&'static str, Element); 4],
+    select: CheckedGeneralRoutedSelect,
     gate_up: [(&'static str, Element); 3],
     up: [(&'static str, Element); 2],
     experts: [(&'static str, Element); 4],
@@ -290,12 +366,21 @@ impl CheckedGeneralRoutedEntries {
             .unwrap_or((a, a, a));
         let (latent_down, latent_up) = binding.latent.unwrap_or((a, a));
         Self {
-            select: [
-                ("NW", binding.norm),
-                ("RNW", binding.router_norm),
-                ("RW", binding.router),
-                ("A", a),
-            ],
+            select: if binding.plain_input {
+                CheckedGeneralRoutedSelect::PlainRoute([
+                    ("NW", Element::f32()),
+                    ("RW", binding.router),
+                    ("SRW", Element::f32()),
+                    ("A", a),
+                ])
+            } else {
+                CheckedGeneralRoutedSelect::Select([
+                    ("NW", binding.norm),
+                    ("RNW", binding.router_norm),
+                    ("RW", binding.router),
+                    ("A", a),
+                ])
+            },
             gate_up: [("EGW", gate), ("EUW", binding.expert_up), ("A", a)],
             up: [("EUW", binding.expert_up), ("A", a)],
             experts: [
@@ -355,7 +440,14 @@ impl CheckedGeneralRoutedEntries {
     ) -> GeneralRoutedGraphEntries<'_, G> {
         let shape = self.binding.shape;
         GeneralRoutedGraphEntries {
-            select: G::bind(&self.select),
+            select: match &self.select {
+                CheckedGeneralRoutedSelect::Select(els) => {
+                    GeneralRoutedSelectEntry::Select(G::bind(els))
+                }
+                CheckedGeneralRoutedSelect::PlainRoute(els) => {
+                    GeneralRoutedSelectEntry::PlainRoute(G::bind(els))
+                }
+            },
             experts: if shape.experts_expansion.gated {
                 ExpertEntries::Gated {
                     decode: G::bind_ranged(&self.gate_up),
@@ -415,11 +507,12 @@ struct Selection {
     norm: WorkflowTensor,
     router_norm: WorkflowTensor,
     router: WorkflowTensor,
-    bias: WorkflowTensor,
+    bias: Option<WorkflowTensor>,
     expert_scale: WeightScale,
 }
 
 impl Selection {
+    #[allow(clippy::too_many_arguments)]
     fn of<G: GraphDraft>(
         graph: &mut G,
         planned: &(impl PlannedWeights + ?Sized),
@@ -428,22 +521,40 @@ impl Selection {
         constants: &mut Vec<GraphConstant>,
         form: &GeneralRoutedForm,
         shape: &GeneralRoutedNumbers,
+        plain_input: bool,
     ) -> Result<Self, GraphError> {
         let mut weight = |graph: &mut G, kind| weight(graph, planned, scope, kind, weights);
-        let norm = weight(graph, WeightKind::InputNorm)?;
-        let router_norm = match form.router_norm {
-            true => weight(graph, WeightKind::RouterInputNorm)?,
-            false => norm.clone(),
+        let (norm, router_norm) = if plain_input {
+            let empty_norm = GraphConstant::f32_filled(graph, &[Dim::from(0u64)], 0.0)?;
+            let norm_t = empty_norm.port().tensor().clone();
+            constants.push(empty_norm);
+            let zero_shared_router =
+                GraphConstant::f32_filled(graph, std::slice::from_ref(&shape.hidden), 0.0)?;
+            let shared_t = zero_shared_router.port().tensor().clone();
+            constants.push(zero_shared_router);
+            (norm_t, shared_t)
+        } else {
+            let norm = weight(graph, WeightKind::InputNorm)?;
+            let router_norm = match form.router_norm {
+                true => weight(graph, WeightKind::RouterInputNorm)?,
+                false => norm.clone(),
+            };
+            (norm, router_norm)
         };
         let router = weight(graph, WeightKind::Router)?;
-        let bias = match form.bias {
-            true => weight(graph, WeightKind::RouterSelectionBias)?,
-            false => {
-                let constant = GraphConstant::f32_filled(graph, std::slice::from_ref(&shape.experts), 0.0)?;
-                let tensor = constant.port().tensor().clone();
-                constants.push(constant);
-                tensor
-            }
+        let bias = if plain_input {
+            None
+        } else {
+            Some(match form.bias {
+                true => weight(graph, WeightKind::RouterSelectionBias)?,
+                false => {
+                    let constant =
+                        GraphConstant::f32_filled(graph, std::slice::from_ref(&shape.experts), 0.0)?;
+                    let tensor = constant.port().tensor().clone();
+                    constants.push(constant);
+                    tensor
+                }
+            })
         };
         let stored = form
             .expert_scale
@@ -465,7 +576,28 @@ impl Selection {
 
     /// The selection's dimensions over `rows` rows.
     fn dimensions(&self, shape: &GeneralRoutedNumbers, rows: &Dim) -> Vec<(&'static str, Dim)> {
-        [shape.select_dimensions(rows).as_slice(), &[("ES", self.expert_scale.extent.clone())]].concat()
+        [
+            shape.select_dimensions(rows).as_slice(),
+            &[("ES", self.expert_scale.extent.clone())],
+        ]
+        .concat()
+    }
+
+    /// The selection's dimensions over `rows` rows for `routed_route` (`PT = 1, NM = 0`).
+    fn plain_route_dimensions(
+        &self,
+        shape: &GeneralRoutedNumbers,
+        rows: &Dim,
+    ) -> Vec<(&'static str, Dim)> {
+        [
+            shape.select_dimensions(rows).as_slice(),
+            &[
+                ("PT", Dim::from(1u64)),
+                ("NM", Dim::from(0u64)),
+                ("ES", self.expert_scale.extent.clone()),
+            ],
+        ]
+        .concat()
     }
 
     /// The selection of `residual`'s rows into `routes` and their `weights`:
@@ -474,7 +606,7 @@ impl Selection {
     fn select<'a, G: GraphDraft + 'a>(
         &self,
         graph: &mut G,
-        entry: G::Binding<'a, routed_select::Entry>,
+        entry: GeneralRoutedSelectEntry<'a, G>,
         residual: &WorkflowTensor,
         [routes, weights]: [&mut NativePort; 2],
         form: &GeneralRoutedForm,
@@ -482,27 +614,55 @@ impl Selection {
         rows: &Dim,
         epsilon: Argument<f32>,
     ) -> Result<WorkflowTensor, GraphError> {
-        Ok(graph
-            .enqueue(
-                entry,
-                &self.dimensions(shape, rows),
-                routed_select::WorkflowArgs {
-                    residual: residual.into(),
-                    norm: (&self.norm).into(),
-                    router_norm: (&self.router_norm).into(),
-                    router: (&self.router).into(),
-                    bias: (&self.bias).into(),
-                    expert_scale: (&self.expert_scale.tensor).into(),
-                    routes: routes.tensor_mut().into(),
-                    weights: weights.tensor_mut().into(),
-                    epsilon,
-                    score: scalar(&shape.score, "a route's score code")?,
-                    normalization: scalar(&shape.normalization, "a route's normalization code")?,
-                    normalization_epsilon: form.normalization_epsilon.f32(),
-                    scale: form.scale.f32(),
-                },
-            )?
-            .value)
+        match entry {
+            GeneralRoutedSelectEntry::Select(entry) => {
+                let bias = self
+                    .bias
+                    .as_ref()
+                    .ok_or("routed_select requires selection bias")?;
+                Ok(graph
+                    .enqueue(
+                        entry,
+                        &self.dimensions(shape, rows),
+                        routed_select::WorkflowArgs {
+                            residual: residual.into(),
+                            norm: (&self.norm).into(),
+                            router_norm: (&self.router_norm).into(),
+                            router: (&self.router).into(),
+                            bias: bias.into(),
+                            expert_scale: (&self.expert_scale.tensor).into(),
+                            routes: routes.tensor_mut().into(),
+                            weights: weights.tensor_mut().into(),
+                            epsilon,
+                            score: scalar(&shape.score, "a route's score code")?,
+                            normalization: scalar(&shape.normalization, "a route's normalization code")?,
+                            normalization_epsilon: form.normalization_epsilon.f32(),
+                            scale: form.scale.f32(),
+                        },
+                    )?
+                    .value)
+            }
+            GeneralRoutedSelectEntry::PlainRoute(entry) => {
+                let normalize = Argument::from(i32::from(shape.normalization.pin() != 0));
+                Ok(graph
+                    .enqueue(
+                        entry,
+                        &self.plain_route_dimensions(shape, rows),
+                        routed_route::WorkflowArgs {
+                            residual: residual.into(),
+                            norm: (&self.norm).into(),
+                            router: (&self.router).into(),
+                            shared_router: (&self.router_norm).into(),
+                            routes: routes.tensor_mut().into(),
+                            scores: weights.tensor_mut().into(),
+                            eps: epsilon,
+                            normalize,
+                            expert_scale: (&self.expert_scale.tensor).into(),
+                        },
+                    )?
+                    .r0)
+            }
+        }
     }
 }
 
@@ -1323,7 +1483,7 @@ fn combine<'a, G: GraphDraft + 'a>(
 fn unified_decode_general<'a, G: GraphDraft + 'a, W: PlannedWeights + ?Sized>(
     graph: &mut G,
     layer: &mut StreamedLayer<'_, 'a, G, W>,
-    select: G::Binding<'a, routed_select::Entry>,
+    select: GeneralRoutedSelectEntry<'a, G>,
     experts: ExpertEntries<'a, G>,
     down: G::Ranged<'a, routed_down::Entry>,
     shared: Option<(ExpansionEntry<'a, G>, TailEntries<'a, G, dense_output::Entry>)>,
@@ -1349,21 +1509,34 @@ fn unified_decode_general<'a, G: GraphDraft + 'a, W: PlannedWeights + ?Sized>(
         return Err("streamed unified decode does not support forced router probe".into());
     }
     let mut stacks = ExpertStacks::of(graph, planned, scope, weights, constants, form, part)?;
-    let selection = Selection::of(graph, planned, scope, weights, constants, form, shape)?;
-    let dimensions = selection.dimensions(shape, rows);
-    let mut routes = graph.local_for(select, "routes", &dimensions)?;
-    let mut route_weights = graph.local_for(select, "weights", &dimensions)?;
-    let _ = super::apply_routed_probe(
+    // `routed_select_streamed` always expects the general selection signature
+    // (including a materialized zero f32 bias when `!form.bias`), so never
+    // elide the bias or pass `PT`/`NM` plain-route dims on the streamed path.
+    let selection = Selection::of(
         graph,
-        select,
+        planned,
+        scope,
+        weights,
+        constants,
+        form,
+        shape,
+        false,
+    )?;
+    let dimensions = selection.dimensions(shape, rows);
+    let mut routes = select.local_routes(graph, &dimensions)?;
+    let mut route_weights = select.local_weights(graph, &dimensions)?;
+    let _ = select.apply_probe(
+        graph,
         &dimensions,
         &routes,
         &route_weights,
-        "weights",
         probe,
         probe_out,
     )?;
     let Selection { norm, router_norm, router, bias, expert_scale } = &selection;
+    let bias = bias
+        .as_ref()
+        .ok_or("streamed general routed select requires selection bias")?;
     let BankRoute::General { select: route, .. } = layer.route() else {
         return Err("a general layer's bank holds another form's route".into());
     };
@@ -2330,14 +2503,27 @@ pub(crate) fn general_routed_with_probe<'a, G: GraphDraft + 'a>(
         (None, _) if !scratch => {}
         (Some(Split::Front(crossing)), layer) if !decode => {
             let residual = residual.ok_or("a routed Front reads no residual")?;
-            let selection = Selection::of(graph, planned, scope, weights, constants, form, shape)?;
+            let selection = Selection::of(
+                graph,
+                planned,
+                scope,
+                weights,
+                constants,
+                form,
+                shape,
+                select.is_plain(),
+            )?;
             let Crossing { routes, weights: route_weights, normalized: into, .. } = crossing;
             let (masked_routes, normalized) = if let Some(own) = owned {
                 if own.rebase {
                     return Err("streamed general routed Front requires global-ID ownership (rebase = false)".into());
                 }
-                let dimensions = selection.dimensions(shape, rows);
-                let mut routes_local = graph.local_for(select, "routes", &dimensions)?;
+                let dimensions = if select.is_plain() {
+                    selection.plain_route_dimensions(shape, rows)
+                } else {
+                    selection.dimensions(shape, rows)
+                };
+                let mut routes_local = select.local_routes(graph, &dimensions)?;
                 let normalized =
                     selection.select(graph, select, residual, [&mut routes_local, route_weights], form, shape, rows, epsilon)?;
                 let masked = own.filter_routes(graph, rows, &shape.selected, routes_local.tensor())?;
@@ -2383,17 +2569,28 @@ pub(crate) fn general_routed_with_probe<'a, G: GraphDraft + 'a>(
     let mut stacks = ExpertStacks::of(graph, planned, scope, weights, constants, form, part)?;
     if !decode {
         let residual = residual.ok_or("a routed prefill layer reads no residual")?;
-        let selection = Selection::of(graph, planned, scope, weights, constants, form, shape)?;
-        let dimensions = selection.dimensions(shape, rows);
-        let mut routes = graph.local_for(select, "routes", &dimensions)?;
-        let mut route_weights = graph.local_for(select, "weights", &dimensions)?;
-        let (effective_routes, effective_weights) = super::apply_routed_probe(
+        let selection = Selection::of(
             graph,
-            select,
+            planned,
+            scope,
+            weights,
+            constants,
+            form,
+            shape,
+            select.is_plain(),
+        )?;
+        let dimensions = if select.is_plain() {
+            selection.plain_route_dimensions(shape, rows)
+        } else {
+            selection.dimensions(shape, rows)
+        };
+        let mut routes = select.local_routes(graph, &dimensions)?;
+        let mut route_weights = select.local_weights(graph, &dimensions)?;
+        let (effective_routes, effective_weights) = select.apply_probe(
+            graph,
             &dimensions,
             &routes,
             &route_weights,
-            "weights",
             probe,
             probe_out,
         )?;
@@ -2464,17 +2661,29 @@ pub(crate) fn general_routed_with_probe<'a, G: GraphDraft + 'a>(
     }
     let residual = residual.ok_or("a routed decode layer reads no residual")?;
     let (routes_tensor, weights_tensor, base, input, reads, experts_read, mut waiting) = {
-            let selection = Selection::of(graph, planned, scope, weights, constants, form, shape)?;
-            let dimensions = selection.dimensions(shape, rows);
-            let mut routes = graph.local_for(select, "routes", &dimensions)?;
-            let mut route_weights = graph.local_for(select, "weights", &dimensions)?;
-            let (effective_routes, effective_weights) = super::apply_routed_probe(
+            let plain_input = streamed.is_none() && select.is_plain();
+            let selection = Selection::of(
                 graph,
-                select,
+                planned,
+                scope,
+                weights,
+                constants,
+                form,
+                shape,
+                plain_input,
+            )?;
+            let dimensions = if plain_input {
+                selection.plain_route_dimensions(shape, rows)
+            } else {
+                selection.dimensions(shape, rows)
+            };
+            let mut routes = select.local_routes(graph, &dimensions)?;
+            let mut route_weights = select.local_weights(graph, &dimensions)?;
+            let (effective_routes, effective_weights) = select.apply_probe(
+                graph,
                 &dimensions,
                 &routes,
                 &route_weights,
-                "weights",
                 probe,
                 probe_out,
             )?;
@@ -2486,6 +2695,9 @@ pub(crate) fn general_routed_with_probe<'a, G: GraphDraft + 'a>(
             let (routes_tensor, normalized, reads, experts_read, waiting) = match &mut streamed {
                 Some(layer) => {
                     let Selection { norm, router_norm, router, bias, expert_scale } = &selection;
+    let bias = bias
+        .as_ref()
+        .ok_or("streamed general routed select requires selection bias")?;
                     let BankRoute::General { select: route, .. } = layer.route() else {
                         return Err("a general layer's bank holds another form's route".into());
                     };

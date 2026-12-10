@@ -1669,6 +1669,7 @@ pub(crate) fn feed_forward_slot(
         FeedForward::GeneralRouted(operator) => Slot::GeneralRouted(routed::binding(
             operator,
             sublayer.output,
+            matches!(sublayer.input, Some(SublayerSource::Mix(_))),
             hidden,
             local,
             local_scalable,

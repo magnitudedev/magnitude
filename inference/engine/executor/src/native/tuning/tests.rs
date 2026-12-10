@@ -5563,6 +5563,7 @@ fn expert_owned_routed_kernels_separate_global_and_local_experts() {
             input_basis: false,
         },
         norm: bf16,
+        plain_input: false,
         router_norm: bf16,
         router: bf16,
         expert_gate: Some(bf16),

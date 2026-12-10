@@ -483,8 +483,11 @@ impl GeneralRoutedNumbers {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct GeneralRoutedBinding {
     pub shape: GeneralRoutedShape,
-    /// The sublayer's input RMS weight.
+    /// The sublayer's input RMS weight (`Element::f32()` when `plain_input` is true).
     pub norm: Element,
+    /// `true` iff the sublayer reads directly from a normless HyperConnection
+    /// mix site (`InputForm::PLAIN`, no `WeightKind::InputNorm`).
+    pub plain_input: bool,
     /// The router's own input norm, else `norm`.
     pub router_norm: Element,
     pub router: Element,
@@ -740,13 +743,18 @@ pub(super) fn fused_binding(
 pub(super) fn binding(
     routed: &RoutedFfn,
     output: &OutputForm,
+    plain_input: bool,
     hidden: u64,
     lookup: impl Fn(WeightKind) -> Result<Element, PlanError>,
     scalable: impl Fn(WeightKind) -> Result<ScalableWeight, PlanError>,
     activation: Element,
 ) -> Result<GeneralRoutedBinding, PlanError> {
     let shape = GeneralRoutedShape::of(hidden, routed)?;
-    let norm = lookup(WeightKind::InputNorm)?;
+    let norm = if plain_input {
+        Element::f32()
+    } else {
+        lookup(WeightKind::InputNorm)?
+    };
     let mut scales = GeneralRoutedScales::default();
     let expert_gate = shape
         .experts_expansion
@@ -808,6 +816,7 @@ pub(super) fn binding(
     Ok(GeneralRoutedBinding {
         shape,
         norm,
+        plain_input,
         router_norm: if shape.router_norm {
             lookup(WeightKind::RouterInputNorm)?
         } else {

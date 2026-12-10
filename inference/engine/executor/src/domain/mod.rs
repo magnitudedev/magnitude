@@ -69,7 +69,7 @@ pub use state::{LoadCharge, StateBytes, StoreAllocation, StoreStateBytes};
 pub use state::{SlotRelease, StateShrink, StateYield};
 pub use target::TargetHostTiming;
 pub(crate) use target::{
-    AppendedRuns, accepted_history, cached_causal_domain, indexer_history,
+    AppendedRuns, accepted_history, advance_blocks, cached_causal_domain, indexer_history,
 };
 
 use std::{

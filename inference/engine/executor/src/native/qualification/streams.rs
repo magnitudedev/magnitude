@@ -520,7 +520,27 @@ fn qualify_stream_binding(
             &label,
         )?;
     }
-    Ok(())
+    let ones = |extents: &[u64]| semantic_ones(charges, Element::f32(), extents, entry, &label);
+    let one_hot: Vec<f32> = (0..s).map(|at| if at == 0 { 1.0 } else { 0.0 }).collect();
+    let extracted = kernels
+        .extract
+        .call(charges, stream_collapse::Args {
+            hidden: &hidden,
+            pre: &semantic_f32(charges, &[1, s], &one_hot, entry, &label)?,
+        })
+        .map_err(|error| qualification_dynamic("stream_collapse", &label, error))?
+        .value;
+    require_f32_near(&extracted, &vec![1.0; h as usize], "stream_collapse", &label)?;
+    let joined = kernels
+        .join
+        .call(charges, stream_join::Args {
+            residual: &streams,
+            y: &ones(&[1, h])?,
+            inject: &ones(&[1, s])?,
+        })
+        .map_err(|error| qualification_dynamic("stream_join", &label, error))?
+        .value;
+    require_f32_near(&joined, &vec![2.0; (s * h) as usize], "stream_join", &label)
 }
 
 /// A Sinkhorn binding's entries, on one row of ones streams `[S, H]` with
@@ -596,7 +616,20 @@ fn qualify_sinkhorn_binding(
         })
         .map_err(|error| qualification_dynamic("stream_join", &label, error))?
         .value;
-    require_f32_near(&joined, &vec![s as f32 + 1.0; (s * h) as usize], "stream_join", &label)
+    require_f32_near(&joined, &vec![s as f32 + 1.0; (s * h) as usize], "stream_join", &label)?;
+    if previous == 0 {
+        let one_hot: Vec<f32> = (0..s).map(|at| if at == 0 { 1.0 } else { 0.0 }).collect();
+        let extracted = kernels
+            .extract
+            .call(charges, stream_collapse::Args {
+                hidden: &view(&streams, &[1, s, h], entry, &label)?,
+                pre: &semantic_f32(charges, &[1, s], &one_hot, entry, &label)?,
+            })
+            .map_err(|error| qualification_dynamic("stream_collapse", &label, error))?
+            .value;
+        require_f32_near(&extracted, &vec![1.0; h as usize], "stream_collapse", &label)?;
+    }
+    Ok(())
 }
 
 /// The widening of embedded rows into `streams` streams of `hidden`.

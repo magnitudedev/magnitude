@@ -2317,8 +2317,8 @@ fn resolve_search_target(
     let (opened, group_links) =
         if let Some(unsupported) = sharded_mesh_unsupported_output_form(&manifest.definition) {
             tracing::info!(
-                output_form = unsupported,
-                "sharded multi-device search ineligible for {unsupported} output form; falling back to single-device search"
+                unsupported_feature = unsupported,
+                "sharded multi-device search ineligible for {unsupported}; falling back to single-device search"
             );
             (Vec::new(), std::collections::BTreeMap::new())
         } else {
@@ -7159,13 +7159,48 @@ mod tests {
         // Standard Residual form is eligible for multi-device.
         assert_eq!(sharded_mesh_unsupported_feature(&manifest.definition), None);
 
-        // Qwen4Exp (LowRankGated HyperConnections + QSA pooled selection) is gated
-        // before multi-device link probing until ShardedMeshExecutor implements them.
+        // Qwen4Exp (LowRankGated HyperConnections + GatedDelta) and GLM5Next-style
+        // source-0 PooledSelectionAttention are now eligible for ShardedMeshExecutor.
         let qwen4_def = magnitude_executor::fixtures::qwen4exp_fixture_definition();
-        assert_eq!(
-            sharded_mesh_unsupported_feature(&qwen4_def),
-            Some("HyperConnections(LowRankGated)")
-        );
+        assert_eq!(sharded_mesh_unsupported_feature(&qwen4_def), None);
+
+        let mut glm5next_def = manifest.definition.clone();
+        if let magnitude_family_contracts::Operator::Attention(attn) =
+            &mut glm5next_def.decoder.blocks[0].sublayers[0].op
+        {
+            let h = glm5next_def.decoder.hidden;
+            attn.history[0].reads = magnitude_family_contracts::HistoryReads::Selected(
+                magnitude_family_contracts::Selection::Own(Box::new(
+                    magnitude_family_contracts::Indexer {
+                        heads: 2,
+                        width: 16,
+                        top: 4,
+                        scale: 1.0,
+                        query: magnitude_family_contracts::IndexerQuery {
+                            input: magnitude_family_contracts::IndexerInput::Hidden,
+                            projection: WeightDescriptor::stored("blk.0.idx_q", vec![32, h]),
+                            norm: magnitude_family_contracts::HeadNorm::None,
+                            rounding: magnitude_family_contracts::RowRounding::None,
+                        },
+                        head_weights: magnitude_family_contracts::HeadWeights::Uniform,
+                        keys: magnitude_family_contracts::IndexerKeys::Pooled(
+                            magnitude_family_contracts::PooledRows {
+                                rate: 4,
+                                projection: WeightDescriptor::stored("blk.0.idx_k", vec![16, h]),
+                                pool: magnitude_family_contracts::Pool::Mean,
+                                norm: magnitude_family_contracts::PoolNorm::Pooled(RmsNorm {
+                                    weight: WeightDescriptor::stored("blk.0.idx_kn", vec![16]),
+                                    epsilon: 1e-6,
+                                }),
+                                rounding: magnitude_family_contracts::RowRounding::None,
+                            },
+                        ),
+                        candidates: magnitude_family_contracts::Candidates::All,
+                    },
+                )),
+            );
+        }
+        assert_eq!(sharded_mesh_unsupported_feature(&glm5next_def), None);
 
         let hidden = manifest.definition.decoder.hidden;
         let norm = RmsNorm {
@@ -7193,10 +7228,25 @@ mod tests {
             None
         );
 
-        // Genuinely unsupported features (e.g. HyperConnections(LowRankGated)) must still
-        // skip multi-device link discovery cleanly.
+        // Genuinely unsupported features (e.g. ShortConv) must still skip
+        // multi-device link discovery cleanly.
         let mut gated_manifest = manifest.clone();
-        gated_manifest.definition = qwen4_def;
+        gated_manifest.definition.decoder.blocks[0].sublayers[0].op =
+            magnitude_family_contracts::Operator::ShortConv(Box::new(
+                magnitude_family_contracts::ShortConv {
+                    channels: hidden,
+                    width: 3,
+                    input_gate: WeightDescriptor::stored("blk.0.sc.b", vec![hidden, hidden]),
+                    output_gate: WeightDescriptor::stored("blk.0.sc.c", vec![hidden, hidden]),
+                    value: WeightDescriptor::stored("blk.0.sc.x", vec![hidden, hidden]),
+                    convolution: WeightDescriptor::stored("blk.0.sc.conv", vec![hidden, 3]),
+                    output: WeightDescriptor::stored("blk.0.sc.out", vec![hidden, hidden]),
+                },
+            ));
+        assert_eq!(
+            sharded_mesh_unsupported_feature(&gated_manifest.definition),
+            Some("ShortConv")
+        );
         let links = discover_and_measure_group_links(
             &catalog,
             &gated_manifest,
@@ -7206,7 +7256,7 @@ mod tests {
         .unwrap();
         assert!(
             links.is_empty(),
-            "HyperConnections(LowRankGated) must skip multi-device link discovery"
+            "ShortConv must skip multi-device link discovery"
         );
     }
 

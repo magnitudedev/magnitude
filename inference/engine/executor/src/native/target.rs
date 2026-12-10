@@ -367,11 +367,16 @@ pub enum MixingKernels {
 }
 
 /// A block's hyper-connection streams (`operators::streams`): its mix
-/// sites' entries, and the widening of the embedded rows (`repeat`).
+/// sites' entries, the widening of the embedded rows (`repeat`), the stream
+/// join (`H, SN=S, IN=join_width()`), and the single-stream extractor
+/// (`stream_collapse` at `H, S, P=1`) used by sharded sublayers for both
+/// low-rank and Sinkhorn mixing (including `SinkhornExit::Mean`).
 #[derive(Clone, Debug)]
 pub struct StreamsKernels {
     pub mixing: MixingKernels,
     pub repeat: NativeKernel<magnitude_kernels::repeat_rows::Entry>,
+    pub join: NativeKernel<magnitude_kernels::stream_join::Entry>,
+    pub extract: NativeKernel<magnitude_kernels::stream_collapse::Entry>,
 }
 
 /// The distinct streams entries of a program, each prepared once for every
@@ -381,12 +386,18 @@ pub struct StreamsEntryKernels {
     pub(super) down: HashMap<MixDownBinding, RangedKernels<magnitude_kernels::stream_mix_down::Entry>>,
     pub(super) up: HashMap<MixUpBinding, RangedKernels<magnitude_kernels::stream_mix_up::Entry>>,
     pub(super) sinkhorn: HashMap<SinkhornBinding, SinkhornKernels>,
+    pub(super) join: HashMap<(u64, u64, u64), NativeKernel<magnitude_kernels::stream_join::Entry>>,
+    pub(super) extract: HashMap<(u64, u64), NativeKernel<magnitude_kernels::stream_collapse::Entry>>,
     pub(super) repeat: Option<NativeKernel<magnitude_kernels::repeat_rows::Entry>>,
 }
 
 impl StreamsEntryKernels {
     /// The entries of `binding`'s sites; none when any was not prepared.
     pub(super) fn kernels(&self, binding: BlockStreams) -> Option<StreamsKernels> {
+        let (h, s, join_w) = match binding {
+            BlockStreams::LowRank(b) => (b.geometry.hidden, b.geometry.streams, b.geometry.streams),
+            BlockStreams::Sinkhorn(b) => (b.hidden, b.streams, b.streams + b.streams * b.streams),
+        };
         Some(StreamsKernels {
             mixing: match binding {
                 BlockStreams::LowRank(binding) => MixingKernels::LowRank(
@@ -403,6 +414,8 @@ impl StreamsEntryKernels {
                 BlockStreams::Sinkhorn(binding) => MixingKernels::Sinkhorn(self.sinkhorn.get(&binding)?.clone()),
             },
             repeat: self.repeat.clone()?,
+            join: self.join.get(&(h, s, join_w))?.clone(),
+            extract: self.extract.get(&(h, s))?.clone(),
         })
     }
 }
@@ -863,11 +876,21 @@ pub enum RecurrentStepKernels {
     },
 }
 
+/// The routing/selection entry of a general routed feed-forward:
+/// `routed_select` when the sublayer applies an input RMSNorm, or
+/// `routed_route` (`PT = 1, NM = 0`) when the sublayer reads directly from a
+/// normless HyperConnection mix site (`InputForm::PLAIN`).
+#[derive(Clone, Debug)]
+pub enum GeneralRoutedSelectKernel {
+    Select(NativeKernel<routed_select::Entry>),
+    PlainRoute(NativeKernel<routed_route::Entry>),
+}
+
 /// A general routed feed-forward (`operators::routed`); each projection's
 /// kernels by row range.
 #[derive(Clone, Debug)]
 pub struct GeneralRoutedKernels {
-    pub select: NativeKernel<routed_select::Entry>,
+    pub select: GeneralRoutedSelectKernel,
     pub experts: ExpertKernels,
     /// Decode rows: the weighted down projections onto the base.
     pub down: RangedKernels<routed_down::Entry>,

@@ -1124,6 +1124,18 @@ impl StateStorePlan {
         Some((find(false)?, find(true)?))
     }
 
+    /// The `(window_domain, block_domain)` IDs of target block `block`'s
+    /// source-0 indexer (`LayerRef::IndexKeys { block, part: 0 }`).
+    pub fn indexer_domain_ids(
+        &self,
+        block: u32,
+    ) -> Option<(HistoryDomainId, HistoryDomainId)> {
+        let layer = LayerRef::IndexKeys { block, part: 0 };
+        let window = self.produced_domain(layer, false)?.0;
+        let blocks = self.produced_domain(layer, true)?.0;
+        Some((HistoryDomainId(window), HistoryDomainId(blocks)))
+    }
+
     /// The domains of target block `block`'s pooled source `part`
     /// (`LayerRef::Pooled`), as `StateStore::produced_domains` binds them: the
     /// Window of its incomplete group (none at rate 1) and the Block of its

@@ -2028,6 +2028,7 @@ mod tests {
                 input_basis: false,
             },
             norm: bf16,
+            plain_input: false,
             router_norm: bf16,
             router: bf16,
             expert_gate: None,
@@ -2053,7 +2054,7 @@ mod tests {
             ("RHT", 0),
         ];
         let resident = GeneralRoutedKernels {
-            select: prepare(&device, routed_select::native_entry_with(routed_select::Elements { NW: bf16, RNW: bf16, RW: bf16, A: bf16 }), &statics),
+            select: GeneralRoutedSelectKernel::Select(prepare(&device, routed_select::native_entry_with(routed_select::Elements { NW: bf16, RNW: bf16, RW: bf16, A: bf16 }), &statics)),
             experts: ExpertKernels::Plain {
                 decode: every_row(
                     prepare(&device, routed_up::native_entry_with(routed_up::Elements { EUW: q8, A: bf16 }), &statics),

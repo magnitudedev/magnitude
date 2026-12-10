@@ -337,7 +337,10 @@ impl EntryTuning for RoutedRouteTuning {
                     )?,
                     norm: inputs.input_norm(scope, WeightKind::InputNorm, self.norm, norm)?,
                     router: inputs.weight(scope, WeightKind::Router)?,
-                    shared_router: inputs.weight(scope, WeightKind::SharedRouter)?,
+                    shared_router: match inputs.weight(scope, WeightKind::SharedRouter) {
+                        Ok(t) => t,
+                        Err(_) => inputs.scratch(Element::f32(), &[shape.hidden])?,
+                    },
                     routes: inputs.state(routes, 0..rows)?,
                     scores: inputs.state(scores, 0..rows)?,
                     epsilon: self.epsilon,

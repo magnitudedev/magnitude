@@ -345,8 +345,7 @@ impl MeshStateStore {
         &self.placement
     }
 
-    #[cfg(test)]
-    fn rank_store(&self, rank: usize) -> &Rc<StateStore> {
+    pub fn rank_store(&self, rank: usize) -> &Rc<StateStore> {
         &self.ranks.get(rank).expect("rank in bounds").store
     }
 
