@@ -118,7 +118,8 @@ pub(crate) use parks::{ParkKind, ParkSite, Parks};
 pub(crate) use passes::{DEPTHS, Measured, MIN_VERIFY_SAMPLES, PLAIN_REPROBE_INTERVAL, VERIFY_REPROBE_INTERVAL};
 pub(in crate::experts) use link::Copier;
 pub(crate) use resize::{Candidates, Evicted, Evicting, Join, ShrinkOutcome};
-pub(crate) use steps::{AheadOf, DecodeRow, ExpertStep, PromptRoutes, ScratchGroup, Recording, Step, StepFailure, StepRoute, StepTiming, low_word};
+pub(in crate::experts) use resize::CommittedGroupRehome;
+pub(crate) use steps::{AheadOf, DecodeRow, ExpertStep, GroupServing, PromptRoutes, ScratchGroup, Recording, Step, StepFailure, StepRoute, StepTiming, low_word};
 pub use routes::{RecordedRoutes, RoutedStep};
 pub use telemetry::{ExpertCosts, GroupCost, GroupLayer, LayerTimeline, Span, StepTimeline, LayerCost, LayerExperts, StepCost, STEP_TRACE};
 
@@ -1276,6 +1277,7 @@ impl Watcher {
             ),
             link: LinkMover::new(),
             asked: None,
+            rehoming: false,
             opened: Instant::now(),
             complete: false,
             lines: None,

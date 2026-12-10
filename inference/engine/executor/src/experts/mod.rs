@@ -57,7 +57,7 @@ pub(crate) fn decode_dma_enabled(backend: seismic::BackendName) -> bool {
 }
 
 mod bank;
-pub(crate) use bank::UnifiedDecodeFlight;
+pub(crate) use bank::{HomeImporter, HomeRegionImport, HomeStackImport, UnifiedDecodeFlight};
 mod compute;
 mod conveyor;
 mod copies;
@@ -93,7 +93,7 @@ pub use site::{SITE_TERM_NAMES, SiteServed};
 #[cfg(test)]
 pub(crate) use site::{Answered, ExpertValues, reference as site_reference};
 pub(crate) use exchange::ExchangeTable;
-pub(crate) use watcher::{AheadOf, DecodeRow, DEPTHS, Measured, MIN_VERIFY_SAMPLES, PLAIN_REPROBE_INTERVAL, VERIFY_REPROBE_INTERVAL, ParkKind, ParkSite, Parks, ScratchGroup, Step};
+pub(crate) use watcher::{AheadOf, DecodeRow, DEPTHS, GroupServing, Measured, MIN_VERIFY_SAMPLES, PLAIN_REPROBE_INTERVAL, VERIFY_REPROBE_INTERVAL, ParkKind, ParkSite, Parks, ScratchGroup, Step};
 pub(crate) use bank::ChainServing;
 pub(crate) use bank::derived;
 #[cfg(any(test, feature = "fixtures"))]

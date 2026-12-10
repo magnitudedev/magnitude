@@ -222,6 +222,22 @@ impl Stores {
         store.add_slabs(need, seismic::SlabFill::Unwritten)
     }
 
+    /// Number of routed regions stored per slot in `group`.
+    pub(in crate::experts) fn region_count(&self, group: usize) -> usize {
+        self.record_bytes[group].len()
+    }
+
+    /// Permute backed slots of `group` at a quiet step boundary (`steps_idle()`).
+    pub(in crate::experts) fn permute_slots(
+        &self,
+        group: usize,
+        moves: &[(usize, usize)],
+        scratch_slot: Option<usize>,
+        charges: &seismic::Charges,
+    ) -> Result<(), TensorError> {
+        self.group(group).permute_slots(moves, scratch_slot, charges)
+    }
+
     /// Alias `count` tail decode-stage scratch slots starting at `start_slot`
     /// (`plan.records(group)`) onto the shared global backing tensor `backing`
     /// (stride `slot_stride_bytes >= group_granule`), outside the group's pool
@@ -979,7 +995,7 @@ impl ExpertBank {
                 "elastic device bank growth is forbidden during BankPhase::Loading; call seal_load(LoadComplete) first",
             ));
         }
-        if self.plan.whole() {
+        if self.plan.resident {
             return Ok(self.slots());
         }
         let ledger = ledgers.of(BankTier::Bank);
@@ -1027,6 +1043,9 @@ impl ExpertBank {
         }
         let landed = self.slots();
         self.cache.fit(BankHolding::Experts, self.above_floor(BankTier::Bank, landed));
+        if self.needs_rehome() {
+            self.rehome_and_fill_homes(ledgers).map_err(DomainError::invariant)?;
+        }
         Ok(landed)
     }
 
@@ -1084,8 +1103,13 @@ impl ExpertBank {
         }
         let counts = &self.counts;
         let at = self.slots();
+        if self.needs_rehome() && self.watcher.shared().in_gap() {
+            if self.rehome_and_fill_homes(ledgers).map_err(DomainError::invariant)? {
+                changed = true;
+            }
+        }
         let mut targets = Vec::with_capacity(2);
-        if !self.plan.whole() {
+        if !self.plan.resident {
             let bank_block = self.plan.tier_block_bytes(BankTier::Bank);
             let floor = counts.floor();
             targets.push(crate::experts::derived::HoldingTarget {
@@ -1127,7 +1151,7 @@ impl ExpertBank {
                     host_block,
                     ceiling,
                     bound,
-                    self.plan.whole_at(at),
+                    self.plan.whole_at(at) && self.all_whole_published(),
                 ),
                 charge: Box::new(move |slots| counts.host_charge(slots)),
             });
@@ -1249,10 +1273,10 @@ impl ExpertBank {
         if !self.is_serving() {
             return false;
         }
-        if self.resizing() || self.host_growing() || self.host_backing() {
+        if self.resizing() || self.host_growing() || self.host_backing() || self.needs_rehome() {
             return true;
         }
-        if !self.plan.whole() {
+        if !self.plan.resident {
             let at = self.slots();
             let floor = self.counts.floor();
             if at < self.plan.ceiling
@@ -1315,7 +1339,10 @@ impl ExpertBank {
                 "elastic host-tier backing is forbidden during BankPhase::Loading; call seal_load(LoadComplete) after load and warmup complete",
             ));
         }
-        if !self.has_planned_host_tier() || self.host_backing_started.swap(true, Ordering::AcqRel) {
+        if !self.has_planned_host_tier()
+            || (self.plan.whole_at(self.slots()) && self.all_whole_published())
+            || self.host_backing_started.swap(true, Ordering::AcqRel)
+        {
             return Ok(());
         }
         let trimmed = seismic::return_freed_pages();

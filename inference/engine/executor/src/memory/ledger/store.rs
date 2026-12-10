@@ -873,6 +873,24 @@ impl DeviceLedgers {
         Ok(MeasurementCharges { charges, _held: held })
     }
 
+    /// Mint temporary [`seismic::Charges`] for bounded transient allocations
+    /// (such as idle-boundary rehome wave-copy scratch or `<= 16 MiB` disk
+    /// import upload buffers) whose backing tensors drop before `f` returns.
+    pub fn with_transient_charges<T>(
+        &self,
+        device: &seismic::Device,
+        kind: CommittedKind,
+        f: impl FnOnce(&seismic::Charges) -> T,
+    ) -> T {
+        let charges = device.charges(|store| {
+            let ledger = self
+                .keeping(store)
+                .unwrap_or_else(|| panic!("invariant violated: device reaches {store:?}, a store its ledgers do not keep"));
+            Arc::new(ledger.growing(kind))
+        });
+        f(&charges)
+    }
+
     /// The ledger of the store `tier` lies in.
     pub fn of(&self, tier: BankTier) -> &Ledger {
         match tier {

@@ -124,6 +124,7 @@ impl ExpertBank {
             pools,
             (changes, host_backing),
             true,
+            None,
         )
     }
 
@@ -141,6 +142,7 @@ impl ExpertBank {
         pools: LoadPools,
         (changes, host_backing): (std::sync::Arc<crate::memory::ledger::Changes>, Option<crate::memory::ledger::Claim>),
         place_process: bool,
+        home_importer: Option<Arc<super::HomeImporter>>,
     ) -> Result<Arc<Self>, crate::residency::WeightImportError> {
         // A layer whose CPU site its qualification refused serves every miss
         // over the link: never silently, and with why.
@@ -572,6 +574,7 @@ impl ExpertBank {
             transport,
             decode_reactor,
             mirror,
+            home_importer,
             phase: std::sync::atomic::AtomicU8::new(super::PHASE_LOADING),
         };
         let bank = Arc::new(bank);
@@ -1089,10 +1092,11 @@ fn watch(
             });
         }
         let stage_bases: Vec<u64> = (0..plan.groups().len()).map(|g| plan.records(g)).collect();
+        let has_tail_stage = plan.shared_decode_stage_spec().is_some();
         let stage_slots_per_layer: Vec<u32> = plan
             .layers()
             .iter()
-            .map(|layer| plan.decode_stage_slots(layer.group) as u32)
+            .map(|layer| if has_tail_stage { plan.decode_stage_slots(layer.group) as u32 } else { 0 })
             .collect();
         let file_tables: Vec<ExchangeTable> = watched.iter().map(|layer| layer.file.clone()).collect();
         let draft_layers: Vec<bool> = watched.iter().map(|layer| layer.draft).collect();

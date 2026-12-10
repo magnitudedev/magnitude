@@ -1500,7 +1500,66 @@ impl ResidencyStore {
                 read_expert_output_norm(source_artifact, weight).map(Some)
             })
             .collect::<Result<Vec<_>, WeightImportError>>()?;
-        let bank = crate::experts::ExpertBank::open_with_placement(charges, plan, artifact, draft, &sites, &expert_output_norms, rounds.as_deref(), lines, &self.cpu_site, self.pools.clone(), (self.changes.clone(), self.host_backing.take()), place_process)?;
+        let home_importer = if plan.may_hold_homes() {
+            let stack_count = plan.layers().stack_representatives().len();
+            let mut stacks = Vec::with_capacity(stack_count);
+            for stack_id in 0..stack_count {
+                let rep_layer = plan.stack_representative(stack_id);
+                let layer = &plan.layers()[rep_layer];
+                let group = layer.group;
+                let home = plan.home(rep_layer);
+                let mut regions = Vec::new();
+                for (kind, weight) in layer.resident.iter() {
+                    let region = plan
+                        .regions(group)
+                        .iter()
+                        .position(|(of, _)| *of == kind)
+                        .ok_or_else(|| invalid("a home record of a tensor its group's regions lack"))?;
+                    let entry = self
+                        .programs
+                        .import_entry(weight)
+                        .map_err(|error| invalid(error.to_string()))?;
+                    let source_artifact = match weight.role.scope {
+                        magnitude_family_contracts::WeightScope::DraftSublayer(_) => {
+                            draft.ok_or_else(|| invalid("a banked draft layer has no draft artifact"))?
+                        }
+                        _ => artifact,
+                    };
+                    let stored = Stored::from_gguf(source_artifact, &weight.descriptor)
+                        .map_err(|error| invalid(error.to_string()))?;
+                    regions.push(crate::experts::HomeRegionImport {
+                        region,
+                        weight: weight.clone(),
+                        stored,
+                        entry,
+                    });
+                }
+                stacks.push(crate::experts::HomeStackImport {
+                    group,
+                    rep_layer,
+                    home,
+                    regions,
+                });
+            }
+            Some(Arc::new(crate::experts::HomeImporter { stacks }))
+        } else {
+            None
+        };
+        let bank = crate::experts::ExpertBank::open_with_placement(
+            charges,
+            plan,
+            artifact,
+            draft,
+            &sites,
+            &expert_output_norms,
+            rounds.as_deref(),
+            lines,
+            &self.cpu_site,
+            self.pools.clone(),
+            (self.changes.clone(), self.host_backing.take()),
+            place_process,
+            home_importer,
+        )?;
         // Each stack through the entry a resident load imports it with, from
         // a read around the file cache: no expert byte stays in it. For an
         // elastic bank that grew whole after `release_upload()` (`!plan.resident`),

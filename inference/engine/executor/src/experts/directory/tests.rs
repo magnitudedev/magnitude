@@ -5298,3 +5298,93 @@ fn unpriced_write_backs_never_emit_link_move() {
     );
     assert!(directory.backs_queued().is_empty());
 }
+
+#[test]
+fn directory_rehome_plan_and_commit_reaches_all_groups_at_home_on_tier_and_uma() {
+    // --- Case 1: Placer::Tier (discrete GPU + HostTier) ---
+    // 2 layers × 4 experts = 8 experts total in group 0; start partial (4 bank slots, 8 host slots).
+    let mut dir = Directory::new(&[4], &[0, 0], &[4, 4], HostTier::replay(vec![8]));
+    for layer in 0..2 {
+        for expert in 0..4 {
+            let Claim::Taken(grant) = dir.claim_landing(layer, expert, 0, Taking::Out, (|_, _| (), |_, _| true)) else {
+                panic!("host tier holds all 8 experts");
+            };
+            grant.map();
+            dir.landed(layer, HostRecord(grant.record()), expert, None);
+        }
+    }
+    // Grow bank to all 8 slots (simulating post-warmup or post-shrink regrowth).
+    dir.grow(0, vec![4, 5, 6, 7], 0);
+    assert!(dir.group_fits_all_experts(0));
+    assert!(!dir.group_at_home(0));
+    assert!(dir.any_group_needs_rehome());
+
+    // Place two experts into displaced slots to simulate warmup/streamed experts
+    // occupying wrong slots (e.g. (0,0)->slot 5, (1,1)->slot 0).
+    dir.commit_group_home_experts(0, &[((0, 0), 5), ((1, 1), 0)]);
+    assert!(!dir.group_at_home(0));
+
+    let plan = dir.plan_group_rehome(0).expect("full idle group yields a rehome plan");
+    assert_eq!(plan.group, 0);
+    assert_eq!(plan.moved.len(), 2);
+    assert!(plan.moved.contains(&((0, 0), 5, 0)));
+    assert!(plan.moved.contains(&((1, 1), 0, 5)));
+    // The remaining 6 experts are cached in HostTier -> must come from `from_host`, 0 from disk!
+    assert_eq!(plan.from_host.len(), 6);
+    assert!(plan.from_disk.is_empty());
+
+    dir.commit_group_rehome(0, &plan.moved);
+    let host_loaded: Vec<_> = plan.from_host.iter().map(|&(s, _, h)| (s, h)).collect();
+    dir.commit_group_home_experts(0, &host_loaded);
+    assert!(dir.group_at_home(0));
+    assert!(dir.all_groups_at_home());
+    assert!(!dir.any_group_needs_rehome());
+    assert_eq!(dir.alone(0), 0, "host tier must mark rehomed home experts banked, not alone");
+    assert_eq!(dir.alone(1), 0, "host tier must mark rehomed home experts banked, not alone");
+
+    // --- Case 2: Placer::Bank (UMA / Metal) ---
+    let steps = std::sync::Arc::new(steps());
+    let maps = (0..2)
+        .map(|_| LandingMap::Bank {
+            map: std::sync::Arc::new(crate::experts::map::StampedMap::new(cpu_words(&[4, 6], 0))),
+            steps: steps.clone(),
+        })
+        .collect();
+    let mut uma = Directory::new(
+        &[8],
+        &[0, 0],
+        &[4, 4],
+        HostTier {
+            records: vec![8],
+            lent: vec![0],
+            reserve: 0,
+            placement: Placement::Bank { landing_maps: maps },
+        },
+    );
+    assert!(uma.group_fits_all_experts(0));
+    assert!(!uma.group_at_home(0));
+    // Home-slot preference on UMA: claiming (1, 2) whose home is 4+2=6 lands directly at slot 6!
+    let Claim::Taken(grant) = uma.claim_landing(1, 2, 0, Taking::Out, (|_, _| (), |_, _| true)) else {
+        panic!("UMA group has ready home slot");
+    };
+    assert_eq!(grant.record(), 6, "UMA landing should prefer home(1)+2 = 6 when ready");
+    grant.map();
+    uma.landed(1, HostRecord(grant.record()), 2, None);
+
+    // Put (0, 1) at a displaced slot (7) to exercise HostRecords::rehome_kept + keep_at_home.
+    uma.commit_group_home_experts(0, &[((0, 1), 7)]);
+    let uma_plan = uma.plan_group_rehome(0).expect("UMA full idle group yields a rehome plan");
+    assert_eq!(uma_plan.moved, vec![((0, 1), 7, 1)]);
+    assert!(uma_plan.from_host.is_empty());
+    let disk_count: usize = uma_plan.from_disk.iter().map(|(_, exps)| exps.len()).sum();
+    assert_eq!(disk_count, 6);
+
+    uma.commit_group_rehome(0, &uma_plan.moved);
+    for (stack, experts) in &uma_plan.from_disk {
+        let base = uma.home(*stack);
+        let loaded: Vec<_> = experts.iter().map(|&e| ((*stack, e as usize), base + e as usize)).collect();
+        uma.commit_group_home_experts(0, &loaded);
+    }
+    assert!(uma.all_groups_at_home());
+    assert!(!uma.any_group_needs_rehome());
+}

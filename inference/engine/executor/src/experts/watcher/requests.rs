@@ -212,6 +212,7 @@ impl Requests {
                         None => self.pass(&mut service, &mut held, posted, &mut scratch_arrived, released_passes),
                     };
                 if self.shared.life.ended().is_none()
+                    && !held.rehoming
                     && self.shared.parks.settled()
                     && !self.shared.steps.scratch_running()
                     && !residency.has_waiters()
@@ -221,7 +222,7 @@ impl Requests {
                     // as a foreground holder so `Residency::keep` can never
                     // starve `expert-requests`.
                     held = held.yield_to_waiters(&residency);
-                    if self.shared.life.ended().is_none() {
+                    if self.shared.life.ended().is_none() && !held.rehoming {
                         progressed |= held.rings(&self.shared, service.look.served(), progressed, self.copier.as_ref());
                     }
                 }
@@ -332,6 +333,9 @@ impl Requests {
         // parks, ends serving, as the service's own panic does.
         if let Some(reason) = self.shared.fault() {
             self.shared.end_serving(reason);
+        }
+        if residency.rehoming {
+            return false;
         }
         // A growth's slots joined since are landed into and hinted into
         // from this pass on.
