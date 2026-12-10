@@ -52,25 +52,22 @@ impl<D> Numbers<D> for SplitLayer<D> {
 /// reading of the model they make.
 pub(crate) fn split(routed: &RoutedFfn, geometry: &Decoder) -> (SplitForm, SplitLayer<u64>) {
     let fused = super::is_fused(routed);
-    let (join_width, pre_width) = if fused {
-        match &geometry.residual {
-            ResidualForm::HyperConnections(form) => {
-                let s = form.streams;
-                match form.mixing {
-                    HyperConnectionMixing::LowRankGated { .. } => (s, 0),
-                    HyperConnectionMixing::Sinkhorn { input, .. } => (
-                        s + s * s,
-                        match input {
-                            SinkhornInput::PreviousSite => s,
-                            SinkhornInput::OwnSite => 0,
-                        },
-                    ),
-                }
+    let (join_width, pre_width) = match &geometry.residual {
+        ResidualForm::HyperConnections(form) => {
+            let s = form.streams;
+            match form.mixing {
+                HyperConnectionMixing::LowRankGated { .. } => (s, 0),
+                HyperConnectionMixing::Sinkhorn { input, .. } if fused => (
+                    s + s * s,
+                    match input {
+                        SinkhornInput::PreviousSite => s,
+                        SinkhornInput::OwnSite => 0,
+                    },
+                ),
+                HyperConnectionMixing::Sinkhorn { .. } => (0, 0),
             }
-            _ => (0, 0),
         }
-    } else {
-        (0, 0)
+        _ => (0, 0),
     };
     (
         SplitForm {

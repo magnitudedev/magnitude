@@ -405,6 +405,16 @@ impl CheckedBankEntries {
                     ("A", binding.activation),
                 ],
             },
+            BankedFeedForward::GeneralRouted(binding) if binding.plain_input => CheckedRoute::Fused {
+                route: [
+                    ("NW", Element::f32()),
+                    ("RW", binding.router),
+                    ("SRW", Element::f32()),
+                    ("SGW", binding.activation),
+                    ("SUW", binding.activation),
+                    ("A", binding.activation),
+                ],
+            },
             BankedFeedForward::GeneralRouted(binding) => general(binding),
             BankedFeedForward::Parallel(binding) => general(binding.routed),
         };

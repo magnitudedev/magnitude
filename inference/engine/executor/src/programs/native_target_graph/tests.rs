@@ -2707,6 +2707,187 @@ mod sinkhorn_graph_tests {
             );
         }
     }
+
+    /// Regression test for BUG-T3-4: a `LowRankGated` `HyperConnections` MoE
+    /// model (`Qwen3.8-Flash-Next` / `Qwen4-35B-A3B` shape) on streamed `P >= 2`
+    /// drops `routed.shared` on non-shared-owner ranks, turning their FFN into
+    /// `FeedForward::GeneralRouted` with `plain_input = true` over
+    /// `SublayerSource::Mix(_)`. Both assessment/target graph construction
+    /// (`operators/block.rs`) and streamed bank decode (`routed_route_streamed`
+    /// with `S = 0, PT = 1, NM = 0`, both unified and non-unified) must certify
+    /// cleanly across CUDA, Vulkan, and Metal.
+    #[test]
+    fn low_rank_general_routed_streamed_rank1_certifies_and_routes_on_all_backends() {
+        use super::super::{GraphPark, GraphTimeline};
+        use crate::planning::{HostTier, fixtures};
+        use crate::programs::graph::sizing::SizingOutline;
+        use crate::FeedForwardProgramSlot;
+
+        let mut definition = fixtures::qwen4exp_fixture_definition_of(1, 64);
+        // Simulate rank 1 (`owns_shared = false`): drop the sigmoid-gated shared
+        // expert so every MoE sublayer lowers to `FeedForward::GeneralRouted`
+        // with `plain_input = true` over `LowRankGated` `HyperConnections`.
+        for block in &mut definition.decoder.blocks {
+            for sublayer in &mut block.sublayers {
+                if let magnitude_family_contracts::Operator::RoutedFfn(routed) = &mut sublayer.op {
+                    routed.shared = None;
+                }
+            }
+        }
+        let manifest = fixtures::streamed_experts_manifest(&definition);
+        let codec = KvCodec::Dense;
+        let limits = fixtures::LIMITS;
+        let selection = ComponentSelection { head: false, vision: false };
+        let capacity = ResourceCapacity {
+            domain_bytes: 1 << 30,
+            tensor_operations: crate::TensorOperations::Absent,
+            allocations: seismic::NativeAllocations::EXACT,
+        };
+
+        for (backend, expected_stage_host, expected_land, unified) in [
+            (BackendName::Cuda, 1usize, 0usize, true),
+            (BackendName::Vulkan, 1, 0, true),
+            (BackendName::Metal, 0, 1, false),
+        ] {
+            let layout = resident_layout(ExecutionPath::Native, backend);
+            let resident = ModelLoadPlan::derive(
+                &manifest,
+                &definition,
+                selection,
+                layout,
+                PlannedMethod::Plain,
+                limits,
+            )
+            .unwrap_or_else(|e| panic!("{backend:?}: derive rank-1 general routed load failed: {e}"));
+            let substrate = crate::planning::bank_substrate(
+                backend,
+                seismic::NativeAllocations::EXACT,
+                Some(HostTier::Linked),
+                backend.fills_beside_compute(),
+                false,
+                &definition,
+            )
+            .unwrap_or_else(|e| panic!("{backend:?}: linked bank substrate failed: {e}"));
+            let load = resident
+                .with_expert_bank_at_floor(&definition, substrate)
+                .unwrap_or_else(|e| panic!("{backend:?}: partial bank failed: {e}"));
+            let state = ResourcePlanner::state_plan(
+                &definition,
+                &load,
+                PlannedMethod::Plain,
+                codec,
+                limits,
+                capacity,
+            )
+            .unwrap_or_else(|e| panic!("{backend:?}: state plan failed: {e}"));
+            let plan = load
+                .program_plan(&definition, codec)
+                .unwrap_or_else(|e| panic!("{backend:?}: program plan failed: {e}"));
+            match plan.target().blocks()[0].feed_forward() {
+                Some(FeedForwardProgramSlot::GeneralRouted(binding)) => {
+                    assert!(
+                        binding.plain_input,
+                        "{backend:?}: low-rank general routed binding must have plain_input = true"
+                    );
+                }
+                other => panic!("{backend:?}: expected GeneralRouted slot, got {other:?}"),
+            }
+
+            let meta_certified = certify_target_family::<NativeGraphLayout>(
+                backend,
+                &load,
+                &definition.decoder,
+                &state,
+                plan.target(),
+                limits,
+                crate::PassLaunches::whole_chain(limits),
+            )
+            .unwrap_or_else(|e| panic!("{backend:?}: NativeGraphLayout certification failed: {e}"));
+            let sizing_certified = certify_target_family::<SizingOutline>(
+                backend,
+                &load,
+                &definition.decoder,
+                &state,
+                plan.target(),
+                limits,
+                crate::PassLaunches::whole_chain(limits),
+            )
+            .unwrap_or_else(|e| panic!("{backend:?}: SizingOutline certification failed: {e}"));
+
+            let whole_key = meta_certified.blocks[0]
+                .keys()
+                .copied()
+                .find(|&(_, _, _, stage, _)| stage == Stage::Run(RunStage::Whole))
+                .expect("decode Whole stage must be certified");
+            assert_eq!(
+                sizing_certified.blocks[0][&whole_key].layout.plan_heap(),
+                meta_certified.blocks[0][&whole_key].layout.plan_heap(),
+                "{backend:?}: SizingOutline and NativeGraphLayout must agree on plan_heap"
+            );
+            assert_eq!(
+                sizing_certified.blocks[0][&whole_key].layout.topology_heap(),
+                meta_certified.blocks[0][&whole_key].layout.topology_heap(),
+                "{backend:?}: SizingOutline and NativeGraphLayout must agree on topology_heap"
+            );
+
+            let inputs = BlockGraphInputs::of_class(
+                &load,
+                &definition.decoder,
+                &state,
+                0,
+                ((1, 1, 1, 0, 0), Stage::Run(RunStage::Whole)),
+                1,
+                BlockCarries::default(),
+                meta_certified.outline.served(0),
+            );
+            let (draft, parks) = super::super::block::checked_block_graph_audit_ports_and_parks(
+                backend,
+                plan.target().blocks()[0],
+                None,
+                inputs,
+            )
+            .unwrap_or_else(|e| {
+                panic!("{backend:?}: low-rank general routed streamed decode audit failed: {e}")
+            });
+            assert_eq!(draft.entry_count("routed_route_streamed"), 1, "{backend:?}");
+            assert_eq!(draft.entry_count("routed_select_streamed"), 0, "{backend:?}");
+            assert_eq!(draft.entry_count("routed_stage_host"), expected_stage_host, "{backend:?}");
+            assert_eq!(draft.entry_count("routed_land"), expected_land, "{backend:?}");
+            assert_eq!(draft.entry_count("routed_down_sited"), 1, "{backend:?}");
+            assert!(
+                draft.entry_count("stream_join") >= 1,
+                "{backend:?}: low-rank general routed block must join via stream_join"
+            );
+            let scope = load.expert_bank().expect("bank").layers()[0].scope;
+            let expected_parks = if unified {
+                vec![
+                    GraphTimeline::Publish(scope),
+                    GraphTimeline::Park(GraphPark {
+                        scope,
+                        kind: crate::experts::ParkKind::Site,
+                    }),
+                ]
+            } else {
+                vec![
+                    GraphTimeline::Publish(scope),
+                    GraphTimeline::Park(GraphPark {
+                        scope,
+                        kind: crate::experts::ParkKind::Land,
+                    }),
+                    GraphTimeline::Publish(scope),
+                    GraphTimeline::Park(GraphPark {
+                        scope,
+                        kind: crate::experts::ParkKind::Site,
+                    }),
+                ]
+            };
+            assert_eq!(
+                parks,
+                expected_parks,
+                "{backend:?}: low-rank general routed streamed decode must emit expected Publish/Park sequence"
+            );
+        }
+    }
 }
 
 /// Regression tests for Issue #385: chunking oversized `GroupBuffers` and pool

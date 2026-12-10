@@ -662,7 +662,7 @@ fn lending_windowed_passes_with_stacks_and_transport_and_mirror(
     let copies = crate::experts::copies::Copies::with_transport(
         seismic::Transfer::new(&device).unwrap(),
         steps.events().clone(),
-        transport.clone(),
+        Arc::downgrade(&transport),
     );
     let copier = (placer == Placer::Tier && promotes).then(|| super::Copier { copies: copies.clone() });
     let tier_tensors = host

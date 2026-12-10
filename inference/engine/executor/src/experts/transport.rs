@@ -9306,7 +9306,7 @@ mod tests {
             let copies = crate::experts::copies::Copies::with_transport(
                 Transfer::new(&device).unwrap(),
                 Arc::clone(&events),
-                Arc::clone(&transport),
+                Arc::downgrade(&transport),
             );
             transport.attach_copies(copies);
 

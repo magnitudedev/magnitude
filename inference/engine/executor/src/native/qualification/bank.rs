@@ -751,6 +751,13 @@ fn qualify_up(
     Ok(())
 }
 
+/// A streamed general routed layer's decode route entry: general selection, or
+/// plain-input (`LowRankGated` `HyperConnections`) `routed_route_streamed` at `S = 0`.
+pub(super) enum GeneralBankRoute<'a> {
+    Select(&'a NativeKernel<routed_select_streamed::Entry>),
+    PlainRoute(&'a RangedKernels<routed_route_streamed::Entry>),
+}
+
 /// A streamed layer's routed form: its binding, its resident entries and its
 /// bank's decode route.
 pub(super) enum Served<'a> {
@@ -762,7 +769,7 @@ pub(super) enum Served<'a> {
     General {
         binding: crate::GeneralRoutedBinding,
         kernels: &'a GeneralRoutedKernels,
-        select: &'a NativeKernel<routed_select_streamed::Entry>,
+        route: GeneralBankRoute<'a>,
     },
 }
 
@@ -781,9 +788,22 @@ impl<'a> Served<'a> {
             ) => Ok(Self::Fused { binding, kernels, route }),
             (
                 BankedFeedForward::GeneralRouted(binding),
+                BankRouteKernels::Fused { route, .. },
+                AttestedFeedForward::GeneralRouted(kernels),
+            ) if binding.plain_input => Ok(Self::General {
+                binding,
+                kernels,
+                route: GeneralBankRoute::PlainRoute(route),
+            }),
+            (
+                BankedFeedForward::GeneralRouted(binding),
                 BankRouteKernels::General { select, .. },
                 AttestedFeedForward::GeneralRouted(kernels),
-            ) => Ok(Self::General { binding, kernels, select }),
+            ) if !binding.plain_input => Ok(Self::General {
+                binding,
+                kernels,
+                route: GeneralBankRoute::Select(select),
+            }),
             // A parallel block's routed branch is general.
             (
                 BankedFeedForward::Parallel(parallel),
@@ -792,7 +812,7 @@ impl<'a> Served<'a> {
             ) => Ok(Self::General {
                 binding: parallel.routed,
                 kernels: &kernels.routed,
-                select,
+                route: GeneralBankRoute::Select(select),
             }),
             _ => Err(qualification_dynamic(
                 "routed_bank",
@@ -813,8 +833,9 @@ impl<'a> Served<'a> {
         label: &str,
     ) -> Result<(), CatalogFailure> {
         let entry = match self {
-            Self::Fused { .. } => "routed_route_streamed",
-            Self::General { .. } => "routed_select_streamed",
+            Self::Fused { .. }
+            | Self::General { route: GeneralBankRoute::PlainRoute(_), .. } => "routed_route_streamed",
+            Self::General { route: GeneralBankRoute::Select(_), .. } => "routed_select_streamed",
         };
         let words = |extents: &[u64], set: &[(u64, i32)], entry| shared_words(charges, extents, set, entry, label);
         let zeros = |element, extents: &[u64], entry| semantic_zeros(charges, element, extents, entry, label);
@@ -885,7 +906,43 @@ impl<'a> Served<'a> {
                         })
                         .map_err(|error| qualification_dynamic(entry, label, error))?;
                 }
-                Self::General { binding: b, select: kernel, .. } => {
+                Self::General { binding: b, route: GeneralBankRoute::PlainRoute(route), .. } => {
+                    let kernel = route.first();
+                    let (h, e) = (b.shape.hidden, b.shape.experts);
+                    let norm = rows.norm(charges, Element::f32(), h, entry, label)?;
+                    let mut empty_site = zeros(Element::i32(), &[0, 0], entry)?;
+                    let mut empty_site_rows = zeros(Element::f32(), &[0, constants::VERIFY_ROWS, h], entry)?;
+                    kernel
+                        .call(charges, routed_route_streamed::Args {
+                            residual: &rows.input(charges, 1, h, entry, label)?,
+                            norm: &norm,
+                            router: &zeros(b.router, &[e, h], entry)?,
+                            shared_router: &zeros(Element::f32(), &[h], entry)?,
+                            shared_gate: &zeros(b.activation, &[0, h], entry)?,
+                            shared_up: &zeros(b.activation, &[0, h], entry)?,
+                            routes: &mut routes,
+                            scores: &mut zeros(Element::f32(), &[1, selected], entry)?,
+                            eps: 1.0e-5,
+                            normalize: i32::from(b.shape.normalization != 0),
+                            expert_scale: &unit_scale(charges, kernel, "ES", entry, label)?,
+                            map: &map,
+                            tier: &tier,
+                            policy: &policy,
+                            sited,
+                            step,
+                            file: &mut file,
+                            sources: &mut sources,
+                            routing: &mut routing,
+                            keys: &mut keys,
+                            front: &mut front,
+                            land_grid: &mut land_grid,
+                            land_groups,
+                            site: &mut empty_site,
+                            site_rows: &mut empty_site_rows,
+                        })
+                        .map_err(|error| qualification_dynamic(entry, label, error))?;
+                }
+                Self::General { binding: b, route: GeneralBankRoute::Select(kernel), .. } => {
                     let shape = b.shape;
                     let (h, e) = (shape.hidden, shape.experts);
                     let router_norm = zeros(b.router_norm, &[h], entry)?;

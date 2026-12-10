@@ -649,6 +649,19 @@ impl RankShardPlan {
         }
         self.ffn.resident
     }
+
+    /// Number of physically sliced local experts owned by this rank under
+    /// resident `ExpertOwned` (`None` when full-model-resident, unsharded,
+    /// `FeatureSplit`, or `streamed_bank`).
+    pub fn physical_owned_experts_len(&self) -> Option<u64> {
+        (!self.full_model_resident)
+            .then(|| {
+                self.expert
+                    .as_ref()
+                    .and_then(|e| e.physical_owned_experts().map(|r| r.len()))
+            })
+            .flatten()
+    }
 }
 
 /// Unified `P >= 1` sharding plan across all active ranks.

@@ -1335,14 +1335,7 @@ pub(crate) fn load_sharded_mesh_executor_in(
         readout_vocab,
     ) in staged_ranks.into_iter().zip(readout_vocabs)
     {
-        let owned_experts = (!shard_plan.ranks[rank].full_model_resident)
-            .then(|| {
-                shard_plan.ranks[rank]
-                    .expert
-                    .as_ref()
-                    .and_then(|e| e.physical_owned_experts().map(|r| r.len()))
-            })
-            .flatten();
+        let owned_experts = shard_plan.ranks[rank].physical_owned_experts_len();
         let kv_budget_bytes = placement
             .device_kv_bytes
             .get(rank)

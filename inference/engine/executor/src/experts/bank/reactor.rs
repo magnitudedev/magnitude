@@ -312,9 +312,21 @@ impl DecodeReactor {
             }
         };
         {
-            let probe_shared = Arc::clone(&shared);
+            // Hold a `Weak<ReactorShared>` so `ExpertTransport::decode_reactor_probe`
+            // never forms a strong `ReactorShared <-> ExpertTransport` cycle by
+            // construction, even before `DecodeReactor::drop` clears the probe.
+            let probe_shared = Arc::downgrade(&shared);
             let probe_completed = gates.completed_gen.clone();
             shared.transport.install_decode_reactor_probe(Arc::new(move || {
+                let Some(probe_shared) = probe_shared.upgrade() else {
+                    return crate::experts::transport::DecodeReactorProgress {
+                        submitted: 0,
+                        settled: 0,
+                        completed: probe_completed.current().unwrap_or(0),
+                        cursor: 0,
+                        phase: 0,
+                    };
+                };
                 let submitted = probe_shared.ring.submitted(Ordering::Acquire);
                 let settled = probe_shared
                     .state
@@ -3069,5 +3081,148 @@ mod tests {
             reactor.prepare_flight(0, 0, 12, 1, false, false).is_err(),
             "prepare_flight after terminal close must fail"
         );
+    }
+
+    /// Regression test for BUG-T3-2: attaching `Copies` into `ExpertTransport`'s
+    /// `DecodeDmaState::shared_copies` and installing `DecodeReactor`'s probe
+    /// must stay strictly acyclic so dropping `DecodeReactor` + `ExpertTransport`
+    /// releases `Stores` and closes `PoolClass::Records(0)` cleanly, allowing a
+    /// sequential second streamed load to open `PoolClass::Records(0)` on the
+    /// same `Ledgers` scope without panicking.
+    #[test]
+    fn decode_reactor_and_attached_copies_drop_releases_records_pool_for_sequential_reload() {
+        use crate::experts::bank::Stores;
+        use crate::experts::copies::Copies;
+        use crate::experts::events::Events;
+        use crate::experts::exchange::{ExchangeTable, Pulse};
+        use crate::experts::transport::{DecodeDmaState, DecodeSourceSlot};
+        use crate::experts::Words;
+        use seismic::{Charges, Element, Tensor, Transfer};
+
+        let device = crate::test_support::open_backend(
+            &seismic::Devices::discover(&[]).expect("discover"),
+            seismic::BackendName::Cpu,
+        )
+        .expect("CPU device");
+        let regions = [seismic::SlabRegion { element: Element::bool(), row_shape: vec![64] }];
+        let layout = seismic::SlabLayout::for_regions(1, 8, &regions).expect("slab layout");
+        let granule = layout.slab_bytes.next_multiple_of(layout.slab_alignment);
+        let scope = crate::memory::ledger::Ledgers::strict();
+        let _owner = scope.changes().own();
+        let ledger = scope.ledger(
+            seismic::StoreIdentity::HostRam,
+            Arc::new(crate::memory::ledger::LoadShape { stores: Vec::new() }),
+        );
+        ledger.read(
+            ledger.sampled(Instant::now()),
+            crate::memory::supply::Reading::device(1 << 40, 1 << 40, crate::domain::fixtures::NO_LAG),
+        );
+        let changes = scope.changes().clone();
+        let charges = Charges::tally(&device);
+
+        // Two sequential load -> drop -> reload cycles on the SAME `Ledgers`
+        // scope and `PoolClass::Records(0)` slot.
+        for cycle in 0..2 {
+            let entries = ledger.pool_block(
+                crate::memory::ledger::PoolClass::Records(0),
+                std::num::NonZeroU64::new(granule).expect("granule"),
+            );
+            let pool_charges = entries.charges(&device, seismic::Contract::Shared);
+            let pool = seismic::Pool::open(&pool_charges, seismic::Contract::Shared, granule, granule)
+                .expect("open Records(0) pool");
+            let make_stores = || {
+                let slab = seismic::SlabTensor::in_pool(&charges, &pool, 1, 2, &regions).expect("slab");
+                let stores = Arc::new(Stores::new(
+                    vec![(pool.clone(), seismic::BlockSize { bytes: granule, held: granule, absent: granule })],
+                    vec![0],
+                    vec![(slab, 0, vec![64])],
+                ));
+                changes.change(|_| {
+                    stores.claim_to(0, 2).expect("claim_to");
+                });
+                stores
+            };
+            let host_stores = make_stores();
+            let bank_stores = make_stores();
+            let weak_host_stores = Arc::downgrade(&host_stores);
+            let weak_bank_stores = Arc::downgrade(&bank_stores);
+            drop(pool);
+            drop(pool_charges);
+
+            let file_table_desc = magnitude_kernels::SlotTable::file(4, 4);
+            let file_tensor =
+                Tensor::words(&charges, Element::i32(), &[file_table_desc.words()]).expect("file");
+            let file = ExchangeTable::new(
+                file_tensor,
+                file_table_desc,
+                &Pulse::of(seismic::BackendName::Cpu),
+            )
+            .expect("ExchangeTable");
+            let words_count = magnitude_kernels::constants::SOURCE_ROWS
+                * magnitude_kernels::constants::VERIFY_ROWS
+                * 4;
+            let front = Tensor::words(&charges, Element::i32(), &[words_count]).expect("front");
+            let back = Tensor::words(&charges, Element::i32(), &[words_count]).expect("back");
+            let file_src = Tensor::words(&charges, Element::i32(), &[words_count]).expect("file_src");
+            let ready_len = magnitude_kernels::constants::READY_RING_WORDS;
+            let ready = Tensor::words(&charges, Element::i32(), &[ready_len]).expect("ready");
+            let slot = DecodeSourceSlot {
+                front_sources_words: Words::new(front.clone(), words_count, 0).unwrap(),
+                front_sources: front,
+                front_sources_dev: None,
+                back_sources_words: Words::new(back.clone(), words_count, 0).unwrap(),
+                back_sources: back,
+                back_sources_dev: None,
+                file_sources_words: Words::new(file_src.clone(), words_count, 0).unwrap(),
+                file_sources: file_src,
+                file_sources_dev: None,
+                ready_slot_words: Words::new(ready.clone(), ready_len, 0).unwrap(),
+                ready_slot: ready,
+            };
+            let events = Arc::new(Events::default());
+            let decode = DecodeDmaState::new(
+                Transfer::new(&device).expect("transfer"),
+                host_stores,
+                bank_stores,
+                vec![slot],
+                vec![0],
+                vec![0],
+                &[4],
+                &[false],
+                vec![file],
+                Arc::clone(&events),
+            );
+            let transport = ExpertTransport::new(Some(decode));
+            let weak_transport = Arc::downgrade(&transport);
+            let copies = Copies::with_transport(
+                Transfer::new(&device).expect("copies transfer"),
+                events,
+                Arc::downgrade(&transport),
+            );
+            transport.attach_copies(copies);
+
+            let reactor = DecodeReactor::start(&device, Arc::clone(&transport))
+                .expect("DecodeReactor::start");
+            let weak_shared = Arc::downgrade(&reactor.shared);
+
+            drop(reactor);
+            assert!(
+                weak_shared.upgrade().is_none(),
+                "cycle {cycle}: ReactorShared must drop immediately with DecodeReactor (no probe cycle)"
+            );
+            drop(transport);
+            assert!(
+                weak_transport.upgrade().is_none(),
+                "cycle {cycle}: ExpertTransport must drop cleanly without Copies <-> ExpertTransport cycle"
+            );
+            assert!(
+                weak_bank_stores.upgrade().is_none(),
+                "cycle {cycle}: bank_stores must drop so Records(0) pool closes"
+            );
+            assert!(
+                weak_host_stores.upgrade().is_none(),
+                "cycle {cycle}: host_stores must drop so Records(0) pool closes"
+            );
+        }
     }
 }

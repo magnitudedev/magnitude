@@ -4459,7 +4459,11 @@ fn streams_experts(
     let (mut has_fused, mut has_general) = (false, false);
     for (_, sublayer) in definition.decoder.sublayers() {
         if let Some(routed) = routed_ffn(&sublayer.op) {
-            if is_fused(routed) {
+            let plain_input = matches!(
+                crate::operators::sublayer_source(&sublayer.input),
+                Ok(crate::operators::SublayerSource::Mix(_))
+            );
+            if is_fused(routed) || plain_input {
                 has_fused = true;
             } else {
                 has_general = true;

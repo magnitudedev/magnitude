@@ -237,7 +237,9 @@ pub fn validate_slice(
         );
     }
     let sliced = slice.sliced_shape(full_shape)?;
-    let per_head_rows = matches!(
+    // Non-GEMM per-head, per-expert, and conv row-sliced weights are indexed
+    // directly by head/expert/channel count (never tiled into 32-row GEMM blocks).
+    let unaligned_row_kind = matches!(
         kind,
         WeightKind::QueryNorm
             | WeightKind::KeyNorm
@@ -250,10 +252,14 @@ pub fn validate_slice(
             | WeightKind::KeyShortConvDynamic
             | WeightKind::ValueShortConvDynamic
             | WeightKind::AttentionOutputGrouped
+            | WeightKind::ExpertOutputNorm
             | WeightKind::RecurrentAlpha
             | WeightKind::RecurrentBeta
+            | WeightKind::RecurrentConvolution
+            | WeightKind::RecurrentDecay
+            | WeightKind::RecurrentTimeBias
     );
-    let n_align = if per_head_rows || full_shape.len() == 1 {
+    let n_align = if unaligned_row_kind || full_shape.len() == 1 {
         grid.map_or(1, |g| g.tile[0].max(1))
     } else {
         n_align_for(grid)

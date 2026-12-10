@@ -501,14 +501,7 @@ pub fn shard_model_definition(
             )?;
         }
     }
-    let owned_len = (!rank_plan.full_model_resident)
-        .then(|| {
-            rank_plan
-                .expert
-                .as_ref()
-                .and_then(|e| e.physical_owned_experts().map(|r| r.len()))
-        })
-        .flatten();
+    let owned_len = rank_plan.physical_owned_experts_len();
     crate::mesh::plan::validate_sharded_definition(&sharded, owned_len)
         .map_err(|e| format!("sharded rank {rank} ModelDefinition invalid: {e}"))?;
     Ok(sharded)

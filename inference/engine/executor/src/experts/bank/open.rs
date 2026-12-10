@@ -1239,7 +1239,7 @@ fn watch(
             let copies = super::copies::Copies::with_transport(
                 transfer,
                 steps.events().clone(),
-                transport.clone(),
+                Arc::downgrade(&transport),
             );
             transport.attach_copies(copies.clone());
             Some(Copier { copies })

@@ -613,6 +613,7 @@ impl Walks<'_> {
             block_attn_res_segments: HashMap::new(),
             resident_routes: HashMap::new(),
             resident_selects: HashMap::new(),
+            resident_plain_routes: HashMap::new(),
             resident_outputs: HashMap::new(),
             resident_downs: HashMap::new(),
             resident_choices: HashMap::new(),
@@ -761,6 +762,10 @@ struct Preparation<'a> {
     /// The tuning case of each general binding's resident selection: the
     /// unit a streamed layer's selection follows.
     resident_selects: HashMap<GeneralRoutedBinding, RoutedSelectTuning>,
+    /// Resident plain-input (`LowRankGated` `HyperConnections`) general routed
+    /// layers' route tunings, reused with `S = 0` when preparing
+    /// `routed_route_streamed` for streamed banks.
+    resident_plain_routes: HashMap<GeneralRoutedBinding, RoutedRouteSharedTuning>,
     /// Each fused binding's resident output over every row it serves, whose
     /// ranges a streamed layer's combine with the CPU site follows.
     resident_outputs: HashMap<RoutedBinding, RoutedOutputTuning>,
@@ -3745,9 +3750,19 @@ impl<'a> Preparation<'a> {
                 epsilon,
                 decode: true,
             };
-            self.spec
+            let select = self
+                .spec
                 .tuned(&mut self.tuning, &route_tuning)?
-                .map(GeneralRoutedSelectKernel::PlainRoute)
+                .map(GeneralRoutedSelectKernel::PlainRoute);
+            self.resident_plain_routes.insert(
+                binding,
+                RoutedRouteSharedTuning {
+                    route: route_tuning,
+                    shared_gate: activation,
+                    shared_up: activation,
+                },
+            );
+            select
         } else {
             let resident_select = RoutedSelectTuning {
                 binding,
@@ -4380,6 +4395,25 @@ impl<'a> Preparation<'a> {
                 let route = self.served_projection_following(DECODE_SERVED, route_case, resident.clone())?;
                 Ok((
                     [b.experts, b.selected],
+                    route.map(|route| super::BankRouteKernels::Fused { activation: b.activation, route }),
+                ))
+            }
+            BankedFeedForward::GeneralRouted(b) if b.plain_input => {
+                if layers.is_empty() {
+                    return Ok(([b.shape.experts, b.shape.selected], None));
+                }
+                let entry = "routed_route_streamed";
+                let resident = self.resident_plain_routes.get(&b).cloned().ok_or_else(|| {
+                    failure(entry, "a streamed plain-input layer's route was not prepared before it".into())
+                })?;
+                let route_case = RoutedRouteStreamedTuning {
+                    resident,
+                    layers: layers.to_vec(),
+                    bank,
+                };
+                let route = self.served_projection(DECODE_SERVED, route_case)?;
+                Ok((
+                    [b.shape.experts, b.shape.selected],
                     route.map(|route| super::BankRouteKernels::Fused { activation: b.activation, route }),
                 ))
             }
