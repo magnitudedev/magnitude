@@ -25,7 +25,7 @@ Magnitude finds GGUF models you downloaded with other apps, such as LM Studio, O
 
 **Models** lists every model on your computer, with its download progress or state.
 
-- **Load** loads a model into memory, and **Stop** unloads it without deleting it. An agent's request also loads the model it asks for. Magnitude unloads a model after an hour without requests, or when the system runs short of memory.
+- **Load** loads a model into memory, and **Stop** unloads it without deleting it. An agent's request also loads the model it asks for. Magnitude unloads a model after an hour without requests, or when the system runs short of memory. To change the hour, set `modelIdleTimeoutMinutes` in the [configuration file](/reference/configuration-file).
 - **⋯ → Explore other quants** shows the model's other quants.
 - **⋯ → Delete…** deletes a downloaded model. For a model found in another app's folder, **Hide** removes it from the list without deleting the file.
 
