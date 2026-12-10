@@ -13,6 +13,10 @@ fn invalid(message: impl Into<String>) -> Error {
     Error::Geometry(format!("qwen3a audio projector: {}", message.into()))
 }
 
+fn invalid_soprano(message: impl Into<String>) -> Error {
+    Error::Geometry(format!("soprano audio projector: {}", message.into()))
+}
+
 fn linear(weight: WeightDescriptor, bias: Option<WeightDescriptor>) -> VisionLinear {
     VisionLinear {
         weight,
@@ -38,16 +42,16 @@ pub fn validate_soprano_projector(directory: &Directory, target_width: u64) -> R
         directory.value("clip.has_gen_audio_encoder"),
         Some(Value::Scalar(Scalar::Bool(true)))
     ) {
-        return Err(invalid("not a generated-audio projector"));
+        return Err(invalid_soprano("not a generated-audio projector"));
     }
     let meta = ProjectorMetadata::new(directory);
     meta.ignore("clip.has_gen_audio_encoder");
     if meta.string("clip.gen.audio.projector_type")? != "soprano" {
-        return Err(invalid("generated-audio projector type is not soprano"));
+        return Err(invalid_soprano("generated-audio projector type is not soprano"));
     }
     let projection = meta.integer("clip.gen.audio.projection_dim")?;
     if projection != target_width {
-        return Err(invalid(format!(
+        return Err(invalid_soprano(format!(
             "projector width {projection} differs from the target's {target_width}"
         )));
     }
@@ -57,7 +61,7 @@ pub fn validate_soprano_projector(directory: &Directory, target_width: u64) -> R
     let heads = meta.integer("clip.gen.audio.attention.head_count")?;
     meta.positive_number("clip.gen.audio.attention.layer_norm_epsilon")?;
     if hidden == 0 || intermediate == 0 || depth == 0 || heads == 0 || hidden % heads != 0 {
-        return Err(invalid("generated-audio encoder geometry is inconsistent"));
+        return Err(invalid_soprano("generated-audio encoder geometry is inconsistent"));
     }
     meta.finish()?;
     Ok(())
