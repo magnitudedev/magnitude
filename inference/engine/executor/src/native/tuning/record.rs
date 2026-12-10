@@ -224,6 +224,58 @@ impl StoredChoice {
             ..self
         }
     }
+
+    /// Enforce the single terminal-choice contract shared by `Tuner::publish`
+    /// (write path) and `Tuner::stored` (read path): the chosen specialization
+    /// satisfies the entry's served contract, any fallback matches its declared
+    /// canonical default or validation reference without being excluded, and
+    /// any qualified candidate under serving demand carries matching numerical
+    /// evidence at every served shape.
+    pub(crate) fn validate_terminal(
+        &self,
+        entry: &'static str,
+        shapes: &[PointShape],
+        defaults: &seismic::NativeSpecialization,
+        reference: &seismic::NativeSpecialization,
+        stored_valid: impl FnOnce(&seismic::NativeSpecialization) -> bool,
+    ) -> Result<(), String> {
+        let chosen = self.overall.specialization();
+        if !stored_valid(&chosen) {
+            return Err(format!(
+                "terminal tuning choice for {entry} fails its served contract; search cannot reopen"
+            ));
+        }
+        match &self.disposition {
+            TuningDisposition::CanonicalFallback { .. } => {
+                if chosen != *defaults {
+                    return Err(
+                        "terminal fallback: choice is not the declared canonical default; search cannot reopen"
+                            .into(),
+                    );
+                }
+                self.chosen.usable_fallback()?;
+            }
+            TuningDisposition::ReferenceFallback { .. } => {
+                if chosen != *reference {
+                    return Err(
+                        "terminal reference fallback: choice is not the declared validation reference; search cannot reopen"
+                            .into(),
+                    );
+                }
+                self.chosen.usable_fallback()?;
+            }
+            TuningDisposition::QualifiedCandidate => {
+                if shapes.iter().any(|shape| shape.weight > 0.) {
+                    self.chosen
+                        .qualified_at(shapes, chosen == *reference)
+                        .map_err(|detail| {
+                            format!("terminal tuning choice for {entry} lacks matching numerical evidence: {detail}; search cannot reopen")
+                        })?;
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 /// The evidence of a unit's choice: every candidate and measurement of its
