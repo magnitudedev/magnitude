@@ -1,8 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test"
 import * as FileSystem from "@effect/platform/FileSystem"
-import * as Path from "@effect/platform/Path"
 import { NodeContext } from "@effect/platform-node"
-import { Effect, Layer } from "effect"
+import { Effect } from "effect"
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -76,7 +75,6 @@ describe("openLogFile", () => {
           ? Effect.sync(() => { failRenameOnce = false }).pipe(Effect.zipRight(Effect.fail({ _tag: "SystemError" } as any)))
           : baseFs.rename(from, to),
       })
-      const layer = Layer.mergeAll(Layer.succeed(FileSystem.FileSystem, wrappedFs), Path.layer)
       yield* Effect.scoped(Effect.gen(function* () {
         const log = yield* openLogFile(file, 10)
         yield* log.append("123456\n")
@@ -86,7 +84,7 @@ describe("openLogFile", () => {
         yield* Effect.sleep("20 millis")
         // Subsequent writes must still succeed, never muted forever.
         yield* log.append("ghijkl\n")
-      })).pipe(Effect.provide(layer))
+      })).pipe(Effect.provideService(FileSystem.FileSystem, wrappedFs))
 
       const content = yield* baseFs.readFileString(file)
       expect(content).toContain("ghijkl")
@@ -112,12 +110,11 @@ describe("openLogFile", () => {
           return baseFs.open(p, opts)
         },
       })
-      const layer = Layer.mergeAll(Layer.succeed(FileSystem.FileSystem, wrappedFs), Path.layer)
       yield* Effect.scoped(Effect.gen(function* () {
         const log = yield* openLogFile(file, 1024)
         yield* Effect.sleep("550 millis")
         yield* log.append("recovered line\n")
-      })).pipe(Effect.provide(layer))
+      })).pipe(Effect.provideService(FileSystem.FileSystem, wrappedFs))
 
       const content = yield* baseFs.readFileString(file)
       expect(content).toBe("recovered line\n")

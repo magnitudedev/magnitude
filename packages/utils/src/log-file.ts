@@ -42,7 +42,7 @@ export const openLogFile = (file: string, maxBytes: number) => Effect.gen(functi
   })
 
   const open = (rotate: boolean) => Effect.gen(function* () {
-    yield* fs.makeDirectory(path.dirname(file), { recursive: true, mode: 0o700 })
+    yield* fs.makeDirectory(path.dirname(path.resolve(file)), { recursive: true, mode: 0o700 })
     const size = yield* fs.stat(file).pipe(Effect.map(info => Number(info.size)), Effect.orElseSucceed(() => 0))
     const shouldRotate = size > 0 && (rotate || size >= maxBytes)
     const rotated = shouldRotate ? yield* rotateFile : false
