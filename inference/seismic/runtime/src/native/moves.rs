@@ -183,6 +183,86 @@ pub(crate) fn submit_prepared(
     Ok(Some(completion))
 }
 
+/// Like [`submit`], across steps whose allocations may belong to multiple
+/// hazard domains (for example a slab store's pool domain and its fixed lent
+/// region domains during step-boundary slot permutation). Acquires permits and
+/// records device uses on every distinct domain in canonical
+/// [`Allocation::access_identity`] order so multi-domain submissions can never
+/// deadlock.
+pub(crate) fn submit_multi_domain(
+    device: &Arc<DeviceInner>,
+    domains: &[&Arc<Allocation>],
+    steps: &[MoveStep<'_>],
+) -> Result<Option<Arc<dyn DeviceCompletion>>, ExecutionError> {
+    if steps.is_empty() {
+        return Ok(None);
+    }
+    let mut distinct: Vec<&Arc<Allocation>> = Vec::with_capacity(domains.len());
+    for &domain in domains {
+        if !distinct.iter().any(|existing| existing.shares_access_with(domain)) {
+            distinct.push(domain);
+        }
+    }
+    distinct.sort_by_key(|allocation| allocation.access_identity());
+    for step in steps {
+        let within = |allocation: &Arc<Allocation>, offset: u64, bytes: u64| {
+            assert!(
+                distinct.iter().any(|domain| allocation.shares_access_with(domain)),
+                "invariant violated: a multi-domain move touches an allocation outside its declared domains"
+            );
+            assert!(
+                offset.checked_add(bytes).is_some_and(|end| end <= allocation.bytes()),
+                "invariant violated: a multi-domain move of {bytes} bytes at {offset} exceeds its {}-byte allocation",
+                allocation.bytes()
+            );
+        };
+        match *step {
+            MoveStep::Copy { source, source_offset, destination, destination_offset, bytes } => {
+                within(source, source_offset, bytes);
+                within(destination, destination_offset, bytes);
+            }
+            MoveStep::Word { destination, offset, .. } => {
+                within(destination, offset, 8);
+                assert!(offset % 8 == 0, "invariant violated: an ordered word at {offset} is not 8-byte aligned");
+            }
+        }
+    }
+    assert!(
+        !steps.windows(2).any(|pair| matches!(pair, [MoveStep::Word { .. }, MoveStep::Copy { .. }])),
+        "invariant violated: ordered moves' copies come before their words"
+    );
+    device.ran_work();
+    #[cfg(target_os = "macos")]
+    if matches!(device.kind, OpenedKind::Metal(_)) {
+        let mut permits = Vec::with_capacity(distinct.len());
+        for domain in &distinct {
+            permits.push(domain.acquire(true)?);
+        }
+        for step in steps {
+            // SAFETY: `permits` exclude every other access to all touched domains.
+            unsafe { step.run_on_host() };
+        }
+        drop(permits);
+        return Ok(None);
+    }
+    let mut issued = IssuedWork(None);
+    let permits: Vec<_> = distinct.iter().map(|domain| domain.acquire_for_device(true)).collect();
+    let _order = device.native.order.lock().expect("native submission order lock is never poisoned");
+    let queue = NativeQueue::Compute;
+    let mut after = Vec::new();
+    for domain in &distinct {
+        after.extend(domain.queue_order(queue, true)?);
+    }
+    let route = issued.0.insert(Arc::new(RouteSubmission::Committed(encode(device, &after, steps)?)));
+    let completion: Arc<dyn DeviceCompletion> = route.clone();
+    for domain in &distinct {
+        domain.record_device_use(DeviceQueue::Native(queue), completion.clone(), true);
+    }
+    drop(permits);
+    drop(issued.take());
+    Ok(Some(completion))
+}
+
 /// Encode `steps` on the device's compute queue, after `after` (the other
 /// native queue's work they follow): refused where none of them was
 /// issued.
