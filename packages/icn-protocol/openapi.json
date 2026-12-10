@@ -3408,6 +3408,17 @@
             "type": "integer",
             "format": "int64"
           },
+          "logit_bias": {
+            "type": "object",
+            "description": "Token ids the model never selects, mapped to `-100`. No other bias\nvalue is supported.",
+            "additionalProperties": {
+              "type": "number",
+              "format": "float"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
           "n": {
             "type": "integer",
             "format": "int32",

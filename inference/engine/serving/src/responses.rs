@@ -1479,6 +1479,7 @@ pub fn adapt(request: ResponseCreateRequest) -> Result<AdaptedResponseRequest, A
                 stops: Vec::new(),
                 end_of_generation: EndOfGeneration::Stop,
                 reasoning_budget: None,
+                suppressed_tokens: BTreeSet::new(),
                 prompt_cache: PromptCache::Allowed { partition },
             },
         },
