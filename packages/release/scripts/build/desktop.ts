@@ -1,6 +1,6 @@
 import * as FileSystem from "@effect/platform/FileSystem"
 import { Effect, Schema } from "effect"
-import { packager, type Options as PackagerOptions } from "@electron/packager"
+import type { Options as PackagerOptions } from "@electron/packager"
 import { resolve, join, dirname, basename } from "node:path"
 import { fileURLToPath } from "node:url"
 import { ACN_EXECUTABLE_NAME } from "../../src/executables"
@@ -106,10 +106,10 @@ export const buildDesktopApplication = (options: {
     yield* fs.copyFile(join(root, `desktop/dist/native/${platform}-${arch}/tray-status.node`), trayStatus)
   }
   const electron = yield* fs.readFileString(join(root, "node_modules/electron/package.json")).pipe(Effect.flatMap(Schema.decodeUnknown(Schema.parseJson(PackageVersion))))
-  return yield* Effect.tryPromise({ try: () => packager(desktopPackagerOptions({
+  return yield* Effect.tryPromise({ try: () => import("@electron/packager").then(({ packager }) => packager(desktopPackagerOptions({
     app, outputDirectory: options.outputDirectory, target, electronVersion: electron.version,
     version: options.version, revision: options.revision,
     extraResource: [service, cli, addon, tray, ...windowsTrayIcons, icon, license, updateTrust, updateConfiguration,
       ...(platform === "win32" ? [launcher] : [command]), ...(platform === "darwin" ? [extractor, trayStatus] : [])],
-  })), catch: error => new DesktopBuildFailed({ message: `Could not assemble desktop: ${String(error)}` }) })
+  }))), catch: error => new DesktopBuildFailed({ message: `Could not assemble desktop: ${String(error)}` }) })
 })).pipe(Effect.mapError(error => error instanceof DesktopBuildFailed ? error : new DesktopBuildFailed({ message: String(error) })))
