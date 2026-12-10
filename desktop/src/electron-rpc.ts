@@ -100,19 +100,27 @@ export const makeElectronRpcServerLayer = (
         }
 
         const onRequest = (event: IpcMainEvent, request: unknown): void => {
-          if (event.senderFrame !== event.sender.mainFrame) return
+          // Undecodable requests have no address to answer to, so drops are logged, not replied.
+          if (event.senderFrame !== event.sender.mainFrame) {
+            Runtime.runFork(runtime)(Effect.logWarning("Desktop RPC request from a non-main frame was dropped"))
+            return
+          }
           const envelope = Schema.decodeUnknownEither(DesktopRpcEnvelope)(request)
-          if (envelope._tag === "Left") return
+          if (envelope._tag === "Left") {
+            Runtime.runFork(runtime)(Effect.logWarning("Desktop RPC request did not decode and was dropped", envelope.left))
+            return
+          }
           const clientId = trackClient(event.sender, envelope.right.session)
-          if (clientId === undefined) return
+          if (clientId === undefined) {
+            Runtime.runFork(runtime)(Effect.logWarning("Desktop RPC request from an untracked client was dropped"))
+            return
+          }
           Runtime.runFork(runtime)(
             Effect.suspend(() => clients.has(clientId)
               ? writeRequest(clientId, envelope.right.message as FromClientEncoded)
               : Effect.void).pipe(
               Effect.catchAllCause((cause) =>
-                Effect.sync(() => {
-                  console.error("[desktop] Desktop RPC request failed:", cause)
-                })
+                Effect.logError("Desktop RPC request failed", cause)
               ),
             ),
           )
@@ -136,7 +144,7 @@ export const makeElectronRpcServerLayer = (
               const client = clients.get(clientId)
               if (!client || client.contents.isDestroyed()) return
               client.contents.send(DesktopRpcChannel.response, { session: client.session, message: response })
-            }).pipe(Effect.catchAllCause(() => Effect.void)),
+            }).pipe(Effect.catchAllCause((cause) => Effect.logWarning("Desktop RPC response could not be sent", cause))),
           end: (clientId: number) => Effect.sync(() => forgetClient(clientId)),
           clientIds: Effect.sync(() => new Set(clients.keys())),
           initialMessage: Effect.succeed(Option.none()),
