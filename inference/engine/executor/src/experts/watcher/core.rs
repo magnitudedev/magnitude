@@ -66,6 +66,9 @@ pub(in crate::experts) struct Layer {
     /// records only for non-draft layers, and draft decode steps only for
     /// draft layers.
     pub draft: bool,
+    /// Whether this layer reads host-RAM misses directly via zero-copy
+    /// (`ExpertBankPlan::direct_tier_for_group`) instead of CE DMA.
+    pub direct_tier: bool,
     /// Its experts: its map's extent.
     pub experts: usize,
     /// Its scratch window slots (`ExpertBankPlan::layer_window`).

@@ -143,6 +143,7 @@ pub fn streamed_figures() -> super::StreamedFigures {
         routed_zerocopy: None,
         sm_pull_bulk: None,
         transfer_stall_share: None,
+        tier_copy: None,
     }
 }
 

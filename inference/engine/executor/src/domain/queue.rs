@@ -1843,10 +1843,13 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
     /// feeds. The predecessor's service ended at `completed`, its results
     /// read: the queued step's selections are known, and its service runs
     /// from then on.
-    pub(super) fn predecessor_selected(&mut self, flight: u64, selected: &[(Selected, Option<Guess>)], completed: Instant) {
+    pub(super) fn predecessor_selected(&mut self, flight: u64, selected: &[(Selected, Option<Guess>)], completed: Instant) -> bool {
         if let Some(step) = self.queue.steps_mut().find(|step| step.predecessor == flight) {
             step.selected = Some(selected.to_vec());
             step.flight.runnable = completed;
+            true
+        } else {
+            false
         }
     }
 }

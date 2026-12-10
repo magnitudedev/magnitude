@@ -44,6 +44,10 @@ pub struct StreamedFigures {
     /// Measured concurrent-DMA compute stall share (`TierCopyCosts::stall_share`,
     /// `1 - alone / beside` in `[0, 1)`) when recorded on a discrete device.
     pub transfer_stall_share: Option<f64>,
+    /// Full stored discrete `TierCopyCosts` (including concurrent `DMA ∥ CPU`
+    /// host-RAM and link contention measurements) for single-owner
+    /// [`super::cost::decode_dma_lines`] pricing.
+    pub tier_copy: Option<TierCopyCosts>,
 }
 
 impl StreamedFigures {
@@ -82,22 +86,22 @@ impl StreamedFigures {
                     .derive(|costs| form.stored_byte_seconds(costs.record_seconds).map(Some)),
             },
         };
-        let (transfer, routed_zerocopy, sm_pull_bulk, transfer_stall_share) = if unified {
-            (None, None, None, None)
+        let (transfer, routed_zerocopy, sm_pull_bulk, transfer_stall_share, tier_copy) = if unified {
+            (None, None, None, None, None)
         } else {
             match TierCopyCosts::stored(topology, executor, &reading).ok() {
                 Some(costs) => {
                     let sm_pull = costs
                         .sm_pull_bulk_byte_seconds()
                         .and_then(|spb| ReadLine::new(0.0, spb).ok());
-                    (Some(costs.transfer), costs.routed_zerocopy_byte_seconds, sm_pull, Some(costs.stall_share))
+                    (Some(costs.transfer), costs.routed_zerocopy_byte_seconds, sm_pull, Some(costs.stall_share), Some(costs))
                 }
-                None => (None, None, None, None),
+                None => (None, None, None, None, None),
             }
         };
         let figures = match (read, memory, site, convert) {
             (Priced::Measured(read), Priced::Measured(memory), Priced::Measured(site), Priced::Measured(convert)) => {
-                Priced::Measured(Self { read, memory, site, convert, transfer, routed_zerocopy, sm_pull_bulk, transfer_stall_share })
+                Priced::Measured(Self { read, memory, site, convert, transfer, routed_zerocopy, sm_pull_bulk, transfer_stall_share, tier_copy })
             }
             (read, memory, site, convert) => {
                 let mut standing = Vec::new();
@@ -183,8 +187,17 @@ pub fn streamed_layers(bank: &ExpertBankPlan, costs: &ExecutorCosts, figures: &S
             .iter()
             .enumerate()
             .map(|(layer, &host)| {
+                let group = bank.layers()[layer].group;
+                let record_elements: u64 = bank.groups()[group]
+                    .record
+                    .iter()
+                    .map(|(_, tensor)| tensor.matrix[0].saturating_mul(tensor.matrix[1]))
+                    .sum();
                 let cpu = match figures.site.filter(|_| bank.sited(layer)) {
-                    Some((form, lines)) => Some(form.lines_of(lines, host.record_bytes).map_err(|error| StreamedError::Costs(error.to_string()))?),
+                    Some((form, lines)) => Some(
+                        form.lines_of(lines, host.record_bytes, record_elements)
+                            .map_err(|error| StreamedError::Costs(error.to_string()))?,
+                    ),
                     None => None,
                 };
                 let landing = landing(&host, figures.convert).map_err(StreamedError::Landing)?;
@@ -194,8 +207,24 @@ pub fn streamed_layers(bank: &ExpertBankPlan, costs: &ExecutorCosts, figures: &S
         Ok((pass, host))
     };
     match parts() {
-        Ok((pass, host)) => super::cost::expert_lines(&host, &pass)
-            .and_then(|lines| Priced::Measured(bank.streamed_layers(lines))),
+        Ok((pass, host)) => super::cost::expert_lines(&host, &pass).and_then(|lines| {
+            let has_decode_dma = !bank.whole() && bank.decode_dma(bank.backend());
+            let adjusted: std::sync::Arc<[_]> = lines
+                .iter()
+                .enumerate()
+                .map(|(index, &line)| {
+                    let layer = &bank.layers()[index];
+                    let direct_tier = bank.direct_tier_for_group(layer.group);
+                    let mode = match (has_decode_dma, layer.is_draft(), direct_tier) {
+                        (false, _, _) => super::cost::DecodeDmaMode::Disabled,
+                        (true, true, _) | (true, false, true) => super::cost::DecodeDmaMode::BankOnly,
+                        (true, false, false) => super::cost::DecodeDmaMode::Layer,
+                    };
+                    super::cost::decode_dma_lines(line, figures.tier_copy.as_ref(), mode)
+                })
+                .collect();
+            Priced::Measured(bank.streamed_layers(adjusted))
+        }),
         Err(error) => Priced::Unavailable(error.to_string()),
     }
 }

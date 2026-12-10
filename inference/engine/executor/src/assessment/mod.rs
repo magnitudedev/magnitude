@@ -67,7 +67,7 @@ pub use executor_costs::{
 pub use launches::{Declarations, Kernel, Launches, Words};
 #[cfg(feature = "machine-line")]
 pub use line::{Line, MachineLine, MachineLineError, Operand, Peak, Rate, Rows, Stream, Sweep};
-pub use cost::{copy_hits, copy_nanoseconds, expert_lines, host_lines, BankLines, Beside, HostLinesError, StoredCpuSite, POLICY_LAYOUT};
+pub use cost::{copy_hits, copy_nanoseconds, decode_dma_lines, expert_lines, host_lines, BankLines, Beside, DecodeDmaMode, HostLinesError, StoredCpuSite, POLICY_LAYOUT};
 pub use priced::Priced;
 pub(crate) use streaming_costs::CpuForm;
 #[cfg(feature = "machine-line")]

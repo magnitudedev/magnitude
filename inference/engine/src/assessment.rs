@@ -2941,6 +2941,59 @@ fn apply_served_context(
     u32::try_from(limit).map_err(|_| ModelAssessmentError::ContextLimit(limit))
 }
 
+/// Finalizes a drafted plan out of line to keep [`plan_package`]'s stack frame
+/// below the clippy `large_stack_frames` limit.
+#[inline(never)]
+fn finish_drafted_plan(
+    planned: Box<DraftedPlan>,
+    mut preplanned_plain: Option<Result<FloorForms<()>, Refusal>>,
+) -> Result<Result<(PreparedDrafter, Box<PreparedExecutionAssessment>), UnsupportedModel>, ModelAssessmentError> {
+    let refused = |refusal| match refusal {
+        Refusal::Unsupported(unsupported) => Ok(Err(unsupported)),
+        Refusal::Failed(error) => Err(error),
+    };
+    let DraftedPlan {
+        method,
+        manifest,
+        forms,
+        demands,
+        decode_demand_ns,
+        alone,
+    } = *planned;
+    if stage_timer::is_recording() {
+        stage_timer::record_stage(|t| t.decode_demand_ns += decode_demand_ns);
+    }
+    let (draft, mut structure) = match alone {
+        Some(Ok(alone)) => alone,
+        Some(Err(refusal)) => return refused(refusal),
+        None => {
+            let HeldForm { draft, structure, .. } = preplanned_plain
+                .take()
+                .expect("reused plain target_alone requires preplanned plain forms")
+                .ok()
+                .expect("reused plain target_alone came from Ok plain forms")
+                .into_primary();
+            (draft, structure)
+        }
+    };
+    structure.release_target_cache();
+    let demands = match demands {
+        Ok(demands) => demands,
+        Err(AssessmentError::Graph(error)) => return refused(Refusal::of(classify_graph(error))),
+        Err(error) => return Err(ModelAssessmentError::Assessment(error)),
+    };
+    let alone = Box::new(TargetAlone {
+        draft,
+        structure,
+    });
+    let execution = PreparedExecutionAssessment::from_demands(
+        manifest.definition,
+        forms.structures(),
+        demands,
+    );
+    Ok(Ok((PreparedDrafter::Bound { method, alone }, execution)))
+}
+
 /// `admitted` planned at its served context, as a load serving it there
 /// plans it, each way of holding its experts outlined once
 /// ([`prepare_forms`]): the drafted plan when its drafter plans, the
@@ -2950,7 +3003,7 @@ fn plan_package(
     plain_definition: Box<ModelDefinition>,
     drafter: DrafterAdmission,
     structure: &AssessmentStructure,
-    mut preplanned_plain: Option<Result<FloorForms<()>, Refusal>>,
+    preplanned_plain: Option<Result<FloorForms<()>, Refusal>>,
 ) -> Result<Result<(PreparedDrafter, Box<PreparedExecutionAssessment>), UnsupportedModel>, ModelAssessmentError> {
     let _scope = SizingScope::enter();
     let environment = Environment {
@@ -2975,48 +3028,7 @@ fn plan_package(
         &structure.selected,
         plain_forms_ref,
     ) {
-        Ok(planned) => {
-            let DraftedPlan {
-                method,
-                manifest,
-                forms,
-                demands,
-                decode_demand_ns,
-                alone,
-            } = *planned;
-            if stage_timer::is_recording() {
-                stage_timer::record_stage(|t| t.decode_demand_ns += decode_demand_ns);
-            }
-            let (draft, mut structure) = match alone {
-                Some(Ok(alone)) => alone,
-                Some(Err(refusal)) => return refused(refusal),
-                None => {
-                    let HeldForm { draft, structure, .. } = preplanned_plain
-                        .take()
-                        .expect("reused plain target_alone requires preplanned plain forms")
-                        .ok()
-                        .expect("reused plain target_alone came from Ok plain forms")
-                        .into_primary();
-                    (draft, structure)
-                }
-            };
-            structure.release_target_cache();
-            let demands = match demands {
-                Ok(demands) => demands,
-                Err(AssessmentError::Graph(error)) => return refused(Refusal::of(classify_graph(error))),
-                Err(error) => return Err(ModelAssessmentError::Assessment(error)),
-            };
-            let alone = Box::new(TargetAlone {
-                draft,
-                structure,
-            });
-            let execution = PreparedExecutionAssessment::from_demands(
-                manifest.definition,
-                forms.structures(),
-                demands,
-            );
-            Ok(Ok((PreparedDrafter::Bound { method, alone }, execution)))
-        }
+        Ok(planned) => finish_drafted_plan(planned, preplanned_plain),
         Err((verdict, mut package)) => {
             let recording = stage_timer::is_recording();
             let (plain_definition, forms, demands_res, dd_ns) = match preplanned_plain {

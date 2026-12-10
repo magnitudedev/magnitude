@@ -771,6 +771,7 @@ fn lending_windowed_passes_with_stacks_and_transport_and_mirror(
                 stack: index % stacks,
                 next_visit: (index + stacks < layers).then_some(index + stacks),
                 draft: false,
+                direct_tier: false,
                 experts: EXPERTS,
                 layer_window,
                 map: layer.0.clone(),

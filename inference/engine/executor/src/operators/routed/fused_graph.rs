@@ -1004,7 +1004,7 @@ pub(crate) fn routed_with_probe<'a, G: GraphDraft + 'a>(
                                 let direct_tier = matches!(
                                     layer.site_combine(),
                                     Some((BankCombineEntry::FusedInline(_), _))
-                                );
+                                ) && layer.direct_tier();
                                 layer.enqueue_stage_host(
                                     graph,
                                     &ports,

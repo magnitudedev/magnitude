@@ -298,6 +298,14 @@ pub struct PrefillStageRates {
     /// Measured concurrent-DMA compute stall share (`TierCopyCosts::stall_share`,
     /// `1 - alone / beside` in `[0, 1)`), or `None` when unmeasured.
     pub stall_share: Option<StallShare>,
+    /// Measured routed zero-copy / SM-stage read line (`TierCopyCosts::sm_stage_byte_seconds`),
+    /// used alongside `h2d` and `step_round_trip` to match `TierServicePrices::from_lines`
+    /// in `ExpertBankPlan::direct_tier_for_group`.
+    pub sm_stage: Option<magnitude_cost_model::ReadLine>,
+    /// Measured host-synchronized GPU step round-trip latency
+    /// (`ExecutorCosts::step_round_trip_seconds`), used alongside `h2d` and
+    /// `sm_stage` to decide `ExpertBankPlan::direct_tier_for_group`.
+    pub step_round_trip: Option<magnitude_cost_model::Nanoseconds>,
 }
 
 /// One allocation of a bank (`ExpertBankPlan::layout`): how it is held, and

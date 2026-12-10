@@ -197,6 +197,109 @@ pub fn copy_nanoseconds(lines: &ExpertLines, copy: &super::TierCopyCosts, beside
     link + copy.stall(link) + link * beside.link + memory
 }
 
+/// How a discrete-tier layer moves missed host-RAM experts during decode,
+/// governing both runtime router pricing (`experts::watcher::residency`) and
+/// pre-load streamed assessment (`assessment::streamed`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DecodeDmaMode {
+    /// Neither this layer nor any other layer in the bank runs decode DMA
+    /// (for example on Windows WDDM or `direct_tier` zero-copy layers).
+    /// In-place zero-copy reads and CPU-site are priced honestly against
+    /// actual in-place link costs (`routed_zerocopy`).
+    Disabled,
+    /// The bank runs decode DMA on target layers, while this layer (such as a
+    /// draft layer) reads in place. Shared `HostRam` bus contention is still
+    /// governed by hardware PCIe DMA, so DMA-priced suppression applies here.
+    BankOnly,
+    /// This layer runs decode DMA (`DecodeFront -> DMA -> DecodeBack`).
+    Layer,
+}
+
+/// Layer `lines` as both runtime assignment and pre-load streamed assessment
+/// price them beside measured `TierCopyCosts`:
+/// - Populates `host.joint_memory` from `copy.concurrent_host_byte_seconds`.
+/// - Raises in-place `gpu.link.weights` to measured `routed_zerocopy_byte_seconds`.
+/// - For `DecodeDmaMode::Layer`, prices `gpu.link.weights` at CE DMA + resident
+///   when faster than zero-copy.
+/// - Populates `gpu.contended_link` from `copy.concurrent_dma_byte_seconds`.
+/// - For `DecodeDmaMode::BankOnly`, clears `host.cpu` when DMA-priced contention
+///   suppresses CPU-site.
+pub fn decode_dma_lines(
+    mut lines: ExpertLines,
+    copy: Option<&super::TierCopyCosts>,
+    mode: DecodeDmaMode,
+) -> ExpertLines {
+    let Some(copy) = copy else {
+        return lines;
+    };
+    if let (Some(mem), Some(joint_bs)) = (lines.host.memory, copy.concurrent_host_byte_seconds) {
+        let joint_seconds = lines.host.record_bytes as f64 * joint_bs;
+        if joint_seconds.is_finite() && joint_seconds > 0.0 {
+            let joint_ns = Nanoseconds::saturating(joint_seconds);
+            lines.host.joint_memory = Some(joint_ns.max(mem));
+        }
+    }
+    let dma_ns = copy.transfer.transfer_seconds(lines.host.record_bytes as f64) * 1e9;
+    let contended_dma_ns = copy
+        .concurrent_dma_byte_seconds
+        .map(|bs| lines.host.record_bytes as f64 * bs * 1e9)
+        .filter(|ns| ns.is_finite() && *ns > 0.0)
+        .map(|ns| ns.max(dma_ns));
+    let mut dma_priced = lines;
+    let zc_ns = copy
+        .routed_zerocopy_byte_seconds
+        .filter(|bs| bs.is_finite() && *bs > 0.0)
+        .map_or(lines.gpu.link.weights.get(), |bs| {
+            (lines.host.record_bytes as f64 * bs * 1e9).max(lines.gpu.link.weights.get())
+        });
+    if zc_ns > lines.gpu.link.weights.get() {
+        if let Ok(ns) = Nanoseconds::try_from(zc_ns.round() as u32) {
+            lines.gpu.link.weights = ns;
+            dma_priced.gpu.link.weights = ns;
+        }
+    }
+    let landed_ns = dma_ns + lines.gpu.resident.weights.get();
+    let uses_dma_link = landed_ns.is_finite() && landed_ns > 0.0 && landed_ns < zc_ns;
+    if uses_dma_link {
+        if let Ok(ns) = Nanoseconds::try_from(landed_ns.round() as u32) {
+            dma_priced.gpu.link.weights = ns;
+        }
+    }
+    if (uses_dma_link || copy.concurrent_host_byte_seconds.is_some())
+        && dma_ns.is_finite()
+        && dma_ns > 0.0
+    {
+        if let Ok(dma) = Nanoseconds::try_from(dma_ns.round() as u32) {
+            dma_priced.gpu.baseline_dma = Some(match dma_priced.gpu.baseline_dma {
+                Some(prev) => prev.min(dma),
+                None => dma,
+            });
+        }
+    }
+    if let Some(contended_dma_ns) = contended_dma_ns {
+        let contended_ns = if uses_dma_link {
+            contended_dma_ns + dma_priced.gpu.resident.weights.get()
+        } else {
+            dma_priced.gpu.link.weights.get() + (contended_dma_ns - dma_ns).max(0.0)
+        };
+        let contended_ns = contended_ns.max(dma_priced.gpu.link.weights.get());
+        dma_priced.gpu.contended_link = Some(Nanoseconds::saturating(contended_ns * 1e-9));
+        let in_place_contended = (lines.gpu.link.weights.get() + (contended_dma_ns - dma_ns).max(0.0))
+            .max(lines.gpu.link.weights.get());
+        lines.gpu.contended_link = Some(Nanoseconds::saturating(in_place_contended * 1e-9));
+    }
+    match mode {
+        DecodeDmaMode::Layer => dma_priced,
+        DecodeDmaMode::BankOnly => {
+            if dma_priced.effective_cpu().is_none() {
+                lines.host.cpu = None;
+            }
+            lines
+        }
+        DecodeDmaMode::Disabled => lines,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

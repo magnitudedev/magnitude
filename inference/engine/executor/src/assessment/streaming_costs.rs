@@ -587,7 +587,7 @@ impl ConvertForm {
 /// other way ([`Self::back`]), device memory into host memory, is what a
 /// release's write-back into the host tier takes, timed alike: a link's
 /// two directions need not run at one rate.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TierCopyCosts {
     pub blocks: u32,
     /// The probe's copy on a list's whole grid.
@@ -2112,9 +2112,17 @@ impl CpuForm {
     }
 
     /// `lines`, this form's site, for a record of `record_bytes` resident
-    /// bytes: an expert's lines in proportion to the bytes it reads, the
-    /// handshake as it is.
-    pub(crate) fn lines_of(&self, lines: magnitude_cost_model::CpuLines, record_bytes: u64) -> Result<magnitude_cost_model::CpuLines, ExecutorCostsError> {
+    /// bytes and `record_elements` total weights: scaled by the larger of the
+    /// byte ratio (memory-bandwidth Roofline) and the element-count ratio
+    /// (compute/dequantization Roofline, so sub-4-bit grid-LUT formats like
+    /// IQ2_S are never optimistically priced faster per element than Q4_K),
+    /// with the handshake preserved.
+    pub(crate) fn lines_of(
+        &self,
+        lines: magnitude_cost_model::CpuLines,
+        record_bytes: u64,
+        record_elements: u64,
+    ) -> Result<magnitude_cost_model::CpuLines, ExecutorCostsError> {
         use magnitude_cost_model::{Nanoseconds, RowCost};
         let bytes = self
             .record
@@ -2122,7 +2130,19 @@ impl CpuForm {
             .map(|(_, tensor)| tensor.record_bytes())
             .sum::<Result<u64, _>>()
             .map_err(|cause| failed("the reference site form")(&cause))?;
-        let scale = |line: Nanoseconds| Nanoseconds::of(line.get() * 1e-9 * record_bytes as f64 / bytes as f64).map_err(|cause| failed("a sited record's line")(&cause));
+        let elements: u64 = self
+            .record
+            .iter()
+            .map(|(_, tensor)| tensor.matrix[0].saturating_mul(tensor.matrix[1]))
+            .sum();
+        let byte_ratio = record_bytes as f64 / bytes as f64;
+        let elem_ratio = if elements > 0 && record_elements > 0 {
+            record_elements as f64 / elements as f64
+        } else {
+            0.0
+        };
+        let ratio = byte_ratio.max(elem_ratio);
+        let scale = |line: Nanoseconds| Nanoseconds::of(line.get() * 1e-9 * ratio).map_err(|cause| failed("a sited record's line")(&cause));
         let row = match lines.expert.row {
             RowCost::Measured(row) => RowCost::Measured(scale(row)?),
             RowCost::AtMost(row) => RowCost::AtMost(scale(row)?),
@@ -2505,9 +2525,11 @@ mod tests {
         let bytes = form.record.iter().map(|(_, tensor)| tensor.record_bytes().unwrap()).sum::<u64>();
         let ns = |value: f64| Nanoseconds::of(value * 1e-9).unwrap();
         let lines = CpuLines { expert: RowLine { one: ns(100_000.), row: RowCost::Measured(ns(10_000.)) }, handshake: ns(30_000.) };
-        assert_eq!(form.lines_of(lines, bytes).unwrap(), lines);
+        assert_eq!(form.lines_of(lines, bytes, 0).unwrap(), lines);
         let twice = CpuLines { expert: RowLine { one: ns(200_000.), row: RowCost::Measured(ns(20_000.)) }, handshake: ns(30_000.) };
-        assert_eq!(form.lines_of(lines, 2 * bytes).unwrap(), twice);
+        assert_eq!(form.lines_of(lines, 2 * bytes, 0).unwrap(), twice);
+        let ref_elems: u64 = form.record.iter().map(|(_, t)| t.matrix[0] * t.matrix[1]).sum();
+        assert_eq!(form.lines_of(lines, bytes / 2, ref_elems).unwrap(), lines);
     }
 
     /// A sweep's words are the span's, each written by the reader whose

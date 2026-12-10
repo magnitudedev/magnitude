@@ -2961,6 +2961,7 @@ mod tests {
                 routed_zerocopy: Some(1.0 / 45e9),
                 sm_pull_bulk: None,
                 transfer_stall_share: Some(0.05),
+                tier_copy: None,
             }),
         };
         let resident = plan_resident(&manifest, &selected).unwrap();

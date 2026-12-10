@@ -1494,6 +1494,8 @@ fn vulkan_tier_copy_dma_and_decode_dma_require_side_queue_and_tiered_host() {
         sm_pull: magnitude_cost_model::ReadLine::new(0.0, 1.0 / 26.69e9).unwrap(),
         vram: magnitude_cost_model::ReadLine::new(0.0, 1.0 / 336.6e9).unwrap(),
         stall_share: None,
+        sm_stage: None,
+        step_round_trip: None,
     });
     let required_at_floor = vk_slow_sdma.host_saturation_at(vk_slow_sdma.floor());
     assert!(required_at_floor > 0, "partial bank must require host slots at floor");
@@ -1549,6 +1551,8 @@ fn vulkan_tier_copy_dma_and_decode_dma_require_side_queue_and_tiered_host() {
         sm_pull: magnitude_cost_model::ReadLine::new(0.0, 1.0 / 26.69e9).unwrap(),
         vram: magnitude_cost_model::ReadLine::new(0.0, 1.0 / 336.6e9).unwrap(),
         stall_share: None,
+        sm_stage: None,
+        step_round_trip: None,
     });
     assert!(
         vk_near_parity.decode_dma(seismic::BackendName::Vulkan),
@@ -1561,6 +1565,8 @@ fn vulkan_tier_copy_dma_and_decode_dma_require_side_queue_and_tiered_host() {
         sm_pull: magnitude_cost_model::ReadLine::new(0.0, 1.0 / 26.69e9).unwrap(),
         vram: magnitude_cost_model::ReadLine::new(0.0, 1.0 / 336.6e9).unwrap(),
         stall_share: None,
+        sm_stage: None,
+        step_round_trip: None,
     });
     assert!(
         vk_fast_sdma.decode_dma(seismic::BackendName::Vulkan),
@@ -1718,6 +1724,8 @@ fn vram_stage_records_derives_from_link_plateau_and_residency_budget() {
         sm_pull: ReadLine::new(0.0, 1.0 / 50.58e9).unwrap(),
         vram: ReadLine::new(0.0, 1.0 / 1640e9).unwrap(),
         stall_share: StallShare::new(0.13),
+        sm_stage: None,
+        step_round_trip: None,
     };
     let gen4_3090_real = PrefillStageRates {
         h2d: ReadLine::new(25e-6, 1.0 / 21.6e9).unwrap(),
@@ -1725,18 +1733,24 @@ fn vram_stage_records_derives_from_link_plateau_and_residency_budget() {
         vram: ReadLine::new(0.0, 1.0 / 836e9).unwrap(),
         // Measured RTX 3090 concurrent-DMA stall ratio (`1 - 0.0275 / 0.0400 = 0.3125`).
         stall_share: StallShare::new(0.3125),
+        sm_stage: None,
+        step_round_trip: None,
     };
     let uma_like = PrefillStageRates {
         h2d: ReadLine::new(0.0, 1.0 / 400e9).unwrap(),
         sm_pull: ReadLine::new(0.0, 1.0 / 400e9).unwrap(),
         vram: ReadLine::new(0.0, 1.0 / 400e9).unwrap(),
         stall_share: None,
+        sm_stage: None,
+        step_round_trip: None,
     };
     let crippled_ce = PrefillStageRates {
         h2d: ReadLine::new(20e-6, 1.0 / 20.0e9).unwrap(),
         sm_pull: ReadLine::new(0.0, 1.0 / 50.0e9).unwrap(),
         vram: ReadLine::new(0.0, 1.0 / 1640e9).unwrap(),
         stall_share: StallShare::new(0.50),
+        sm_stage: None,
+        step_round_trip: None,
     };
     assert!(
         super::layout::prefill_stage_beats_sm_pull(gen5_real, ds4_expert_bytes, 124.0 / 384.0),
@@ -1790,6 +1804,8 @@ fn vram_stage_records_derives_from_link_plateau_and_residency_budget() {
         sm_pull: ReadLine::new(0.0, 1.0 / 50.58e9).unwrap(),
         vram: ReadLine::new(0.0, 1.0 / 1640e9).unwrap(),
         stall_share: StallShare::new(0.13),
+        sm_stage: None,
+        step_round_trip: None,
     };
     let base_large = ExpertBankPlan {
         places: 4,

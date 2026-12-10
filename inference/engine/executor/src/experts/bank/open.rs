@@ -784,6 +784,7 @@ fn watch(
             stack,
             next_visit: plan.next_visit_of(index),
             draft: plan.layers()[index].is_draft(),
+            direct_tier: plan.direct_tier_for_group(group),
             experts: usize::try_from(experts).map_err(|_| "experts exceed the host")?,
             layer_window: usize::try_from(layer_window).map_err(|_| "layer window exceeds the host")?,
             map: map_views[stack].clone(),

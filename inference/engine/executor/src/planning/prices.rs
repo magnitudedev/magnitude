@@ -416,11 +416,21 @@ pub(crate) fn prefill_stage_rates_of(
         None => None,
         Some(raw) => Some(super::bank::StallShare::new(raw)?),
     };
+    let sm_stage = figures
+        .tier_copy
+        .and_then(|c| c.sm_stage_byte_seconds())
+        .or(figures.routed_zerocopy)
+        .filter(|spb| spb.is_finite() && *spb > 0.0)
+        .and_then(|spb| magnitude_cost_model::ReadLine::new(0.0, spb).ok());
+    let rt = costs.step_round_trip_seconds.value;
+    let step_round_trip = (rt.is_finite() && rt > 0.0).then(|| magnitude_cost_model::Nanoseconds::saturating(rt));
     Some(super::PrefillStageRates {
         h2d,
         sm_pull,
         vram,
         stall_share,
+        sm_stage,
+        step_round_trip,
     })
 }
 
