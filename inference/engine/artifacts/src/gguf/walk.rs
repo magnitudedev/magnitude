@@ -2136,4 +2136,67 @@ mod tests {
         let _ = list.elements().unwrap();
         assert_eq!(list.elements_at(&indices).unwrap(), expected);
     }
+
+    fn preamble(version: u32, tensors: u64, metadata: u64) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"GGUF");
+        bytes.extend_from_slice(&version.to_le_bytes());
+        bytes.extend_from_slice(&tensors.to_le_bytes());
+        bytes.extend_from_slice(&metadata.to_le_bytes());
+        bytes
+    }
+
+    #[test]
+    fn bytes_without_the_magic_are_rejected() {
+        let mut bytes = preamble(3, 1, 3);
+        bytes[0] = b'X';
+        bytes.extend_from_slice(&[0_u8; 64]);
+        assert!(
+            matches!(walk(&bytes), Err(Error::Invalid(_))),
+            "bad magic: {bytes:?}"
+        );
+        assert!(
+            matches!(walk(&[0_u8; 64]), Err(Error::Invalid(_))),
+            "zero magic"
+        );
+    }
+
+    #[test]
+    fn absurd_declared_counts_are_rejected_without_reading() {
+        let bytes = preamble(3, u64::MAX, u64::MAX);
+        assert!(
+            matches!(walk(&bytes), Err(Error::Invalid(_))),
+            "absurd counts must fail fast, not ask for exabytes: {:?}",
+            walk(&bytes)
+        );
+    }
+
+    #[test]
+    fn a_header_claiming_past_the_limit_is_rejected() {
+        let mut bytes = preamble(3, 0, 1);
+        bytes.extend_from_slice(&(HEADER_LIMIT as u64 + 1).to_le_bytes());
+        assert!(matches!(walk(&bytes), Err(Error::Invalid(_))));
+    }
+
+    #[test]
+    fn a_cut_inside_a_string_array_stays_incomplete_and_bounded() {
+        let bytes = header(1_000);
+        let Ok(Walk::Complete(header)) = walk(&bytes) else {
+            panic!("a whole header");
+        };
+        let tokens = &header.entries[1];
+        for cut in [tokens.head.start + 1, tokens.head.end - 1] {
+            let Ok(Walk::Incomplete(prefix)) = walk(&bytes[..cut]) else {
+                panic!("a cut header at {cut}");
+            };
+            assert!(
+                prefix.minimum > 0 && prefix.minimum <= HEADER_LIMIT,
+                "at {cut}"
+            );
+            assert!(
+                prefix.estimate >= prefix.minimum && prefix.estimate <= HEADER_LIMIT,
+                "at {cut}"
+            );
+        }
+    }
 }
