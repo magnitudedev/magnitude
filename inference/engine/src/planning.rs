@@ -354,7 +354,12 @@ fn promote_streamed_prefill<C: HeldCharge>(
     ) {
         return streamed;
     }
-    let max_rows = streamed_prefill_max_rows(current_rows, base_places);
+    let base_elastic_home = !base_bank.whole() && base_bank.may_hold_homes();
+    let max_rows = if base_elastic_home && base_places >= 8 * STREAMED_PREFILL_MIN_PLACES {
+        streamed_prefill_max_rows(current_rows, base_places).max(4096)
+    } else {
+        streamed_prefill_max_rows(current_rows, base_places)
+    };
     if max_rows <= current_rows {
         return streamed;
     }
@@ -369,7 +374,12 @@ fn promote_streamed_prefill<C: HeldCharge>(
     ) else {
         return streamed;
     };
-    for &rows in &[2048usize, 1024] {
+    let candidates: &[usize] = if max_rows >= 4096 {
+        &[4096, 2048, 1024]
+    } else {
+        &[2048, 1024]
+    };
+    for &rows in candidates {
         if rows > max_rows || rows <= current_rows {
             continue;
         }
@@ -407,6 +417,9 @@ fn promote_streamed_prefill<C: HeldCharge>(
         let Some(promoted_bank) = promoted_streamed.draft().load().expert_bank() else {
             continue;
         };
+        if base_bank.whole() && !promoted_bank.whole() {
+            continue;
+        }
         if !streamed_prefill_retains_bank(
             base_slots,
             base_host_slots,
@@ -426,7 +439,21 @@ fn promote_streamed_prefill<C: HeldCharge>(
         ) else {
             continue;
         };
-        if streamed_prefill_cost_improves(base_costs, promoted_costs) {
+        // An elastic bank whose ceiling holds every expert (`may_hold_homes`)
+        // settles to `RunStage::Resident` at short contexts (zero short-context
+        // decode delta between `base` and `promoted`); allow prefill promotion
+        // when both plans retain `may_hold_homes()` and full-context worst-case
+        // streamed decode cost stays within 5%.
+        let valid = |v: f64| v.is_finite() && v > 0.0;
+        let elastic_home_upgrade = base_elastic_home
+            && promoted_bank.may_hold_homes()
+            && valid(base_costs.decode_step_s)
+            && valid(base_costs.prefill_prompt_s)
+            && valid(promoted_costs.decode_step_s)
+            && valid(promoted_costs.prefill_prompt_s)
+            && promoted_costs.prefill_prompt_s < base_costs.prefill_prompt_s
+            && promoted_costs.decode_step_s <= base_costs.decode_step_s * 1.05;
+        if streamed_prefill_cost_improves(base_costs, promoted_costs) || elastic_home_upgrade {
             return promoted_streamed;
         }
     }

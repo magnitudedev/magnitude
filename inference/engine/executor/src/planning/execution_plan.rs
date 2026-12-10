@@ -470,9 +470,10 @@ impl ExecutionPlanDraft {
         Ok(Ok(self))
     }
 
-    /// Clone only the draft's `ExpertBankPlan` resized to `(slots, slots)` at
-    /// `PassLaunches::FLOOR` and size its linked host tier against `budget`
-    /// beside `charge`, without cloning `ModelLoadPlan` or `ProgramPlan`.
+    /// Clone only the draft's `ExpertBankPlan` resized to `slots` (preserving
+    /// its unallocated-KV device-capacity `ceiling`) at `PassLaunches::FLOOR`
+    /// and size its linked host tier against `budget` beside `charge`, without
+    /// cloning `ModelLoadPlan` or `ProgramPlan`.
     pub(crate) fn bank_at_slots_with_host_tier(
         &self,
         slots: u64,
@@ -486,7 +487,7 @@ impl ExecutionPlanDraft {
             ));
         }
         bank.slots = slots;
-        bank.ceiling = slots;
+        bank.ceiling = bank.ceiling.max(slots).min(bank.max_slots());
         bank.resident = bank.whole_at(slots);
         bank.pass = PassLaunches::FLOOR;
         if self.device.host != Some(HostTier::Linked) {
@@ -2600,14 +2601,7 @@ impl ExecutionPlanDraft {
     fn whole_places(&self, definition: &ModelDefinition) -> Result<u64, PlanError> {
         let launch_rows = (self.policy.limits.max_launch_rows as u64).max(1);
         let needed = super::bank::routed_layers(definition)
-            .map(|(_, _, routed)| {
-                let denom = routed.selected.max(1).saturating_mul(launch_rows);
-                routed
-                    .experts
-                    .saturating_mul(magnitude_cost_model::ROUTED_TILE_ROWS)
-                    .div_ceil(denom)
-                    .max(1)
-            })
+            .map(|(_, _, routed)| super::bank::whole_tile_launches(routed.experts, routed.selected, launch_rows))
             .max();
         Ok(match needed {
             Some(launches) => launches.min(self.prompt_places(definition)).max(1),
@@ -5510,12 +5504,14 @@ mod tests {
         assert!(held.pass > PassLaunches::FLOOR, "{:?} beside {} streamed slots", held.pass, held.widest().get() - held.slots);
         assert_eq!(planned.charge().held_pass, held.pass, "settled pass must match held_pass");
         let load = planned.draft().load();
+        assert!(!held.resident, "a bank starting at {} of {} slots is not planned resident", held.slots, held.widest());
+        assert!(held.may_hold_homes(), "a bank whose ceiling reaches max_slots may hold homes when grown whole");
         let resident = load
             .target
             .iter()
             .filter(|weight| crate::operators::routed::streamed::resident_form(load, weight.role.scope))
             .count();
-        assert_eq!(resident, 0, "a bank starting at {} of {} slots commits resident-form graphs", held.slots, held.widest());
+        assert!(resident > 0, "a bank with may_hold_homes() seals resident-form graphs for runtime RunStage::Resident");
     }
 
     /// When a bank fits all experts whole (`slots == ceiling`), the planner

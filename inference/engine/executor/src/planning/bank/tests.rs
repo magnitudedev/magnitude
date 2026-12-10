@@ -2781,7 +2781,7 @@ fn banked_mtp_head_sizes_routing_records_for_max_head_steps() {
             make_15(),
             |_| crate::experts::StepRoute::DraftDecode,
             |_| crate::operation::LaunchWork::Generation,
-            || Ok(false),
+            || Ok(crate::experts::GroupServing::streamed(false)),
         )
         .map_err(|(error, _)| error)
         .expect("first 15-step head group must fit in 30 routing records");
@@ -2790,7 +2790,7 @@ fn banked_mtp_head_sizes_routing_records_for_max_head_steps() {
             make_15(),
             |_| crate::experts::StepRoute::DraftDecode,
             |_| crate::operation::LaunchWork::Generation,
-            || Ok(false),
+            || Ok(crate::experts::GroupServing::streamed(false)),
         )
         .map_err(|(error, _)| error)
         .expect("second concurrent 15-step head group must fit in 30 routing records");

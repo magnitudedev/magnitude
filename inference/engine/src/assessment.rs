@@ -843,9 +843,12 @@ pub struct ContextRungAssessment {
 }
 
 /// Select the `Auto` context rung from an ordered (largest-first) slice of
-/// [`ContextRungAssessment`]s: prefer the largest resident rung at or above
-/// [`RESIDENT_AUTO_CONTEXT_FLOOR`], otherwise fall back to the largest fitting
-/// rung at or above `native_limit.min(SERVED_CONTEXT_FLOOR)`.
+/// [`ContextRungAssessment`]s: prefer the largest rung at or above
+/// [`RESIDENT_AUTO_CONTEXT_FLOOR`] that runs at full `RunStage::Resident` speed
+/// at short contexts (either wholly `Resident`, or an elastic `Streamed` bank
+/// with `may_hold_homes()` settling 100% in VRAM at short context), otherwise
+/// fall back to the largest fitting rung at or above
+/// `native_limit.min(SERVED_CONTEXT_FLOOR)`.
 pub fn select_auto_context_rung(
     native_limit: u32,
     rungs: &[ContextRungAssessment],
@@ -857,10 +860,9 @@ pub fn select_auto_context_rung(
             r.tokens >= RESIDENT_AUTO_CONTEXT_FLOOR
                 && matches!(
                     &r.execution,
-                    ModelExecution::Fits {
-                        residency: ModelResidency::Resident { .. },
-                        ..
-                    }
+                    ModelExecution::Fits { fit, residency }
+                        if matches!(residency, ModelResidency::Resident { .. })
+                            || fit.runs_resident_at_short_context()
                 )
         })
         .or_else(|| {
@@ -1065,7 +1067,7 @@ fn finish_tiers(
         .count();
     let served = select_served_tier(
         tiers,
-        |fit: &ExecutionFit| fit.streamed_bank().is_none(),
+        |fit: &ExecutionFit| fit.runs_resident_at_short_context(),
         |index| {
             let tier = tiers[index];
             let fit = assess_execution_fit_with_priced_bank(
@@ -1144,7 +1146,7 @@ fn finish_tiers(
     // 3. A 1-GPU Streamed MoE fit that had to shrink below the largest context
     //    tier into a pooled multi-GPU Streamed fit at a strictly larger context tier.
     if structure.devices.len() >= 2 {
-        let pooled_tiers: &[u32] = if fit.streamed_bank().is_some() {
+        let pooled_tiers: &[u32] = if !fit.runs_resident_at_short_context() {
             let upgrade_cutoff = tiers
                 .iter()
                 .take_while(|&&t| t >= RESIDENT_AUTO_CONTEXT_FLOOR.min(tier))
@@ -1178,7 +1180,7 @@ fn finish_tiers(
                 ));
             }
         }
-        if fit.streamed_bank().is_some() {
+        if !fit.runs_resident_at_short_context() {
             if let Some(pos) = tiers.iter().position(|&t| t == tier) {
                 let larger_tiers = &tiers[..pos];
                 if !larger_tiers.is_empty() {
@@ -4523,6 +4525,18 @@ mod tests {
         .unwrap();
         assert_eq!(small_tiers[picked.0], 49_152);
         assert!(!picked.1);
+
+        // Elastic high-context bank that runs at Resident speed at short context
+        // (`runs_resident_at_short_context() == true` at 1M) -> selects 1M directly!
+        let picked = select_served_tier(
+            &tiers,
+            |resident_at_short_ctx: &bool| *resident_at_short_ctx,
+            |_idx| Ok::<_, ()>(Ok::<_, ()>(true)),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(tiers[picked.0], 1_048_576);
+        assert!(picked.1);
     }
 
     fn multi_rtx3090_topology(count: usize) -> (DeviceTopology, Vec<seismic::StoreId>) {

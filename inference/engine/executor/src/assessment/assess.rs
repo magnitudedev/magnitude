@@ -206,6 +206,16 @@ impl ExecutionFit {
         self.bank.as_ref().filter(|bank| !bank.whole())
     }
 
+    /// Whether this fit executes at full `RunStage::Resident` speed at short
+    /// contexts: either planned wholly resident (`streamed_bank().is_none()`),
+    /// or an elastic bank whose unallocated-KV device ceiling holds every
+    /// expert (`bank.may_hold_homes()`), settling to 100% VRAM (`POLICY_WHOLE = 1`)
+    /// after startup and streaming only if actual KV grows past resident headroom.
+    pub fn runs_resident_at_short_context(&self) -> bool {
+        self.streamed_bank()
+            .is_none_or(crate::planning::ExpertBankPlan::may_hold_homes)
+    }
+
     /// How the fit holds its routed experts ([`Residency::of_bank`]).
     pub fn residency(&self) -> Residency {
         Residency::of_bank(self.bank.as_ref())
@@ -619,7 +629,7 @@ impl PreparedExecutionAssessment {
             slots,
             fit_bank.places,
             fit_bank.paths,
-            None,
+            fit_bank.prefill_stage,
             &charge,
             &budget,
         )? {
@@ -871,10 +881,15 @@ impl BankSlotModel {
         let initial_places_demand = bank.places_storage_demand(bank.places)?;
         let initial_paths_demand = bank.paths_layout_demand(bank.paths)?;
         let initial_pooled_demand = bank.pooled_demand_at(bank.slots, bank.paths)?;
+        let initial_shared_stage = ClaimDemand {
+            device: bank.shared_decode_stage_bytes()?,
+            ..ClaimDemand::default()
+        };
         let bank_storage_base = initial_storage
             .checked_minus(initial_places_demand)
             .and_then(|d| d.checked_minus(initial_paths_demand))
             .and_then(|d| d.checked_minus(initial_pooled_demand))
+            .and_then(|d| d.checked_minus(initial_shared_stage))
             .ok_or_else(|| "bank storage base underflows".to_owned())?;
 
         let non_bank_device_allocations = load.non_bank_device_allocations()?;
@@ -887,8 +902,7 @@ impl BankSlotModel {
             .max(load.head_upload_peak_bytes())
             .max(load.vision_upload_peak_bytes());
         let qual_peak = AttestedPrograms::qualification_peak_model(load)?;
-        let mut bank_template = bank.clone();
-        bank_template.ceiling = bank_template.max_slots();
+        let bank_template = bank.clone();
         Ok(Self {
             backend,
             bank_template,
@@ -943,7 +957,7 @@ impl BankSlotModel {
             );
         }
         bank.slots = slots;
-        bank.ceiling = max_slots;
+        bank.ceiling = bank.ceiling.max(slots).min(max_slots);
         bank.resident = bank.whole_at(slots);
         Ok(bank)
     }
@@ -955,11 +969,16 @@ impl BankSlotModel {
         let places_demand = bank.places_storage_demand(bank.places)?;
         let paths_demand = bank.paths_layout_demand(bank.paths)?;
         let pooled_demand = bank.pooled_demand_at(bank.slots, bank.paths)?;
+        let shared_stage = ClaimDemand {
+            device: bank.shared_decode_stage_bytes()?,
+            ..ClaimDemand::default()
+        };
         self.target_base_weight_demand
             .checked_plus(self.bank_storage_base)
             .and_then(|d| d.checked_plus(places_demand))
             .and_then(|d| d.checked_plus(paths_demand))
             .and_then(|d| d.checked_plus(pooled_demand))
+            .and_then(|d| d.checked_plus(shared_stage))
             .ok_or_else(|| "weight demand overflows".to_owned())
     }
 
@@ -2026,7 +2045,9 @@ fn size_bank_with_host_tier(
         ));
     }
     bank.slots = slots;
-    bank.ceiling = slots;
+    // Preserve the device-capacity ceiling independent of unallocated KV so
+    // `may_hold_homes()` remains true whenever all experts fit in VRAM alone.
+    bank.ceiling = bank.ceiling.max(slots).min(bank.max_slots());
     bank.resident = bank.whole_at(slots);
     bank.pass = PassLaunches::FLOOR;
     if draft.device().host_tier() != Some(HostTier::Linked) {
@@ -2285,7 +2306,13 @@ pub fn assess_execution_fit_with_priced_bank(
      -> Result<_, AssessmentError> {
         let placement = match structure.base_weight_placement {
             Some((stored, tables)) => {
-                ModelPlacement::of_bank(stored, tables, bank.as_ref(), &fit.domains, topology)
+                // Elastic banks with `may_hold_homes()` settle to 100% VRAM
+                // (`HostTier = 0`) at startup/short contexts and only stream if
+                // actual KV grows past resident headroom; report settled
+                // short-context placement while `fit.bank` retains worst-case
+                // full-context slot guarantees.
+                let placement_bank = bank.as_ref().filter(|b| !b.may_hold_homes());
+                ModelPlacement::of_bank(stored, tables, placement_bank, &fit.domains, topology)
                     .map_err(AssessmentError::Memory)?
             }
             None => ModelPlacement::of(load, &fit.domains, topology)
