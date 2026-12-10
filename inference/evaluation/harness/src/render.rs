@@ -405,10 +405,14 @@ impl<'a> Renderer<'a> {
             .map_err(|error| format!("chat request: {error}"))?;
         let input = chat_input(request).map_err(|error| error.body.message)?;
         let rendered = input
-            .render(RENDER_TIME, self.host.media_placeholder())
+            .render(
+                RENDER_TIME,
+                self.host.media_placeholder(),
+                self.host.audio_placeholder(),
+            )
             .map_err(|error| error.to_string())?;
-        if !rendered.images.is_empty() {
-            return Err("sessions carry no images".into());
+        if !rendered.images.is_empty() || !rendered.audios.is_empty() {
+            return Err("sessions carry no media".into());
         }
         Ok(rendered.request)
     }

@@ -63,6 +63,24 @@ pub fn gguf_templates(
             },
         );
     }
+    // Soprano is not a chat model and therefore carries no chat template.
+    // Its one conversational surface is TTS: user text is the utterance,
+    // bracketed by the codec model's literal control pieces.
+    if variants.is_empty()
+        && tokenizer
+            .value("tokenizer.ggml.pre")
+            .and_then(|value| value.string())
+            == Some("soprano")
+    {
+        variants.insert(
+            "default".into(),
+            TemplateVariant {
+                name: "default".into(),
+                source: "[STOP][TEXT]{%- for message in messages -%}{%- if message.role == \"user\" and message.content is string -%}{{ message.content }}{%- endif -%}{%- endfor -%}[START]".into(),
+                provenance: "magnitude:soprano".into(),
+            },
+        );
+    }
     // Only the pieces the special-token IDs name are read, in one pass.
     let key = "tokenizer.ggml.tokens";
     let pieces = match tokenizer.value(key) {
@@ -134,6 +152,30 @@ impl Profile {
             sequence_start: SequenceStart::Declared { default: add_bos },
         };
         Ok(match (model, pre) {
+            // Soprano normalizes whitespace and lowercase, splits digits
+            // individually, and encodes text with raw UTF-8 pieces. Unknown
+            // text is `[UNK]`; codec frame pieces are control tokens.
+            ("gpt2", Some("soprano")) => Self {
+                normalization: Normalization::Soprano,
+                splits: &[
+                    (r"\p{N}", Isolated),
+                    (r"\s+|[\p{L}\p{N}_]+|[^\p{L}\p{N}_\s]+", Isolated),
+                ],
+                encoding: PieceEncoding::Utf8UnknownFallback,
+                ignore_merges: false,
+                sequence_start: SequenceStart::Declared { default: false },
+            },
+            // Qwen2's byte-level pieces: contractions, optional punctuation
+            // before letters, single digits, punctuation runs and whitespace.
+            // Its ranked GGUF merges are significant.
+            ("gpt2", Some("qwen2")) => byte_level(
+                &[(
+                    r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+",
+                    Isolated,
+                )],
+                false,
+                false,
+            ),
             // Qwen 3.5 and Qwen 4 share the same pre-tokenizer regex and NFC
             // normalization; Qwen 4 is tiktoken-encoded (`ignore_merges = true`).
             ("gpt2", Some("qwen35" | "qwen4")) => Self {
@@ -262,6 +304,9 @@ const INTERPRETED_KEYS: &[&str] = &[
     // Whether text is NFC-normalized: it must agree with the profile's
     // normalization, which the profile alone decides.
     "tokenizer.ggml.normalizer.nfc",
+    // Soprano declares its lowercase normalizer; the profile itself owns the
+    // exact lowercase-plus-whitespace normalization semantics.
+    "tokenizer.ggml.normalizer.lowercase",
 ];
 
 fn is_interpreted_key(key: &str) -> bool {
@@ -386,6 +431,14 @@ fn tokenizer_header(payload: &TokenizerPayload) -> Result<(Profile, usize), Toke
         if nfc != (profile.normalization == Normalization::Nfc) {
             unsupported.push(UnsupportedReason::UnrecognizedMetadata {
                 key: "tokenizer.ggml.normalizer.nfc".into(),
+            });
+        }
+    }
+    let declared_lowercase = flag(payload, "tokenizer.ggml.normalizer.lowercase")?;
+    if let (Ok(profile), Some(lowercase)) = (&profile, declared_lowercase) {
+        if lowercase != (profile.normalization == Normalization::Soprano) {
+            unsupported.push(UnsupportedReason::UnrecognizedMetadata {
+                key: "tokenizer.ggml.normalizer.lowercase".into(),
             });
         }
     }

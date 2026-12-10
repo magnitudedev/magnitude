@@ -368,6 +368,10 @@ export type ChatCompletionChunk = S.Schema.Type<typeof ChatCompletionChunk>
 export type ChatCompletionChunkEncoded = S.Schema.Encoded<typeof ChatCompletionChunk>
 
 export const ChatCompletionMessage = S.Struct({
+  audio: S.optionalWith(
+    S.suspend((): S.Schema<CompletionAudio, CompletionAudioEncoded> => CompletionAudio),
+    { exact: true, as: "Option" },
+  ),
   content: S.optionalWith(S.Union(S.String, S.Null), { exact: true, as: "Option" }),
   reasoning_content: S.optionalWith(S.String, { exact: true, as: "Option" }),
   role: S.String,
@@ -529,6 +533,13 @@ export const ChatContentPartRequest = S.Union(
     }),
     S.Record({ key: S.String, value: JsonValue }),
   ),
+  S.extend(
+    S.Struct({
+      input_audio: S.suspend((): S.Schema<InputAudioRequest, InputAudioRequestEncoded> => InputAudioRequest),
+      type: S.Literal("input_audio"),
+    }),
+    S.Record({ key: S.String, value: JsonValue }),
+  ),
 )
 export type ChatContentPartRequest = S.Schema.Type<typeof ChatContentPartRequest>
 export type ChatContentPartRequestEncoded = S.Schema.Encoded<typeof ChatContentPartRequest>
@@ -638,6 +649,10 @@ export type ChunkChoice = S.Schema.Type<typeof ChunkChoice>
 export type ChunkChoiceEncoded = S.Schema.Encoded<typeof ChunkChoice>
 
 export const ChunkDelta = S.Struct({
+  audio: S.optionalWith(
+    S.suspend((): S.Schema<CompletionAudio, CompletionAudioEncoded> => CompletionAudio),
+    { exact: true, as: "Option" },
+  ),
   content: S.optionalWith(S.Union(S.String, S.Null), { exact: true, as: "Option" }),
   reasoning_content: S.optionalWith(S.String, { exact: true, as: "Option" }),
   role: S.optionalWith(S.String, { exact: true, as: "Option" }),
@@ -679,6 +694,14 @@ export const ColdExperts = S.Union(
 )
 export type ColdExperts = S.Schema.Type<typeof ColdExperts>
 export type ColdExpertsEncoded = S.Schema.Encoded<typeof ColdExperts>
+
+export const CompletionAudio = S.Struct({
+  data: S.String,
+  format: S.String,
+  sample_rate: S.Number.pipe(S.int(), S.greaterThanOrEqualTo(0)),
+})
+export type CompletionAudio = S.Schema.Type<typeof CompletionAudio>
+export type CompletionAudioEncoded = S.Schema.Encoded<typeof CompletionAudio>
 
 export const CompletionFunctionCall = S.Struct({
   arguments: S.String,
@@ -1895,6 +1918,13 @@ export const InferenceResourceTopic = S.Union(
 export type InferenceResourceTopic = S.Schema.Type<typeof InferenceResourceTopic>
 export type InferenceResourceTopicEncoded = S.Schema.Encoded<typeof InferenceResourceTopic>
 
+export const InputAudioRequest = S.Struct({
+  data: S.String,
+  format: S.String,
+})
+export type InputAudioRequest = S.Schema.Type<typeof InputAudioRequest>
+export type InputAudioRequestEncoded = S.Schema.Encoded<typeof InputAudioRequest>
+
 export const JsonSchemaRequest = S.Struct({
   name: S.String,
   schema: S.suspend((): S.Schema<Value, ValueEncoded> => Value),
@@ -2436,6 +2466,8 @@ export type ModelCandidate = S.Schema.Type<typeof ModelCandidate>
 export type ModelCandidateEncoded = S.Schema.Encoded<typeof ModelCandidate>
 
 export const ModelCapabilities = S.Struct({
+  audio: S.Boolean,
+  audioOutput: S.Boolean,
   reasoning: S.suspend(
     (): S.Schema<ModelReasoningCapabilities, ModelReasoningCapabilitiesEncoded> => ModelReasoningCapabilities,
   ),

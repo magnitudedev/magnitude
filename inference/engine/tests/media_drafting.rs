@@ -108,7 +108,7 @@ fn generate(
     };
     let preamble = encode(PREAMBLE)?.len();
     let input = host
-        .prepare_input(encode(&format!("{PREAMBLE}{rest}"))?, images)
+        .prepare_input(encode(&format!("{PREAMBLE}{rest}"))?, images, &[])
         .map_err(|error| error.to_string())?;
     let method = match engine.ready_info().model.method {
         ResolvedMethod::Mtp {

@@ -1,16 +1,18 @@
 import { Schema, Option } from "effect"
 import type { ProviderToolCallId, ToolCallId } from "./ids"
 import {
+  AudioPartSchema,
   ImagePartSchema,
   TextPartSchema,
   ToolCallPartSchema,
+  type AudioPart,
   type ImagePart,
   type TextPart,
   type ToolCallPart,
 } from "./parts"
 
-export type UserPart = TextPart | ImagePart
-export type ToolResultPart = TextPart | ImagePart
+export type UserPart = TextPart | ImagePart | AudioPart
+export type ToolResultPart = TextPart | ImagePart | AudioPart
 
 export interface UserMessage {
   readonly _tag: "UserMessage"
@@ -32,7 +34,7 @@ export interface ToolResultMessage {
   readonly parts: readonly ToolResultPart[]
 }
 
-export const UserPartSchema = Schema.Union(TextPartSchema, ImagePartSchema)
+export const UserPartSchema = Schema.Union(TextPartSchema, ImagePartSchema, AudioPartSchema)
 
 export const UserMessageSchema = Schema.TaggedStruct("UserMessage", {
   parts: Schema.Array(UserPartSchema),

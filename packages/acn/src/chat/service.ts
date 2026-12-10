@@ -231,13 +231,15 @@ export const ChatServiceLive = Layer.scoped(
     const notFound = (chatId: SessionId) => () => new ChatNotFound({ chatId })
 
     /** The model must be served for text, with the reasoning effort it supports. */
-    const validate = ({ model, reasoningEffort }: ChatMessagePayload | ChatRetryPayload) => Effect.gen(function* () {
+    const validate = (input: ChatMessagePayload | ChatRetryPayload) => Effect.gen(function* () {
+      const { model, reasoningEffort } = input
       const served = yield* inference.models
       const found = served.data.find((candidate) => candidate.id === model)
       if (
         found === undefined ||
         !found.architecture.input_modalities.includes("text") ||
-        !found.architecture.output_modalities.includes("text")
+        (!found.architecture.output_modalities.includes("text") && !found.architecture.output_modalities.includes("audio")) ||
+        (("audio" in input && Option.isSome(input.audio)) && !found.architecture.input_modalities.includes("audio"))
       ) {
         return yield* new InvalidChatRequest({ reason: "model_unavailable" })
       }

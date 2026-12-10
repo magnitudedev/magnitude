@@ -29,7 +29,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-pub const MIN_PREFIX_HIT: usize = 64;
+pub const MIN_PREFIX_HIT: usize = 32;
 
 /// The fewest rows a planned branch point must save over a request's resume
 /// position. A branch point costs a split prefill chunk and a retained
@@ -1430,14 +1430,14 @@ mod tests {
     fn index_selects_the_deepest_prefix_entry_and_enforces_minimum_hit() {
         let mut cache = PrefixCache::new(capacity(8));
         let target = text(96, "artifact");
-        assert!(retain(&mut cache, &target, 63, rows(0..63)));
-        assert!(retain(&mut cache, &target, 64, rows(0..64)));
+        assert!(retain(&mut cache, &target, 31, rows(0..31)));
+        assert!(retain(&mut cache, &target, 32, rows(0..32)));
         assert!(retain(&mut cache, &target, 80, rows(0..80)));
 
         let hit = lookup_any(&mut cache, &target).unwrap();
         assert_eq!(hit.position(), 80);
         assert_eq!(cache.entry(hit).unwrap().state(), &rows(0..80));
-        assert!(lookup_any(&mut cache, &text(63, "artifact")).is_none());
+        assert!(lookup_any(&mut cache, &text(31, "artifact")).is_none());
         assert!(lookup_any(&mut cache, &text(96, "other")).is_none());
         // A resumed request must compute the row it samples from: only
         // entries below the bound are hits.
@@ -1448,8 +1448,8 @@ mod tests {
                 .map(|hit| hit.position())
         };
         assert_eq!(below(&mut cache, 81), Some(80));
-        assert_eq!(below(&mut cache, 80), Some(64));
-        assert_eq!(below(&mut cache, 64), None);
+        assert_eq!(below(&mut cache, 80), Some(32));
+        assert_eq!(below(&mut cache, 32), None);
     }
 
     /// A finished turn's prefix covers its prompt and its reply; the next

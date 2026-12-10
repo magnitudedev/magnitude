@@ -663,6 +663,53 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         })
     }
 
+    /// Publish one audio clip's host-encoded decoder rows as device feature
+    /// storage. Native qwen3a execution does not exist yet; these rows are
+    /// already the encoder output, so ownership starts at the same feature
+    /// lease an encoded image would produce.
+    pub(super) fn publish_audio_features(
+        &mut self,
+        prepared: &magnitude_family_contracts::PreparedAudioInput,
+    ) -> Result<crate::FeatureRef, DomainError> {
+        let features = prepared
+            .decoder_features()
+            .ok_or_else(|| DomainError::Input("audio input has no host-encoded decoder features".into()))?;
+        let [rows, width] = features.shape() else {
+            return Err(DomainError::Input("audio decoder features are not row-shaped".into()));
+        };
+        if *rows == 0 || *width == 0 {
+            return Err(DomainError::Input("audio decoder features are empty".into()));
+        }
+        let bytes = features.data().len() as u64;
+        let split_host = self.resources.ledgers().has_separate_host();
+        let changes = self.resources.ledgers().changes().clone();
+        changes.change(|keeping| {
+            let mut held = self.claim_growth(
+                &keeping.claims(),
+                crate::memory::ledger::CommittedKind::Component,
+                crate::memory::ClaimDemand { device: bytes, ..Default::default() },
+            )?;
+            let device = self.domain.device();
+            let tensor = held
+                .allocate(device, |charges| {
+                    seismic::Tensor::shared(
+                        charges,
+                        seismic::Element::f32(),
+                        &[*rows as u64, *width as u64],
+                    )
+                })
+                .map_err(|error| feature_allocation_error(error, split_host))?;
+            // The tensor is fresh and no device work has been queued against
+            // it, so writing its complete shared storage is the constructor's
+            // initialization step rather than a race with device access.
+            unsafe { tensor.write_shared(0, features.data()) }
+                .map_err(|error| DomainError::Input(error.to_string()))?;
+            self.domain
+                .publish_features(tensor, held.into_claims())
+                .map_err(|error| DomainError::Input(error.to_string()))
+        })
+    }
+
     /// Let go of `sequence`'s reservation, as it closes or is evicted.
     /// Back every row `request`'s reservation holds past its position with
     /// slabs now, in both stores: rows backed and admitted by no step, as

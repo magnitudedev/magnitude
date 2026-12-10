@@ -1334,6 +1334,7 @@ mod tests {
         CachedModelAssessment {
             capabilities: magnitude_service_contracts::models::ModelCapabilities {
                 vision: false,
+                audio: false,
                 tools: false,
                 structured_output: false,
                 reasoning: magnitude_service_contracts::models::ModelReasoningCapabilities {
@@ -1670,6 +1671,7 @@ mod tests {
             result: Ok(CachedModelAssessment {
                 capabilities: magnitude_service_contracts::models::ModelCapabilities {
                     vision: false,
+                    audio: false,
                     tools: false,
                     structured_output: false,
                     reasoning: magnitude_service_contracts::models::ModelReasoningCapabilities {

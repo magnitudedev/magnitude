@@ -682,6 +682,7 @@ pub fn inspect_components(
         decoder,
         head: None,
         vision,
+        audio: None,
         draft: None,
     };
     definition.validate()?;

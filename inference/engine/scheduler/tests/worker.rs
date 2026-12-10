@@ -83,6 +83,7 @@ fn reserved_wakes_bypass_a_saturated_control_queue() {
         .try_output(vec![OutputToken {
             index: 0,
             token: TokenId(1),
+            features: None,
         }])
         .unwrap();
     assert!(matches!(

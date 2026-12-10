@@ -18,6 +18,7 @@ pub mod engine;
 pub mod error;
 mod media;
 pub mod properties;
+pub mod realtime;
 pub mod responses;
 mod sampling;
 pub mod source;
@@ -70,6 +71,7 @@ pub fn router(serving: Serving) -> Router {
             "/v1/responses",
             get(responses::responses_websocket).post(responses::responses),
         )
+        .route("/v1/audio/realtime", get(realtime::audio_realtime_websocket))
         .route("/anthropic/v1/messages", post(anthropic::anthropic_messages))
         .route(
             "/anthropic/v1/messages/count_tokens",

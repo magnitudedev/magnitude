@@ -2234,6 +2234,7 @@ fn vision_input(placements: &[(usize, &str)], count: usize) -> PreparedModelInpu
             .iter()
             .map(|&(_, identity)| (identity.to_owned(), image()))
             .collect(),
+        std::collections::BTreeMap::new(),
     )
     .unwrap()
 }

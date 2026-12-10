@@ -59,8 +59,8 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         if self.requests.contains_key(&request) {
             return Err(format!("request {} is already open", request.0));
         }
-        if input.vision().len() > self.execution.policy().limits().max_images_per_request {
-            return Err("input exceeds planned image capacity".into());
+        if input.vision().len() + input.audio().len() > self.execution.policy().limits().max_images_per_request {
+            return Err("input exceeds planned media capacity".into());
         }
         if self.definition.vision.is_some() {
             for prepared in input.vision().values() {
@@ -236,14 +236,16 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             .iter()
             .filter(|span| span.start < end && position < span.end)
         {
-            if !entry.images.contains_key(&span.identity) {
-                return Err("prepared input image is absent".into());
+            if !entry.images.contains_key(&span.identity)
+                && !entry.input.audio().contains_key(&span.identity)
+            {
+                return Err("prepared input media is absent".into());
             }
             let features = resident
                 .image_features
                 .get(&span.identity)
                 .cloned()
-                .ok_or("prepared input image has not been encoded")?;
+                .ok_or("prepared input media has not been encoded")?;
             let start = position.max(span.start);
             let stop = end.min(span.end);
             slices.push(crate::ConditioningSlice {

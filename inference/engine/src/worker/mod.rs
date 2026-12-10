@@ -34,6 +34,7 @@ pub use preparation::{
 use crate::census::AllocationCensus;
 use crate::execution::LoadAttempt;
 use magnitude_executor::UnpreparedUnits;
+use magnitude_generation::FeaturePublishing;
 use crate::error::{ArtifactError, LoadError, UnloadCause};
 use crate::options::{ExecutionManifest, InputModalities, ReadyInfo, ResolvedModelPolicy, ResourcePlanSummary};
 use execution::{ExecutionOwner, ShardedExecutionOwner};
@@ -330,6 +331,20 @@ struct ChatIdentity {
     modalities: InputModalities,
 }
 
+/// Soprano's qwen3 backbone is a codec-token model: its vocoder consumes the
+/// hidden row that selected each emitted frame token, not text. Publish those
+/// rows experimentally while every other family keeps ordinary token output.
+fn method_for_definition(
+    definition: &magnitude_family_contracts::ModelDefinition,
+    method: Arc<dyn magnitude_generation::Method>,
+) -> Result<Arc<dyn magnitude_generation::Method>, String> {
+    if definition.family.0.as_str() == "qwen3" && definition.decoder.vocabulary == 8192 {
+        Ok(Arc::new(FeaturePublishing::new(method)?))
+    } else {
+        Ok(method)
+    }
+}
+
 /// Construct the single-device execution owner and readiness summary from a
 /// built [`magnitude_executor::ExecutorDomain`] and its admitted plan. Shared
 /// by [`load`] and the `P == 1` [`crate::execution::MeshRuntime::Single`] arm
@@ -360,7 +375,8 @@ fn build_single_execution_owner(
             prepared_method.draft_rows(),
             defer_prefill_priming,
         )
-        .map_err(internal)?;
+        .map_err(internal)
+        .and_then(|method| method_for_definition(&manifest.definition, method).map_err(internal))?;
     if domain.execution_path() != manifest.path {
         return Err(internal(
             "executor domain differs from the planned execution path",
@@ -469,7 +485,8 @@ fn load_mesh_worker(
                     prepared_method.draft_rows(),
                     defer_prefill_priming,
                 )
-                .map_err(internal)?;
+                .map_err(internal)
+                .and_then(|method| method_for_definition(&manifest.definition, method).map_err(internal))?;
             let service = manifest.service.clone();
             let immutable_bytes: u64 = sharded
                 .rank_summaries()
@@ -706,6 +723,7 @@ fn load(
     };
     let modalities = InputModalities {
         image: chat.modalities.image && execution_ready.supports_vision,
+        audio: chat.modalities.audio,
     };
     let ready = ReadyInfo {
         package: manifest_identity,

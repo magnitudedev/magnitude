@@ -218,12 +218,131 @@ impl PreparedVisionInput {
     }
 }
 
+/// One audio clip's encoder input. Which clip it is (its content identity)
+/// is the key it is held under in [`PreparedModelInput`]. Features are the
+/// host preprocessor's mel-major rows for this clip alone.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PreparedAudioInput {
+    features: PreparedTensor,
+    window_lengths: Vec<usize>,
+    /// Experimental host-encoded decoder-width rows. Native execution does
+    /// not require them; when present they are the same numerical output the
+    /// audio tower would produce for `features`.
+    #[serde(default)]
+    decoder_features: Option<PreparedTensor>,
+}
+
+impl PreparedAudioInput {
+    pub fn new(
+        definition: &ModelDefinition,
+        features: PreparedTensor,
+        window_lengths: Vec<usize>,
+    ) -> Result<Self, InputPreparationError> {
+        let audio = definition
+            .audio
+            .as_ref()
+            .ok_or(InputPreparationError::UnsupportedMedia)?;
+        let mel_bins = usize::try_from(audio.preprocessing.mel_bins)
+            .map_err(|_| InputPreparationError::AudioGeometry)?;
+        let window_frames = usize::try_from(audio.preprocessing.window_frames)
+            .map_err(|_| InputPreparationError::AudioGeometry)?;
+        if window_frames == 0
+            || features.dtype() != DType::F32
+            || features.shape().len() != 2
+            || features.shape()[0] != mel_bins
+            || features
+                .data()
+                .chunks_exact(4)
+                .any(|bytes| !f32::from_le_bytes(bytes.try_into().expect("f32 chunk")).is_finite())
+            || window_lengths.is_empty()
+            || window_lengths
+                .iter()
+                .any(|length| *length == 0 || *length > window_frames)
+            || window_lengths
+                .iter()
+                .take(window_lengths.len().saturating_sub(1))
+                .any(|length| *length != window_frames)
+            || window_lengths.iter().sum::<usize>() != features.shape()[1]
+        {
+            return Err(InputPreparationError::AudioGeometry);
+        }
+        let input = Self {
+            features,
+            window_lengths,
+            decoder_features: None,
+        };
+        input.output_rows(definition)?;
+        Ok(input)
+    }
+
+    pub fn features(&self) -> &PreparedTensor {
+        &self.features
+    }
+
+    pub fn window_lengths(&self) -> &[usize] {
+        &self.window_lengths
+    }
+
+    /// Attach host-encoded decoder-width rows to this clip.
+    pub fn with_decoder_features(
+        mut self,
+        definition: &ModelDefinition,
+        decoder_features: PreparedTensor,
+    ) -> Result<Self, InputPreparationError> {
+        let audio = definition
+            .audio
+            .as_ref()
+            .ok_or(InputPreparationError::UnsupportedMedia)?;
+        let rows = self.output_rows(definition)?;
+        let hidden = usize::try_from(audio.output_hidden)
+            .map_err(|_| InputPreparationError::AudioGeometry)?;
+        if decoder_features.dtype() != DType::F32
+            || decoder_features.shape() != [rows, hidden]
+            || decoder_features
+                .data()
+                .chunks_exact(4)
+                .any(|bytes| !f32::from_le_bytes(bytes.try_into().expect("f32 chunk")).is_finite())
+        {
+            return Err(InputPreparationError::AudioGeometry);
+        }
+        self.decoder_features = Some(decoder_features);
+        Ok(self)
+    }
+
+    /// Host-encoded decoder-width rows, when the experimental host encoder
+    /// produced them during preparation.
+    pub fn decoder_features(&self) -> Option<&PreparedTensor> {
+        self.decoder_features.as_ref()
+    }
+
+    /// Decoder input rows this clip's encoder output occupies. Windows are
+    /// independent qwen3a inference windows; because the window length is a
+    /// convolution-chunk multiple, their sum is also the whole clip's row
+    /// count.
+    pub fn output_rows(
+        &self,
+        definition: &ModelDefinition,
+    ) -> Result<usize, InputPreparationError> {
+        let audio = definition
+            .audio
+            .as_ref()
+            .ok_or(InputPreparationError::UnsupportedMedia)?;
+        self.window_lengths.iter().try_fold(0usize, |rows, frames| {
+            let window = audio
+                .output_rows(*frames)
+                .map_err(|_| InputPreparationError::AudioGeometry)?;
+            rows.checked_add(window)
+                .ok_or(InputPreparationError::AudioGeometry)
+        })
+    }
+}
+
 /// The only numerical input value accepted after model-family preparation.
 ///
-/// Each layout span is one placement of an image; `vision` holds each
-/// distinct image once, keyed by the content identity its spans name. An
-/// image placed repeatedly (within one message or across turns) is one
-/// entry, encoded once.
+/// Each layout span is one placement of one medium; `vision` and `audio`
+/// hold each distinct image or clip once, keyed by the content identity its
+/// spans name. Media placed repeatedly (within one message or across turns)
+/// are one entry, encoded once.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PreparedModelInput {
     tokens: Vec<TokenId>,
@@ -232,6 +351,8 @@ pub struct PreparedModelInput {
     continuation: usize,
     source_boundaries: Vec<usize>,
     vision: BTreeMap<String, PreparedVisionInput>,
+    #[serde(default)]
+    audio: BTreeMap<String, PreparedAudioInput>,
 }
 
 impl PreparedModelInput {
@@ -261,6 +382,7 @@ impl PreparedModelInput {
             continuation,
             source_boundaries,
             vision: BTreeMap::new(),
+            audio: BTreeMap::new(),
         })
     }
 
@@ -275,6 +397,7 @@ impl PreparedModelInput {
             continuation: 0,
             source_boundaries: vec![0],
             vision: BTreeMap::new(),
+            audio: BTreeMap::new(),
         }
     }
 
@@ -285,6 +408,7 @@ impl PreparedModelInput {
         continuation: usize,
         source_boundaries: Vec<usize>,
         vision: BTreeMap<String, PreparedVisionInput>,
+        audio: BTreeMap<String, PreparedAudioInput>,
     ) -> Result<Self, InputPreparationError> {
         let (tokens, layout) = tokens.into_parts();
         if tokens
@@ -304,28 +428,49 @@ impl PreparedModelInput {
             || source_boundaries
                 .windows(2)
                 .any(|pair| pair[0] > pair[1])
-            || spans.iter().any(|span| !vision.contains_key(&span.identity))
+            || spans.iter().any(|span| {
+                vision.contains_key(&span.identity) == audio.contains_key(&span.identity)
+            })
             || vision
                 .keys()
+                .chain(audio.keys())
                 .any(|identity| !spans.iter().any(|span| span.identity == *identity))
         {
             return Err(InputPreparationError::InputAlignment);
         }
-        if let Some(description) = &definition.vision {
-            let merge_area = usize::try_from(description.cell_rows())
-                .ok()
-                .filter(|area| *area > 0)
-                .ok_or(InputPreparationError::VisionGeometry)?;
-            if spans.iter().any(|span| {
-                let [t, h, w] = vision[&span.identity].grid();
-                t.checked_mul(h)
+        for span in spans {
+            if let Some(image) = vision.get(&span.identity) {
+                let description = definition
+                    .vision
+                    .as_ref()
+                    .ok_or(InputPreparationError::UnsupportedMedia)?;
+                let merge_area = usize::try_from(description.cell_rows())
+                    .ok()
+                    .filter(|area| *area > 0)
+                    .ok_or(InputPreparationError::VisionGeometry)?;
+                let [t, h, w] = image.grid();
+                let rows = t
+                    .checked_mul(h)
                     .and_then(|patches| patches.checked_mul(w))
-                    .map(|patches| patches / merge_area != span.end - span.start)
-                    .unwrap_or(true)
-            }) {
+                    .map(|patches| patches / merge_area)
+                    .ok_or(InputPreparationError::InputAlignment)?;
+                if rows != span.end - span.start {
+                    return Err(InputPreparationError::InputAlignment);
+                }
+            } else if let Some(clip) = audio.get(&span.identity) {
+                if definition.audio.is_none() {
+                    return Err(InputPreparationError::UnsupportedMedia);
+                }
+                if clip.output_rows(definition)? != span.end - span.start {
+                    return Err(InputPreparationError::InputAlignment);
+                }
+            } else {
                 return Err(InputPreparationError::InputAlignment);
             }
-        } else if !vision.is_empty() {
+        }
+        if (definition.vision.is_none() && !vision.is_empty())
+            || (definition.audio.is_none() && !audio.is_empty())
+        {
             return Err(InputPreparationError::UnsupportedMedia);
         }
         Ok(Self {
@@ -335,6 +480,7 @@ impl PreparedModelInput {
             continuation,
             source_boundaries,
             vision,
+            audio,
         })
     }
 
@@ -364,6 +510,25 @@ impl PreparedModelInput {
     /// The distinct images, keyed by the identity their spans name.
     pub fn vision(&self) -> &BTreeMap<String, PreparedVisionInput> {
         &self.vision
+    }
+
+    /// The distinct audio clips, keyed by the identity their spans name.
+
+    /// Transform each distinct audio entry, preserving span identities.
+    pub fn map_audio(
+        mut self,
+        mut transform: impl FnMut(&str, PreparedAudioInput) -> Result<PreparedAudioInput, InputPreparationError>,
+    ) -> Result<Self, InputPreparationError> {
+        let keys: Vec<String> = self.audio.keys().cloned().collect();
+        for key in keys {
+            let value = self.audio.remove(&key).expect("key collected from map");
+            self.audio.insert(key.clone(), transform(&key, value)?);
+        }
+        Ok(self)
+    }
+
+    pub fn audio(&self) -> &BTreeMap<String, PreparedAudioInput> {
+        &self.audio
     }
 
     /// The prepared row index at source prompt token boundary `position`,
@@ -403,6 +568,19 @@ impl PreparedModelInput {
                 Ok((identity, image))
             })
             .collect::<Result<_, InputPreparationError>>()?;
+        let audio = self
+            .audio
+            .into_iter()
+            .map(|(identity, clip)| {
+                let decoder_features = clip.decoder_features;
+                let clip = PreparedAudioInput::new(definition, clip.features, clip.window_lengths)?;
+                let clip = match decoder_features {
+                    Some(features) => clip.with_decoder_features(definition, features)?,
+                    None => clip,
+                };
+                Ok((identity, clip))
+            })
+            .collect::<Result<_, InputPreparationError>>()?;
         Self::new(
             definition,
             TokenPlan::new(self.tokens, self.layout)?,
@@ -410,6 +588,7 @@ impl PreparedModelInput {
             self.continuation,
             self.source_boundaries,
             vision,
+            audio,
         )
     }
 
@@ -458,6 +637,7 @@ pub enum InputPreparationError {
     TokenDomain,
     InputAlignment,
     VisionGeometry,
+    AudioGeometry,
     UnsupportedMedia,
 }
 
@@ -467,6 +647,7 @@ impl fmt::Display for InputPreparationError {
             Self::TokenDomain => formatter.write_str("tokens exceed the model input domain"),
             Self::InputAlignment => formatter.write_str("model input fields are misaligned"),
             Self::VisionGeometry => formatter.write_str("model vision controls are invalid"),
+            Self::AudioGeometry => formatter.write_str("model audio geometry is invalid"),
             Self::UnsupportedMedia => formatter.write_str("model does not support this media"),
         }
     }

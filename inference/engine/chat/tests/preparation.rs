@@ -389,6 +389,7 @@ fn token_stream_is_chunk_invariant_and_stops_before_semantic_parsing() {
                 .feed(&OutputToken {
                     index,
                     token: TokenId(u32::from(byte)),
+                    features: None,
                 })
                 .unwrap(),
         );
@@ -637,7 +638,7 @@ fn parse_generated(
     for (index, token) in tokens.into_iter().enumerate() {
         events.extend(
             stream
-                .feed(&OutputToken { index, token })
+                .feed(&OutputToken { index, token, features: None })
                 .unwrap(),
         );
     }

@@ -56,7 +56,7 @@ export const settings: RequestedResponseSettings & ResponseSettings = {
 }
 
 export const sent = (messageId: MessageId, text: string, time: number): MessageSent =>
-  ({ _tag: "message_sent", time: at(time), messageId, text })
+  ({ _tag: "message_sent", time: at(time), messageId, text, audio: Option.none() })
 
 export const started = (responseId: MessageId, time: number, replaces = Option.none<MessageId>()): ResponseStarted => ({
   _tag: "response_started",
@@ -300,6 +300,7 @@ export const payload = (chatId: SessionId, value = "Hi") => ({
   messageId: newId(),
   responseId: newId(),
   text: value,
+  audio: Option.none(),
   model,
   reasoningEffort: Option.some("medium"),
   settings,

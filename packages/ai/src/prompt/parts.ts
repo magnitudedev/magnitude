@@ -23,6 +23,14 @@ export interface ImagePart {
   readonly dimensions?: { readonly width: number; readonly height: number }
 }
 
+export type AudioMediaType = 'audio/wav'
+
+export interface AudioPart {
+  readonly _tag: "AudioPart"
+  readonly data: string
+  readonly mediaType: AudioMediaType
+}
+
 export interface ToolCallPart {
   readonly _tag: "ToolCallPart"
   readonly id: ToolCallId
@@ -40,6 +48,11 @@ export const ImagePartSchema = Schema.TaggedStruct("ImagePart", {
   mediaType: Schema.Literal('image/png', 'image/jpeg', 'image/webp', 'image/gif'),
 })
 
+export const AudioPartSchema = Schema.TaggedStruct("AudioPart", {
+  data: Schema.String,
+  mediaType: Schema.Literal('audio/wav'),
+})
+
 export const ToolCallPartSchema = Schema.TaggedStruct("ToolCallPart", {
   id: ToolCallIdSchema,
   providerToolCallId: ProviderToolCallIdSchema,
@@ -47,4 +60,4 @@ export const ToolCallPartSchema = Schema.TaggedStruct("ToolCallPart", {
   input: JsonValueSchema,
 })
 
-export type PromptPart = TextPart | ImagePart | ToolCallPart
+export type PromptPart = TextPart | ImagePart | AudioPart | ToolCallPart

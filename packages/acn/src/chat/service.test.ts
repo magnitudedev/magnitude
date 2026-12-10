@@ -135,7 +135,7 @@ describe("Chat generation", () => {
       const service = yield* ChatService
       yield* service.start(input)
       const response = lastResponse(yield* ended(service, chatId))
-      expect(response.content.map((part) => [part._tag, part.text])).toEqual([["reasoning", "Consider it."], ["text", "Hello"]])
+      expect(response.content.flatMap((part) => part._tag === "audio" ? [] : [[part._tag, part.text]])).toEqual([["reasoning", "Consider it."], ["text", "Hello"]])
       expect(yield* (yield* InferenceActivity).count).toBe(0)
     }))
 
@@ -256,7 +256,7 @@ describe("Chat outcomes", () => {
       const service = yield* ChatService
       yield* service.start(payload(chatId))
       const response = lastResponse(yield* ended(service, chatId))
-      expect(response.content.map((part) => part.text)).toEqual(["Part"])
+      expect(response.content.flatMap((part) => part._tag === "audio" ? [] : [part.text])).toEqual(["Part"])
       expect(Option.map(response.end, (end) => end.outcome)).toEqual(Option.some({
         _tag: "failed",
         error: { _tag: "inference", code: "server_error", message: "The engine stopped.", param: Option.none() },
@@ -275,7 +275,7 @@ describe("Chat outcomes", () => {
       const service = yield* ChatService
       yield* service.start(payload(chatId))
       const response = lastResponse(yield* ended(service, chatId))
-      expect(response.content.map((part) => part.text)).toEqual(["Hi"])
+      expect(response.content.flatMap((part) => part._tag === "audio" ? [] : [part.text])).toEqual(["Hi"])
       expect(Option.map(response.end, (end) => end.outcome)).toEqual(Option.some({
         _tag: "failed",
         error: { _tag: "protocol", message: "The inference stream finished without its timings report." },
@@ -313,7 +313,7 @@ describe("Chat outcomes", () => {
       yield* service.stop({ chatId, responseId: input.responseId })
       const response = lastResponse(yield* ended(service, chatId))
       expect(Option.map(response.end, (end) => end.outcome)).toEqual(Option.some({ _tag: "stopped", by: "user" }))
-      expect(response.content.map((part) => part.text)).toEqual(["Partial"])
+      expect(response.content.flatMap((part) => part._tag === "audio" ? [] : [part.text])).toEqual(["Partial"])
       // The engine's latest timings report counts the tokens a stopped response generated.
       expect(responseMetrics(response).outputTokens).toEqual(Option.some(3))
       yield* service.stop({ chatId, responseId: input.responseId })
@@ -765,7 +765,7 @@ describe("Chat watch", () => {
       if (first?._tag !== "snapshot") throw new Error("A watch begins with its snapshot")
       expect(first.chat.id).toBe(chatId)
       const live = Option.getOrThrow(first.live)
-      expect(Option.map(live.pending, (part) => part.text)).toEqual(Option.some("Hi"))
+      expect(Option.flatMap(live.pending, (part) => part._tag === "audio" ? Option.none() : Option.some(part.text))).toEqual(Option.some("Hi"))
       expect(Option.flatMap(live.phase, (phase) => phase.progress)).toEqual(Option.some({
         _tag: "prefill", completedTokens: 5, totalTokens: 10, cachedTokens: 2,
       }))
@@ -782,7 +782,7 @@ describe("Chat watch", () => {
       expect(changes.some((update) => Option.exists(update.chat, (chat) => chat.title === "Renamed"))).toBe(true)
       // Folding the updates gives the transcript as recorded, its output shown once.
       const messages = updates.reduce(fold, [])
-      expect(lastResponse(messages).content.map((part) => part.text)).toEqual(["Hi"])
+      expect(lastResponse(messages).content.flatMap((part) => part._tag === "audio" ? [] : [part.text])).toEqual(["Hi"])
     }))
   })
 

@@ -13,6 +13,7 @@ import {
   responseExceedsContext,
   responseStatus,
   type ServingModelId,
+  type ChatAudioAttachment,
   type SessionId,
 } from "@magnitudedev/sdk"
 
@@ -31,6 +32,8 @@ export interface ChatRequest {
 
 export interface ChatDraft {
   readonly text: string
+  /** WAV audio attached to the next message, base64-encoded. */
+  readonly audio: ChatAudioAttachment | null
   /** The settings chosen for the next request, over the chat's own. */
   readonly settings: Partial<ChatRequestSettings>
   /** The latest submission: its response and the text it sent. */
@@ -59,20 +62,22 @@ export const chatRequest = ({ model, reasoningEffort, ...settings }: ChatRequest
 /** Presentation drafts survive navigation without copying the watched chat. */
 export const selectedChat = Atom.keepAlive(Atom.make<SessionId | null>(null))
 export const chatDraft = Atom.family((id: SessionId | null) =>
-  Atom.keepAlive(Atom.make<ChatDraft>({ text: "", settings: {}, submitted: null }))
+  Atom.keepAlive(Atom.make<ChatDraft>({ text: "", audio: null, settings: {}, submitted: null }))
 )
 
 /** Sends text as a new message, with new IDs for the message and its response. */
 export const chatSend = (
   chatId: SessionId,
   text: string,
-  request: ChatRequest
+  request: ChatRequest,
+  audio: ChatAudioAttachment | null = null
 ): Effect.Effect<ChatMessagePayload> =>
   Effect.map(Effect.all([generateMessageId, generateMessageId]), ([messageId, responseId]) => ({
     chatId,
     messageId,
     responseId,
     text,
+    audio: audio === null ? Option.none() : Option.some(audio),
     ...request,
   }))
 
@@ -92,6 +97,7 @@ export const completeChatSubmission = (
 ): ChatDraft => ({
   ...draft,
   text: !retry && draft.text === text ? "" : draft.text,
+  audio: null,
   submitted: { id, text },
 })
 

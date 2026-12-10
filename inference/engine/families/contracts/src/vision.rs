@@ -258,7 +258,7 @@ impl VisionNorm {
         }
     }
 
-    fn validate(&self, width: u64, role: &str) -> Result<(), DefinitionError> {
+    pub(crate) fn validate(&self, width: u64, role: &str) -> Result<(), DefinitionError> {
         let epsilon = self.epsilon();
         if !epsilon.is_finite() || epsilon <= 0.0 {
             return Err(DefinitionError::new(format!(
@@ -317,7 +317,7 @@ impl VisionLinear {
         self.weight.shape.first().copied().unwrap_or(0)
     }
 
-    fn validate(&self, outputs: u64, inputs: u64, role: &str) -> Result<(), DefinitionError> {
+    pub(crate) fn validate(&self, outputs: u64, inputs: u64, role: &str) -> Result<(), DefinitionError> {
         expect_shape(&self.weight, &[outputs, inputs], role)?;
         if let Some(bias) = &self.bias {
             expect_shape(bias, &[outputs], role)?;

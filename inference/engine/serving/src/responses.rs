@@ -1887,7 +1887,7 @@ pub async fn responses(
         .invoke(&adapted.model, None)
         .await
         .map_err(|error| ApiError::from(error).with_param("model"))?;
-    let (output, completion) = collect(invocation.generate(adapted.request))
+    let (output, completion, _audio) = collect(invocation.generate(adapted.request))
         .await
         .map_err(|error| ApiError::from(error).with_param("input"))?;
     let response = Json(from_result(
@@ -2044,6 +2044,9 @@ async fn project(
             }
             Some(GenerationEvent::Admitted { .. }) => Ok(()),
             Some(GenerationEvent::Output { event, .. }) => projector.observe(event).await,
+            Some(GenerationEvent::Audio { .. }) => Err(ProjectionError::Failed(
+                ServingError::Internal("this protocol does not carry generated audio".into()),
+            )),
             Some(GenerationEvent::Completed(completion)) => {
                 let _ = projector.finish(&completion).await;
                 return;

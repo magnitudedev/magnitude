@@ -130,6 +130,10 @@ pub enum GenerationEvent {
         event: OutputEvent,
         snapshot: Option<TimingSnapshot>,
     },
+    /// Complete PCM WAV output synthesized from codec-frame hidden rows.
+    Audio {
+        wav: Vec<u8>,
+    },
     Completed(Completion),
     Failed(ServingError),
 }

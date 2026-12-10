@@ -228,6 +228,16 @@ export const Generation = ChatEngine.Worker.define({
         if (Option.isSome(reasoning)) yield* output("reasoning", reasoning.value, received)
         const text = Option.filter(Option.flatMap(choice.delta.content, Option.fromNullable), (value) => value.length > 0)
         if (Option.isSome(text)) yield* output("text", text.value, received)
+        if (Option.isSome(choice.delta.audio)) {
+          observed.firstOutput = Option.orElse(observed.firstOutput, () => Option.some(received))
+          yield* emit({
+            _tag: "response_audio",
+            time: date(received),
+            responseId,
+            data: choice.delta.audio.value.data,
+            mediaType: "audio/wav" as const,
+          })
+        }
         if (Option.isSome(choice.finish_reason)) observed.finishReason = choice.finish_reason
       }).pipe(Effect.catchAll(outputNotRecorded))
 

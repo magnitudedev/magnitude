@@ -10,6 +10,9 @@
     )
 )]
 
+pub mod audio_encoder;
+pub mod soprano_vocoder;
+
 pub mod assessment;
 pub mod census;
 pub mod chat;

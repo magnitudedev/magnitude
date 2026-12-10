@@ -51,7 +51,10 @@ impl EngineInvocation {
 }
 
 impl ModelInvocation for EngineInvocation {
-    fn generate(self: Box<Self>, request: GenerationRequest) -> GenerationStream {
+    fn generate(self: Box<Self>, mut request: GenerationRequest) -> GenerationStream {
+        if self.invocation.host.audio_output().is_some() {
+            request.controls.sampling.temperature = 0.0;
+        }
         let (session_sender, mut session_events) = mpsc::channel(EVENT_CAPACITY);
         let (sender, receiver) = mpsc::channel(EVENT_CAPACITY);
         tokio::spawn(chat::generate(self.invocation, request, self.limits, session_sender));
@@ -70,6 +73,7 @@ impl ModelInvocation for EngineInvocation {
                     SessionEvent::Output { event, snapshot } => {
                         GenerationEvent::Output { event, snapshot }
                     }
+                    SessionEvent::Audio { wav } => GenerationEvent::Audio { wav },
                     SessionEvent::Completed(completion) => GenerationEvent::Completed(completion),
                     SessionEvent::Failed(error) => GenerationEvent::Failed(error.into()),
                 };

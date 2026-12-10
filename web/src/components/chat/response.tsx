@@ -31,6 +31,7 @@ export function ChatResponse({
   const m = responseMetrics(g)
   const content = partsText(g, "text")
   const reasoning = partsText(g, "reasoning")
+  const audio = g.content.flatMap((part) => part._tag === "audio" ? [part] : [])
   const running = Option.isNone(g.end)
   const thinkingSince = running && g.content.at(-1)?._tag === "reasoning"
     ? g.content.find((part) => part._tag === "reasoning")?.time.started
@@ -69,6 +70,15 @@ export function ChatResponse({
         </details>
       )}
       {content && <ChatMarkdown content={content} notify={notify} />}
+      {audio.map((part, index) => (
+        <audio
+          key={index}
+          controls
+          preload="auto"
+          className="mt-3 w-full"
+          src={`data:${part.mediaType};base64,${part.data}`}
+        />
+      ))}
       {!running && (
         <>
           {Option.isSome(failure) && (

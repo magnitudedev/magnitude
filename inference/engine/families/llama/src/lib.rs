@@ -11,9 +11,11 @@
 //! layout; import permutes them into the engine's half-split (NEOX) pairs, so
 //! the definition's rotary is a plain frequency table.
 
+mod audio;
 mod family;
 
-pub use family::LlamaFamily;
+pub use audio::describe_audio_projector;
+pub use family::{LlamaFamily, Qwen3Family, Qwen3VlFamily};
 
 use magnitude_artifacts::{
     gguf::{Directory, Value},
@@ -22,17 +24,23 @@ use magnitude_artifacts::{
 use magnitude_family_common::{rotary, HeaderError, Metadata, Tensors};
 use magnitude_family_contracts::{
     checked_product, ActivationDType, ActivationFunction, Attention, AttentionGate, AttentionSinks,
-    Block, Decoder,
-    DefinitionError, DenseFfn, EmbeddingScale, EntryForm, ExitForm, ExitNorm, FamilyId,
-    FeedForwardUp, HeadNorm, HistoryRows, HistorySource, InputNorm, InputSemantics,
-    MediaRowAttention, ProjectedRows, RowProducer, RowRounding, TokenDomain, ModelDefinition, Operator, OutputForm, OutputProjection,
-    QueryKeys, QueryProjection, ResidualForm, RmsNorm, Sublayer,
-    ValueNorm, ValueSource, WeightDescriptor, FamilyError,
+    Block, Decoder, DefinitionError, DenseFfn, EmbeddingScale, EntryForm, ExitForm, ExitNorm,
+    FamilyError, FamilyId, FeedForwardUp, HeadNorm, HistoryRows, HistorySource, InputNorm,
+    InputSemantics, MediaRowAttention, ModelDefinition, Operator, OutputForm, OutputProjection,
+    OutputRotary, ProjectedRows, QueryKeys, QueryProjection, ResidualForm, RmsNorm, Rotary,
+    RotaryDivisors, RotaryLayout, RotaryPair, RowProducer, RowRounding, Sublayer, TokenDomain,
+    ValueNorm, ValueSource, WeightDescriptor,
 };
 use std::{error, fmt};
 
 /// The family identity every definition this crate builds carries.
 pub const FAMILY_ID: &str = "llama";
+
+/// The dense Qwen3 decoder architecture used by Soprano's codec-token backbone.
+pub const QWEN3_ARCHITECTURE: &str = "qwen3";
+
+/// The dense Qwen3-VL decoder architecture used by Qwen3-ASR.
+pub const QWEN3VL_ARCHITECTURE: &str = "qwen3vl";
 
 /// A feature of a `llama` artifact outside the admitted set: an unknown
 /// key, an admitted key given per layer, rope scaling, a tensor no admitted
@@ -234,17 +242,109 @@ pub fn inspect_components(
     projector: Option<&Directory>,
     identity: PackageIdentity,
 ) -> Result<ModelDefinition, Error> {
+    inspect_architecture(directory, projector, identity, FAMILY_ID)
+}
+
+/// Build the numerical definition of the dense `qwen3` decoder used by
+/// Soprano's codec-token backbone.
+pub fn inspect_qwen3_components(
+    directory: &Directory,
+    projector: Option<&Directory>,
+    identity: PackageIdentity,
+) -> Result<ModelDefinition, Error> {
+    inspect_architecture(directory, projector, identity, QWEN3_ARCHITECTURE)
+}
+
+/// Build the numerical definition of the dense `qwen3vl` decoder used by
+/// Qwen3-ASR. The audio projector is admitted but not interpreted yet.
+pub fn inspect_qwen3vl_components(
+    directory: &Directory,
+    projector: Option<&Directory>,
+    identity: PackageIdentity,
+) -> Result<ModelDefinition, Error> {
+    inspect_architecture(directory, projector, identity, QWEN3VL_ARCHITECTURE)
+}
+
+/// Llama 3.2 1B/3B rope scaling. These GGUFs store the resulting divisors
+/// in `rope_freqs.weight` but omit the scaling parameters from metadata.
+/// The values are the standard Llama 3.2 configuration: factor 32, low/high
+/// frequency factors 1/4, original context 8192.
+fn llama32_scaled_rotary(
+    width: u64,
+    base: f64,
+    context_limit: u64,
+    hidden: u64,
+    divisors: WeightDescriptor,
+) -> Option<Rotary> {
+    if context_limit != 131_072
+        || ![2_048, 3_072].contains(&hidden)
+        || (base - 500_000.0).abs() > 1e-6
+    {
+        return None;
+    }
+    let pairs = width / 2;
+    const FACTOR: f64 = 32.0;
+    const LOW: f64 = 1.0;
+    const HIGH: f64 = 4.0;
+    const ORIGINAL_CONTEXT: f64 = 8_192.0;
+    let mut bases = Vec::with_capacity(pairs as usize);
+    let mut frequencies = Vec::with_capacity(pairs as usize);
+    let base32 = base as f32;
+    for pair in 0..pairs {
+        // GGUF conversion performs this calculation in f32, and the stored
+        // divisors carry those rounding edges. Reproduce them bit for bit so
+        // the importer can validate the tensor rather than approximate it.
+        let exponent = 2.0 * pair as f32 / width as f32;
+        let unscaled32 = 1.0f32 / base32.powf(exponent);
+        let wavelength = 2.0f32 * std::f32::consts::PI / unscaled32;
+        let original = ORIGINAL_CONTEXT as f32;
+        let low = LOW as f32;
+        let high = HIGH as f32;
+        let divisor32 = if wavelength < original / high {
+            1.0
+        } else if wavelength > original / low {
+            FACTOR as f32
+        } else {
+            let smooth = (original / wavelength - low) / (high - low);
+            1.0f32 / ((1.0f32 - smooth) / FACTOR as f32 + smooth)
+        };
+        let unscaled = f64::from(unscaled32);
+        bases.push(unscaled);
+        frequencies.push(RotaryPair {
+            frequency: unscaled / f64::from(divisor32),
+            amplitude: 1.0,
+        });
+    }
+    Some(Rotary::Table {
+        pairs: frequencies,
+        layout: RotaryLayout::HALF_SPLIT_LEADING,
+        divisors: Some(RotaryDivisors {
+            weight: divisors,
+            bases,
+        }),
+        output: OutputRotary::None,
+    })
+}
+
+fn inspect_architecture(
+    directory: &Directory,
+    projector: Option<&Directory>,
+    identity: PackageIdentity,
+    architecture_id: &'static str,
+) -> Result<ModelDefinition, Error> {
     match directory
         .value("general.architecture")
         .and_then(Value::string)
     {
-        Some(FAMILY_ID) => {}
+        Some(architecture) if architecture == architecture_id => {}
         architecture => return Err(Error::Architecture(architecture.map(str::to_owned))),
     }
-    if projector.is_some() {
+    let qwen3vl = architecture_id == QWEN3VL_ARCHITECTURE;
+    let qwen3 = architecture_id == QWEN3_ARCHITECTURE;
+    if projector.is_some() && !(qwen3vl || qwen3) {
         return Err(Error::Projector);
     }
-    let m = Metadata::new(directory, FAMILY_ID);
+    let m = Metadata::new(directory, architecture_id);
     m.reject_rope_scaling()?;
     let block_count = m.bounded_block_count("block_count")?;
     let context_limit = m.integer("context_length")?;
@@ -279,29 +379,82 @@ pub fn inspect_components(
     let query_rows = product(&[heads, width])?;
     let key_rows = product(&[kv_heads, width])?;
     let rms = |weight: WeightDescriptor| RmsNorm { weight, epsilon };
+    let mut tensors = Tensors::new(&m)?;
+    let rope_freqs = if tensors.contains("rope_freqs.weight") {
+        Some(tensors.bind("rope_freqs.weight", &[width / 2])?)
+    } else {
+        None
+    };
     // Pair `p` rotates dimensions `(p, p + W/2)` at `base^(-2p/W)`.
-    let rotary = rotary::table(width, width, base)?;
-    // GGUF stores the query and key rows of each head in adjacent pairs.
+    let rotary = if qwen3vl {
+        let sections = <[u64; 4]>::try_from(m.counts("rope.dimension_sections")?).map_err(|_| {
+            Error::Geometry("qwen3vl rotary sections must contain four integers".into())
+        })?;
+        if sections[3] != 0 {
+            return Err(Error::Geometry(
+                "qwen3vl rotary fourth section must be zero".into(),
+            ));
+        }
+        m.ignore("n_deepstack_layers");
+        Rotary::Interleaved {
+            width,
+            base,
+            sections: sections.into(),
+            axis_pattern: vec![0, 1, 2],
+        }
+    } else if let Some(weight) = rope_freqs {
+        llama32_scaled_rotary(width, base, context_limit, hidden, weight)
+            .unwrap_or(rotary::table(width, width, base)?)
+    } else {
+        rotary::table(width, width, base)?
+    };
+    // GGUF stores llama query and key rows in adjacent pairs; qwen3vl rows
+    // already use the interleaved section layout the kernels consume.
     let half_split = rotary::half_split_rows(width, width);
 
-    let mut tensors = Tensors::new(&m)?;
     let vocabulary = m.vocab_size(tensors.rows("token_embd.weight")?)?;
-    if !tensors.contains("output.weight") {
-        return Err(Error::Unadmitted(vec![Feature::TiedOutput]));
-    }
     let embedding = tensors.bind("token_embd.weight", &[vocabulary, hidden])?;
     let output_norm = tensors.bind("output_norm.weight", &[hidden])?;
-    let output = tensors.bind("output.weight", &[vocabulary, hidden])?;
+    let output = if tensors.contains("output.weight") {
+        tensors.bind("output.weight", &[vocabulary, hidden])?
+    } else {
+        // Llama 3.2 1B/3B tie the output projection to the embedding in
+        // GGUF. The experimental engine probe admits that form by reusing
+        // the embedding descriptor rather than rejecting the artifact.
+        embedding.clone()
+    };
     let blocks = (0..block_count)
         .map(|index| {
             let role = |role: &str| format!("blk.{index}.{role}");
-            let mut rotated = |name: &str, shape: &[u64]| {
-                tensors.bind_transformed(&role(name), shape, vec![half_split.clone()])
+            let (query, key) = if qwen3vl || qwen3 {
+                (
+                    tensors.bind(&role("attn_q.weight"), &[query_rows, hidden])?,
+                    tensors.bind(&role("attn_k.weight"), &[key_rows, hidden])?,
+                )
+            } else {
+                (
+                    tensors.bind_transformed(
+                        &role("attn_q.weight"),
+                        &[query_rows, hidden],
+                        vec![half_split.clone()],
+                    )?,
+                    tensors.bind_transformed(
+                        &role("attn_k.weight"),
+                        &[key_rows, hidden],
+                        vec![half_split.clone()],
+                    )?,
+                )
             };
-            let query = rotated("attn_q.weight", &[query_rows, hidden])?;
-            let key = rotated("attn_k.weight", &[key_rows, hidden])?;
             let mut weight = |name: &str, shape: &[u64]| tensors.bind(&role(name), shape);
             let attention_norm = weight("attn_norm.weight", &[hidden])?;
+            let (query_norm, key_norm) = if qwen3vl || qwen3 {
+                (
+                    HeadNorm::Rms(rms(weight("attn_q_norm.weight", &[width])?)),
+                    HeadNorm::Rms(rms(weight("attn_k_norm.weight", &[width])?)),
+                )
+            } else {
+                (HeadNorm::None, HeadNorm::None)
+            };
             let attention = Attention {
                 heads,
                 kv_heads,
@@ -309,7 +462,7 @@ pub fn inspect_components(
                 query: QueryProjection::Full(query),
                 query_keys: QueryKeys::Direct,
                 gate: AttentionGate::None,
-                query_norm: HeadNorm::None,
+                query_norm,
                 history: vec![HistorySource::visible(HistoryRows::Own(
                     RowProducer::Projected(ProjectedRows {
                         key,
@@ -318,7 +471,7 @@ pub fn inspect_components(
                         ),
                         key_conv: None,
                         value_conv: None,
-                        key_norm: HeadNorm::None,
+                        key_norm,
                         value_norm: ValueNorm::None,
                         domain: TokenDomain::Token,
                         rounding: RowRounding::None,
@@ -366,12 +519,19 @@ pub fn inspect_components(
         .collect::<Result<Vec<_>, Error>>()?;
     m.finish()?;
     tensors.finish()?;
+    let audio = if qwen3vl {
+        projector
+            .map(|projector| describe_audio_projector(projector, hidden))
+            .transpose()?
+    } else {
+        None
+    };
 
     let definition = ModelDefinition {
-        family: FamilyId(FAMILY_ID.into()),
+        family: FamilyId(architecture_id.into()),
         artifact_identity: identity,
         inputs: InputSemantics {
-            coordinate_axes: 1,
+            coordinate_axes: if qwen3vl { 3 } else { 1 },
         },
         decoder: Decoder {
             activation_dtype: ActivationDType::BF16,
@@ -395,6 +555,7 @@ pub fn inspect_components(
         },
         head: None,
         vision: None,
+        audio,
         draft: None,
     };
     definition.validate().map_err(Error::Definition)?;

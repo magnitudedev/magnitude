@@ -191,6 +191,8 @@ fn accepted_tokens_decode_stop_and_finish_through_one_native_stream() {
                 .feed(&OutputToken {
                     index,
                     token: TokenId(byte as u32),
+
+                    features: None,
                 })
                 .unwrap(),
         );
@@ -222,7 +224,9 @@ fn accepted_tokens_decode_stop_and_finish_through_one_native_stream() {
         .feed(&OutputToken {
             index: 0,
             token: TokenId(0xe2)
-        })
+        ,
+                    features: None,
+                })
         .unwrap()
         .is_empty());
     let events = stream.finish(FinishReason::Length).unwrap();
@@ -239,13 +243,17 @@ fn accepted_tokens_decode_stop_and_finish_through_one_native_stream() {
         .feed(&OutputToken {
             index: 1,
             token: TokenId(65)
-        })
+        ,
+                    features: None,
+                })
         .is_err());
     assert!(stream
         .feed(&OutputToken {
             index: 0,
             token: TokenId(65)
-        })
+        ,
+                    features: None,
+                })
         .is_err());
     let mut other = byte_config();
     other.artifact_identity = "different".into();

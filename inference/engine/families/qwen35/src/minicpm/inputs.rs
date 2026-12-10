@@ -371,6 +371,7 @@ impl ModelInputAdapter for CanvasInput {
             position,
             source_boundaries,
             p.images,
+            BTreeMap::new(),
         )
     }
 }

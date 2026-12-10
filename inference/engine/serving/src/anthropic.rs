@@ -1175,6 +1175,9 @@ async fn project(mut stream: GenerationStream, mut projector: StreamProjector) {
         let result = match event {
             Some(GenerationEvent::Progress(_) | GenerationEvent::Admitted { .. }) => Ok(()),
             Some(GenerationEvent::Output { event, .. }) => projector.observe(event).await,
+            Some(GenerationEvent::Audio { .. }) => Err(ProjectionError::Failed(
+                ServingError::Internal("this protocol does not carry generated audio".into()),
+            )),
             Some(GenerationEvent::Completed(completion)) => {
                 let _ = projector.finish(&completion).await;
                 return;
@@ -1333,7 +1336,7 @@ async fn messages(
     let id = state.next_id("msg_icn_");
     let mut stream = invocation.generate(adapted.request);
     if !adapted.stream {
-        let (output, completion) = collect(stream).await.map_err(ApiError::from)?;
+        let (output, completion, _audio) = collect(stream).await.map_err(ApiError::from)?;
         return Ok(Json(message(&id, &response_model, &output, &completion)).into_response());
     }
     let (input_tokens, _) = admitted(&mut stream).await.map_err(ApiError::from)?;

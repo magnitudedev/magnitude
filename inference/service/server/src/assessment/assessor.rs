@@ -1062,6 +1062,7 @@ fn unsupported_assessment(
     CachedModelAssessment {
         capabilities: ModelCapabilities {
             vision: false,
+            audio: false,
             tools: false,
             structured_output: false,
             reasoning: ModelReasoningCapabilities {
@@ -1083,6 +1084,8 @@ fn unsupported_assessment(
 fn capabilities(capabilities: EngineCapabilities) -> ModelCapabilities {
     ModelCapabilities {
         vision: capabilities.vision,
+        audio: capabilities.audio,
+        audio_output: capabilities.audio_output,
         tools: capabilities.tools,
         structured_output: capabilities.structured_output,
         reasoning: ModelReasoningCapabilities {

@@ -2156,6 +2156,7 @@ fn non_cuda_p2_sharded_vision_encode_and_overlay_matches_p1() {
         prefill_tokens.len(),
         vec![0, 1, 2, 3],
         vision_map,
+        std::collections::BTreeMap::new(),
     )
     .expect("PreparedModelInput");
 

@@ -8,7 +8,7 @@ use std::sync::Arc;
 use tokenizers::{
     decoders::DecoderWrapper,
     models::bpe::BPE,
-    normalizers::{replace::Replace, unicode::NFC, NormalizerWrapper},
+    normalizers::{replace::Replace, unicode::NFC, utils::Lowercase, utils::Sequence as NormalizerSequence, NormalizerWrapper},
     pre_tokenizers::{
         byte_level::ByteLevel,
         sequence::Sequence,
@@ -151,6 +151,8 @@ pub enum Normalization {
     Nfc,
     /// Every space becomes U+2581, the SentencePiece word marker.
     Metaspace,
+    /// Soprano's lowercase Unicode text with every whitespace run collapsed to one ASCII space.
+    Soprano,
 }
 
 /// How a split pattern's matches become pieces.
@@ -180,6 +182,9 @@ pub enum PieceEncoding {
     /// UTF-8 text in which U+2581 spells a space. Text outside the vocabulary
     /// is spelled by the `<0xXX>` byte pieces, which cover every byte.
     MetaspaceByteFallback,
+    /// UTF-8 text whose missing pieces encode as the vocabulary's `[UNK]` token.
+    /// Soprano's codec-token vocabulary intentionally omits byte fallback.
+    Utf8UnknownFallback,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -211,6 +216,7 @@ pub struct ByteBpeTokenizer {
     implicit_bos: Option<TokenId>,
     stop_tokens: BTreeSet<TokenId>,
     suppressed_tokens: BTreeSet<TokenId>,
+    skip_control_output: bool,
     identity: String,
     artifact_identity: String,
 }
@@ -259,14 +265,22 @@ impl ByteBpeTokenizer {
                     .map_err(|e| TokenizerError::Invalid(e.to_string()))?
                     .into(),
             ),
+            Normalization::Soprano => Some(
+                NormalizerSequence::new(vec![
+                    Replace::new(tokenizers::normalizers::replace::ReplacePattern::Regex(r"\s+".into()), " ")
+                        .map_err(|e| TokenizerError::Invalid(e.to_string()))?
+                        .into(),
+                    Lowercase.into(),
+                ])
+                .into(),
+            ),
         };
         let mut stages = config.split_stages()?;
         if config.encoding == PieceEncoding::ByteLevel {
             stages.push(ByteLevel::new(false, false, false).into());
         }
-        let model = Arc::new(
-            BPE::builder()
-                .vocab_and_merges(
+        let builder = BPE::builder()
+            .vocab_and_merges(
                     config
                         .pieces
                         .iter()
@@ -277,7 +291,14 @@ impl ByteBpeTokenizer {
                 )
                 .fuse_unk(false)
                 .byte_fallback(config.encoding == PieceEncoding::MetaspaceByteFallback)
-                .ignore_merges(config.ignore_merges)
+                .ignore_merges(config.ignore_merges);
+        let builder = if config.encoding == PieceEncoding::Utf8UnknownFallback {
+            builder.unk_token("[UNK]".into())
+        } else {
+            builder
+        };
+        let model = Arc::new(
+            builder
                 .build()
                 .map_err(|e| TokenizerError::Invalid(e.to_string()))?,
         );
@@ -311,6 +332,7 @@ impl ByteBpeTokenizer {
             Ok(encoder)
         };
         let encoders = [make(true, Arc::clone(&model))?, make(false, model)?];
+        let skip_control_output = config.encoding == PieceEncoding::Utf8UnknownFallback;
         Ok(Self {
             encoders,
             pieces,
@@ -318,6 +340,7 @@ impl ByteBpeTokenizer {
             implicit_bos: config.implicit_bos,
             stop_tokens: config.stop_tokens,
             suppressed_tokens: config.suppressed_tokens,
+            skip_control_output,
             identity,
             artifact_identity: config.artifact_identity,
         })
@@ -407,14 +430,20 @@ impl BpeConfig {
                 (PieceKind::Normal | PieceKind::UserDefined, PieceEncoding::MetaspaceByteFallback) => {
                     Ok(piece.replace('\u{2581}', " ").into_bytes())
                 }
+                (PieceKind::Normal | PieceKind::UserDefined, PieceEncoding::Utf8UnknownFallback) => {
+                    Ok(piece.as_bytes().to_vec())
+                }
                 (PieceKind::Byte, PieceEncoding::MetaspaceByteFallback) => fallback_byte(piece)
                     .map(|byte| vec![byte])
                     .ok_or("byte-fallback piece is not <0xXX>"),
+                (PieceKind::Unknown, PieceEncoding::Utf8UnknownFallback) if piece == "[UNK]" => {
+                    Ok(piece.as_bytes().to_vec())
+                }
                 (PieceKind::Control | PieceKind::Unused, _)
                 | (PieceKind::UserDefined, PieceEncoding::ByteLevel) => {
                     Ok(piece.as_bytes().to_vec())
                 }
-                (PieceKind::Byte, PieceEncoding::ByteLevel) => {
+                (PieceKind::Byte, PieceEncoding::ByteLevel | PieceEncoding::Utf8UnknownFallback) => {
                     Err("byte-level BPE does not have byte-fallback pieces")
                 }
                 (PieceKind::Unknown, _) => Err("BPE does not implement unknown pieces"),
@@ -431,12 +460,16 @@ impl BpeConfig {
                         == match config.encoding {
                             PieceEncoding::ByteLevel => PieceKind::Normal,
                             PieceEncoding::MetaspaceByteFallback => PieceKind::Byte,
+                            PieceEncoding::Utf8UnknownFallback => PieceKind::Unknown,
                         }
             })
             .map(|(piece, _)| piece[0])
             .collect();
-        if spelled_bytes.len() != 256 {
+        if config.encoding != PieceEncoding::Utf8UnknownFallback && spelled_bytes.len() != 256 {
             return Err("BPE vocabulary must spell every byte".into());
+        }
+        if config.encoding == PieceEncoding::Utf8UnknownFallback && config.pieces.first().map(String::as_str) != Some("[UNK]") {
+            return Err("UTF-8 unknown-fallback BPE requires [UNK] as token zero".into());
         }
         Ok(pieces)
     }
@@ -528,6 +561,12 @@ impl ByteBpeTokenizer {
             piece
         })
     }
+    /// Whether generated control pieces are model syntax or codec data rather
+    /// than user-visible text.
+    pub fn skip_control_output(&self) -> bool {
+        self.skip_control_output
+    }
+
     pub fn decoder(&self, skip_control: bool) -> TokenDecoder<'_> {
         TokenDecoder {
             tokenizer: self,

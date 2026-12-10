@@ -58,7 +58,7 @@ fn prepare(artifacts: &HostArtifacts, images: usize) -> magnitude_family_contrac
         .encode(&prompt, magnitude_engine::inputs::SpecialTokens::Recognize)
         .unwrap();
     artifacts
-        .prepare_input(tokens, &vec![image(); images])
+        .prepare_input(tokens, &vec![image(); images], &[])
         .unwrap()
 }
 

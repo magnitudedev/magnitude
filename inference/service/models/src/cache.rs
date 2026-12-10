@@ -499,6 +499,7 @@ mod tests {
         let initial = ModelCache::new(directory.path()).unwrap();
         let capabilities = ModelCapabilities {
             vision: false,
+            audio: false,
             tools: true,
             structured_output: true,
             reasoning: ModelReasoningCapabilities {
@@ -537,6 +538,7 @@ mod tests {
         let make_assessment = |mesh: Option<ModelMeshPlacement>| CachedModelAssessment {
             capabilities: ModelCapabilities {
                 vision: false,
+                audio: false,
                 tools: true,
                 structured_output: true,
                 reasoning: ModelReasoningCapabilities {

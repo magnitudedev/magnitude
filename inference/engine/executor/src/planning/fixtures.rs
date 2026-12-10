@@ -146,6 +146,7 @@ pub(crate) fn fixture_definition_of(hidden: u64) -> ModelDefinition {
         },
         head: None,
         vision: None,
+        audio: None,
         draft: None,
     }
 }

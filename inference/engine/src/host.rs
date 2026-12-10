@@ -6,21 +6,23 @@
 //! encodes. They never open a device.
 
 use crate::error::{ArtifactError, RequestError, ResolveError, UnsupportedModel, UnsupportedReason};
+use crate::audio_encoder::Qwen3aCpuEncoder;
+use crate::soprano_vocoder::SopranoVocoder;
 use crate::families;
 use crate::options::InputModalities;
 use magnitude_artifacts::{
-    ImageProcessor, InputLayout, Package, PackageIdentity, TokenId, TokenizerPayload,
+    AudioProcessor, ImageProcessor, InputLayout, Package, PackageIdentity, TokenId, TokenizerPayload,
     gguf::{Directory, Value},
 };
 use magnitude_chat::{
     ByteBpeTokenizer, SpecialTokens, TemplateBundle, TemplateInspection,
     artifacts::{gguf_byte_bpe, gguf_templates},
-    request::ImageInput,
+    request::{AudioInput, ImageInput},
 };
 use magnitude_executor::{image_cell_limit, MAX_IMAGE_CELLS};
 use magnitude_family_contracts::{
     FamilyError, MarkerTokens, ModelDefinition, ModelFamily, ModelInputAdapter,
-    PreparedModelInput, TokenPlan,
+    InputPreparationError, PreparedModelInput, TokenPlan,
 };
 use std::{fmt, path::{Path, PathBuf}, sync::Arc};
 
@@ -47,6 +49,9 @@ pub struct HostArtifacts {
     /// The templates' header-only chat facts, established once.
     inspection: TemplateInspection,
     media: Option<ImageProcessor>,
+    audio: Option<AudioProcessor>,
+    audio_encoder: Option<Arc<Qwen3aCpuEncoder>>,
+    audio_output: Option<Arc<SopranoVocoder>>,
     input_adapter: Arc<dyn ModelInputAdapter + Send + Sync>,
 }
 
@@ -323,6 +328,22 @@ impl HostArtifacts {
             .inspect_cached()
             .map_err(|detail| ResolveError::Unsupported(UnsupportedModel::chat_template(detail)))?;
         let media = media_processor(&definition).map_err(unsupported)?;
+        let audio = audio_processor(&definition).map_err(unsupported)?;
+        let audio_encoder = match (&definition.audio, package.projector()) {
+            (Some(description), Some(projector)) => Some(Arc::new(
+                Qwen3aCpuEncoder::load(projector, description).map_err(unsupported)?,
+            )),
+            (Some(_), None) => {
+                return Err(unsupported("audio model has no projector artifact".into()));
+            }
+            (None, _) => None,
+        };
+        let audio_output = match (definition.family.0.as_str(), package.projector()) {
+            ("qwen3", Some(projector)) if definition.decoder.vocabulary == 8192 => Some(Arc::new(
+                SopranoVocoder::load(projector).map_err(unsupported)?,
+            )),
+            _ => None,
+        };
         let input_adapter = family
             .input_adapter(&definition, &TokenizerMarkers(&tokenizer))
             .map_err(|error| ResolveError::Unsupported(error.into()))?
@@ -360,6 +381,9 @@ impl HostArtifacts {
             templates: Arc::new(templates),
             inspection,
             media,
+            audio,
+            audio_encoder,
+            audio_output,
             input_adapter,
         })
     }
@@ -414,6 +438,10 @@ impl HostArtifacts {
         self.family
     }
 
+    pub fn audio_output(&self) -> Option<Arc<SopranoVocoder>> {
+        self.audio_output.clone()
+    }
+
     /// The definition at the served context bound.
     pub fn definition(&self) -> &ModelDefinition {
         &self.definition
@@ -453,6 +481,14 @@ impl HostArtifacts {
             .and_then(|_| self.family.media_placeholder(&self.definition))
     }
 
+    /// The text one audio clip renders as in the chat template, when the model
+    /// accepts audio. No registered family exposes one yet.
+    pub fn audio_placeholder(&self) -> Option<&'static str> {
+        self.audio
+            .as_ref()
+            .and_then(|_| self.family.audio_placeholder(&self.definition))
+    }
+
     /// The inputs the model accepts besides text.
     pub fn modalities(&self) -> InputModalities {
         InputModalities::of(self.family, &self.definition)
@@ -465,8 +501,9 @@ impl HostArtifacts {
         &self,
         tokens: Vec<TokenId>,
         images: &[ImageInput],
+        audios: &[AudioInput],
     ) -> Result<PreparedModelInput, RequestError> {
-        self.prepare_with(&self.definition, tokens, images)
+        self.prepare_with(&self.definition, tokens, images, audios)
     }
 
     /// The same preparation bounded by the artifact's declared capability,
@@ -475,8 +512,9 @@ impl HostArtifacts {
         &self,
         tokens: Vec<TokenId>,
         images: &[ImageInput],
+        audios: &[AudioInput],
     ) -> Result<PreparedModelInput, RequestError> {
-        self.prepare_with(&self.declared, tokens, images)
+        self.prepare_with(&self.declared, tokens, images, audios)
     }
 
     fn prepare_with(
@@ -484,12 +522,13 @@ impl HostArtifacts {
         definition: &ModelDefinition,
         tokens: Vec<TokenId>,
         images: &[ImageInput],
+        audios: &[AudioInput],
     ) -> Result<PreparedModelInput, RequestError> {
         let invalid = |reason: String| RequestError::InvalidRequest { reason };
         let layout = InputLayout::new(tokens.len(), Vec::new()).map_err(invalid)?;
         let token_plan =
             TokenPlan::new(tokens, layout).map_err(|error| invalid(error.to_string()))?;
-        let media = if images.is_empty() {
+        let mut media = if images.is_empty() {
             Vec::new()
         } else {
             let processor = self
@@ -502,8 +541,50 @@ impl HostArtifacts {
                 .collect::<Vec<_>>();
             vec![processor.prepare(&encoded).map_err(invalid)?]
         };
-        self.input_adapter
+        if !audios.is_empty() {
+            let processor = self
+                .audio
+                .as_ref()
+                .ok_or_else(|| invalid("the loaded model has no audio processor".into()))?;
+            let encoded = audios
+                .iter()
+                .map(|audio| audio.bytes.to_vec())
+                .collect::<Vec<_>>();
+            media.push(processor.prepare(&encoded).map_err(invalid)?);
+        }
+        let prepared = self
+            .input_adapter
             .prepare(definition, token_plan, &media)
+            .map_err(|error| invalid(error.to_string()))?;
+        let Some(encoder) = &self.audio_encoder else {
+            return Ok(prepared);
+        };
+        prepared
+            .map_audio(|_, input| {
+                let frames = input.features().shape()[1];
+                let samples = input
+                    .features()
+                    .data()
+                    .chunks_exact(4)
+                    .map(|bytes| f32::from_le_bytes(bytes.try_into().expect("f32 chunk")))
+                    .collect::<Vec<_>>();
+                let rows = encoder
+                    .encode(&samples, frames, input.window_lengths())
+                    .map_err(|_error| InputPreparationError::AudioGeometry)?;
+                let bytes = rows
+                    .iter()
+                    .flat_map(|value| value.to_le_bytes())
+                    .collect::<Vec<_>>();
+                let tensor = magnitude_artifacts::media::PreparedTensor::new(
+                    "audio_decoder_features".into(),
+                    magnitude_artifacts::media::DType::F32,
+                    vec![input.output_rows(definition).map_err(|_| InputPreparationError::AudioGeometry)?,
+                         definition.audio.as_ref().expect("audio definition").output_hidden as usize],
+                    bytes,
+                )
+                .map_err(|_| InputPreparationError::AudioGeometry)?;
+                input.with_decoder_features(definition, tensor)
+            })
             .map_err(|error| invalid(error.to_string()))
     }
 }
@@ -528,6 +609,19 @@ fn media_processor(definition: &ModelDefinition) -> Result<Option<ImageProcessor
                 .image_processor_config()
                 .map_err(|error| error.to_string())?;
             ImageProcessor::new(config)
+        })
+        .transpose()
+}
+
+fn audio_processor(definition: &ModelDefinition) -> Result<Option<AudioProcessor>, String> {
+    definition
+        .audio
+        .as_ref()
+        .map(|audio| {
+            let config = audio
+                .audio_processor_config()
+                .map_err(|error| error.to_string())?;
+            AudioProcessor::new(config)
         })
         .transpose()
 }

@@ -2352,6 +2352,7 @@ fn vision_idle_releases_after_encode_reconciles_while_request_remains_resident()
             .iter()
             .map(|&(_, identity)| (identity.to_owned(), make_image()))
             .collect(),
+        std::collections::BTreeMap::new(),
     )
     .unwrap();
 
