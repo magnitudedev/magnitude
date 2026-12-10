@@ -319,7 +319,7 @@ struct ExecutionReady {
     split_percents: Vec<u8>,
     interconnect: Option<seismic::InterconnectKind>,
     single_gpu_reason: Option<String>,
-    sharded: bool,
+    supports_vision: bool,
     backend: seismic::BackendName,
     census: AllocationCensus,
 }
@@ -390,7 +390,7 @@ fn build_single_execution_owner(
         split_percents: Vec::new(),
         interconnect,
         single_gpu_reason,
-        sharded: false,
+        supports_vision: true,
         backend,
         census,
     };
@@ -511,6 +511,7 @@ fn load_mesh_worker(
                 },
             };
             let split_percents = crate::planning::split_percents(&loaded.placement);
+            let supports_vision = sharded.supports_vision();
             let ready = ExecutionReady {
                 model,
                 service: service.clone(),
@@ -520,7 +521,7 @@ fn load_mesh_worker(
                 split_percents,
                 interconnect: loaded.interconnect,
                 single_gpu_reason: None,
-                sharded: true,
+                supports_vision,
                 backend: loaded.backend,
                 census,
             };
@@ -704,7 +705,7 @@ fn load(
         }
     };
     let modalities = InputModalities {
-        image: chat.modalities.image && !execution_ready.sharded,
+        image: chat.modalities.image && execution_ready.supports_vision,
     };
     let ready = ReadyInfo {
         package: manifest_identity,
