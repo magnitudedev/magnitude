@@ -76,6 +76,9 @@ enum Command {
         /// Verified release or prepared development installation.
         #[arg(long)]
         installation: PathBuf,
+        /// Minutes a loaded model stays resident without requests before it is unloaded.
+        #[arg(long, default_value = "60")]
+        model_idle_timeout_minutes: std::num::NonZeroU16,
         /// Evaluation: the ceiling on every load's weights.
         #[arg(long, hide = true)]
         weight_cap: Option<u64>,
@@ -172,6 +175,7 @@ async fn run(command: Command) -> anyhow::Result<()> {
             local_models_config,
             devices_config,
             installation,
+            model_idle_timeout_minutes,
             weight_cap,
             context_tokens,
             plain,
@@ -216,6 +220,9 @@ async fn run(command: Command) -> anyhow::Result<()> {
                     worker_launcher,
                     bounds,
                     instance_id: instance_id.clone(),
+                    idle_timeout: std::time::Duration::from_secs(
+                        u64::from(model_idle_timeout_minutes.get()) * 60,
+                    ),
                 },
                 inventory_root,
                 initial_local_models,
@@ -369,6 +376,36 @@ mod tests {
             ])
             .is_err()
         );
+    }
+
+    #[test]
+    fn model_idle_timeout_defaults_to_an_hour_and_refuses_zero() {
+        let parse = |extra: &[&str]| {
+            let mut args = vec![
+                env!("CARGO_BIN_NAME"),
+                "serve",
+                "--installation",
+                "/tmp/installation.json",
+            ];
+            args.extend_from_slice(extra);
+            Cli::try_parse_from(args).map(|cli| {
+                let Command::Serve {
+                    model_idle_timeout_minutes,
+                    ..
+                } = cli.command
+                else {
+                    panic!("expected serve command")
+                };
+                model_idle_timeout_minutes.get()
+            })
+        };
+        assert_eq!(parse(&[]).expect("default"), 60);
+        assert_eq!(
+            parse(&["--model-idle-timeout-minutes", "15"]).expect("configured"),
+            15
+        );
+        assert!(parse(&["--model-idle-timeout-minutes", "0"]).is_err());
+        assert!(parse(&["--model-idle-timeout-minutes", "65536"]).is_err());
     }
 
     #[test]
