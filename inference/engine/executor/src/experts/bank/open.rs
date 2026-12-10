@@ -73,7 +73,7 @@ impl LoadPools {
         let records = ledgers.open_records_pools_at(
             reading,
             device,
-            plan.host().contract(BankTier::Bank),
+            plan.bank_contract(),
             plan.granules(),
         )?;
         let host = plan
@@ -82,7 +82,7 @@ impl LoadPools {
                 ledgers.open_records_pools_at(
                     reading,
                     device,
-                    plan.host().contract(BankTier::Host),
+                    plan.lent_contract(BankTier::Host),
                     plan.granules(),
                 )
             })
@@ -171,7 +171,7 @@ impl ExpertBank {
                 BankAllocation::Words { element, extents } => held(seismic::Contract::Words, Tensor::words(charges, *element, extents)),
                 BankAllocation::Protocol { element, extents } => held(seismic::Contract::Words, Tensor::protocol_words(charges, *element, extents)),
                 BankAllocation::Device { element, extents } => held(seismic::Contract::DeviceOnly, Tensor::zeros(charges, *element, extents)),
-                BankAllocation::Lent { tier, element, extents, .. } => match plan.host().contract(*tier) {
+                BankAllocation::Lent { tier, element, extents, .. } => match plan.lent_contract(*tier) {
                     seismic::Contract::DeviceOnly => held(seismic::Contract::DeviceOnly, Tensor::zeros(charges, *element, extents)),
                     seismic::Contract::Upload => held(seismic::Contract::Upload, Tensor::upload(charges, *element, extents)),
                     contract => held(contract, Tensor::shared(charges, *element, extents)),
@@ -234,8 +234,12 @@ impl ExpertBank {
                                 .collect::<Result<Vec<_>, _>>()?;
                             SlabTensor::in_pool_over(charges, pool, 1, extent, &regions, views)
                         }
-                    }
-                    .map_err(|error| WeightImportError::allocating(plan.host().contract(tier), &error))?;
+                    };
+                    let pool_contract = |t: BankTier| match t {
+                        BankTier::Bank => plan.bank_contract(),
+                        BankTier::Host => plan.lent_contract(t),
+                    };
+                    let store = store.map_err(|error| WeightImportError::allocating(pool_contract(tier), &error))?;
                     Ok((store, lent, bytes))
                 })
                 .collect::<Result<Vec<_>, WeightImportError>>()?;
@@ -271,7 +275,7 @@ impl ExpertBank {
                 // `DecodeBack` reads it, and serialized across layers by the
                 // compute stream + `land_gate`.
                 let backing = unsafe { Tensor::uninitialized(charges, seismic::Element::u32(), &[total_bytes / 4]) }
-                    .map_err(|error| WeightImportError::allocating(plan.host().contract(BankTier::Bank), &error))?;
+                    .map_err(|error| WeightImportError::allocating(plan.bank_contract(), &error))?;
                 Some((backing, slot_stride_bytes))
             } else {
                 None
@@ -287,7 +291,13 @@ impl ExpertBank {
         let initial_slots = if plan.whole() { plan.slots } else { plan.floor() };
         changes.change(|_| {
             (0..plan.groups().len()).try_for_each(|group| {
-                let claimed = |tier: BankTier| move |error: seismic::TensorError| WeightImportError::allocating(plan.host().contract(tier), &error);
+                let claimed = |tier: BankTier| {
+                    let contract = match tier {
+                        BankTier::Bank => plan.bank_contract(),
+                        BankTier::Host => plan.lent_contract(tier),
+                    };
+                    move |error: seismic::TensorError| WeightImportError::allocating(contract, &error)
+                };
                 bank_stores.claim_to(group, counts.records_at(group, initial_slots)).map_err(claimed(BankTier::Bank))?;
                 if let Some((ref backing, slot_stride_bytes)) = shared_tail_stage {
                     bank_stores
@@ -487,8 +497,8 @@ impl ExpertBank {
         let slots = Arc::new(AtomicU64::new(initial_slots));
         let host_slots = Arc::new(AtomicU64::new(0));
         let landed = match plan.placer() {
-            Placer::Tier => host_stores.as_ref().ok_or("a bank the device places beside no host tier")?,
-            Placer::Bank => &bank_stores,
+            Placer::Tier => Some(host_stores.as_ref().ok_or("a bank the device places beside no host tier")?),
+            Placer::Bank => plan.mapped_bank.then_some(&bank_stores),
         };
         let (watcher, lines, scratch_tables, transport) = watch(
             charges,
@@ -600,7 +610,7 @@ fn watch(
     artifact: &GgufArtifact,
     draft: Option<&GgufArtifact>,
     layout: &BankLayout<Tensor>,
-    (bank, landed): (&Arc<Stores>, &Arc<Stores>),
+    (bank, landed): (&Arc<Stores>, Option<&Arc<Stores>>),
     slot_maps: &[Tensor],
     floor: &PlacedAllocations<Tensor>,
     pool_of: &[RecordTensors<usize>],
@@ -641,19 +651,22 @@ fn watch(
     // into: each routed tensor's records the landed stores hold at the load
     // (a growth's views replace them, `watcher::Join`; a shrink evicts
     // them, `Shared::shrink`).
-    let tiers = plan
-        .groups()
-        .iter()
-        .zip(landed.records()?)
-        .map(|(planned, views)| {
-            planned
-                .record
+    let tiers = landed
+        .map(|landed| {
+            plan.groups()
                 .iter()
-                .zip(views)
-                .map(|((_, record), records)| TierTensor::new(records, record.source, record.resident, record.matrix, record.stored_bytes()?))
+                .zip(landed.records()?)
+                .map(|(planned, views)| {
+                    planned
+                        .record
+                        .iter()
+                        .zip(views)
+                        .map(|((_, record), records)| TierTensor::new(records, record.source, record.resident, record.matrix, record.stored_bytes()?))
+                        .collect::<Result<Vec<_>, String>>()
+                })
                 .collect::<Result<Vec<_>, String>>()
         })
-        .collect::<Result<Vec<_>, String>>()?;
+        .transpose()?;
     // The host compute executor's threads, sized once for the load: the
     // executor lands every file miss into the tier and serves every sited
     // layer's CPU misses.
@@ -665,7 +678,7 @@ fn watch(
     let read_cores = seismic_io::read_cores(artifact.sources().map(|source| &**source), &urgent)
         .map_err(|error| format!("the read engine's cores: {error}"))?;
     let machine = super::Machine::discover(&device, read_cores)?;
-    let (site_layers, lines, threads) = site_lines(plan, layout, Some(&tiers), sites, expert_output_norms, lines, &machine, cpu, steps.pulse())?;
+    let (site_layers, lines, threads) = site_lines(plan, layout, tiers.as_deref(), sites, expert_output_norms, lines, &machine, cpu, steps.pulse())?;
     let mut files = Vec::<std::path::PathBuf>::new();
     let mut watched = Vec::with_capacity(layout.layers.len());
     let mut bank_maps = Vec::new();
@@ -903,8 +916,9 @@ fn watch(
     // floor (backed to the plan's size beside the load), or where the host
     // places, the bank's own.
     let host = {
-        let records = (0..tiers.len())
-            .map(|group| u32::try_from(landed.present(group)).map_err(|_| "host records exceed u32".to_owned()))
+        let landed_stores = landed.unwrap_or(bank);
+        let records = (0..plan.groups().len())
+            .map(|group| u32::try_from(landed_stores.present(group)).map_err(|_| "host records exceed u32".to_owned()))
             .collect::<Result<Vec<_>, String>>()?;
         let lender = conveyor.carrier.lender();
         let lent = (0..records.len())
@@ -936,8 +950,8 @@ fn watch(
                 let k = plan.selected() as usize;
                 let decode_rows = usize::try_from(plan.decode_rows()).map_err(|_| "decode rows exceed the host")?;
                 let lookahead_layers = 1;
-                let mut stage_slots = Vec::with_capacity(tiers.len());
-                for group in 0..tiers.len() {
+                let mut stage_slots = Vec::with_capacity(plan.groups().len());
+                for group in 0..plan.groups().len() {
                     let is_draft_group = plan.groups()[group]
                         .layers
                         .iter()
@@ -970,7 +984,7 @@ fn watch(
         };
         let global_reserve = usize::try_from(plan.tier_reserve()).map_err(|_| "the tier's reserve exceeds the host")?;
         let selected = usize::try_from(plan.selected()).map_err(|_| "selected experts exceed host")?;
-        let reserve = group_tier_reserve(global_reserve, tiers.len(), selected);
+        let reserve = group_tier_reserve(global_reserve, plan.groups().len(), selected);
         TierStart { records, lent, reserve, placement }
     };
     // Single hardware transfer queue shared across `Copies` (`LinkMover` +
@@ -1090,7 +1104,9 @@ fn watch(
         let stack_of: Vec<usize> = watched.iter().map(|layer| layer.stack).collect();
         let mut dma_state = crate::experts::transport::DecodeDmaState::new(
             transfer,
-            landed.clone(),
+            landed
+                .ok_or_else(|| "decode DMA requires a landed tier store".to_owned())?
+                .clone(),
             bank.clone(),
             source_slots,
             stage_bases,
@@ -1244,7 +1260,7 @@ fn watch(
         .map(|(index, group)| {
             Ok(Group {
                 commits: Words::new(group.commits.clone(), plan.records(index), 0)?,
-                tier: Some(tiers[index].clone()),
+                tier: tiers.as_ref().map(|tiers| tiers[index].clone()),
                 bank: bank_records.next().unwrap_or_default(),
                 // The bank records the directory places into: none where
                 // landings land into the bank itself (their records are the

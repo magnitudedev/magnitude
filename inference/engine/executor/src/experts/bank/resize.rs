@@ -678,7 +678,7 @@ pub(super) enum Cut {
 #[derive(Clone, Copy)]
 pub(super) enum Joining {
     Bank,
-    Landed,
+    Landed { tier_views: bool },
 }
 
 /// A store's records of group `group` at `slots` slots: the bank's
@@ -732,10 +732,11 @@ fn grow_by_slots_gated<S>(
     // persistent views.
     let views = match joining {
         Joining::Bank => None,
-        Joining::Landed => match stores.records() {
+        Joining::Landed { tier_views: true } => match stores.records() {
             Ok(views) => Some(views),
             Err(reason) => return Grown { at: reached, joined, cut: Cut::Unjoined(reason), spent },
         },
+        Joining::Landed { tier_views: false } => Some(Vec::new()),
     };
     for at in from + 1..=to {
         let Some(_slot) = begin().filter(|_| !stop.load(Ordering::Acquire)) else {
@@ -1394,7 +1395,7 @@ impl ExpertBank {
             &tier.stores,
             (&tier.commitment.slots, to),
             BankTier::Host,
-            Joining::Landed,
+            Joining::Landed { tier_views: true },
             Some(host_ledger),
             &tier.thread,
             wake,
@@ -1749,7 +1750,7 @@ impl ExpertBank {
         }
         let joining = match self.plan.placer() {
             Placer::Tier => Joining::Bank,
-            Placer::Bank => Joining::Landed,
+            Placer::Bank => Joining::Landed { tier_views: self.plan.mapped_bank },
         };
         let growing = self.growing(&self.stores, (&commitment.slots, to), BankTier::Bank, joining, Some(bank_ledger), &self.resize_thread, wake);
         commitment.resize = TierResize::Growing { growing, backing: false };

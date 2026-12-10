@@ -2555,6 +2555,9 @@ impl Prefetch {
     /// Only a measurement waits for its end ([`Self::covering`]), so no
     /// timed span shares the drive with it.
     pub(super) fn cover(&mut self, core: &mut Core, shared: &Arc<Shared>, carried: impl Fn(Staged) -> bool) {
+        if !core.has_tier() {
+            return;
+        }
         let reserve = self.reserve(core, true);
         let keep = reserve.0;
         let room = self.staging.free().saturating_sub(keep);
@@ -2579,7 +2582,9 @@ impl Prefetch {
     /// inbound, or a tier that covers its experts lacks one
     /// (`Directory::cover_pending`).
     pub(super) fn covering(&self, core: &Core) -> bool {
-        self.inbound.values().any(|inbound| matches!(inbound.need, Need::Ahead { ahead: Ahead::Cover, .. })) || core.directory.cover_pending()
+        core.has_tier()
+            && (self.inbound.values().any(|inbound| matches!(inbound.need, Need::Ahead { ahead: Ahead::Cover, .. }))
+                || core.directory.cover_pending())
     }
 
     /// Read `staged` ahead, `ahead` saying for what: into a staging record
@@ -2603,6 +2608,9 @@ impl Prefetch {
     ) -> Result<u64, Short> {
         let (target, expert) = staged;
         let rep = core.stack_rep(target);
+        if core.groups[core.layers[rep].group].tier.is_none() {
+            return Err(Short::Tier);
+        }
         let Some(record) = self.staging.take_beyond_within(staging, core.table.staging_limit(rep)) else {
             return Err(Short::Staging);
         };

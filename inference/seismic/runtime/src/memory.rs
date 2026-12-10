@@ -570,4 +570,27 @@ mod tests {
         assert_eq!(device_stores.kinds(Contract::Shared), &[1]);
         assert_eq!(device_stores.kinds(Contract::Words), &[1]);
     }
+
+    #[test]
+    fn device_stores_opens_radeon_780m_3heap_excluding_bar_window() {
+        let topology = seismic_topology::fixtures::recorded::radeon_780m_windows();
+        let uuid = seismic_topology::fixtures::uuid(
+            seismic_topology::fixtures::RADEON_780M_WINDOWS_UUID,
+        );
+        let gpu = PhysicalIdentity::Uuid(uuid);
+        let executor = seismic_topology::fixtures::executor(
+            &topology,
+            seismic_lang::registry::BackendName::Vulkan,
+            &gpu,
+        );
+        let stores: Vec<Arc<dyn Store>> = vec![
+            Arc::new(Tally::unbounded(StoreIdentity::DeviceMemory(gpu.clone()))),
+            Arc::new(Tally::unbounded(StoreIdentity::HostRam)),
+        ];
+        let device_stores = DeviceStores::new(&topology, executor, stores, false);
+        assert_eq!(device_stores.kinds(Contract::DeviceOnly), &[0, 1]);
+        assert_eq!(device_stores.kinds(Contract::Upload), &[1]);
+        assert_eq!(device_stores.kinds(Contract::Shared), &[2]);
+        assert_eq!(device_stores.kinds(Contract::Words), &[2]);
+    }
 }

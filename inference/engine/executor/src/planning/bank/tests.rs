@@ -24,6 +24,7 @@ pub(crate) fn cuda(host: HostTier) -> BankSubstrate {
         has_side_queue: true,
         wddm: false,
         site_workers: 1,
+        mapped_bank: matches!(host, HostTier::Unified(_)),
     }
 }
 
@@ -49,6 +50,7 @@ fn a_fixture_of_more_experts_admits_a_partial_bank() {
             has_side_queue: backend.fills_beside_compute(),
             wddm: false,
             site_workers: 1,
+            mapped_bank: matches!(host, HostTier::Unified(_)),
         };
         let floor = resident.bank_floor(&definition, 1, FlightDepth::PIPELINED, substrate).unwrap();
         let [floor, half, whole] = [floor, 64, 128].map(|slots| {
@@ -290,6 +292,7 @@ fn bank_of(groups: &[usize], slots: u64, experts: impl Fn(usize) -> u64, form: R
         backend: seismic::BackendName::Cuda,
         has_side_queue: true,
         wddm: false,
+        mapped_bank: false,
         allocations,
         blocks,
         slots,
@@ -351,7 +354,8 @@ fn restructured(
         host.placer(),
         tier_copy_dma,
     );
-    ExpertBankPlan { structured, blocks, residency, ..plan }
+    let mapped_bank = matches!(host, HostTier::Unified(_));
+    ExpertBankPlan { structured, blocks, residency, mapped_bank, ..plan }
 }
 
 /// `plan` with its scratch bounded to `window_slots` experts of a layer,
@@ -1361,6 +1365,7 @@ fn a_discrete_vulkan_conveyor_lies_in_its_host_tier() {
                 has_side_queue: executor.has_side_queue(),
                 wddm: executor.is_wddm(),
                 site_workers: 1,
+                mapped_bank: matches!(host, HostTier::Unified(_)),
             },
         )
         .unwrap();
@@ -1404,6 +1409,7 @@ fn vulkan_tier_copy_dma_and_decode_dma_require_side_queue_and_tiered_host() {
                 has_side_queue: true,
                 wddm: false,
                 site_workers: 1,
+                mapped_bank: false,
             },
         )
         .unwrap();
@@ -1427,6 +1433,7 @@ fn vulkan_tier_copy_dma_and_decode_dma_require_side_queue_and_tiered_host() {
                 has_side_queue: false,
                 wddm: false,
                 site_workers: 1,
+                mapped_bank: false,
             },
         )
         .unwrap();
@@ -1452,6 +1459,7 @@ fn vulkan_tier_copy_dma_and_decode_dma_require_side_queue_and_tiered_host() {
                 has_side_queue: true,
                 wddm: false,
                 site_workers: 1,
+                mapped_bank: true,
             },
         )
         .unwrap();
@@ -3178,6 +3186,7 @@ fn banked_separate_drafter_fronts_target_without_chaining() {
         has_side_queue: false,
         wddm: false,
         site_workers: 1,
+        mapped_bank: false,
     };
 
     // 1. Banked plain (no drafter): neither fronts_target nor chains_front.
@@ -3554,6 +3563,7 @@ fn decode_dma_tracks_resident_flag_across_load_growth() {
         has_side_queue: true,
         wddm: false,
         site_workers: 1,
+        mapped_bank: false,
     };
 
     // Whole resident bank (`with_whole_expert_bank`) sets `resident == true` and
@@ -3631,6 +3641,7 @@ fn wddm_disables_cuda_and_vulkan_decode_dma_while_keeping_tier_copy_dma() {
             has_side_queue: true,
             wddm: true,
             site_workers: 1,
+            mapped_bank: false,
         };
         let wddm_load = resident
             .clone()
@@ -3699,6 +3710,7 @@ fn with_bank_residency_untied_schedule_preserves_whole_and_rejects_partial() {
         has_side_queue: true,
         wddm: false,
         site_workers: 1,
+        mapped_bank: false,
     };
 
     let tied_whole = base
@@ -3795,6 +3807,7 @@ fn floor_with_paths_uses_per_group_tier_reserve_on_multi_group_unified_bank() {
         has_side_queue: false,
         wddm: false,
         site_workers: 1,
+        mapped_bank: true,
     };
     let load = base
         .with_whole_expert_bank(&definition, None, 1, FlightDepth::PIPELINED, substrate)
@@ -3898,4 +3911,49 @@ fn host_only_bytes_excludes_vram_resident_experts_when_host_tier_is_complete() {
     let bank2 = partial_host.expert_bank().unwrap();
     assert_eq!(bank2.host_only_bytes().unwrap(), 50 * expert_stored);
     assert_eq!(bank2.unheld_bytes().unwrap(), (experts - vram_slots - 50) * expert_stored);
+}
+
+/// Regression for #458: Windows 11 Radeon 780M 3-heap iGPU (12.64 GB unmapped
+/// `DL` heap 0, 6.32 GB mapped shared heap 1, 256 MiB BAR heap 2) keeps
+/// `HostTier::Unified(Parking::AtBoundaries)` (`Placer::Bank`), places
+/// `bank_stores` under `Contract::DeviceOnly` (`[heap 0, heap 1]`, hitting the
+/// 12.64 GB device-local carve-out first), keeps `Lent` (`Conveyor`) under
+/// `Contract::Upload` (`[heap 1]`), and skips `BankTable` (`stored_in_slots`).
+#[test]
+fn radeon_780m_3heap_unmapped_carveout_uses_device_only_bank_and_upload_conveyor() {
+    use crate::planning::fixtures::{LIMITS, qwen4exp_fixture_definition_of, streamed_experts_manifest};
+
+    let topology = seismic::fixtures::recorded::radeon_780m_windows();
+    let gpu = seismic::PhysicalIdentity::Uuid(seismic::fixtures::uuid(
+        seismic::fixtures::RADEON_780M_WINDOWS_UUID,
+    ));
+    let vulkan = seismic::fixtures::executor(&topology, seismic::BackendName::Vulkan, &gpu);
+    assert!(topology.shared_ranges_lie_in_device_memory(vulkan));
+    assert!(!topology.upload_covers_device_memory(vulkan));
+    assert_eq!(BankTier::Bank.contract(&topology, vulkan), seismic::Contract::DeviceOnly);
+
+    let host = crate::platform::host_tier(&topology, vulkan).unwrap();
+    assert_eq!(host, HostTier::Unified(Parking::AtBoundaries));
+    let substrate = BankSubstrate::new(seismic::BackendName::Vulkan, vulkan.limits().allocations(), host)
+        .with_mapped_bank(topology.upload_covers_device_memory(vulkan));
+    assert_eq!(substrate.bank_contract(), seismic::Contract::DeviceOnly);
+
+    let definition = qwen4exp_fixture_definition_of(2, 32);
+    let manifest = streamed_experts_manifest(&definition);
+    let resident = ModelLoadPlan::derive(
+        &manifest,
+        &definition,
+        crate::ComponentSelection { head: false, vision: false },
+        crate::resident_layout(crate::ExecutionPath::Native, seismic::BackendName::Vulkan),
+        crate::PlannedMethod::Plain,
+        LIMITS,
+    )
+    .unwrap();
+    let load = resident.with_expert_bank_at_floor(&definition, substrate).unwrap();
+    let bank = load.expert_bank().unwrap();
+    assert_eq!(bank.placer(), Placer::Bank);
+    assert!(!bank.mapped_bank);
+    assert_eq!(bank.bank_contract(), seismic::Contract::DeviceOnly);
+    assert_eq!(bank.lent_contract(BankTier::Bank), seismic::Contract::Upload);
+    assert!(bank.tables.is_empty());
 }

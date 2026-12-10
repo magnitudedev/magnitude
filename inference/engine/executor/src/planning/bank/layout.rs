@@ -409,7 +409,13 @@ impl BankTier {
     /// The contract of the tier on `executor`, from the rule
     /// (`DeviceTopology::shared_ranges_lie_in_device_memory`).
     pub fn contract(self, topology: &seismic::DeviceTopology, executor: &seismic::Executor) -> seismic::Contract {
-        self.contract_where(topology.shared_ranges_lie_in_device_memory(executor))
+        let unified = topology.shared_ranges_lie_in_device_memory(executor);
+        match self {
+            Self::Bank if unified && !topology.upload_covers_device_memory(executor) => {
+                seismic::Contract::DeviceOnly
+            }
+            _ => self.contract_where(unified),
+        }
     }
 
     /// [`Self::contract`] on `device`.
@@ -435,6 +441,11 @@ pub struct BankSubstrate {
     /// Upper bound on CPU site worker threads on the target machine, derived
     /// from the target's `Machine::site_worker_bound` / `StoredCpuSite::workers`.
     pub(in crate::planning) site_workers: u64,
+    /// Whether unified `BankTier::Bank` record pools are host-visible
+    /// (`Contract::Upload`: true on ReBAR/UMA devices whose `Upload` reaches
+    /// device memory; false on non-ReBAR iGPUs whose carve-out is unmapped,
+    /// falling back to `Contract::DeviceOnly` without host `Group::tier` views).
+    pub mapped_bank: bool,
 }
 
 impl BankSubstrate {
@@ -450,12 +461,26 @@ impl BankSubstrate {
             has_side_queue: backend.fills_beside_compute(),
             wddm: false,
             site_workers: 1,
+            mapped_bank: matches!(host, HostTier::Unified(_)),
         }
     }
 
     pub fn with_site_workers(mut self, site_workers: u64) -> Self {
         self.site_workers = site_workers.max(1);
         self
+    }
+
+    pub fn with_mapped_bank(mut self, mapped_bank: bool) -> Self {
+        self.mapped_bank = matches!(self.host, HostTier::Unified(_)) && mapped_bank;
+        self
+    }
+
+    /// Contract used for `bank_stores` (`BankAllocation::Records { tier: BankTier::Bank }`).
+    pub const fn bank_contract(&self) -> seismic::Contract {
+        match (self.host, self.mapped_bank) {
+            (HostTier::Unified(_), true) => seismic::Contract::Upload,
+            (HostTier::Linked, _) | (HostTier::Unified(_), false) => seismic::Contract::DeviceOnly,
+        }
     }
 }
 

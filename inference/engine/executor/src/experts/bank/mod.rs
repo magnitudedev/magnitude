@@ -638,7 +638,10 @@ impl ExpertBank {
             *stores.entry((identity == seismic::StoreIdentity::HostRam, identity)).or_default() += bytes;
         };
         let pooled = |tier: BankTier| {
-            let contract = self.plan.host().contract(tier);
+            let contract = match tier {
+                BankTier::Bank => self.plan.bank_contract(),
+                BankTier::Host => self.plan.lent_contract(tier),
+            };
             topology
                 .first_store(self.device.info(), contract)
                 .ok_or_else(|| DomainError::invariant(format!("the {tier:?} pool's contract places in no store")))

@@ -4,13 +4,15 @@
 
 use crate::fixtures::{
     a10_8q, arrow_lake_linux, assert_consistent, executor, gb10, linux_host, lunar_lake,
-    lunar_lake_windows, m4_pro, m4_pro_without_unified_memory, placement, rtx3090, rtx3090_cuda,
+    lunar_lake_windows, m4_pro, m4_pro_without_unified_memory, placement, radeon_780m_windows,
+    rtx3090, rtx3090_cuda,
     rtx3090_granting, rtx3090_host, rtx3090_most_granted, rtx3090_uuid, rtx3090_volume,
     rtx3090_vulkan, ryzen_igpu_and_rtx4070, show, strix_halo_linux, strix_halo_windows, topology,
     uuid, volume, vulkan, windows_host, A10_8Q_CUDA_USABLE, A10_8Q_VULKAN_HEAP,
     ARROW_LAKE_LINUX_HEAP, ARROW_LAKE_LINUX_UUID, GB, GB10_CUDA_TOTAL, GB10_UUID, GB10_VULKAN_HEAP,
     LUNAR_LAKE_HEAP, LUNAR_LAKE_MAX_ALLOCATION, LUNAR_LAKE_UUID, LUNAR_LAKE_WINDOWS_DEDICATED,
     LUNAR_LAKE_WINDOWS_HEAP, LUNAR_LAKE_WINDOWS_LUID, M4_PRO_REGISTRY, M4_PRO_WORKING_SET,
+    RADEON_780M_WINDOWS_HEAPS, RADEON_780M_WINDOWS_UUID,
     RTX3090_CUDA_TOTAL, RTX3090_CUDA_USABLE, RTX3090_HOST, RTX3090_VULKAN_DRIVER,
     RTX3090_VULKAN_HEAP, RTX4070_HEAP, RTX4070_UUID, RYZEN_IGPU_HEAPS, RYZEN_IGPU_UUID,
     STRIX_HALO_LINUX_HEAPS, STRIX_HALO_LINUX_UUID, STRIX_HALO_WINDOWS_DEDICATED,
@@ -18,8 +20,8 @@ use crate::fixtures::{
     STRIX_HALO_WINDOWS_UUID,
 };
 use crate::model::{
-    Availability, CacheSize, DeviceMemory, DeviceTopology, Grant, GrantKind, PhysicalIdentity,
-    Reported, ReportedBy, StoreId, StoreKind,
+    Availability, CacheSize, DeviceMemory, DeviceTopology, Grant, GrantKind, GrantSource,
+    PhysicalIdentity, Reported, ReportedBy, StoreId, StoreKind,
 };
 use crate::placement::Contract;
 use crate::processors::HostNode;
@@ -1652,4 +1654,61 @@ fn gpus_with_cached_coherent_memory_keep_exact_cached_placements() {
             }
         }
     }
+}
+
+/// Regression for #458: Windows 11 Radeon 780M iGPU with 12 GiB unmapped `DL`
+/// carve-out (`heap[0]`), 6 GiB shared host heap (`heap[1]`), and 256 MiB
+/// `DL|HV|HC` BAR window (`heap[2]`).
+///
+/// - `DeviceOnly` must reach `[heap[0], heap[1]]` (~18.01 GiB) so resident
+///   ~13.5 GiB models still fit, while excluding the 256 MiB BAR `heap[2]`.
+/// - `Upload` must place only in `[heap[1]]` (never spilling into `heap[2]`),
+///   and `upload_covers_device_memory` must report `false` because `heap[0]`
+///   is unmapped (`Reach::Device` only), while `Strix Halo Windows` reports `true`.
+/// - `VulkanHeaps` grant must sum `heap[0] + heap[1]` budgets without counting
+///   the secondary 256 MiB BAR aperture.
+#[test]
+fn radeon_780m_windows_3heap_excludes_bar_window_and_reports_unmapped_device_local() {
+    let topo = topology(&radeon_780m_windows());
+    assert_consistent(&topo);
+
+    let gpu = PhysicalIdentity::Uuid(uuid(RADEON_780M_WINDOWS_UUID));
+    let vk = executor(&topo, BackendName::Vulkan, &gpu);
+    assert_eq!(*vk.availability(), Availability::Available);
+
+    // heap[0]: kind 0 (`DL`), heap[1]: kind 1 (`HV|HC`), kind 2 (`HV|HC|C`),
+    // heap[2]: kind 3 (`DL|HV|HC`, 256 MiB BAR window — must be excluded).
+    assert_eq!(natives(&topo, vk, Contract::DeviceOnly), [0, 1]);
+    assert_eq!(natives(&topo, vk, Contract::Upload), [1]);
+    assert_eq!(natives(&topo, vk, Contract::Shared), [2]);
+    assert_eq!(natives(&topo, vk, Contract::Words), [2]);
+
+    assert!(topo.shared_ranges_lie_in_device_memory(vk));
+    assert!(!topo.upload_covers_device_memory(vk));
+
+    let expected_capacity = RADEON_780M_WINDOWS_HEAPS[0] + RADEON_780M_WINDOWS_HEAPS[1];
+    let granted_total: u64 = vk
+        .paths(Contract::DeviceOnly)
+        .iter()
+        .map(|&id| topo.access_path(id).unwrap().grant().unwrap().bytes.value)
+        .sum();
+    assert_eq!(granted_total, expected_capacity);
+    let shared_path = topo.access_path(vk.paths(Contract::DeviceOnly)[1]).unwrap();
+    match shared_path.grant_source() {
+        Some((bytes, GrantSource::VulkanHeaps { heaps, before, .. })) => {
+            assert_eq!(*before, RADEON_780M_WINDOWS_HEAPS[0]);
+            assert_eq!(bytes + before, expected_capacity);
+            assert_eq!(heaps, &[0, 1]);
+        }
+        other => panic!("expected VulkanHeaps, got {other:?}"),
+    }
+
+    // ReBAR Strix Halo Windows covers its device-local carve-out with Upload.
+    let strix = topology(&strix_halo_windows());
+    let strix_vk = executor(
+        &strix,
+        BackendName::Vulkan,
+        &PhysicalIdentity::Uuid(uuid(STRIX_HALO_WINDOWS_UUID)),
+    );
+    assert!(strix.upload_covers_device_memory(strix_vk));
 }

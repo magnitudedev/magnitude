@@ -1239,11 +1239,17 @@ impl ExecutionPlanDraft {
             self.device.executor.is_wddm(),
             definition,
         ) {
-            Ok(substrate) => substrate.with_site_workers(crate::experts::Machine::site_worker_bound(
-                self.device.topology(),
-                &self.device.executor,
-                None,
-            )),
+            Ok(substrate) => substrate
+                .with_site_workers(crate::experts::Machine::site_worker_bound(
+                    self.device.topology(),
+                    &self.device.executor,
+                    None,
+                ))
+                .with_mapped_bank(
+                    self.device
+                        .topology()
+                        .upload_covers_device_memory(&self.device.executor),
+                ),
             Err(error) => return unstreamed(error),
         };
         let places = self.prompt_places(definition);
@@ -2281,6 +2287,49 @@ impl ExecutionPlanDraft {
                 }
                 None => (0, None),
             }
+        } else if !draft.bank().mapped_bank {
+            let topology = draft.device.topology();
+            let executor = &draft.device.executor;
+            let heap_bytes = |contract| {
+                let mut seen = Vec::new();
+                executor
+                    .placement(contract)
+                    .iter()
+                    .filter_map(|&id| match topology.kind(id)?.memory() {
+                        seismic::KindMemory::Heap { index, bytes, .. } if !seen.contains(&index) => {
+                            seen.push(index);
+                            Some(bytes)
+                        }
+                        _ => None,
+                    })
+                    .sum::<u64>()
+            };
+            let upload_heap_bytes = heap_bytes(seismic::Contract::Upload);
+            let slack = if upload_heap_bytes > 0 {
+                let upload_cap = (upload_heap_bytes * 9 / 10).min(budget.device.available);
+                let device_heap_bytes = heap_bytes(seismic::Contract::DeviceOnly);
+                let unmapped_device_cap = device_heap_bytes.saturating_sub(upload_heap_bytes);
+                let c = charge.charge();
+                let mapped_used = c
+                    .weight_demand
+                    .upload
+                    .saturating_add(c.weight_demand.shared)
+                    .saturating_add(c.idle_class_demand.upload)
+                    .saturating_add(c.idle_class_demand.shared);
+                let device_spill = c
+                    .weight_demand
+                    .device
+                    .saturating_add(c.state_bytes)
+                    .saturating_add(c.idle_class_demand.device)
+                    .saturating_sub(unmapped_device_cap * 85 / 100);
+                upload_cap
+                    .saturating_sub(mapped_used)
+                    .saturating_sub(device_spill)
+                    .min(upload_cap / 2)
+            } else {
+                0
+            };
+            (0, Some(slack))
         } else {
             (0, None)
         };
@@ -2709,6 +2758,7 @@ impl ExecutionPlanDraft {
             has_side_queue: backend.fills_beside_compute(),
             wddm: false,
             site_workers: 1,
+            mapped_bank: matches!(host, super::bank::HostTier::Unified(_)),
         }
     }
 
@@ -4385,7 +4435,15 @@ pub(crate) fn bank_substrate(
             reason: "its backend places no host storage beside its device's own".to_owned(),
         }));
     };
-    Ok(super::BankSubstrate { backend, allocations, host, has_side_queue, wddm, site_workers: 1 })
+    Ok(super::BankSubstrate {
+        backend,
+        allocations,
+        host,
+        has_side_queue,
+        wddm,
+        site_workers: 1,
+        mapped_bank: matches!(host, HostTier::Unified(_)),
+    })
 }
 
 /// Refuse a backend without every entry of the bank of each routed form
@@ -9419,6 +9477,112 @@ mod tests {
         assert!(
             matches!(roomy, Placed::Whole(_)),
             "Metal budget covering device+host ({resident_total}) must admit Whole cleanly"
+        );
+    }
+
+    /// Regression for #458: Windows 11 Radeon 780M 3-heap iGPU (12.64 GB unmapped
+    /// `DL` heap 0, 6.32 GB mapped shared heap 1, 256 MiB `DL|HV|HC` BAR heap 2):
+    /// - `upload_covers_device_memory` is false on 3-heap 780M (and true on ReBAR
+    ///   `strix_halo_windows` and unified `m4_pro`).
+    /// - `MemoryBudget::of_selected_stable` exposes ~18.01 GiB (`heap[0] + heap[1]`
+    ///   budgets, excluding the 256 MiB BAR window), so a model exceeding `heap[0]`
+    ///   fits `Placed::Whole` while an oversized MoE settles `Streamed` with
+    ///   `mapped_bank == false`, `bank_contract == DeviceOnly`, `lent_contract == Upload`,
+    ///   empty `tables`, and bounded conveyor `upload + shared` demand within `heap[1]`.
+    #[test]
+    fn radeon_780m_3heap_resident_and_streamed_avoid_bar_window() {
+        use crate::planning::fixtures::{
+            LIMITS, RoutedShape, gemma_moe_fixture_manifest, routed_fixture_definition,
+        };
+
+        let (m4_topo, _, m4_dev) = recorded(
+            seismic::fixtures::recorded::m4_pro(),
+            BackendName::Metal,
+            0,
+            seismic::GraphCost::None,
+        );
+        assert!(m4_topo.upload_covers_device_memory(&m4_dev.info));
+
+        let (strix_topo, _, strix_dev) = recorded(
+            seismic::fixtures::recorded::strix_halo_windows(),
+            BackendName::Vulkan,
+            0,
+            seismic::GraphCost::None,
+        );
+        assert!(strix_topo.upload_covers_device_memory(&strix_dev.info));
+
+        let (topology, _, device) = recorded(
+            seismic::fixtures::recorded::radeon_780m_windows(),
+            BackendName::Vulkan,
+            0,
+            seismic::GraphCost::None,
+        );
+        assert!(!topology.upload_covers_device_memory(&device.info));
+
+        let budget = super::MemoryBudget::of_selected_stable(&device).unwrap();
+        let expected_budget = seismic::fixtures::RADEON_780M_WINDOWS_HEAPS[0]
+            + seismic::fixtures::RADEON_780M_WINDOWS_HEAPS[1];
+        assert!(
+            budget.capacity() > seismic::fixtures::RADEON_780M_WINDOWS_HEAPS[0]
+                && budget.capacity() <= expected_budget,
+            "3-heap 780M budget ({}) must reach heap[0]+heap[1] ({expected_budget}) without BAR heap[2]",
+            budget.capacity(),
+        );
+
+        let definition = routed_fixture_definition(RoutedShape {
+            layers: 4,
+            experts: 64,
+            selected: 4,
+            hidden: 1024,
+            intermediate: 512,
+        });
+        let manifest = gemma_moe_fixture_manifest(&definition);
+        let draft = ExecutionPlanner::prepare(
+            &device,
+            &manifest,
+            &definition,
+            ComponentSelection { head: false, vision: false },
+            ExecutionPath::Native,
+            PlannedMethod::Plain,
+            KvCodec::Dense,
+            LIMITS,
+        )
+        .unwrap();
+
+        // Resident placement succeeds cleanly under the ~18 GiB stable room.
+        assert!(
+            matches!(
+                draft.clone().placed::<AssessmentMemoryCharge>(&definition, None, &synthetic(), &budget).unwrap(),
+                Placed::Whole(_)
+            ),
+            "resident model fitting inside heap[0]+heap[1] must admit Placed::Whole"
+        );
+
+        // Streamed fallback (simulating ~20 GiB Qwen4 exceeding capacity -> partial bank):
+        // routes `bank_stores` to `DeviceOnly` (`heap[0]`), keeps `Conveyor` on
+        // `Upload` (`heap[1]`), skips banked tables, and keeps `upload + shared`
+        // bounded well inside `heap[1]` (`6.00 GB` budget).
+        let cap = draft.load().weight_bytes().unwrap() * 3 / 4;
+        let streamed = draft
+            .streaming::<AssessmentMemoryCharge>(&definition, Some(super::WeightBound::Cap(cap)), &budget)
+            .unwrap()
+            .streamed(&definition, &synthetic(), &budget)
+            .expect("partial streamed fallback on 3-heap 780M must settle cleanly");
+        let bank = streamed.draft().load().expert_bank().unwrap();
+        assert!(!bank.whole() && bank.slots < bank.max_slots());
+        assert_eq!(bank.placer(), crate::planning::Placer::Bank);
+        assert!(!bank.mapped_bank);
+        assert_eq!(bank.bank_contract(), seismic::Contract::DeviceOnly);
+        assert_eq!(bank.lent_contract(crate::BankTier::Bank), seismic::Contract::Upload);
+        assert!(bank.tables.is_empty());
+        let upload_plus_shared = streamed.charge().weight_demand.upload
+            + streamed.charge().weight_demand.shared
+            + streamed.charge().idle_class_demand.upload
+            + streamed.charge().idle_class_demand.shared;
+        assert!(
+            upload_plus_shared < seismic::fixtures::RADEON_780M_WINDOWS_HEAPS[1],
+            "conveyor + shared ({upload_plus_shared}) must fit inside heap[1] ({})",
+            seismic::fixtures::RADEON_780M_WINDOWS_HEAPS[1],
         );
     }
 }

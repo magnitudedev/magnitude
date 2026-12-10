@@ -175,6 +175,7 @@ mod tests {
             (only(fixtures::gb10()), fixtures::GB10_LAYOUT),
             (fixtures::strix_halo_linux_vulkan(), fixtures::RADV_LAYOUT),
             (only(fixtures::strix_halo_windows()), fixtures::STRIX_HALO_WINDOWS_LAYOUT),
+            (only(fixtures::radeon_780m_windows()), fixtures::RADEON_780M_WINDOWS_LAYOUT),
             (only(fixtures::lunar_lake()), fixtures::LUNAR_LAKE_LAYOUT),
             (only(fixtures::arrow_lake_linux()), fixtures::ARROW_LAKE_ANV_LAYOUT),
             (ryzen_igpu, fixtures::RADV_LAYOUT),

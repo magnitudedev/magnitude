@@ -75,6 +75,7 @@ pub struct Kind {
     pub(crate) native: NativeKind,
     pub(crate) name: String,
     pub(crate) reach: Reach,
+    pub(crate) memory: KindMemory,
     pub(crate) paths: Vec<AccessPathId>,
 }
 
@@ -98,6 +99,10 @@ impl Kind {
     /// Who reaches its bytes.
     pub fn reach(&self) -> Reach {
         self.reach
+    }
+    /// Physical memory / heap kind that backs this allocation kind.
+    pub fn memory(&self) -> KindMemory {
+        self.memory
     }
     /// The access paths its allocations are charged along, in order.
     pub fn paths(&self) -> &[AccessPathId] {

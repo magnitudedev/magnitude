@@ -8,7 +8,7 @@
 //! shape: every path is created between nodes it issued, and an executor's
 //! placements name only the access paths created for that executor.
 
-use crate::kind::{Kind, KindReport, NativeKind};
+use crate::kind::{Kind, KindMemory, KindReport, NativeKind};
 use crate::placement::Contract;
 use crate::processors::{HostNode, Processors};
 use crate::selector::ExecutorSelector;
@@ -897,6 +897,38 @@ impl DeviceTopology {
         let store = |contract| self.first_store(executor, contract);
         store(Contract::Shared).is_some() && store(Contract::Shared) == store(Contract::DeviceOnly)
     }
+
+    /// Whether `Contract::Upload` reaches every non-window device-local heap
+    /// that `Contract::DeviceOnly` places on `executor`.
+    ///
+    /// False on discrete GPUs without ReBAR and on integrated GPUs (such as
+    /// non-ReBAR Windows AMD APUs) whose large `device_local` carve-out heap is
+    /// unmapped (`Reach::Device` only), restricting `Contract::Upload` to the
+    /// smaller shared heap.
+    pub fn upload_covers_device_memory(&self, executor: &Executor) -> bool {
+        if !self.shared_ranges_lie_in_device_memory(executor) {
+            return false;
+        }
+        let upload = executor.placement(Contract::Upload);
+        executor.placement(Contract::DeviceOnly).iter().all(|&id| {
+            let Some(kind) = self.kind(id) else {
+                return false;
+            };
+            match kind.memory() {
+                KindMemory::Heap {
+                    index,
+                    device_local: true,
+                    bytes,
+                } if bytes > crate::placement::WINDOW_BYTES => upload.iter().any(|&uid| {
+                    matches!(
+                        self.kind(uid).map(Kind::memory),
+                        Some(KindMemory::Heap { index: u_index, .. }) if u_index == index
+                    )
+                }),
+                _ => true,
+            }
+        })
+    }
     /// Whether `executor` has a host-to-device transfer path (`HostRam -> DeviceMemory`)
     /// that shares the physical `HostRam` store with a host CPU executor's `AccessPath`
     /// to `HostRam`.
@@ -1251,6 +1283,7 @@ impl ExecutorBuilder<'_> {
             native,
             name: report.name.clone(),
             reach: report.reach,
+            memory: report.memory,
             paths: paths.iter().map(|path| self.paths[path.0]).collect(),
         });
         self.kinds.push(id);

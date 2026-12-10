@@ -1193,3 +1193,40 @@ fn deferred_lock_preserves_owed_records_until_publish_lock_drops() {
         );
     }
 }
+
+/// On an unmapped unified bank (`Placer::Bank` with `Group::tier == None`, as
+/// on 3-heap Windows Radeon 780M where `bank_stores` lives in `DeviceOnly`),
+/// `Cover` stays inactive, `Join::Landed` joins directory slots without
+/// `tier_views`, and `Evicting::Landed` shrinks cleanly without touching `tier`.
+#[test]
+fn unmapped_bank_handles_join_cover_and_shrink_without_tier_views() {
+    let harness = lending("unmapped-bank", EXPERTS, u64::from(TIER), 2, STAGING, DECODE, TIER, Placer::Bank, false);
+    let shared = harness.watcher.shared().clone();
+    {
+        let mut state_guard = residency::lock(&harness.watcher.state);
+        let state = &mut *state_guard;
+        for group in &mut state.core.groups {
+            group.tier = None;
+        }
+        assert!(!state.core.has_tier());
+        assert!(!state.prefetch.covering(&state.core));
+        state.prefetch.cover(&mut state.core, &state.shared, |_| false);
+        assert!(!state.prefetch.covering(&state.core));
+    }
+
+    // Grow directory records via Join::Landed with empty views (as Stores::records is skipped).
+    shared.join(super::Join::Landed {
+        records: vec![vec![TIER, TIER + 1]],
+        views: Vec::new(),
+        ready_at: 0,
+    });
+    shared.joins.wait_taken();
+
+    // Evicting::Landed shrinks without forming TierTensor views.
+    let candidates = Candidates::one(2, vec![2]);
+    let evicted = shared
+        .shrink(Evicting::Landed, candidates, None)
+        .expect("unmapped bank shrink succeeds")
+        .expect("eviction completes immediately");
+    assert_eq!(evicted.slots, 2);
+}

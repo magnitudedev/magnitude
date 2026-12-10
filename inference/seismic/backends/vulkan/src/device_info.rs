@@ -519,14 +519,31 @@ impl Allocation {
     /// What `layout` of a device whose memory is the host's or its own gives.
     pub fn of(layout: &MemoryLayout, memory_is_host: bool) -> Self {
         let types = || layout.types.iter().enumerate().map(|(index, kind)| (index as u32, kind));
+        let has_large_local = layout
+            .heaps
+            .iter()
+            .any(|heap| heap.device_local && heap.bytes > seismic_topology::WINDOW_BYTES);
+        let is_secondary_bar = |heap: usize| {
+            let info = &layout.heaps[heap];
+            has_large_local
+                && info.device_local
+                && info.bytes <= seismic_topology::WINDOW_BYTES
+                && types()
+                    .filter(|(_, kind)| kind.heap as usize == heap)
+                    .all(|(_, kind)| kind.mappable())
+        };
         let mut host = types()
-            .filter(|(_, kind)| kind.mappable() && (memory_is_host || !kind.device_local))
+            .filter(|(_, kind)| {
+                kind.mappable()
+                    && !is_secondary_bar(kind.heap as usize)
+                    && (memory_is_host || !kind.device_local)
+            })
             .collect::<Vec<_>>();
         host.sort_by_key(|(_, kind)| !kind.host_cached);
         let host = host.into_iter().map(|(index, _)| index).collect::<Vec<_>>();
         let device_heaps = if memory_is_host {
             let mut heaps = (0..layout.heaps.len() as u32)
-                .filter(|&heap| types().any(|(_, kind)| kind.heap == heap))
+                .filter(|&heap| !is_secondary_bar(heap as usize) && types().any(|(_, kind)| kind.heap == heap))
                 .collect::<Vec<_>>();
             heaps.sort_by_key(|&heap| !layout.heaps[heap as usize].device_local);
             heaps
@@ -1254,6 +1271,27 @@ mod tests {
         assert_eq!(allocation.host, vec![3, 1]);
         assert_eq!(allocation.staging, Some(3));
         assert_eq!(allocation.device_heaps, vec![0]);
+    }
+
+    #[test]
+    fn windows_3heap_igpu_excludes_secondary_bar_window_from_device_heaps_and_host() {
+        let layout = MemoryLayout {
+            heaps: vec![
+                MemoryHeap { bytes: 12_637_700_096, device_local: true },
+                MemoryHeap { bytes: 6_318_850_048, device_local: false },
+                MemoryHeap { bytes: 268_435_456, device_local: true },
+            ],
+            types: vec![
+                MemoryType { heap: 0, device_local: true, host_visible: false, host_coherent: false, host_cached: false },
+                MemoryType { heap: 1, device_local: false, host_visible: true, host_coherent: true, host_cached: false },
+                MemoryType { heap: 2, device_local: true, host_visible: true, host_coherent: true, host_cached: false },
+                MemoryType { heap: 1, device_local: false, host_visible: true, host_coherent: true, host_cached: true },
+            ],
+        };
+        let allocation = Allocation::of(&layout, true);
+        assert_eq!(allocation.device_heaps, vec![0, 1]);
+        assert_eq!(allocation.host, vec![3, 1]);
+        assert_eq!(allocation.staging, Some(3));
     }
 
     #[test]

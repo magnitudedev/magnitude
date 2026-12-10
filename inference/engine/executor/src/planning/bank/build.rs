@@ -70,7 +70,8 @@ impl ModelLoadPlan {
         flights: FlightDepth,
         substrate: BankSubstrate,
     ) -> Result<Self, PlanError> {
-        let BankSubstrate { backend, allocations, host, has_side_queue, wddm, site_workers } = substrate;
+        let BankSubstrate { backend, allocations, host, has_side_queue, wddm, site_workers, mapped_bank } = substrate;
+        let mapped_bank = matches!(host, super::HostTier::Unified(_)) && mapped_bank;
         if self.bank.is_some() {
             return Err(PlanError::Topology("the load plan already streams its experts"));
         }
@@ -211,7 +212,7 @@ impl ModelLoadPlan {
         // (`memory::ledger::DeviceLedgers::open_records_pools_at`).
         let blocks = super::size_pool_blocks(structured.granules(), allocations)
             .map_err(PlanError::ResourcePlanning)?;
-        for weight in self.target.iter_mut().filter(|weight| weight.stored_in_slots() && matches!(host, super::HostTier::Unified(_))) {
+        for weight in self.target.iter_mut().filter(|weight| weight.stored_in_slots() && mapped_bank) {
             let heads = stored_table_heads(definition, weight.role)?;
             let step_rows = heads
                 .checked_mul(magnitude_batching::MAX_CLASS_ROWS as u64)
@@ -268,6 +269,7 @@ impl ModelLoadPlan {
             paths: BankPaths::Unpriced,
             prefill_stage: None,
             recording: self.recorded_routes,
+            mapped_bank,
             residency,
         };
         for layer in bank.layers() {

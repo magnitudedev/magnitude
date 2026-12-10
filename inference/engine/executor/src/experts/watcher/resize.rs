@@ -496,7 +496,9 @@ impl Residency {
                     for (group, records) in records.into_iter().enumerate() {
                         self.core.directory.grow_host(group, records, ready_at);
                     }
-                    self.address_tier(views);
+                    if self.core.has_tier() {
+                        self.address_tier(views);
+                    }
                 }
             }
         }
@@ -659,7 +661,7 @@ impl Residency {
             Evicting::Landed => {
                 // The views without the evicted records are formed first, so a
                 // refusal changes nothing.
-                let views = self.core.tier_views(&evicted)?;
+                let views = self.core.has_tier().then(|| self.core.tier_views(&evicted)).transpose()?;
                 let directory = &mut self.core.directory;
                 for (group, records) in evicted.iter().enumerate() {
                     directory.evict_host(group, records, leaves_first);
@@ -667,7 +669,9 @@ impl Residency {
                         self.shared.transport.bump_source_generation(group, record as usize);
                     }
                 }
-                self.address_tier(views);
+                if let Some(views) = views {
+                    self.address_tier(views);
+                }
             }
         }
         let decided = chain.and_then(|chain| self.scratch.decided(chain.first()));

@@ -291,6 +291,9 @@ pub struct ExpertBankPlan {
     /// routing records (`BankPart::Keys`) whatever it traces, since
     /// placement ranks by them.
     pub recording: bool,
+    /// Whether unified `bank_stores` is host-addressable (`Contract::Upload`)
+    /// rather than unmapped (`Contract::DeviceOnly`).
+    pub mapped_bank: bool,
     /// Precomputed 1D marginal-value VRAM residency schedule across all bank
     /// groups (`0..=max_slots`), frozen into `BankCounts` when the bank opens.
     residency: ResidencyOrder,
@@ -787,6 +790,17 @@ impl ExpertBankPlan {
     /// The plan with an explicit target CPU site worker bound (at least 1).
     pub fn with_site_workers(self, workers: u64) -> Self {
         Self { site_workers: workers.max(1), ..self }
+    }
+
+    /// Contract used to open `bank_stores` (`BankAllocation::Records { tier: BankTier::Bank }`).
+    pub fn bank_contract(&self) -> seismic::Contract {
+        self.substrate().bank_contract()
+    }
+
+    /// Contract used to open `BankAllocation::Lent` (`Conveyor`/`Scratch`) and
+    /// host-tier record pools.
+    pub fn lent_contract(&self, tier: BankTier) -> seismic::Contract {
+        self.host().contract(tier)
     }
 
     /// The binding of streamed layer `layer`'s bank entries.

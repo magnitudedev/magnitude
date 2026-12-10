@@ -158,6 +158,13 @@ pub mod recorded {
         super::topology(&super::strix_halo_windows())
     }
 
+    /// Windows 11 Radeon 780M iGPU with 12 GiB BIOS UMA carve-out and no ReBAR
+    /// (#458, Adrenalin 26.11.2): 12.64 GB unmapped `DL` heap 0, 6.32 GB
+    /// shared `HV|HC`/`HV|HC|C` heap 1, and 256 MiB `DL|HV|HC` BAR heap 2.
+    pub fn radeon_780m_windows() -> DeviceTopology {
+        super::topology(&super::radeon_780m_windows())
+    }
+
     /// Lunar Lake (#206, ANV heap of report 52450).
     pub fn lunar_lake() -> DeviceTopology {
         super::topology(&super::lunar_lake())
@@ -351,6 +358,14 @@ pub const STRIX_HALO_WINDOWS_LAYOUT: Layout<'static> = &[
     &[
         "DL", "DL|HV|HC", "DL", "DL|HV|HC", "DL", "DL|HV|HC", "DL", "DL|HV|HC",
     ],
+];
+/// Windows 11 AMD Radeon 780M (Ryzen 7 8845HS, 32 GB RAM, 12 GiB BIOS carve-out,
+/// Adrenalin 26.11.2, #458): unmapped `DL` heap 0, host-visible shared heap 1,
+/// and 256 MiB BAR window heap 2.
+pub const RADEON_780M_WINDOWS_LAYOUT: Layout<'static> = &[
+    &["DL"],
+    &["HV|HC", "HV|HC|C"],
+    &["DL|HV|HC"],
 ];
 /// Report 52450's layout (Lunar Lake): one heap.
 pub const LUNAR_LAKE_LAYOUT: Layout<'static> =
@@ -673,6 +688,32 @@ pub fn strix_halo_windows() -> Reports {
         STRIX_HALO_WINDOWS_MAX_ALLOCATION,
         Some(STRIX_HALO_WINDOWS_LUID),
     ));
+    reports
+}
+
+pub const RADEON_780M_WINDOWS_OS_RAM: u64 = 20 * GB;
+pub const RADEON_780M_WINDOWS_UUID: &str = "00000000780E00000000000000000000";
+pub const RADEON_780M_WINDOWS_LUID: [u8; 8] = [0x42, 0x10, 0x01, 0, 0, 0, 0, 0];
+pub const RADEON_780M_WINDOWS_HEAPS: [u64; 3] = [12_637_700_096, 6_318_850_048, 268_435_456];
+
+pub fn radeon_780m_windows() -> Reports {
+    let [local, shared, bar] = RADEON_780M_WINDOWS_HEAPS;
+    let mut reports = windows_host(RADEON_780M_WINDOWS_OS_RAM, STRIX_HALO_WINDOWS_OS);
+    reports.adapters.push(AdapterReport {
+        luid: RADEON_780M_WINDOWS_LUID,
+        dedicated: local,
+    });
+    let vk = vulkan(
+        uuid(RADEON_780M_WINDOWS_UUID),
+        "AMD Radeon(TM) 780M Graphics",
+        "AMD proprietary driver 26.11.2",
+        true,
+        &[(local, true), (shared, false), (bar, true)],
+        RADEON_780M_WINDOWS_LAYOUT,
+        STRIX_HALO_WINDOWS_MAX_ALLOCATION,
+        Some(RADEON_780M_WINDOWS_LUID),
+    );
+    reports.vulkan.push(vk);
     reports
 }
 

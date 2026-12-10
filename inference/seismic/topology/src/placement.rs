@@ -149,6 +149,9 @@ pub fn place(
     if !memory_is_host {
         placed.truncate(1);
     }
+    if placed.iter().any(|kind| lies(kind) != Lies::Window) {
+        placed.retain(|kind| lies(kind) != Lies::Window);
+    }
     let mut memories = Vec::new();
     placed.retain(|kind| {
         let memory = match kind.memory {

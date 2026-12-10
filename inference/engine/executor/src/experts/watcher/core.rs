@@ -637,6 +637,14 @@ impl Core {
         }
     }
 
+    /// Whether every group's host-writable tier tensors exist (`Group::tier`).
+    ///
+    /// False on unified banks whose `bank_stores` live in unmapped device-only
+    /// memory (`!mapped_bank`), where misses land via GPU `DeviceLanding`.
+    pub(super) fn has_tier(&self) -> bool {
+        self.groups.iter().all(|group| group.tier.is_some())
+    }
+
     /// Each group's tier tensors' records with `evicted[group]` holes: what
     /// they address once a shrink evicts those, holding no view of a record
     /// whose storage the store releases.

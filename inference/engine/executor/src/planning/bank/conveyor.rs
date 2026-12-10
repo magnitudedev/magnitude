@@ -326,6 +326,7 @@ impl ExpertBankPlan {
             has_side_queue: self.has_side_queue,
             wddm: self.wddm,
             site_workers: self.site_workers,
+            mapped_bank: self.mapped_bank,
         }
     }
 
