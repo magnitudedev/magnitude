@@ -1013,7 +1013,7 @@ fn routed_route_shared[M, H, PT, NM, E, K, S, ES](residual: &tensor[M, PT * H] f
     routes: &mut tensor[M, K] i32, scores: &mut tensor[M, K] f32,
     eps: f32, normalize: i32, expert_scale: &tensor[ES] f32)
     -> (tensor[M, H] A, tensor[M] f32, tensor[M, S] A)
-    where NM >= 0 and ((NM == H and PT == 1) or (NM == 0 and PT >= 1)) and ES >= 0 and (ES == 0 or ES == E) and operands(RW) == 0 and operands(SRW) == 0 and operands(SGW) == operands(SUW) and M <= VERIFY_ROWS:
+    where NM >= 0 and ((NM == H and PT == 1) or (NM == 0 and PT >= 1)) and S >= 0 and ES >= 0 and (ES == 0 or ES == E) and operands(RW) == 0 and operands(SRW) == 0 and operands(SGW) == operands(SUW) and M <= VERIFY_ROWS:
     let mut normalized = tensor[M, H] A
     let mut coefficient = tensor[M] f32
     let mut shared_product = tensor[M, S] A
@@ -2939,7 +2939,7 @@ fn routed_route_streamed[M, H, PT, NM, E, K, S, ES, FW, FLIGHT, RING, P, GM, TM,
     front: &mut tensor[RING] i32, land_grid: &mut tensor[3] i32, land_groups: i32,
     site: &mut tensor[SF, SR] i32, site_rows: &mut tensor[SF, VERIFY_ROWS, H] f32)
     -> (tensor[M, H] A, tensor[M] f32, tensor[M, S] A)
-    where NM >= 0 and ((NM == H and PT == 1) or (NM == 0 and PT >= 1)) and ES >= 0 and (ES == 0 or ES == E) and operands(RW) == 0 and operands(SRW) == 0 and operands(SGW) == operands(SUW) and M <= VERIFY_ROWS and FW >= FILE_ENTRY(P) and FW % 2 == 0 and FLIGHT > 0 and FLIGHT < 65536 and P >= M * K and GM >= E and TM >= 0 and (TM == 0 or TM == E) and RING >= HINT_ENTRY(M * K) and SF >= 0 and SF < 65536 and ((SF == 0 and SR == 0) or (SF > 0 and SR >= SITE_ENTRY(M * K) and SR % 2 == 0)):
+    where NM >= 0 and ((NM == H and PT == 1) or (NM == 0 and PT >= 1)) and S >= 0 and ES >= 0 and (ES == 0 or ES == E) and operands(RW) == 0 and operands(SRW) == 0 and operands(SGW) == operands(SUW) and M <= VERIFY_ROWS and FW >= FILE_ENTRY(P) and FW % 2 == 0 and FLIGHT > 0 and FLIGHT < 65536 and P >= M * K and GM >= E and TM >= 0 and (TM == 0 or TM == E) and RING >= HINT_ENTRY(M * K) and SF >= 0 and SF < 65536 and ((SF == 0 and SR == 0) or (SF > 0 and SR >= SITE_ENTRY(M * K) and SR % 2 == 0)):
     let mut normalized = tensor[M, H] A
     let mut coefficient = tensor[M] f32
     let mut shared_product = tensor[M, S] A

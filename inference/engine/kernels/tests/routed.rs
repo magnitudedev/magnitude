@@ -20209,3 +20209,144 @@ fn dense_projections_operand_recipes_a4f_and_a8_parity() {
         }
     }
 }
+
+
+/// `routed_route_streamed` with `S = 0` (`PT = 1`, `NM = 0`) — the plain-input
+/// (`LowRankGated` `HyperConnections`) streamed decode route used on non-owner
+/// multi-GPU ranks where the shared expert is stripped (#453, #483).
+/// Verifies both the Seismic interpreter (`route_shared` with `S = 0`) and the
+/// native GPU kernel agree bit-for-bit on routes, file, sources, routing, and
+/// land grid.
+#[test]
+fn routed_route_streamed_plain_input_zero_shared_matches_interpreter() {
+    let (m, h, e, k) = (2u64, 64u64, 512u64, 10u64);
+    let (mu, hu, eu, ku) = (m as usize, h as usize, e as usize, k as usize);
+    let choices = m * k;
+    let routing_words = constants::ROUTING_WORDS(choices);
+    let table = SlotTable::file(FLIGHT, choices);
+    let [slots, width] = table.extents().map(|v| v as usize);
+    let residual = (0..mu * hu)
+        .map(|i| if i < hu || (i * 7 + i / hu) % 3 != 0 { 1.0f32 } else { -1.0f32 })
+        .collect::<Vec<f32>>();
+    let router = (0..eu * hu)
+        .map(|i| ((i * 37 + (i / hu) * (i % hu) * 11) % 33) as f32 / 512.0 - 16.0 / 512.0)
+        .collect::<Vec<f32>>();
+    let shared_router = vec![0.0f32; hu];
+    let step = guessed_step(0b10);
+    let held = map_words(&one_held(e));
+    let policy = policy_words(0, 0, [0; 3]);
+    let bf16s = |shape: &[usize], values: &[f32]| {
+        Input::Tensor(DType::BF16, shape.to_vec(), values.iter().map(|&v| f64::from(v)).collect())
+    };
+    let inputs = vec![
+        floats(&[mu, hu], &residual),
+        floats(&[0], &[]),
+        bf16s(&[eu, hu], &router),
+        floats(&[hu], &shared_router),
+        bf16s(&[0, hu], &[]),
+        bf16s(&[0, hu], &[]),
+        ints(&[mu, ku], &vec![0; mu * ku]),
+        floats(&[mu, ku], &vec![0.0; mu * ku]),
+        Input::F32(1e-5),
+        Input::I32(1),
+        floats(&[0], &[]),
+        ints(&[eu, constants::MAP_WORDS as usize], &held),
+        ints(&[eu], &vec![-1; eu]),
+        ints(&[constants::POLICY_WORDS as usize], &policy),
+        Input::I32(0),
+        ints(&[constants::STEP_WORDS as usize], &step),
+        ints(&[slots, width], &vec![0; slots * width]),
+        ints(&[constants::SOURCE_ROWS as usize, mu, ku], &vec![0; constants::SOURCE_ROWS as usize * mu * ku]),
+        ints(&[FLIGHT as usize, routing_words as usize], &vec![0; FLIGHT as usize * routing_words as usize]),
+        ints(&[FLIGHT as usize, constants::VERIFY_ROWS as usize, eu], &vec![0; (FLIGHT * constants::VERIFY_ROWS * e) as usize]),
+        ints(&[constants::HINT_ENTRY(choices) as usize], &vec![0; constants::HINT_ENTRY(choices) as usize]),
+        ints(&[3], &[0; 3]),
+        Input::I32(LANDING),
+        ints(&[0, 0], &[]),
+        floats(&[0, constants::VERIFY_ROWS as usize, hu], &[]),
+    ];
+    let bindings = [
+        ("NW", DType::F32),
+        ("RW", DType::BF16),
+        ("SRW", DType::F32),
+        ("SGW", DType::BF16),
+        ("SUW", DType::BF16),
+        ("A", DType::BF16),
+    ];
+    let outcome = interpret(crate::common::kernels(), "routed_route_streamed", &bindings, inputs);
+    let ref_routes = as_i32(input(&outcome, 6));
+    let ref_file = as_i32(input(&outcome, 16));
+    let ref_sources = as_i32(input(&outcome, 17));
+    let ref_routing = as_i32(input(&outcome, 18));
+    let ref_grid = as_i32(input(&outcome, 21));
+
+    let Some(device) = streaming_device() else {
+        return;
+    };
+    let charges = seismic::Charges::tally(&device);
+    let (f32_el, bf16_el, i32_el) = (seismic::Element::f32(), seismic::Element::bf16(), seismic::Element::i32());
+    let zeros = |element, shape: &[u64]| seismic::Tensor::zeros(&charges, element, shape).unwrap();
+    let words = |shape: &[u64]| shared_i32(&device, shape, &vec![0; shape.iter().product::<u64>() as usize]);
+    let entry = routed_route_streamed::native_entry_with(routed_route_streamed::Elements {
+        NW: f32_el,
+        RW: bf16_el,
+        SRW: f32_el,
+        SGW: bf16_el,
+        SUW: bf16_el,
+        A: bf16_el,
+    });
+    let imp = entry.offered(&device).unwrap().unwrap();
+    let statics = imp.statics.iter().fold(seismic::NativeSpecialization::new(), |spec, name| {
+        let val = [("H", h), ("PT", 1), ("NM", 0), ("E", e), ("K", k), ("S", 0), ("ES", 0), ("TM", e)]
+            .into_iter()
+            .find(|(cand, _)| *cand == name.as_str())
+            .unwrap()
+            .1;
+        spec.with_static(name.clone(), val)
+    });
+    let kernel = entry.prepare(&device, &imp.default_specialization(&statics).unwrap()).unwrap();
+    let mut routes = zeros(i32_el, &[m, k]);
+    let mut scores = zeros(f32_el, &[m, k]);
+    let mut file = words(&table.extents());
+    let mut sources = zeros(i32_el, &[constants::SOURCE_ROWS, m, k]);
+    let mut routing = words(&[FLIGHT, routing_words]);
+    let mut keys = key_records(&device, e);
+    let mut front_ring = words(&[constants::HINT_ENTRY(choices)]);
+    let mut land_grid = shared_i32(&device, &[3], &[0; 3]);
+    let mut empty_site = zeros(i32_el, &[0, 0]);
+    let mut empty_site_rows = zeros(f32_el, &[0, constants::VERIFY_ROWS, h]);
+    kernel
+        .call(&charges, routed_route_streamed::Args {
+            residual: &f32_tensor(&device, &[m, h], &residual),
+            norm: &zeros(f32_el, &[0]),
+            router: &bf16_tensor(&device, &[e, h], &router),
+            shared_router: &f32_tensor(&device, &[h], &shared_router),
+            shared_gate: &zeros(bf16_el, &[0, h]),
+            shared_up: &zeros(bf16_el, &[0, h]),
+            routes: &mut routes,
+            scores: &mut scores,
+            eps: 1e-5,
+            normalize: 1,
+            expert_scale: &absent(&device),
+            map: &shared_i32(&device, &[e, constants::MAP_WORDS], &held),
+            tier: &shared_i32(&device, &[e], &vec![-1; eu]),
+            policy: &shared_i32(&device, &[constants::POLICY_WORDS], &policy),
+            sited: 0,
+            step: &i32_tensor(&device, &[constants::STEP_WORDS], &step),
+            file: &mut file,
+            sources: &mut sources,
+            routing: &mut routing,
+            keys: &mut keys,
+            front: &mut front_ring,
+            land_grid: &mut land_grid,
+            land_groups: LANDING,
+            site: &mut empty_site,
+            site_rows: &mut empty_site_rows,
+        })
+        .unwrap();
+    assert_eq!(read_i32(&routes), ref_routes, "S=0 plain-input GPU routes match interpreter");
+    assert_eq!(read_i32(&file), ref_file, "S=0 plain-input GPU file matches interpreter");
+    assert_eq!(read_i32(&sources), ref_sources, "S=0 plain-input GPU sources match interpreter");
+    assert_eq!(read_i32(&routing), ref_routing, "S=0 plain-input GPU routing matches interpreter");
+    assert_eq!(read_i32(&land_grid), ref_grid, "S=0 plain-input GPU land_grid matches interpreter");
+}

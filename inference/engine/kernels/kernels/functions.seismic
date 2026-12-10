@@ -223,7 +223,7 @@ fn route_shared[M, H, PT, NM, E, K, S, ES](residual: &tensor[M, PT * H] f32,
     routes: &mut tensor[M, K] i32, scores: &mut tensor[M, K] f32,
     normalized: &mut tensor[M, H] A, coefficient: &mut tensor[M] f32,
     shared_product: &mut tensor[M, S] A, keys: &mut tensor[M, E] f32)
-    where NM >= 0 and ((NM == H and PT == 1) or (NM == 0 and PT >= 1)) and ES >= 0 and (ES == 0 or ES == E) and operands(RW) == 0 and operands(SRW) == 0 and operands(SGW) == operands(SUW):
+    where NM >= 0 and ((NM == H and PT == 1) or (NM == 0 and PT >= 1)) and S >= 0 and ES >= 0 and (ES == 0 or ES == E) and operands(RW) == 0 and operands(SRW) == 0 and operands(SGW) == operands(SUW):
     let mut logits = tensor[M, E] f32
     let mut gates = tensor[M, S] A
     let mut ups = tensor[M, S] A
@@ -240,16 +240,18 @@ fn route_shared[M, H, PT, NM, E, K, S, ES](residual: &tensor[M, PT * H] f32,
                 scores[row, choice] = scores[row, choice] * expert_scale[routes[row, choice]]
         let shared_logit = reduce(f32(normalized[row]) * f32(shared_router), 0, sum)
         coefficient[row] = 1.0 / (1.0 + exp(-shared_logit))
-        let mut gate_row = tensor[H] f32
-        let mut up_row = tensor[H] f32
-        operand_row(normalized[row], operands(shared_gate), gate_row)
-        operand_row(normalized[row], operands(shared_up), up_row)
-        for feature in 0..S:
-            let mut gate = f32(0.0)
-            let mut up = f32(0.0)
-            for source in 0..H:
-                gate = fma(gate_row[source], f32(shared_gate[feature, source]), gate)
-                up = fma(up_row[source], f32(shared_up[feature, source]), up)
-            gates[row, feature] = gate
-            ups[row, feature] = up
-    glu(gates, ups, shared_product, 0, inf)
+        if S > 0:
+            let mut gate_row = tensor[H] f32
+            let mut up_row = tensor[H] f32
+            operand_row(normalized[row], operands(shared_gate), gate_row)
+            operand_row(normalized[row], operands(shared_up), up_row)
+            for feature in 0..S:
+                let mut gate = f32(0.0)
+                let mut up = f32(0.0)
+                for source in 0..H:
+                    gate = fma(gate_row[source], f32(shared_gate[feature, source]), gate)
+                    up = fma(up_row[source], f32(shared_up[feature, source]), up)
+                gates[row, feature] = gate
+                ups[row, feature] = up
+    if S > 0:
+        glu(gates, ups, shared_product, 0, inf)
