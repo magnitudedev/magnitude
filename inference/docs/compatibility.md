@@ -53,6 +53,7 @@ The CPU backend serves hosts with no GPU above any backend's floor.
   | 8.9 | RTX 40 series, L4, L40 |
   | 9.0 | H100, H200 |
   | 10.0 / 10.3 | B200, B300 |
+  | 11.0 | Jetson AGX Thor (via forward-compatible `compute_100` PTX + driver JIT) |
   | 12.0 | RTX 50 series |
   | 12.1 | GB10 (DGX Spark) |
 
@@ -61,8 +62,13 @@ The CPU backend serves hosts with no GPU above any backend's floor.
 - **Excluded architectures:** Turing (RTX 20, GTX 16, T4) and Volta (V100) are excluded from
   CUDA and served by Vulkan. Pascal and older are not served by CUDA.
 - **Two compilation routes:**
-  - Model kernels are CUDA C++ that the bundled **NVRTC 12.9** compiles on the user's machine
-    into CUBIN for the device's exact architecture.
+  - Model kernels are CUDA C++ compiled on the user's machine by the bundled **NVRTC 12.9**:
+    - For architectures natively in NVRTC's target set (`sm_80`–`sm_121`), NVRTC compiles
+      directly into a CUBIN for the device's exact architecture (`sm_<arch>` / `sm_<arch>a`).
+    - For newer architectures outside NVRTC's native target set (such as Jetson AGX Thor
+      `sm_110` or future architectures like Rubin), NVRTC compiles to forward-compatible
+      baseline PTX (e.g. `compute_100`) and the CUDA driver's JIT links it once into a native
+      CUBIN cached on disk alongside the driver version.
   - Compiler-generated kernels are PTX 7.1, compiled by the driver's JIT.
 
   Customer machines never need a CUDA toolkit. `libcuda` / `nvcuda.dll` comes from the
@@ -70,17 +76,18 @@ The CPU backend serves hosts with no GPU above any backend's floor.
 - **Driver floor: R525 (CUDA 12.0).**
   - NVRTC 12.x CUBIN is guaranteed to load on any driver from the 12.x series (CUDA minor
     version compatibility).
-  - Discovery rejects older drivers with a typed reason.
+  - Forward-compatible PTX emitted by NVRTC `M.m` requires a driver at least as new as CUDA
+    `M.m` (CUDA 12.9 / R575+ for NVRTC 12.9) so the driver JIT accepts the emitted PTX ISA.
+  - Discovery checks both the driver floor and NVRTC readiness (availability, target
+    resolution, and PTX driver floor) before admitting a CUDA device, rejecting unformable
+    devices with a typed reason so automatic selection falls back cleanly to Vulkan.
 - **Optional tiers:**
   - Driver 12.1+: 32 KiB kernel parameter space.
   - Driver 12.9+ on the Blackwell 10.x family: the `sm_100f` target with tcgen05 and tensor
     memory.
-- **Not supported while NVRTC 12.9 is bundled:**
-  - Jetson Thor (sm_110).
-  - Architectures newer than 12.9's target set, such as Rubin.
-
-  Supporting them requires adding an NVRTC 13 tier, which needs an R580+ driver. That tier
-  would be selected per device, so older GPUs keep the R525 floor.
+  - Architecture-specific native CUBINs for `sm_110+` (such as `sm_110a` instructions) will
+    automatically activate once an NVRTC 13 tier is bundled alongside R580+ drivers, while
+    older GPUs keep the R525 floor.
 
 ## Vulkan
 

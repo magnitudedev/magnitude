@@ -30,9 +30,33 @@ pub struct CudaToolchain {
 
 impl CudaToolchain {
     pub fn new(device: Device, architecture: u32) -> Self {
-        let formation = nvrtc::formation(architecture).map_err(formation_error);
+        let driver_version = device
+            .context()
+            .driver
+            .version()
+            .expect("the driver of an opened device reports its version");
+        let driver_api = crate::DriverApiVersion(u32::try_from(driver_version).unwrap_or(0));
+        let formation = nvrtc::formation(architecture)
+            .map_err(formation_error)
+            .and_then(|formation| {
+                let required = formation.minimum_driver_api();
+                if driver_api < required {
+                    Err(NativeCompilationError::ToolchainFailure(format!(
+                        "driver API {driver_api} is below {required}: \
+                         forward-compatible PTX from NVRTC {}.{} for sm_{architecture} requires a CUDA {required} driver",
+                        formation.release.0, formation.release.1
+                    )))
+                } else {
+                    Ok(formation)
+                }
+            });
         let material = match &formation {
-            Ok(formation) => material(formation),
+            Ok(formation) => match formation.target {
+                nvrtc::FormationTarget::Cubin { .. } => material(formation),
+                nvrtc::FormationTarget::Ptx { .. } => {
+                    ptx_formation_material(driver_version, formation)
+                }
+            },
             Err(error) => format!("cuda;sm_{architecture};unavailable: {error:?}"),
         };
         Self {
@@ -46,17 +70,23 @@ impl CudaToolchain {
             },
         }
     }
-
 }
 
 /// This build's formation code ([`build.rs`](../build.rs)): part of every
 /// stored artifact's key, never of tuning's.
 pub const FORMATION_BUILD: &str = env!("SEISMIC_FORMATION_BUILD");
 
-/// Everything besides the source and this build that determines a CUBIN: the release,
-/// architecture and options of `formation`. The driver only loads it.
+/// Everything besides the source and this build that determines a direct CUBIN:
+/// the release, architecture and options of `formation`. The driver only loads it.
 pub fn material(formation: &nvrtc::Formation) -> String {
     format!("cuda;{formation}")
+}
+
+/// Everything besides the source and this build that determines a CUBIN formed
+/// by NVRTC emitting forward-compatible PTX and the driver JIT linking it:
+/// the driver version plus NVRTC's release, target and options.
+fn ptx_formation_material(driver_version: i32, formation: &nvrtc::Formation) -> String {
+    format!("cuda;driver {driver_version};{formation}")
 }
 
 /// A CUDA program's artifact: its CUBIN, the architecture's final code,
@@ -102,17 +132,27 @@ impl Toolchain for CudaToolchain {
         source: &ProgramSource,
     ) -> Result<(Cubin, DirectModule), NativeCompilationError> {
         self.formation.as_ref().map_err(Clone::clone)?;
-        let cubin = form_cubin(source, self.architecture)?;
-        let kernels = cubin.lowered_names.iter().map(String::as_str).collect::<Vec<_>>();
-        let program = DirectModule::load(&self.device, &cubin.image, &kernels)?;
+        let compiled = form_program(source, self.architecture)?;
+        let image = match compiled.output {
+            nvrtc::CompiledOutput::Cubin(image) => image,
+            nvrtc::CompiledOutput::Ptx(ptx) => {
+                compile_image(self.device.context(), &ptx).map_err(|error| ptx_failure(error, &ptx))?
+            }
+        };
+        let kernels = compiled
+            .lowered_names
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>();
+        let program = DirectModule::load(&self.device, &image, &kernels)?;
         let artifact = Cubin {
             names: source
                 .entries
                 .iter()
                 .map(|entry| entry.symbol.clone())
-                .zip(cubin.lowered_names)
+                .zip(compiled.lowered_names)
                 .collect(),
-            image: cubin.image,
+            image,
         };
         Ok((artifact, program))
     }
@@ -239,7 +279,22 @@ fn ptx_failure(error: JitError, ptx: &str) -> NativeCompilationError {
     NativeCompilationError::ToolchainFailure(format!("{}\nGenerated PTX (first 160 lines):\n{numbered}", jit_report(error)))
 }
 
-/// `source`'s CUBIN for `sm_<architecture>`, each entry requested by its
+/// Compile `source` through NVRTC for `sm_<architecture>`, producing either a
+/// direct CUBIN or forward-compatible PTX for the driver JIT.
+pub fn form_program(
+    source: &ProgramSource,
+    architecture: u32,
+) -> Result<nvrtc::Compiled, NativeCompilationError> {
+    let expressions = source
+        .entries
+        .iter()
+        .map(|entry| entry.symbol.as_str())
+        .collect::<Vec<_>>();
+    let name = format!("{}.cu", expressions.first().copied().unwrap_or("program"));
+    nvrtc::compile_named(&source.text, &name, architecture, &expressions).map_err(formation_error)
+}
+
+/// `source`'s loadable image for `sm_<architecture>`, each entry requested by its
 /// name expression: everything a CUDA program is formed from before the
 /// driver loads it.
 pub fn form_cubin(
@@ -320,5 +375,86 @@ mod tests {
         );
         assert_eq!(unpack(&image[..image.len() - 5]), None);
         assert_eq!(unpack(b"not an image"), None);
+    }
+
+    #[test]
+    fn ptx_formation_material_includes_driver_version_and_virtual_to_device_mapping() {
+        let cubin = nvrtc::Formation::cubin((12, 9), 89);
+        assert!(material(&cubin).starts_with("cuda;nvrtc 12.9;sm_89;"));
+        assert!(!material(&cubin).contains("driver "));
+
+        let ptx = nvrtc::Formation {
+            release: (12, 9),
+            target: nvrtc::FormationTarget::Ptx {
+                device_architecture: 110,
+                virtual_architecture: 100,
+            },
+            options: nvrtc::COMPILE_OPTIONS,
+        };
+        let key = ptx_formation_material(13_000, &ptx);
+        assert!(key.starts_with("cuda;driver 13000;nvrtc 12.9;compute_100->sm_110;"));
+        assert_ne!(key, ptx_formation_material(13_010, &ptx));
+    }
+
+    /// End-to-end GPU check of the forward-compatible PTX path: NVRTC compiles
+    /// a templated CUDA C++ kernel to forward-compatible baseline PTX
+    /// (`compute_80`, and `compute_100` with `griddepcontrol` + FP8 `cvt` on
+    /// `sm_100+` hardware), the CUDA driver JIT (`compile_image`) links it to a
+    /// native CUBIN for the opened GPU, and `DirectModule::load` loads the
+    /// lowered entry point.
+    #[test]
+    fn forward_compatible_ptx_links_through_driver_jit_and_loads_on_device() {
+        let Some((_exclusive, opened)) = crate::test_device() else {
+            return;
+        };
+        let info = opened.device.device_info();
+        let device_arch = info.compute_capability.architecture();
+        let source = r#"
+template <int SCALE>
+__global__ void scale_add(float *out, unsigned short in_e4m3, float value) {
+#if __CUDA_ARCH__ >= 900
+    asm volatile("griddepcontrol.wait;" ::: "memory");
+#endif
+#if __CUDA_ARCH__ >= 890
+    unsigned int pair;
+    asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(pair) : "h"(in_e4m3));
+    out[threadIdx.x] = value * static_cast<float>(SCALE) + static_cast<float>(pair & 1u);
+#else
+    out[threadIdx.x] = value * static_cast<float>(SCALE) + static_cast<float>(in_e4m3 & 1u);
+#endif
+}
+"#;
+        let virtual_targets: &[u32] = if device_arch >= 100 { &[80, 100] } else { &[80] };
+        for &virtual_architecture in virtual_targets {
+            let target = nvrtc::FormationTarget::Ptx {
+                device_architecture: device_arch,
+                virtual_architecture,
+            };
+            let compiled = nvrtc::compile_target(source, "scale_add.cu", target, &["scale_add<4>"])
+                .expect("NVRTC compiles forward-compatible PTX");
+            let required = compiled.formation.minimum_driver_api();
+            if info.driver_api < required {
+                eprintln!(
+                    "skipping driver JIT check: driver {} is below NVRTC PTX floor {}",
+                    info.driver_api, required
+                );
+                return;
+            }
+            let nvrtc::CompiledOutput::Ptx(ptx) = compiled.output else {
+                panic!("expected PTX output for FormationTarget::Ptx");
+            };
+            let expected_target = format!(".target sm_{virtual_architecture}");
+            assert!(
+                ptx.contains(&expected_target),
+                "expected `{expected_target}` in PTX"
+            );
+            let cubin = compile_image(opened.service.context(), &ptx)
+                .expect("CUDA driver JIT links forward-compatible PTX to native CUBIN");
+            assert!(!cubin.is_empty());
+            let kernels: Vec<&str> = compiled.lowered_names.iter().map(String::as_str).collect();
+            let module = DirectModule::load(&opened.service, &cubin, &kernels)
+                .expect("driver-JIT'd CUBIN loads with lowered C++ template name");
+            assert!(module.image_bytes() > 0);
+        }
     }
 }

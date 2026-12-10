@@ -471,11 +471,10 @@ impl Former {
             ),
             (Self::Cuda { release, .. }, Configuration::Cuda { architecture }) => (
                 "cuda",
-                seismic_cuda::toolchain::material(&seismic_cuda::nvrtc::Formation {
-                    release: *release,
+                seismic_cuda::toolchain::material(&seismic_cuda::nvrtc::Formation::cubin(
+                    *release,
                     architecture,
-                    options: seismic_cuda::nvrtc::COMPILE_OPTIONS,
-                }),
+                )),
             ),
             #[cfg(target_os = "macos")]
             (

@@ -406,4 +406,49 @@ mod tests {
             Err(SelectionError::NoCandidate { .. })
         ));
     }
+
+    /// When CUDA admission fails at discovery (for example NVRTC unavailable,
+    /// driver too old for PTX forward-compatibility, or unsupported
+    /// architecture), automatic selection falls back cleanly to Vulkan on the
+    /// same GPU (both discrete and unified-memory), while explicit `cuda`
+    /// requests fail with CUDA's typed admission reason and healthy CUDA
+    /// setups continue selecting CUDA.
+    #[test]
+    fn automatic_selection_falls_back_from_unadmitted_cuda_to_vulkan() {
+        let reason = "NVIDIA GPU: architecture sm_110 is not supported by the loaded NVRTC";
+
+        for (label, mut reports, expected_kind) in [
+            ("discrete rtx3090", seismic::fixtures::rtx3090(), ExecutorKind::DiscreteGpu),
+            ("unified gb10", seismic::fixtures::gb10(), ExecutorKind::IntegratedGpu),
+        ] {
+            // Healthy CUDA still wins over Vulkan.
+            let healthy = seismic::fixtures::topology(&reports);
+            let selected = select(&healthy, ExecutionPath::Native, DeviceRequest::Automatic)
+                .expect("healthy CUDA selects");
+            assert_eq!(selected.backend(), BackendName::Cuda, "{label}: healthy CUDA must win");
+
+            // When CUDA admission fails, automatic selection falls back to Vulkan.
+            reports.cuda[0].admission = Err(reason.to_owned());
+            let fallback = seismic::fixtures::topology(&reports);
+            seismic::fixtures::assert_consistent(&fallback);
+
+            let auto = select(&fallback, ExecutionPath::Native, DeviceRequest::Automatic)
+                .expect("automatic selection must fall back to Vulkan");
+            assert_eq!(auto.backend(), BackendName::Vulkan, "{label}: expected Vulkan fallback");
+            assert_eq!(auto.kind(), expected_kind, "{label}: preserved GPU kind");
+
+            // Explicit CUDA request is NOT silently redirected to Vulkan; it
+            // surfaces CUDA's exact typed unavailability reason.
+            let cuda_err = select(
+                &fallback,
+                ExecutionPath::Native,
+                DeviceRequest::Backend(BackendName::Cuda),
+            )
+            .unwrap_err();
+            assert!(
+                matches!(&cuda_err, SelectionError::NoCandidate { evidence, .. } if evidence.iter().any(|item| item.contains(reason))),
+                "{label}: explicit CUDA request must report typed reason, got {cuda_err:?}"
+            );
+        }
+    }
 }

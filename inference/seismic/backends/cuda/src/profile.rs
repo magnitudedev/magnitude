@@ -199,6 +199,11 @@ impl ComputeCapability {
         major: 12,
         minor: 1,
     };
+
+    /// Numeric SM spelling (`major * 10 + minor`, e.g. `110` for `11.0`).
+    pub const fn architecture(self) -> u32 {
+        self.major as u32 * 10 + self.minor as u32
+    }
 }
 
 /// Whether a CUDA device prefers direct stream-ordered launches over CUDA
@@ -249,19 +254,60 @@ impl DriverApiVersion {
     }
 }
 
-/// What the backend's kernels require of a device: the `sm_80` emission
-/// floor and the driver floor.
+/// What the backend's kernels require of a device:
+/// 1. the `sm_80` emission floor,
+/// 2. the CUDA driver floor for direct CUBINs (`DriverApiVersion::MINIMUM`),
+/// 3. an installed NVRTC toolchain able to target the device's architecture
+///    (either directly to CUBIN or via forward-compatible baseline PTX), and
+/// 4. when using forward-compatible PTX, a driver at least as new as NVRTC's
+///    own release so the driver JIT accepts the emitted PTX ISA.
+///
+/// Checking NVRTC readiness here ensures discovery rejects an unformable CUDA
+/// device with a typed reason so automatic selection can fall back cleanly to
+/// Vulkan instead of admitting CUDA and failing during model load.
 fn admit_device(
     name: &str,
     compute_capability: ComputeCapability,
     driver_api: DriverApiVersion,
+) -> Result<(), TargetError> {
+    let architecture = compute_capability.architecture();
+    admit_device_with(name, compute_capability, driver_api, || {
+        nvrtc::formation(architecture)
+    })
+}
+
+fn admit_device_with(
+    name: &str,
+    compute_capability: ComputeCapability,
+    driver_api: DriverApiVersion,
+    formation: impl FnOnce() -> Result<nvrtc::Formation, nvrtc::NvrtcError>,
 ) -> Result<(), TargetError> {
     if compute_capability < ComputeCapability::SM80 {
         return Err(TargetError::UnsupportedDevice(format!(
             "{name}: compute capability {compute_capability} is below the sm_80 emission floor"
         )));
     }
-    admit_driver(driver_api)
+    admit_driver(driver_api)?;
+    let formation = formation().map_err(|error| match error {
+        nvrtc::NvrtcError::Unavailable(reason) => {
+            TargetError::DeviceUnavailable(format!("NVRTC is unavailable: {reason}"))
+        }
+        nvrtc::NvrtcError::UnsupportedArchitecture { .. } => {
+            TargetError::UnsupportedDevice(format!("{name}: {error}"))
+        }
+        other => TargetError::DeviceUnavailable(other.to_string()),
+    })?;
+    let required_driver = formation.minimum_driver_api();
+    if driver_api < required_driver {
+        return Err(TargetError::UnsupportedDriver(format!(
+            "{name}: driver API {driver_api} is below {required_driver}: \
+             forward-compatible PTX from NVRTC {}.{} for sm_{} requires a CUDA {required_driver} driver",
+            formation.release.0,
+            formation.release.1,
+            compute_capability.architecture(),
+        )));
+    }
+    Ok(())
 }
 
 /// The driver floor of the backend: below it, the bundled NVRTC's CUBIN is
@@ -689,7 +735,9 @@ fn read_properties(driver: &Driver, handle: c_int) -> Result<Properties, TargetE
             max_grid_dim_z: u64::from(unsigned(attr::MAX_GRID_DIM_Z)?),
             l2_cache_size: u64::from(unsigned(attr::L2_CACHE_SIZE)?),
             cooperative_launch: unsigned(attr::COOPERATIVE_LAUNCH)? == 1,
-            fp4_mma: compute_capability.major == 12,
+            fp4_mma: compute_capability.major == 12
+                && nvrtc::formation(compute_capability.architecture())
+                    .is_ok_and(|formation| formation.supports_fp4_mma()),
             max_registers_per_block: u64::from(unsigned(attr::MAX_REGISTERS_PER_BLOCK)?),
         },
         &Default::default(),
@@ -2692,5 +2740,103 @@ mod floor_tests {
         assert!(!prefers_direct_prefill(sm120, true));
         assert!(!prefers_direct_prefill(ComputeCapability::SM100, true));
         assert!(!prefers_direct_prefill(ComputeCapability::SM80, false));
+    }
+
+    #[test]
+    fn admission_checks_nvrtc_availability_architecture_and_ptx_driver_floor() {
+        let nvrtc_12_9 = [
+            50, 52, 53, 60, 61, 62, 70, 72, 75, 80, 86, 87, 89, 90, 100, 101, 103, 120, 121,
+        ];
+        let formation_for = |arch: u32, release: (u32, u32), supported: &[u32]| {
+            nvrtc::select_target(arch, supported)
+                .map(|target| nvrtc::Formation {
+                    release,
+                    target,
+                    options: nvrtc::COMPILE_OPTIONS,
+                })
+                .ok_or_else(|| nvrtc::NvrtcError::UnsupportedArchitecture {
+                    architecture: arch,
+                    supported: supported.to_vec(),
+                })
+        };
+
+        // Pre-sm_80 and pre-CUDA-12 drivers are rejected before NVRTC is consulted.
+        let turing = ComputeCapability { major: 7, minor: 5 };
+        assert!(matches!(
+            admit_device_with("RTX 2080", turing, DriverApiVersion(12_090), || {
+                panic!("pre-sm_80 must not consult NVRTC")
+            }),
+            Err(TargetError::UnsupportedDevice(_))
+        ));
+        assert!(matches!(
+            admit_device_with("RTX 4090", ComputeCapability { major: 8, minor: 9 }, DriverApiVersion(11_080), || {
+                panic!("pre-12.0 driver must not consult NVRTC")
+            }),
+            Err(TargetError::UnsupportedDriver(_))
+        ));
+
+        // Direct CUBIN architecture (sm_89) is admitted on any CUDA 12.0+ driver.
+        admit_device_with(
+            "RTX 4090",
+            ComputeCapability { major: 8, minor: 9 },
+            DriverApiVersion(12_000),
+            || formation_for(89, (12, 9), &nvrtc_12_9),
+        )
+        .expect("direct CUBIN sm_89 passes on CUDA 12.0 driver");
+
+        // Jetson AGX Thor (sm_110) with NVRTC 12.9 + CUDA 13.0 driver (580.00):
+        // resolves to forward-compatible compute_100 PTX and passes admission.
+        let thor = ComputeCapability { major: 11, minor: 0 };
+        admit_device_with("NVIDIA Jetson AGX Thor", thor, DriverApiVersion(13_000), || {
+            formation_for(110, (12, 9), &nvrtc_12_9)
+        })
+        .expect("sm_110 passes admission via forward-compatible PTX on CUDA 13.0 driver");
+
+        // Same sm_110 PTX formation on an older CUDA 12.6 driver is rejected at
+        // discovery time because NVRTC 12.9 PTX requires a CUDA 12.9+ driver.
+        let old_driver_err = admit_device_with(
+            "NVIDIA Jetson AGX Thor",
+            thor,
+            DriverApiVersion(12_060),
+            || formation_for(110, (12, 9), &nvrtc_12_9),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&old_driver_err, TargetError::UnsupportedDriver(reason) if reason.contains("12.9") && reason.contains("sm_110")),
+            "unexpected error: {old_driver_err:?}"
+        );
+
+        // Missing NVRTC is rejected at discovery time with a typed reason.
+        let missing_err = admit_device_with(
+            "NVIDIA Jetson AGX Thor",
+            thor,
+            DriverApiVersion(13_000),
+            || {
+                Err(nvrtc::NvrtcError::Unavailable(
+                    seismic_native_target::ToolchainUnavailable::Missing {
+                        library: "libnvrtc.so.12".into(),
+                        directory: std::path::PathBuf::from("/opt/magnitude/runtime"),
+                    },
+                ))
+            },
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&missing_err, TargetError::DeviceUnavailable(reason) if reason.contains("NVRTC is unavailable")),
+            "unexpected error: {missing_err:?}"
+        );
+
+        // Unsupported architecture (no baseline >= sm_80 in NVRTC) is rejected at discovery time.
+        let unsupported_err = admit_device_with(
+            "Future GPU",
+            ComputeCapability { major: 11, minor: 0 },
+            DriverApiVersion(13_000),
+            || formation_for(110, (12, 9), &[50, 60, 70, 75]),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&unsupported_err, TargetError::UnsupportedDevice(reason) if reason.contains("sm_110")),
+            "unexpected error: {unsupported_err:?}"
+        );
     }
 }
