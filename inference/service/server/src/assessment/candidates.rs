@@ -16,6 +16,7 @@ use magnitude_artifacts::gguf::{Array, Directory, FileHeader, FileHeaders, Heade
 use magnitude_engine::assessment::{
     ContextRungAssessment, ModelExecution, ModelPackagePaths, PreparedModelAssessment,
     SERVED_CONTEXT_FLOOR, assess_tight_fit_context, finish_model_assessment_at_tiers,
+    select_auto_context_rung,
 };
 use magnitude_engine::fingerprint::ModelFingerprint as EngineModelFingerprint;
 use magnitude_engine::options::{ModelMethod, PROFILE_SEQUENCES};
@@ -6449,33 +6450,10 @@ fn build_context_candidates_response(
         .unwrap_or_default();
     let draft_method = drafted.as_ref().map(|(method, _)| method.clone());
 
-    let is_resident_rung = |r: &ContextRungAssessment| {
-        matches!(
-            &r.execution,
-            ModelExecution::Fits {
-                residency: magnitude_engine::assessment::ModelResidency::Resident { .. },
-                ..
-            }
-        )
-    };
-    let plain_auto = plain_rungs
-        .iter()
-        .find(|r| r.tokens >= floor && is_resident_rung(r))
-        .or_else(|| {
-            plain_rungs
-                .iter()
-                .find(|r| r.tokens >= floor && matches!(r.execution, ModelExecution::Fits { .. }))
-        });
-    let drafted_auto = drafted.as_ref().and_then(|(_, rungs)| {
-        rungs
-            .iter()
-            .find(|r| r.tokens >= floor && is_resident_rung(r))
-            .or_else(|| {
-                rungs
-                    .iter()
-                    .find(|r| r.tokens >= floor && matches!(r.execution, ModelExecution::Fits { .. }))
-            })
-    });
+    let plain_auto = select_auto_context_rung(native_limit, &plain_rungs);
+    let drafted_auto = drafted
+        .as_ref()
+        .and_then(|(_, rungs)| select_auto_context_rung(native_limit, rungs));
     let auto_fits_with_drafter = match (plain_auto, drafted_auto) {
         (Some(plain_rung), Some(drafted_rung)) => {
             rung_drafter_admitted(plain_rung, drafted_rung)?.is_ok()
@@ -8404,6 +8382,67 @@ mod tests {
             .unwrap();
         assert!(!pinned_64k.fits);
         assert_eq!(pinned_64k.drafter_effect, None);
+
+        // Case 4 (Resident Auto 64K floor): prefers 64K resident over 256K streamed,
+        // but keeps 256K streamed when only 48K/32K are resident.
+        let streamed_rung = |tokens: u32, memory_bytes: u64, tok_s: f64| -> ContextRungAssessment {
+            let mut rung = fit_rung(tokens, memory_bytes, Some(tok_s));
+            if let ModelExecution::Fits { residency, .. } = &mut rung.execution {
+                let performance = Performance::Estimated(
+                    performance_depths(tokens)
+                        .into_iter()
+                        .map(|context_tokens| PerformanceEstimate {
+                            context_tokens,
+                            tokens_per_second: tok_s,
+                        })
+                        .collect(),
+                );
+                *residency = EngineResidency::Streamed {
+                    performance: performance.clone(),
+                    floor_performance: performance,
+                    shares: magnitude_executor::assessment::ExpertShares::new(
+                        64,
+                        192,
+                        NonZeroU64::new(256).unwrap(),
+                        magnitude_executor::assessment::ColdSource::HostTier {
+                            slots: 256,
+                            cache_bytes: 9_000_000_000,
+                        },
+                    ),
+                };
+            }
+            rung
+        };
+        let prefers_64k_resident = build_context_candidates_response(
+            Some((
+                262_144,
+                vec![
+                    streamed_rung(262_144, 24_000_000_000, 40.0),
+                    fit_rung(65_536, 22_000_000_000, Some(120.0)),
+                    fit_rung(32_768, 21_000_000_000, Some(120.0)),
+                ],
+            )),
+            None,
+        )
+        .expect("prefers 64K resident");
+        assert_eq!(prefers_64k_resident.auto_rung, Some(65_536));
+
+        let keeps_256k_streamed_above_48k_resident = build_context_candidates_response(
+            Some((
+                262_144,
+                vec![
+                    streamed_rung(262_144, 24_000_000_000, 40.0),
+                    fit_rung(49_152, 22_000_000_000, Some(120.0)),
+                    fit_rung(32_768, 21_000_000_000, Some(120.0)),
+                ],
+            )),
+            None,
+        )
+        .expect("keeps 256K streamed");
+        assert_eq!(
+            keeps_256k_streamed_above_48k_resident.auto_rung,
+            Some(262_144)
+        );
     }
 
     /// Background enrichment and Explore drafter retries double exponentially from

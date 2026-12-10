@@ -12,7 +12,7 @@ use magnitude_engine::{
         AssessmentSetup, AssessmentStructure, DrafterVerdict, Measurements, ModelAssessment,
         ModelAssessmentError, ModelExecution, ModelPackagePaths, ModelResidency, Performance, PreparedModelAssessment,
         SpeculativeMethod, assess_model, finish_model_assessment,
-        prepare_model_assessment,
+        finish_model_assessment_at_tiers, prepare_model_assessment,
     },
     error::UnsupportedReason,
     fingerprint::ModelFingerprint,
@@ -898,7 +898,13 @@ fn a_streamed_fit_reports_its_tier_growth_as_cache() {
         setup.measurements = synthetic_measurements();
         let prepared = prepare_model_assessment(&package, &setup.structure)
             .unwrap_or_else(|error| panic!("operational failure: {error}"));
-        match finish_model_assessment(&prepared, &setup, &[], PROFILE_SEQUENCES)
+        match finish_model_assessment_at_tiers(
+            &prepared,
+            &setup,
+            Some(&[262_144]),
+            &[],
+            PROFILE_SEQUENCES,
+        )
             .unwrap_or_else(|error| panic!("operational failure: {error}"))
         {
             ModelAssessment::Assessed { execution: ModelExecution::Fits { fit, residency: ModelResidency::Streamed { shares, .. } }, .. } => {
@@ -1630,8 +1636,8 @@ fn infeasible_8x_512k_workload_on_24gb_reports_unavailable_instead_of_fallback_t
 
     let prepared = prepare_model_assessment(&package, &setup.structure)
         .unwrap_or_else(|error| panic!("operational failure: {error}"));
-    // At 1 sequence, 524288 context fits streamed on 24 GiB RTX 3090 and yields Estimated performance.
-    let single = finish_model_assessment(&prepared, &setup, &[524_288], 1)
+    // At 1 sequence, explicit 524288 context fits streamed on 24 GiB RTX 3090 and yields Estimated performance.
+    let single = finish_model_assessment_at_tiers(&prepared, &setup, Some(&[524_288]), &[524_288], 1)
         .unwrap_or_else(|error| panic!("operational failure: {error}"));
     let ModelAssessment::Assessed {
         execution:
@@ -1655,7 +1661,7 @@ fn infeasible_8x_512k_workload_on_24gb_reports_unavailable_instead_of_fallback_t
 
     // At 8 sequences x 524288 depth, 24 GiB cannot hold KV + floor bank: must report Unavailable,
     // never substituting the 1-sequence bank size into Performance::Estimated.
-    let multi = finish_model_assessment(&prepared, &setup, &[524_288], 8)
+    let multi = finish_model_assessment_at_tiers(&prepared, &setup, Some(&[524_288]), &[524_288], 8)
         .unwrap_or_else(|error| panic!("operational failure: {error}"));
     let ModelAssessment::Assessed {
         execution:

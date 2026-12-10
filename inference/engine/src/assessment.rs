@@ -783,6 +783,10 @@ pub enum PreparedModelAssessment {
 /// limit allows more: a coding harness's prompt and tools alone fill much of 16K.
 pub const SERVED_CONTEXT_FLOOR: u32 = 32_768;
 
+/// The smallest context `Auto` will shrink down to in order to keep a model
+/// fully resident rather than choosing a larger streamed context rung.
+pub const RESIDENT_AUTO_CONTEXT_FLOOR: u32 = 65_536;
+
 /// The smallest user-selectable context rung when a model's trained limit allows
 /// more: matches the service's minimum external serving context.
 pub const MINIMUM_CONTEXT_TOKENS: u32 = 4_096;
@@ -836,6 +840,34 @@ pub struct ContextRungAssessment {
     pub execution: ModelExecution,
     pub drafter: DrafterVerdict,
     pub mesh: Option<MeshAssessmentSummary>,
+}
+
+/// Select the `Auto` context rung from an ordered (largest-first) slice of
+/// [`ContextRungAssessment`]s: prefer the largest resident rung at or above
+/// [`RESIDENT_AUTO_CONTEXT_FLOOR`], otherwise fall back to the largest fitting
+/// rung at or above `native_limit.min(SERVED_CONTEXT_FLOOR)`.
+pub fn select_auto_context_rung(
+    native_limit: u32,
+    rungs: &[ContextRungAssessment],
+) -> Option<&ContextRungAssessment> {
+    let floor = native_limit.min(SERVED_CONTEXT_FLOOR);
+    rungs
+        .iter()
+        .find(|r| {
+            r.tokens >= RESIDENT_AUTO_CONTEXT_FLOOR
+                && matches!(
+                    &r.execution,
+                    ModelExecution::Fits {
+                        residency: ModelResidency::Resident { .. },
+                        ..
+                    }
+                )
+        })
+        .or_else(|| {
+            rungs
+                .iter()
+                .find(|r| r.tokens >= floor && matches!(r.execution, ModelExecution::Fits { .. }))
+        })
 }
 
 /// Complete a prepared model against stable capacity at the largest of its
@@ -1027,26 +1059,58 @@ fn finish_tiers(
 ) -> Result<(DrafterVerdict, Option<MeshAssessmentSummary>, ModelExecution), ModelAssessmentError> {
     let definition = execution.definition();
     let structure = &setup.structure;
-    let served = served_tier(tiers.len(), |index| {
-        let tier = tiers[index];
-        let fit = assess_execution_fit_with_priced_bank(
-            u64::from(tier),
-            execution,
-            pricing,
-            &structure.topology,
-            &structure.status,
-            priced_bank,
-        )
-        .map_err(ModelAssessmentError::Assessment)?;
-        Ok::<_, ModelAssessmentError>(match fit {
-            ExecutionAssessment::Fits(fit) => Ok((tier, fit)),
-            ExecutionAssessment::DoesNotFit(shortfall) => Err((tier, shortfall)),
-        })
-    })?;
+    let resident_cutoff = tiers
+        .iter()
+        .take_while(|&&t| t >= RESIDENT_AUTO_CONTEXT_FLOOR)
+        .count();
+    let served = select_served_tier(
+        tiers,
+        |fit: &ExecutionFit| fit.streamed_bank().is_none(),
+        |index| {
+            let tier = tiers[index];
+            let fit = assess_execution_fit_with_priced_bank(
+                u64::from(tier),
+                execution,
+                pricing,
+                &structure.topology,
+                &structure.status,
+                priced_bank,
+            )
+            .map_err(ModelAssessmentError::Assessment)?;
+            Ok::<_, ModelAssessmentError>(match fit {
+                ExecutionAssessment::Fits(fit) => Ok(fit),
+                ExecutionAssessment::DoesNotFit(shortfall) => Err(shortfall),
+            })
+        },
+    )?;
     let (tier, mut fit) = match served {
-        Ok((tier, fit)) => (tier, fit),
-        Err((tier, shortfall)) => {
+        Ok((pos, fit)) => (tiers[pos], fit),
+        Err((pos, shortfall)) => {
+            let tier = tiers[pos];
             if structure.devices.len() >= 2 {
+                if resident_cutoff > 0 {
+                    if let Some((mesh_fit, mesh_residency, mesh_summary)) = assess_mesh_pooled_fit(
+                        execution,
+                        &tiers[..resident_cutoff],
+                        structure,
+                        &setup.measurements,
+                        performance_depths,
+                        sequences,
+                        false,
+                        priced_bank,
+                    ) {
+                        let drafter =
+                            facts.drafter.verdict(execution, mesh_fit.fit_context_tokens, pricing)?;
+                        return Ok((
+                            drafter,
+                            Some(mesh_summary),
+                            ModelExecution::Fits {
+                                fit: mesh_fit,
+                                residency: mesh_residency,
+                            },
+                        ));
+                    }
+                }
                 if let Some((mesh_fit, mesh_residency, mesh_summary)) = assess_mesh_pooled_fit(
                     execution,
                     tiers,
@@ -1073,15 +1137,19 @@ fn finish_tiers(
         }
     };
     // When multiple GPUs are available, check if pooling VRAM upgrades either:
-    // 1. A 1-GPU Streamed MoE fit into a pooled multi-GPU Resident fit (e.g.
-    //    67-85 GB MoE fitting 100% resident across 4x24 GB = 96 GB VRAM),
+    // 1. A 1-GPU Streamed MoE fit into a pooled multi-GPU Resident fit at or
+    //    above RESIDENT_AUTO_CONTEXT_FLOOR (or at `tier` if already smaller),
     // 2. A 1-GPU Resident fit that had to shrink below the largest context tier
     //    into a pooled multi-GPU Resident fit at a strictly larger context tier, or
     // 3. A 1-GPU Streamed MoE fit that had to shrink below the largest context
     //    tier into a pooled multi-GPU Streamed fit at a strictly larger context tier.
     if structure.devices.len() >= 2 {
         let pooled_tiers: &[u32] = if fit.streamed_bank().is_some() {
-            tiers
+            let upgrade_cutoff = tiers
+                .iter()
+                .take_while(|&&t| t >= RESIDENT_AUTO_CONTEXT_FLOOR.min(tier))
+                .count();
+            &tiers[..upgrade_cutoff]
         } else if let Some(pos) = tiers.iter().position(|&t| t == tier) {
             &tiers[..pos]
         } else {
@@ -2239,6 +2307,47 @@ fn build_pooled_streamed_mesh_fit(
         },
         summary,
     ))
+}
+
+/// The largest tier in `tiers` (largest first) that fits, preferring the
+/// largest resident tier at or above [`RESIDENT_AUTO_CONTEXT_FLOOR`] before
+/// falling back to the largest fitting tier (streamed or below the resident
+/// floor).
+fn select_served_tier<F, S, E>(
+    tiers: &[u32],
+    is_resident: impl Fn(&F) -> bool,
+    mut assess: impl FnMut(usize) -> Result<Result<F, S>, E>,
+) -> Result<Result<(usize, F), (usize, S)>, E> {
+    let served = served_tier(tiers.len(), |index| {
+        Ok(match assess(index)? {
+            Ok(fit) => Ok((index, fit)),
+            Err(shortfall) => Err((index, shortfall)),
+        })
+    })?;
+    let Ok((pos, fit)) = served else {
+        return Ok(served);
+    };
+    if is_resident(&fit) {
+        return Ok(Ok((pos, fit)));
+    }
+    let resident_cutoff = tiers
+        .iter()
+        .take_while(|&&t| t >= RESIDENT_AUTO_CONTEXT_FLOOR)
+        .count();
+    if pos + 1 >= resident_cutoff {
+        return Ok(Ok((pos, fit)));
+    }
+    let resident = served_tier(resident_cutoff - (pos + 1), |offset| {
+        let index = pos + 1 + offset;
+        Ok(match assess(index)? {
+            Ok(candidate) if is_resident(&candidate) => Ok((index, candidate)),
+            _ => Err(()),
+        })
+    })?;
+    Ok(Ok(match resident {
+        Ok(found) => found,
+        Err(()) => (pos, fit),
+    }))
 }
 
 /// The largest of `count` served tiers, largest first, at which `assess`
@@ -4344,6 +4453,76 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn select_served_tier_prefers_resident_at_or_above_64k_floor() {
+        let tiers = served_contexts(1_048_576);
+        assert_eq!(RESIDENT_AUTO_CONTEXT_FLOOR, 65_536);
+
+        // Largest fitting tier is 1M streamed, 512K is resident -> picks 512K resident.
+        let picked = select_served_tier(
+            &tiers,
+            |resident: &bool| *resident,
+            |idx| Ok::<_, ()>(Ok::<_, ()>(tiers[idx] <= 524_288)),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(tiers[picked.0], 524_288);
+        assert!(picked.1);
+
+        // Largest fitting tier is 1M streamed, 64K is resident -> picks 64K resident (at floor).
+        let picked = select_served_tier(
+            &tiers,
+            |resident: &bool| *resident,
+            |idx| Ok::<_, ()>(Ok::<_, ()>(tiers[idx] <= 65_536)),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(tiers[picked.0], 65_536);
+        assert!(picked.1);
+
+        // Largest fitting tier is 256K streamed, only 48K/32K are resident (< 64K floor)
+        // -> keeps 256K streamed instead of shrinking below 64K.
+        let picked = select_served_tier(
+            &tiers,
+            |resident: &bool| *resident,
+            |idx| {
+                let t = tiers[idx];
+                Ok::<_, ()>(if t > 262_144 { Err(t) } else { Ok(t <= 49_152) })
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(tiers[picked.0], 262_144);
+        assert!(!picked.1);
+
+        // Dense model that only fits at 48K/32K resident (nothing >= 64K fits at all)
+        // -> still picks 48K resident.
+        let picked = select_served_tier(
+            &tiers,
+            |resident: &bool| *resident,
+            |idx| {
+                let t = tiers[idx];
+                Ok::<_, ()>(if t <= 49_152 { Ok(true) } else { Err(t) })
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(tiers[picked.0], 49_152);
+        assert!(picked.1);
+
+        // Model with native limit 48K (< 64K): 48K streamed vs 32K resident -> keeps 48K streamed.
+        let small_tiers = served_contexts(49_152);
+        let picked = select_served_tier(
+            &small_tiers,
+            |resident: &bool| *resident,
+            |idx| Ok::<_, ()>(Ok::<_, ()>(small_tiers[idx] <= 32_768)),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(small_tiers[picked.0], 49_152);
+        assert!(!picked.1);
     }
 
     fn multi_rtx3090_topology(count: usize) -> (DeviceTopology, Vec<seismic::StoreId>) {
