@@ -5,7 +5,7 @@ import { isNewerVersion, isValidVersion, admittedChannels, releaseChannelOf } fr
 
 export const ReleaseTarget = Schema.Union(
   Schema.Struct({ os: Schema.Literal("darwin"), arch: Schema.Literal("arm64", "x64"), package: Schema.Literal("mac-zip", "dmg", "cli-only") }),
-  Schema.Struct({ os: Schema.Literal("windows"), arch: Schema.Literal("x64"), package: Schema.Literal("windows-exe", "cli-only") }),
+  Schema.Struct({ os: Schema.Literal("windows"), arch: Schema.Literal("arm64", "x64"), package: Schema.Literal("windows-exe", "cli-only") }),
   Schema.Struct({ os: Schema.Literal("linux"), arch: Schema.Literal("arm64", "x64"), package: Schema.Union(LinuxPackageFormat, Schema.Literal("cli-only")) }),
 )
 export type ReleaseTarget = typeof ReleaseTarget.Type

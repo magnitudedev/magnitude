@@ -194,7 +194,7 @@ impl ComputeCapability {
         minor: 0,
     };
 
-    /// Unified-memory Blackwell (`sm_121`, e.g. NVIDIA GB10).
+    /// Unified-memory Blackwell (`sm_121`, e.g. NVIDIA GB10, RTX Spark N1X).
     pub const SM121: Self = Self {
         major: 12,
         minor: 1,
@@ -232,8 +232,8 @@ pub struct DriverApiVersion(pub u32);
 impl DriverApiVersion {
     /// The oldest driver guaranteed to load the bundled NVRTC's CUBIN: the
     /// first driver of the bundled CUDA major (minor-version compatibility;
-    /// R525 for CUDA 12). It also covers the PTX 7.1 of generated kernels
-    /// (CUDA 11.1).
+    /// R525 for CUDA 12 on Linux and Windows x64, R580 for CUDA 13 on Windows
+    /// ARM64). It also covers the PTX 7.1 of generated kernels (CUDA 11.1).
     pub const MINIMUM: Self = Self(nvrtc::BUNDLED_MAJOR * 1000);
     /// The 32 KiB kernel parameter space arrived with CUDA 12.1.
     pub const LARGE_PARAMETERS_MINIMUM: Self = Self(12_010);
@@ -2632,15 +2632,18 @@ mod floor_tests {
 
     #[test]
     fn the_driver_floor_is_the_bundled_nvrtc_major() {
-        assert_eq!(DriverApiVersion::MINIMUM, DriverApiVersion(12_000));
-        for rejected in [11_010, 11_080, 11_090] {
+        let major = nvrtc::BUNDLED_MAJOR;
+        let floor = major * 1000;
+        let expected_version = format!("{major}.0");
+        assert_eq!(DriverApiVersion::MINIMUM, DriverApiVersion(floor));
+        for rejected in [floor - 990, floor - 920, floor - 910] {
             let error = admit_driver(DriverApiVersion(rejected)).unwrap_err();
             assert!(
-                matches!(&error, TargetError::UnsupportedDriver(reason) if reason.contains("12.0")),
+                matches!(&error, TargetError::UnsupportedDriver(reason) if reason.contains(&expected_version)),
                 "{error:?}"
             );
         }
-        for admitted in [12_000, 12_020, 12_090, 13_000] {
+        for admitted in [floor, floor + 20, floor + 90, floor + 1000] {
             admit_driver(DriverApiVersion(admitted)).unwrap();
         }
     }

@@ -14,11 +14,13 @@
 //!
 //! There is no search-path fallback.
 //!
-//! The directory holds `libnvrtc.so.<major>` and the builtins library of the
-//! same release (`libnvrtc-builtins.so.<major>.<minor>`). NVRTC opens its
-//! builtins by file name when it compiles; the loader binds the builtins from
-//! the same directory first, so NVRTC never resolves them through the
-//! dynamic loader's ambient search.
+//! The directory holds the NVRTC shared library (`libnvrtc.so.<major>` on
+//! Linux, `nvrtc64_<major>0_0.dll` on Windows) and the builtins library of the
+//! same release (`libnvrtc-builtins.so.<major>.<minor>` /
+//! `nvrtc-builtins64_<major><minor>.dll`). NVRTC opens its builtins by file
+//! name when it compiles; the loader binds the builtins from the same
+//! directory first, so NVRTC never resolves them through the dynamic loader's
+//! ambient search.
 
 use libloading::Library;
 use seismic_native_target::ToolchainUnavailable;
@@ -29,9 +31,19 @@ use std::sync::{Arc, OnceLock};
 type NvrtcResult = c_int;
 type Program = *mut std::ffi::c_void;
 
-/// The NVRTC major version the backend bundles (release 12.9). It sets the
-/// driver floor: CUDA minor-version compatibility guarantees its CUBIN on
-/// every driver of the same major (`DriverApiVersion::MINIMUM`).
+/// The NVRTC major version the backend bundles (release 13.5 on Windows ARM64,
+/// where NVIDIA first shipped CUDA in the 13.x series; release 12.9 on all
+/// other targets). It sets the driver floor: CUDA minor-version compatibility
+/// guarantees its CUBIN on every driver of the same major
+/// (`DriverApiVersion::MINIMUM`).
+#[cfg(all(target_os = "windows", target_arch = "aarch64"))]
+pub const BUNDLED_MAJOR: u32 = 13;
+
+/// The NVRTC major version the backend bundles (release 12.9 on Linux and
+/// Windows x64; release 13.5 on Windows ARM64). It sets the driver floor: CUDA
+/// minor-version compatibility guarantees its CUBIN on every driver of the
+/// same major (`DriverApiVersion::MINIMUM`).
+#[cfg(not(all(target_os = "windows", target_arch = "aarch64")))]
 pub const BUNDLED_MAJOR: u32 = 12;
 
 /// Environment setting naming the directory that holds NVRTC and its
@@ -39,7 +51,9 @@ pub const BUNDLED_MAJOR: u32 = 12;
 /// engine development setting, not part of the installed runtime contract.
 pub const DIRECTORY_SETTING: &str = "SEISMIC_NVRTC_DIRECTORY";
 
-#[cfg(target_os = "windows")]
+#[cfg(all(target_os = "windows", target_arch = "aarch64"))]
+const LIBRARY: &str = "nvrtc64_130_0.dll";
+#[cfg(all(target_os = "windows", not(target_arch = "aarch64")))]
 const LIBRARY: &str = "nvrtc64_120_0.dll";
 #[cfg(not(target_os = "windows"))]
 const LIBRARY: &str = "libnvrtc.so.12";
@@ -543,6 +557,136 @@ mod tests {
         assert_eq!(architecture_macros(86), [("__CUDA_ARCH__", 860)]);
         assert_eq!(target(121), "sm_121a");
         assert_eq!(architecture_macros(121), [("__CUDA_ARCH__", 1210)]);
+    }
+
+    #[test]
+    fn bundled_nvrtc_library_and_builtins_match_target_platform() {
+        #[cfg(all(target_os = "windows", target_arch = "aarch64"))]
+        {
+            assert_eq!(BUNDLED_MAJOR, 13);
+            assert_eq!(LIBRARY, "nvrtc64_130_0.dll");
+        }
+        #[cfg(all(target_os = "windows", not(target_arch = "aarch64")))]
+        {
+            assert_eq!(BUNDLED_MAJOR, 12);
+            assert_eq!(LIBRARY, "nvrtc64_120_0.dll");
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            assert_eq!(BUNDLED_MAJOR, 12);
+            assert_eq!(LIBRARY, "libnvrtc.so.12");
+        }
+
+        if cfg!(target_os = "windows") {
+            assert_eq!(builtins_library(12, 9), "nvrtc-builtins64_129.dll");
+            assert_eq!(builtins_library(13, 5), "nvrtc-builtins64_135.dll");
+        } else {
+            assert_eq!(builtins_library(12, 9), "libnvrtc-builtins.so.12.9");
+            assert_eq!(builtins_library(13, 5), "libnvrtc-builtins.so.13.5");
+        }
+    }
+
+    /// Driverless NVRTC smoke test gated on [`DIRECTORY_SETTING`] being set.
+    /// Loads NVRTC from `SEISMIC_NVRTC_DIRECTORY` and compiles a trivial kernel
+    /// plus a bf16 / `sm_121a` kernel to CUBIN without requiring a CUDA driver
+    /// or GPU (usable on driverless CI/VM hosts such as Windows 11 ARM64).
+    #[test]
+    fn compile_cubin_from_directory_setting() {
+        if std::env::var_os(DIRECTORY_SETTING).is_none() {
+            eprintln!("{DIRECTORY_SETTING} is unset; skipping driverless NVRTC compile test");
+            return;
+        }
+        let (major, minor) =
+            release().expect("NVRTC loads from the directory named by SEISMIC_NVRTC_DIRECTORY");
+        assert_eq!(major, BUNDLED_MAJOR);
+        let supported = supported_architectures().expect("NVRTC reports supported architectures");
+        assert!(!supported.is_empty());
+
+        if major >= 13 || (major == 12 && minor >= 9) {
+            assert!(
+                supported.contains(&121),
+                "NVRTC {major}.{minor} must support sm_121 (got {supported:?})"
+            );
+        }
+        let arch = if supported.contains(&121) {
+            121
+        } else {
+            *supported.last().expect("at least one architecture")
+        };
+
+        let trivial = compile_cubin_named(
+            r#"
+            extern "C" __global__ void probe_trivial(float *out) {
+                out[threadIdx.x] = 1.0f;
+            }
+            "#,
+            "probe_trivial.cu",
+            arch,
+            &["probe_trivial"],
+        )
+        .expect("trivial kernel compiles to CUBIN");
+        assert!(trivial.image.starts_with(b"\x7fELF"), "CUBIN must be an ELF image");
+        assert_eq!(trivial.formation.release, (major, minor));
+        assert_eq!(trivial.formation.architecture, arch);
+        assert_eq!(trivial.lowered_names, ["probe_trivial"]);
+
+        let bf16 = compile_cubin_named(
+            r#"
+            extern "C" __global__ void probe_bf16(const float *in, unsigned short *out) {
+                unsigned short bits;
+                asm("cvt.rn.bf16.f32 %0, %1;" : "=h"(bits) : "f"(in[threadIdx.x]));
+                out[threadIdx.x] = bits;
+            }
+            "#,
+            "probe_bf16.cu",
+            arch,
+            &["probe_bf16"],
+        )
+        .expect("bf16 kernel compiles to CUBIN");
+        assert!(bf16.image.starts_with(b"\x7fELF"), "bf16 CUBIN must be an ELF image");
+        assert_eq!(bf16.lowered_names, ["probe_bf16"]);
+
+        if supported.contains(&121) {
+            let sm121 = compile_cubin_named(
+                r#"
+                static_assert(__CUDA_ARCH__ == 1210, "expected sm_121a");
+                extern "C" __global__ void probe_sm121_bf16_fp4(
+                    const float *in,
+                    unsigned short *bf16_out,
+                    const unsigned int *a,
+                    const unsigned int *b,
+                    unsigned int sa,
+                    unsigned int sb,
+                    float *fp4_out
+                ) {
+                    unsigned short bits;
+                    asm("cvt.rn.bf16.f32 %0, %1;" : "=h"(bits) : "f"(in[threadIdx.x]));
+                    bf16_out[threadIdx.x] = bits;
+
+                    float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+                    unsigned int a0 = a[0], a1 = a[1], a2 = a[2], a3 = a[3];
+                    unsigned int b0 = b[0], b1 = b[1];
+                    asm volatile(
+                        "mma.sync.aligned.m16n8k64.row.col.kind::mxf4nvf4.block_scale.scale_vec::4X.f32.e2m1.e2m1.f32."
+                        "ue4m3 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3}, %10, {0, 0}, %11, {0, 0};"
+                        : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
+                        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(sa), "r"(sb)
+                    );
+                    fp4_out[threadIdx.x * 4 + 0] = d0;
+                    fp4_out[threadIdx.x * 4 + 1] = d1;
+                    fp4_out[threadIdx.x * 4 + 2] = d2;
+                    fp4_out[threadIdx.x * 4 + 3] = d3;
+                }
+                "#,
+                "probe_sm121_bf16_fp4.cu",
+                121,
+                &["probe_sm121_bf16_fp4"],
+            )
+            .expect("sm_121a bf16 + FP4 MMA kernel compiles to CUBIN");
+            assert!(sm121.image.starts_with(b"\x7fELF"), "sm_121a CUBIN must be an ELF image");
+            assert_eq!(sm121.formation.architecture, 121);
+            assert_eq!(sm121.lowered_names, ["probe_sm121_bf16_fp4"]);
+        }
     }
 
     #[test]

@@ -90,7 +90,7 @@ export const decodeUpdateRequest = (url: URL, nowSeconds: number) => Effect.gen(
   const request = yield* Schema.decodeUnknown(UpdateRequest)(fields, { onExcessProperty: "error" }).pipe(Effect.mapError(() => new InvalidUpdateRequest()))
   if (Math.abs(nowSeconds - request.ts) > 300) return yield* new ExpiredUpdateRequest()
   const compatible = request.os === "darwin" ? request.package === "mac-zip" || request.package === "cli-only"
-    : request.os === "windows" ? (request.package === "windows-exe" || request.package === "cli-only") && request.arch === "x64"
+    : request.os === "windows" ? request.package === "windows-exe" || request.package === "cli-only"
     : request.package === "cli-only" || Schema.is(LinuxInstallationKind)(request.package)
   if (!compatible) return yield* new InvalidUpdateRequest()
   return request

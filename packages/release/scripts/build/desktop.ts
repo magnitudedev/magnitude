@@ -16,10 +16,10 @@ export const desktopUpdateTrustFiles = {
   configuration: join(root, "desktop/out/main/update-configuration.json"),
   trust: join(root, "desktop/out/main/update-trust.json"),
 } as const
-export const DesktopTarget = Schema.Union(
-  Schema.Struct({ platform: Schema.Literal("darwin", "linux"), arch: Schema.Literal("arm64", "x64") }),
-  Schema.Struct({ platform: Schema.Literal("win32"), arch: Schema.Literal("x64") }),
-)
+export const DesktopTarget = Schema.Struct({
+  platform: Schema.Literal("darwin", "linux", "win32"),
+  arch: Schema.Literal("arm64", "x64"),
+})
 
 /**
  * Electron packaging for one target. macOS registers `magnitude://` links in the bundle's Info.plist.
@@ -95,7 +95,7 @@ export const buildDesktopApplication = (options: {
   for (const path of windowsTrayIcons) yield* fs.copyFile(join(root, "assets/brand", basename(path)), path)
   yield* fs.copyFile(join(root, "assets/brand/application-icon.png"), icon)
   yield* fs.copyFile(join(root, "LICENSE"), license)
-  if (platform === "win32") yield* fs.copyFile(join(root, "packages/daemon-management/dist/native/win32-x64/magnitude-launcher.exe"), launcher)
+  if (platform === "win32") yield* fs.copyFile(join(root, `packages/daemon-management/dist/native/win32-${arch}/magnitude-launcher.exe`), launcher)
   if (platform !== "win32") {
     yield* fs.copyFile(join(root, `packages/daemon-management/dist/native/${platform}-${arch}/magnitude-command`), command)
     yield* fs.chmod(command, 0o755)

@@ -1,11 +1,16 @@
 param(
+  [ValidateSet('windows-x64-msvc', 'windows-arm64-msvc')][string]$HostId = 'windows-x64-msvc',
   [Parameter(Mandatory = $true)][string]$CatalogDirectory,
   [Parameter(Mandatory = $true)][string]$OutputDirectory
 )
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 
-. (Join-Path $PSScriptRoot 'windows-engine-toolchain.ps1')
+$toolchainArch = if ($HostId -eq 'windows-arm64-msvc') { 'arm64' } else { 'amd64' }
+. (Join-Path $PSScriptRoot '../../../daemon-management/scripts/windows-toolchain.ps1') -Architecture $toolchainArch
+$cmakeRoot = Join-Path $env:VSINSTALLDIR 'Common7\IDE\CommonExtensions\Microsoft\CMake'
+$env:CMAKE_GENERATOR = 'Ninja'
+$env:PATH = "$(Join-Path $cmakeRoot 'CMake\bin');$(Join-Path $cmakeRoot 'Ninja');$env:PATH"
 $env:PATH = "${env:ProgramFiles(x86)}\NSIS;$env:PATH"
 foreach ($tool in @('cmake.exe', 'ninja.exe', 'makensis.exe', 'pwsh.exe', 'node.exe', 'bun.exe', 'cargo.exe')) {
   Get-Command $tool -ErrorAction Stop | Out-Null
@@ -22,11 +27,13 @@ try {
   }
   $nodeVersion = (& node.exe -p process.versions.node).Trim()
   if ($LASTEXITCODE -ne 0) { throw 'Could not determine the Node build version.' }
+  $nodeArch = if ($HostId -eq 'windows-arm64-msvc') { 'win-arm64' } else { 'win-x64' }
   $nodeBase = "https://nodejs.org/download/release/v$nodeVersion"
   $library = Join-Path $inputDirectory 'node.lib'
-  Invoke-WebRequest -UseBasicParsing "$nodeBase/win-x64/node.lib" -OutFile $library
+  Invoke-WebRequest -UseBasicParsing "$nodeBase/$nodeArch/node.lib" -OutFile $library
   $checksums = (Invoke-WebRequest -UseBasicParsing "$nodeBase/SHASUMS256.txt").Content
-  $checksum = [regex]::Match($checksums, '(?m)^([a-f0-9]{64})\s+win-x64/node\.lib\r?$')
+  $checksumPattern = '(?m)^([a-f0-9]{64})\s+' + [regex]::Escape($nodeArch) + '/node\.lib\r?$'
+  $checksum = [regex]::Match($checksums, $checksumPattern)
   if (!$checksum.Success -or (Get-FileHash $library -Algorithm SHA256).Hash.ToLowerInvariant() -ne $checksum.Groups[1].Value) {
     throw 'Node import library integrity check failed.'
   }
@@ -34,7 +41,7 @@ try {
   if (Get-Command sccache -ErrorAction SilentlyContinue) {
     try { & sccache --start-server } catch {}
   }
-  & bun.exe (Join-Path $PSScriptRoot 'host.ts') windows-x64-msvc $CatalogDirectory $OutputDirectory
+  & bun.exe (Join-Path $PSScriptRoot 'host.ts') $HostId $CatalogDirectory $OutputDirectory
   if ($LASTEXITCODE -ne 0) { throw "Windows host build failed with exit $LASTEXITCODE." }
 } finally {
   if (Get-Command sccache -ErrorAction SilentlyContinue) {

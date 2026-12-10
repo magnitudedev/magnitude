@@ -26,9 +26,9 @@ The CPU backend serves hosts with no GPU above any backend's floor.
 | Backend | Platforms | Hardware floor | Driver / OS floor |
 | --- | --- | --- | --- |
 | Metal | macOS arm64 | Any Apple silicon Mac running macOS 15 | macOS 15 |
-| CUDA | Linux x64/arm64, Windows x64 | Compute capability 8.0 (Ampere) | NVIDIA R525 (CUDA 12.0) |
-| Vulkan | Linux x64/arm64, Windows x64 | Vulkan 1.3 device meeting the Vulkan floor (below) | Current vendor driver reporting Vulkan 1.3 |
-| CPU | All hosts | x86-64-v2 or AArch64 | glibc 2.35 (Linux), macOS 15 |
+| CUDA | Linux x64/arm64, Windows x64/arm64 | Compute capability 8.0 (Ampere) | NVIDIA R525 (CUDA 12.0); CUDA 13.0+ (NVRTC 13.5) on Windows arm64 (RTX Spark N1X) |
+| Vulkan | Linux x64/arm64, Windows x64/arm64 | Vulkan 1.3 device meeting the Vulkan floor (below) | Current vendor driver reporting Vulkan 1.3 |
+| CPU | Linux x64/arm64, Windows x64/arm64, macOS arm64 | x86-64-v2 or AArch64 | glibc 2.35 (Linux), macOS 15 |
 
 ## Metal
 
@@ -54,33 +54,37 @@ The CPU backend serves hosts with no GPU above any backend's floor.
   | 9.0 | H100, H200 |
   | 10.0 / 10.3 | B200, B300 |
   | 12.0 | RTX 50 series |
-  | 12.1 | GB10 (DGX Spark) |
+  | 12.1 | GB10 (DGX Spark), RTX Spark N1X |
 
   The floor exists because the kernels rely on bf16 tensor-core MMA and asynchronous
   global-to-shared copies (`cp.async`), both introduced with sm_80.
 - **Excluded architectures:** Turing (RTX 20, GTX 16, T4) and Volta (V100) are excluded from
   CUDA and served by Vulkan. Pascal and older are not served by CUDA.
 - **Two compilation routes:**
-  - Model kernels are CUDA C++ that the bundled **NVRTC 12.9** compiles on the user's machine
+  - Model kernels are CUDA C++ that the bundled **NVRTC 12.9** (Linux and Windows x64) or
+    **NVRTC 13.5** (Windows arm64, e.g. RTX Spark N1X, `sm_121`) compiles on the user's machine
     into CUBIN for the device's exact architecture.
   - Compiler-generated kernels are PTX 7.1, compiled by the driver's JIT.
 
   Customer machines never need a CUDA toolkit. `libcuda` / `nvcuda.dll` comes from the
   driver.
-- **Driver floor: R525 (CUDA 12.0).**
+- **Driver floor: R525 (CUDA 12.0) on Linux and Windows x64; CUDA 13.0+ on Windows arm64.**
   - NVRTC 12.x CUBIN is guaranteed to load on any driver from the 12.x series (CUDA minor
     version compatibility).
+  - NVIDIA first shipped Windows arm64 CUDA in the 13.x series, so Windows arm64 bundles
+    **NVRTC 13.5** (`nvrtc64_130_0.dll` + `nvrtc-builtins64_135.dll`) and requires a CUDA 13.0+
+    driver (R580+), targeting unified-memory Blackwell (`sm_121`, RTX Spark N1X) and newer.
   - Discovery rejects older drivers with a typed reason.
 - **Optional tiers:**
   - Driver 12.1+: 32 KiB kernel parameter space.
   - Driver 12.9+ on the Blackwell 10.x family: the `sm_100f` target with tcgen05 and tensor
     memory.
-- **Not supported while NVRTC 12.9 is bundled:**
+- **Not supported on Linux and Windows x64 while NVRTC 12.9 is bundled:**
   - Jetson Thor (sm_110).
   - Architectures newer than 12.9's target set, such as Rubin.
 
-  Supporting them requires adding an NVRTC 13 tier, which needs an R580+ driver. That tier
-  would be selected per device, so older GPUs keep the R525 floor.
+  Supporting them on Linux and Windows x64 requires adding an NVRTC 13 tier, which needs an
+  R580+ driver. That tier would be selected per device, so older GPUs keep the R525 floor.
 
 ## Vulkan
 
@@ -383,7 +387,7 @@ Apple GPUs are served by Metal. MoltenVK is not a target.
   - AArch64: SME2 (Apple M4) and FP16 arithmetic
 - **Operating systems:**
   - Linux: glibc 2.35 (Ubuntu 22.04-compatible userspace)
-  - Windows x64
+  - Windows x64/arm64
   - macOS 15
 
 ## Pending conformance

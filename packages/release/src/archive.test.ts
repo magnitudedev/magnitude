@@ -31,16 +31,24 @@ const extract = async (host: HostId, paths: readonly string[]) => {
 }
 
 const linuxNvrtc = ["runtime/libnvrtc.so.12", "runtime/libnvrtc-builtins.so.12.9", "runtime/NVRTC-LICENSE.txt"]
+const windowsArm64Nvrtc = ["runtime/nvrtc64_130_0.dll", "runtime/nvrtc-builtins64_135.dll", "runtime/NVRTC-LICENSE.txt"]
 const layout = ["bin/magnitude-inference", "catalog/model-planner-inputs.bundle"]
+const windowsLayout = ["bin/magnitude-inference.exe", "catalog/model-planner-inputs.bundle"]
 
 describe("inference artifact layout", () => {
   it("accepts a Linux artifact carrying NVRTC in runtime/", async () => {
     expect((await extract("linux-x64-gnu", [...layout, ...linuxNvrtc]))._tag).toBe("Right")
   })
 
+  it("accepts a Windows ARM64 artifact carrying CUDA 13.5 NVRTC in runtime/", async () => {
+    expect((await extract("windows-arm64-msvc", [...windowsLayout, ...windowsArm64Nvrtc]))._tag).toBe("Right")
+  })
+
   it("requires NVRTC on CUDA hosts", async () => {
     const result = await extract("linux-arm64-gnu", [...layout, "runtime/libnvrtc.so.12", "runtime/NVRTC-LICENSE.txt"])
     expect(result._tag === "Left" && result.left.message).toContain("runtime/libnvrtc-builtins.so.12.9")
+    const winArm64Result = await extract("windows-arm64-msvc", [...windowsLayout, "runtime/nvrtc64_130_0.dll", "runtime/NVRTC-LICENSE.txt"])
+    expect(winArm64Result._tag === "Left" && winArm64Result.left.message).toContain("runtime/nvrtc-builtins64_135.dll")
   })
 
   it("accepts an Apple artifact without a runtime directory", async () => {

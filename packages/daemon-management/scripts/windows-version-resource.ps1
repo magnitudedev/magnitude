@@ -3,6 +3,7 @@ param(
   [Parameter(Mandatory = $true)][string]$InternalName,
   [Parameter(Mandatory = $true)][string]$OriginalFilename,
   [ValidateSet('app', 'dll')][string]$FileType = 'app',
+  [ValidateSet('amd64', 'arm64')][string]$ProcessorArchitecture = 'amd64',
   [string]$Version,
   [string]$CompanyName,
   [string]$IconPath,
@@ -41,18 +42,30 @@ function Escape-RcString([string]$Value) {
   return $Value.Replace('\', '\\').Replace('"', '""')
 }
 
+$isArm64Host = $false
+try {
+  $isArm64Host = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture -eq [System.Runtime.InteropServices.Architecture]::Arm64
+} catch {
+  $isArm64Host = $env:PROCESSOR_ARCHITECTURE -eq 'ARM64' -or $env:PROCESSOR_ARCHITEW6432 -eq 'ARM64'
+}
+$sdkToolArches = if ($isArm64Host) { @('arm64', 'x64') } else { @('x64') }
+
 function Resolve-WindowsSdkTool([string]$Name) {
   $cmd = Get-Command $Name -ErrorAction SilentlyContinue
   if ($cmd) { return $cmd.Source }
   if (-not [string]::IsNullOrWhiteSpace($env:WindowsSdkDir) -and -not [string]::IsNullOrWhiteSpace($env:WindowsSDKVersion)) {
-    $candidate = Join-Path $env:WindowsSdkDir ("bin\$($env:WindowsSDKVersion.TrimEnd('\'))\x64\$Name")
-    if (Test-Path -LiteralPath $candidate -PathType Leaf) { return $candidate }
+    foreach ($sdkArch in $sdkToolArches) {
+      $candidate = Join-Path $env:WindowsSdkDir ("bin\$($env:WindowsSDKVersion.TrimEnd('\'))\$sdkArch\$Name")
+      if (Test-Path -LiteralPath $candidate -PathType Leaf) { return $candidate }
+    }
   }
   $kitsRoot = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\bin'
   if (Test-Path -LiteralPath $kitsRoot -PathType Container) {
     $found = Get-ChildItem -LiteralPath $kitsRoot -Directory | Sort-Object Name -Descending | ForEach-Object {
-      $p = Join-Path $_.FullName "x64\$Name"
-      if (Test-Path -LiteralPath $p -PathType Leaf) { $p }
+      foreach ($sdkArch in $sdkToolArches) {
+        $p = Join-Path $_.FullName "$sdkArch\$Name"
+        if (Test-Path -LiteralPath $p -PathType Leaf) { $p; break }
+      }
     } | Select-Object -First 1
     if ($found) { return $found }
   }
@@ -163,7 +176,7 @@ public static class MagnitudeWinResUpdater {
       $manifestXml = @"
 <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
-  <assemblyIdentity version="$verDot" processorArchitecture="amd64" name="Magnitude.$(Escape-RcString $InternalName)" type="win32"/>
+  <assemblyIdentity version="$verDot" processorArchitecture="$ProcessorArchitecture" name="Magnitude.$(Escape-RcString $InternalName)" type="win32"/>
   <description>$(Escape-RcString $FileDescription)</description>
   <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
     <security>

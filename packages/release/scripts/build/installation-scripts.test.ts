@@ -78,6 +78,21 @@ describe("installation script generation", () => {
     expect(script).not.toMatch(/Invoke-InstallerProcess\s+'tar\.exe'/)
     expect(script.match(/Join-Path \$env:SystemRoot 'System32\\tar\.exe'/g)).toHaveLength(2)
   })
+  it("detects native Windows architecture reliably for ARM64 and x64 in install.ps1", async () => {
+    const script = await Effect.runPromise(renderWindowsInstallationScript({ origin: "https://magnitude.dev", publisher: "Magnitude" }).pipe(Effect.provide(NodeContext.layer)))
+    // Check native OS registry key first so emulated PowerShell 5.1 on Windows 11 ARM64 does not misreport AMD64.
+    expect(script).toContain("SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment")
+    expect(script).toContain("PROCESSOR_ARCHITECTURE")
+    expect(script).toContain("[Runtime.InteropServices.RuntimeInformation]::OSArchitecture")
+    expect(script).toContain("$env:PROCESSOR_ARCHITEW6432")
+    expect(script).toContain("'ARM64' { return 'arm64' }")
+    expect(script).toContain('$script:HostId = "windows-${script:Arch}-msvc"')
+    expect(script).toContain("os=windows&arch=${script:Arch}&package=cli-only$selectorQuery&offer=1")
+    expect(script).toContain("os=windows&arch=${script:Arch}&package=windows-exe$selectorQuery&offer=1")
+    expect(script).toContain("magnitude-cli-${script:HostId}.tar.gz")
+    expect(script).not.toContain("arch=x64")
+    expect(script).not.toContain("magnitude-cli-windows-x64-msvc.tar.gz")
+  })
   it("pins publisher configuration and emits valid shell syntax", async () => {
     const script = await Effect.runPromise(render())
     expect(script).not.toContain("@MAGNITUDE_")

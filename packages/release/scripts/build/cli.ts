@@ -15,7 +15,7 @@ export const buildCliBinary = async (target: string, bootstrapPublisherKey?: str
   if (bootstrapPublisherKey !== undefined) await Effect.runPromise(decodePublisherPublicKey(bootstrapPublisherKey))
   const info = getTargetInfo(target)
   const nativePlatform = info.platform === "windows" ? "win32" : info.platform
-  if (nativePlatform === process.platform && (info.arch === process.arch || nativePlatform === "darwin")) {
+  if (nativePlatform === process.platform && (info.arch === process.arch || nativePlatform === "darwin" || nativePlatform === "win32")) {
     await run(
       [process.execPath, resolve(PROJECT_ROOT, "packages/daemon-management/scripts/build-native.ts")],
       { cwd: PROJECT_ROOT, env: { ...process.env, MAGNITUDE_NATIVE_ARCH: info.arch } },
@@ -61,6 +61,7 @@ export const buildCliBinary = async (target: string, bootstrapPublisherKey?: str
     description: "Magnitude command",
     internalName: "magnitude-cli",
     originalFilename: "magnitude-cli.exe",
+    arch: info.arch,
   })
   if (info.platform === "windows") await Effect.runPromise(signWindowsCode(binary).pipe(Effect.provide(BunContext.layer)))
   return binary

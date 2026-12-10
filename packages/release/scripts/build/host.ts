@@ -13,6 +13,7 @@ import { appleSigning, signAppleCode, appleCommand, verifyNotaryCredentials } fr
 import { runAppleBuild } from "../apple/compile-bun"
 import { notarizeAppleUnit, regularAppleFiles, writeAppleReceipt } from "../apple/distribution"
 import {
+  access,
   chmod,
   mkdir,
   mkdtemp,
@@ -65,6 +66,9 @@ import {
 
 const PROJECT_ROOT = resolve(import.meta.dirname, "../../../..")
 
+export const canExecuteHost = (host: ReleaseHost, arch: string = process.arch): boolean =>
+  !(host.id === "windows-arm64-msvc" && arch !== "arm64")
+
 export const smokeHostArchives = async (
   host: ReleaseHost,
   cliArchivePath: string,
@@ -72,7 +76,7 @@ export const smokeHostArchives = async (
   icnArchivePath: string,
   icnArtifact: ReleaseArtifact,
   cliOnlyArchivePath: string,
-  options?: { readonly skipDesktopLifecycle?: boolean },
+  options?: { readonly skipDesktopLifecycle?: boolean; readonly skipExecution?: boolean },
 ): Promise<void> => {
   const root = await mkdtemp(resolve(tmpdir(), `magnitude-${host.id}-`))
   try {
@@ -93,63 +97,21 @@ export const smokeHostArchives = async (
     const version = packageJson.version
     if (!version) throw new Error("CLI package has no version")
     const extension = host.executableExtension
-    if (
-      (await run([
-        resolve(cliRoot, `bin/magnitude-cli${extension}`),
-        "--version",
-      ])).trim() !== version
-    ) throw new Error(`${host.id} CLI archive returned the wrong version`)
-    if (
-      (await run([
-        resolve(acnRoot, acnExecutableRelativePath(host.id)),
-        "version",
-      ])).trim() !== version
-    ) throw new Error(`${host.id} ACN archive returned the wrong version`)
+
+    // Static verification always runs, including when cross-compiling windows-arm64-msvc on x64.
     const cliOnlyFiles = (await readdir(cliOnlyRoot)).sort()
     if (JSON.stringify(cliOnlyFiles) !== JSON.stringify(cliOnlyPayloadPaths(host.id))) throw new Error(`${host.id} CLI-only archive has the wrong files`)
-    if ((await run([resolve(cliOnlyRoot, `magnitude${extension}`), "--version"])).trim() !== version) throw new Error(`${host.id} CLI-only CLI returned the wrong version`)
-    if ((await run([resolve(cliOnlyRoot, `${ACN_EXECUTABLE_NAME}${extension}`), "version"])).trim() !== version) throw new Error(`${host.id} CLI-only service returned the wrong version`)
-    if (
-      Number((await run([
-        resolve(acnRoot, acnExecutableRelativePath(host.id)),
-        "coordination-revision",
-      ])).trim()) !== ACN_COORDINATION_REVISION
-    ) throw new Error(`${host.id} ACN archive returned the wrong coordination revision`)
-    if (!(await run([
-      resolve(acnRoot, acnExecutableRelativePath(host.id)),
-      "doctor",
-    ])).includes("ripgrep")) {
-      throw new Error(`${host.id} ACN archive has no working embedded ripgrep`)
-    }
+    await Promise.all([
+      access(resolve(cliRoot, `bin/magnitude-cli${extension}`)),
+      access(resolve(acnRoot, acnExecutableRelativePath(host.id))),
+      ...inferenceRequiredPaths(host).map((path) => access(resolve(icnRoot, path))),
+    ])
 
-    const declaration = resolve(icnRoot, "installation.json")
-    await writeFile(declaration, `${Schema.encodeSync(
-      Schema.parseJson(IcnInstallationDeclaration),
-    )({
-      schemaVersion: 1,
-      nativeBuild: Option.getOrThrow(icnArtifact.nativeBuild),
-    })}\n`)
-    await smokeInstallation(declaration)
-    if (host.id.startsWith("darwin-")) {
-      await runAppleBuild(validateDesktopDistribution({
-        image: resolve(dirname(acnArchivePath), desktopInstaller(Schema.decodeUnknownSync(Schema.Literal("darwin-arm64", "darwin-x64"))(host.id))),
-        updateArchive: resolve(dirname(acnArchivePath), desktopUpdateArchive(Schema.decodeUnknownSync(Schema.Literal("darwin-arm64", "darwin-x64"))(host.id))),
-        version, revision: ACN_COORDINATION_REVISION, rpcVersion: MAGNITUDE_RPC_VERSION, inferenceInstallation: declaration,
-        skipLifecycle: options?.skipDesktopLifecycle,
-      }))
-      await run([resolve(cliRoot, "bin/magnitude-cli"), "native-runtime-check"])
-      const app = resolve(acnRoot, "Magnitude.app")
-      const signing = await runAppleBuild(appleSigning)
-      await run(["/usr/bin/codesign", "--verify", "--deep", "--strict", "-R", `=${appleRequirement("dev.magnitude.service", signing.team)}`, app])
-      await run(["/usr/bin/codesign", "--verify", "--strict", "-R", `=${appleRequirement("dev.magnitude.cli", signing.team)}`, resolve(cliRoot, "bin/magnitude-cli")])
-      for (const [file, identifier] of [["magnitude", "dev.magnitude.cli"], [ACN_EXECUTABLE_NAME, "dev.magnitude.service"], ["desktop-host.node", "dev.magnitude.desktop-host"], ["magnitude-command", "dev.magnitude.command"]] as const) {
-        await run(["/usr/bin/codesign", "--verify", "--strict", "-R", `=${appleRequirement(identifier, signing.team)}`, resolve(cliOnlyRoot, file)])
-      }
-      if (signing.mode === "developer-id") await runAppleBuild(appleCommand("/usr/bin/xcrun", "stapler", "validate", app))
-    }
-    if (host.id === "windows-x64-msvc") {
+    if (host.id.startsWith("windows-")) {
+      const expectedArchitecture = host.id === "windows-arm64-msvc" ? "arm64" : "x64"
       const requireSigned = (await Effect.runPromise(windowsSigning)).mode === "artifact-signing"
       await verifyWindowsPeBinary(resolve(cliRoot, "bin/magnitude-cli.exe"), {
+        expectedArchitecture,
         requireSigned,
         requireEmbeddedSigned: requireSigned,
         requireVersionInfo: true,
@@ -157,6 +119,7 @@ export const smokeHostArchives = async (
         expectedOriginalFilename: "magnitude-cli.exe",
       })
       await verifyWindowsPeBinary(resolve(acnRoot, acnExecutableRelativePath(host.id)), {
+        expectedArchitecture,
         requireSigned,
         requireEmbeddedSigned: requireSigned,
         requireVersionInfo: true,
@@ -164,22 +127,84 @@ export const smokeHostArchives = async (
         expectedOriginalFilename: `${ACN_EXECUTABLE_NAME}.exe`,
       })
       await verifyWindowsPeBinary(resolve(cliOnlyRoot, "magnitude-launcher.exe"), {
+        expectedArchitecture,
         requireSigned,
         requireVersionInfo: true,
         requireManifest: true,
         expectedOriginalFilename: "magnitude-launcher.exe",
       })
       await verifyWindowsPeBinary(resolve(cliOnlyRoot, "desktop-host.node"), {
+        expectedArchitecture,
         requireSigned,
         requireVersionInfo: true,
         expectedOriginalFilename: "desktop-host.node",
       })
       await verifyWindowsPeBinary(resolve(icnRoot, inferenceExecutablePath(host)), {
+        expectedArchitecture,
         requireSigned,
         requireVersionInfo: true,
         requireManifest: true,
         expectedOriginalFilename: "magnitude-inference.exe",
       })
+    }
+
+    const executeRuntimeChecks = options?.skipExecution !== undefined
+      ? !options.skipExecution
+      : canExecuteHost(host)
+
+    if (executeRuntimeChecks) {
+      if (
+        (await run([
+          resolve(cliRoot, `bin/magnitude-cli${extension}`),
+          "--version",
+        ])).trim() !== version
+      ) throw new Error(`${host.id} CLI archive returned the wrong version`)
+      if (
+        (await run([
+          resolve(acnRoot, acnExecutableRelativePath(host.id)),
+          "version",
+        ])).trim() !== version
+      ) throw new Error(`${host.id} ACN archive returned the wrong version`)
+      if ((await run([resolve(cliOnlyRoot, `magnitude${extension}`), "--version"])).trim() !== version) throw new Error(`${host.id} CLI-only CLI returned the wrong version`)
+      if ((await run([resolve(cliOnlyRoot, `${ACN_EXECUTABLE_NAME}${extension}`), "version"])).trim() !== version) throw new Error(`${host.id} CLI-only service returned the wrong version`)
+      if (
+        Number((await run([
+          resolve(acnRoot, acnExecutableRelativePath(host.id)),
+          "coordination-revision",
+        ])).trim()) !== ACN_COORDINATION_REVISION
+      ) throw new Error(`${host.id} ACN archive returned the wrong coordination revision`)
+      if (!(await run([
+        resolve(acnRoot, acnExecutableRelativePath(host.id)),
+        "doctor",
+      ])).includes("ripgrep")) {
+        throw new Error(`${host.id} ACN archive has no working embedded ripgrep`)
+      }
+
+      const declaration = resolve(icnRoot, "installation.json")
+      await writeFile(declaration, `${Schema.encodeSync(
+        Schema.parseJson(IcnInstallationDeclaration),
+      )({
+        schemaVersion: 1,
+        nativeBuild: Option.getOrThrow(icnArtifact.nativeBuild),
+      })}\n`)
+      await smokeInstallation(declaration)
+      if (host.id.startsWith("darwin-")) {
+        await runAppleBuild(validateDesktopDistribution({
+          image: resolve(dirname(acnArchivePath), desktopInstaller(Schema.decodeUnknownSync(Schema.Literal("darwin-arm64", "darwin-x64"))(host.id))),
+          updateArchive: resolve(dirname(acnArchivePath), desktopUpdateArchive(Schema.decodeUnknownSync(Schema.Literal("darwin-arm64", "darwin-x64"))(host.id))),
+          version, revision: ACN_COORDINATION_REVISION, rpcVersion: MAGNITUDE_RPC_VERSION, inferenceInstallation: declaration,
+          skipLifecycle: options?.skipDesktopLifecycle,
+        }))
+        await run([resolve(cliRoot, "bin/magnitude-cli"), "native-runtime-check"])
+        const app = resolve(acnRoot, "Magnitude.app")
+        const signing = await runAppleBuild(appleSigning)
+        await run(["/usr/bin/codesign", "--verify", "--deep", "--strict", "-R", `=${appleRequirement("dev.magnitude.service", signing.team)}`, app])
+        await run(["/usr/bin/codesign", "--verify", "--strict", "-R", `=${appleRequirement("dev.magnitude.cli", signing.team)}`, resolve(cliRoot, "bin/magnitude-cli")])
+        for (const [file, identifier] of [["magnitude", "dev.magnitude.cli"], [ACN_EXECUTABLE_NAME, "dev.magnitude.service"], ["desktop-host.node", "dev.magnitude.desktop-host"], ["magnitude-command", "dev.magnitude.command"]] as const) {
+          await run(["/usr/bin/codesign", "--verify", "--strict", "-R", `=${appleRequirement(identifier, signing.team)}`, resolve(cliOnlyRoot, file)])
+        }
+        if (signing.mode === "developer-id") await runAppleBuild(appleCommand("/usr/bin/xcrun", "stapler", "validate", app))
+      }
     }
   } finally {
     await Effect.runPromise(Effect.tryPromise(() => rm(root, { recursive: true, force: true })).pipe(
@@ -280,7 +305,7 @@ export const buildHostArtifacts = async (
     const icnNotary = host.id.startsWith("darwin-")
       ? await runAppleBuild(notarizeAppleUnit("inference", output, [inference.binary]))
       : Option.none()
-    const icnArtifact = host.id === "windows-x64-msvc"
+    const icnArtifact = host.id.startsWith("windows-")
       ? undefined
       : await buildArchive(
         icnArchivePath,
@@ -434,7 +459,9 @@ export const buildHostArtifacts = async (
       }
     }
 
-    if (host.id === "windows-x64-msvc") {
+    if (host.id === "windows-arm64-msvc" || host.id === "windows-x64-msvc") {
+      const windowsHost = host.id
+      const arch = windowsHost === "windows-arm64-msvc" ? "arm64" : "x64"
       // NVIDIA's NVRTC and Microsoft's CRT are redistributed unmodified.
       await Effect.runPromise(Effect.forEach([cli, acn], file => signWindowsCode(file), { discard: true }).pipe(Effect.provide(BunContext.layer)))
       const guard = resolve(output, ".desktop-build", "MagnitudeInstallGuard.dll")
@@ -443,12 +470,12 @@ export const buildHostArtifacts = async (
       const installer = await Effect.runPromise(Effect.gen(function* () {
         const applications = yield* buildDesktopApplication({
           service: acn, cli, outputDirectory: resolve(output, ".desktop-build", "application"),
-          version, revision: ACN_COORDINATION_REVISION, target: { platform: "win32", arch: "x64" },
+          version, revision: ACN_COORDINATION_REVISION, target: { platform: "win32", arch },
         })
         if (applications.length !== 1) return yield* new DesktopBuildFailed({ message: "Desktop packaging did not produce exactly one Windows application" })
         return yield* buildWindowsDesktopInstaller({
           app: applications[0]!, guard, makensis: "makensis.exe", version,
-          revision: ACN_COORDINATION_REVISION, output,
+          revision: ACN_COORDINATION_REVISION, output, host: windowsHost,
         })
       }).pipe(Effect.provide(BunContext.layer)))
       const cliOnly = await runAppleBuild(stageCliOnlyPayload({ host, cli, service: acn, stage: resolve(output, ".cli-only"), output }))

@@ -76,6 +76,22 @@ export const windowsExecutableResources = async (platform: string, description: 
   ]
 }
 
+const detectWindowsPeProcessorArchitecture = async (executable: string): Promise<"amd64" | "arm64"> => {
+  try {
+    const header = new Uint8Array(await Bun.file(executable).slice(0, 4096).arrayBuffer())
+    if (header.length >= 0x40 && header[0] === 0x4d && header[1] === 0x5a) {
+      const view = new DataView(header.buffer, header.byteOffset, header.byteLength)
+      const peOff = view.getUint32(0x3c, true)
+      if (peOff >= 0x40 && peOff + 6 <= header.length && view.getUint32(peOff, true) === 0x00004550) {
+        if (view.getUint16(peOff + 4, true) === 0xaa64) return "arm64"
+      }
+    }
+  } catch {
+    // Fall back to amd64 if the binary header cannot be inspected.
+  }
+  return "amd64"
+}
+
 /**
  * Stamp complete Windows PE `VS_VERSION_INFO` (`InternalName`, `OriginalFilename`, legal publisher)
  * and a Windows 10/11 `asInvoker` `RT_MANIFEST` onto a Bun-compiled executable before signing.
@@ -88,12 +104,16 @@ export const patchWindowsExecutableMetadata = async (
     readonly description: string
     readonly internalName: string
     readonly originalFilename: string
+    readonly arch?: string
   },
 ): Promise<void> => {
   if (platform !== "windows" || process.platform !== "win32") return
   const generated = await Bun.file(new URL("../../../version/src/version.generated.ts", import.meta.url)).text()
   const version = /export const MAGNITUDE_VERSION = "([^"]+)"/.exec(generated)?.[1]
   if (!version) throw new Error("The generated Magnitude version has no release version")
+  const processorArchitecture: "amd64" | "arm64" = metadata.arch !== undefined
+    ? (metadata.arch === "arm64" ? "arm64" : "amd64")
+    : await detectWindowsPeProcessorArchitecture(executable)
   const script = fileURLToPath(new URL("../../../daemon-management/scripts/windows-version-resource.ps1", import.meta.url))
   await run([
     "powershell.exe",
@@ -114,6 +134,8 @@ export const patchWindowsExecutableMetadata = async (
     version,
     "-CompanyName",
     windowsCompanyName(),
+    "-ProcessorArchitecture",
+    processorArchitecture,
     "-EmbedManifest",
   ])
 }

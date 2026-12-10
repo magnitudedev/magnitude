@@ -21,8 +21,8 @@ const build = Effect.gen(function* () {
   const arch = yield* Schema.decodeUnknown(TargetArch)(requestedArch).pipe(
     Effect.mapError(() => new NativeBuildFailed({ message: `Unsupported native target architecture: ${requestedArch}` })),
   )
-  if (arch !== process.arch && process.platform !== "darwin") {
-    return yield* new NativeBuildFailed({ message: `Cross-compiling native addons for ${arch} on ${process.platform}-${process.arch} is only supported on macOS` })
+  if (arch !== process.arch && process.platform !== "darwin" && process.platform !== "win32") {
+    return yield* new NativeBuildFailed({ message: `Cross-compiling native addons for ${arch} on ${process.platform}-${process.arch} is only supported on macOS and Windows` })
   }
   const darwinArchArgs = process.platform === "darwin" ? ["-arch", arch === "arm64" ? "arm64" : "x86_64"] : []
   const output = resolve(root, "dist/native", `${process.platform}-${arch}`, "desktop-host.node")
@@ -32,12 +32,13 @@ const build = Effect.gen(function* () {
   })
   if (process.platform === "win32") {
     const library = process.env.MAGNITUDE_NODE_LIBRARY
-    if (arch !== "x64" || !library || !existsSync(library)) {
-      return yield* new NativeBuildFailed({ message: "Windows x64 native build requires Visual Studio C++ tools and MAGNITUDE_NODE_LIBRARY pointing to a verified x64 node.lib" })
+    const windowsArch = arch === "arm64" ? "arm64" : "amd64"
+    if (!library || !existsSync(library)) {
+      return yield* new NativeBuildFailed({ message: `Windows ${arch} native build requires Visual Studio C++ tools and MAGNITUDE_NODE_LIBRARY pointing to a verified ${arch} node.lib` })
     }
     for (const args of [
-      [resolve(root, "scripts/build-windows-native.ps1"), "-Headers", headers, "-NodeLibrary", library, "-Output", output],
-      [resolve(root, "scripts/build-windows-cli-launcher.ps1"), "-Output", resolve(output, "..", "magnitude-launcher.exe")],
+      [resolve(root, "scripts/build-windows-native.ps1"), "-Headers", headers, "-NodeLibrary", library, "-Output", output, "-TargetArchitecture", windowsArch],
+      [resolve(root, "scripts/build-windows-cli-launcher.ps1"), "-Output", resolve(output, "..", "magnitude-launcher.exe"), "-TargetArchitecture", windowsArch],
     ]) yield* Effect.async<void, NativeBuildFailed>(resume => {
       const child = spawn("pwsh", ["-NoProfile", "-File", ...args], { stdio: "inherit" })
       child.once("error", error => resume(Effect.fail(new NativeBuildFailed({ message: error.message }))))

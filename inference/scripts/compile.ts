@@ -7,6 +7,7 @@ import { IcnBinaryIdentity } from "@magnitudedev/icn-protocol"
 import { ICN_EXECUTABLE_NAME } from "@magnitudedev/release/executables"
 import { releaseBuildEnvironment, type ReleaseHost } from "@magnitudedev/release/targets"
 import { Effect, Option, Schema, Stream } from "effect"
+import { createHash } from "node:crypto"
 import { delimiter, dirname, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
 import { stageNvrtc } from "../../packages/release/scripts/build/nvrtc"
@@ -44,6 +45,9 @@ export class InferenceBuildFailed extends Schema.TaggedError<InferenceBuildFaile
 
 const CargoMessage = Schema.Struct({
   reason: Schema.String,
+  package_id: Schema.optionalWith(Schema.String, { as: "Option", exact: true }),
+  out_dir: Schema.optionalWith(Schema.String, { as: "Option", exact: true }),
+  env: Schema.optionalWith(Schema.Array(Schema.Tuple(Schema.String, Schema.String)), { as: "Option", exact: true }),
   executable: Schema.optionalWith(Schema.NullOr(Schema.String), { as: "Option", exact: true }),
   target: Schema.optionalWith(Schema.Struct({ name: Schema.String }), { as: "Option", exact: true }),
   message: Schema.optionalWith(
@@ -53,6 +57,16 @@ const CargoMessage = Schema.Struct({
 })
 type CargoMessage = typeof CargoMessage.Type
 const decodeCargoMessage = Schema.decodeUnknown(Schema.parseJson(CargoMessage))
+
+const ServiceBuildMetadata = Schema.Struct({
+  version: Schema.NonEmptyString,
+  api_version: Schema.Number.pipe(Schema.int(), Schema.greaterThanOrEqualTo(1)),
+  capabilities: Schema.Array(Schema.String).pipe(Schema.minItems(1)),
+  target: Schema.NonEmptyString,
+  profile: Schema.NonEmptyString,
+  rustc: Schema.NonEmptyString,
+})
+const decodeServiceBuildMetadata = Schema.decodeUnknown(Schema.parseJson(ServiceBuildMetadata))
 
 const renderedDiagnostic = (message: CargoMessage): Option.Option<string> =>
   message.reason === "compiler-message"
@@ -119,6 +133,122 @@ const runCargoBuild = (
   })).pipe(Effect.mapError((cause) =>
     cause instanceof InferenceBuildFailed ? cause : new InferenceBuildFailed({ message: `cargo build failed: ${String(cause)}` })))
 
+const cargoPackageName = (packageId: string): string => {
+  const hashIndex = packageId.indexOf("#")
+  if (hashIndex !== -1) {
+    const fragment = packageId.slice(hashIndex + 1)
+    const atIndex = fragment.indexOf("@")
+    if (atIndex !== -1) return fragment.slice(0, atIndex)
+    const pathPart = packageId.slice(0, hashIndex)
+    const slashIndex = Math.max(pathPart.lastIndexOf("/"), pathPart.lastIndexOf("\\"))
+    return slashIndex === -1 ? pathPart : pathPart.slice(slashIndex + 1)
+  }
+  const spaceIndex = packageId.indexOf(" ")
+  return spaceIndex === -1 ? packageId : packageId.slice(0, spaceIndex)
+}
+
+const buildScriptMessage = (messages: readonly CargoMessage[], packageName: string): Effect.Effect<CargoMessage, InferenceBuildFailed> => {
+  const matches = messages.filter(
+    (message) =>
+      message.reason === "build-script-executed" &&
+      Option.exists(message.package_id, (id) => cargoPackageName(id) === packageName),
+  )
+  if (matches.length !== 1) {
+    return Effect.fail(new InferenceBuildFailed({
+      message: `Cargo reported ${matches.length} build-script-executed records for ${packageName}`,
+    }))
+  }
+  return Effect.succeed(matches[0]!)
+}
+
+/** Matches `magnitude_executor::combine_build_identity`. */
+const combineBuildIdentity = (rustBuild: string, kernelIdentity: string): string => {
+  const plusIndex = rustBuild.indexOf("+")
+  const version = plusIndex === -1 ? rustBuild : rustBuild.slice(0, plusIndex)
+  const hash = createHash("sha256")
+    .update(rustBuild)
+    .update(Buffer.from([0]))
+    .update(kernelIdentity)
+    .digest()
+    .subarray(0, 12)
+    .toString("hex")
+  return `${version}+src.${hash}`
+}
+
+const readBuildIdentity = (messages: readonly CargoMessage[]) =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem
+
+    const serverScript = yield* buildScriptMessage(messages, "magnitude-service-server")
+    const serverOutDir = yield* Option.match(serverScript.out_dir, {
+      onNone: () => Effect.fail(new InferenceBuildFailed({ message: "magnitude-service-server build script reported no out_dir" })),
+      onSome: Effect.succeed,
+    })
+    const metadataPath = resolve(serverOutDir, "icn-build-metadata.json")
+    const metadataRaw = yield* fs.readFileString(metadataPath).pipe(
+      Effect.mapError((cause) => new InferenceBuildFailed({ message: `failed to read ${metadataPath}: ${String(cause)}` })),
+    )
+    const metadata = yield* decodeServiceBuildMetadata(metadataRaw).pipe(
+      Effect.mapError((cause) => new InferenceBuildFailed({ message: `invalid build metadata in ${metadataPath}: ${String(cause)}` })),
+    )
+
+    const engineScript = yield* buildScriptMessage(messages, "magnitude-engine")
+    const engineRustBuild = yield* engineScript.env.pipe(
+      Option.flatMap((entries) => {
+        const found = entries.find(([key]) => key === "MAGNITUDE_ENGINE_RUST_BUILD")
+        return found ? Option.some(found[1]) : Option.none()
+      }),
+      Option.match({
+        onNone: () => Effect.fail(new InferenceBuildFailed({ message: "magnitude-engine build script did not emit MAGNITUDE_ENGINE_RUST_BUILD" })),
+        onSome: Effect.succeed,
+      }),
+    )
+
+    const bundleScript = yield* buildScriptMessage(messages, "magnitude-kernels-bundle")
+    const bundleOutDir = yield* Option.match(bundleScript.out_dir, {
+      onNone: () => Effect.fail(new InferenceBuildFailed({ message: "magnitude-kernels-bundle build script reported no out_dir" })),
+      onSome: Effect.succeed,
+    })
+    const kernelsRsPath = resolve(bundleOutDir, "kernels.rs")
+    const kernelsRs = yield* fs.readFileString(kernelsRsPath).pipe(
+      Effect.mapError((cause) => new InferenceBuildFailed({ message: `failed to read ${kernelsRsPath}: ${String(cause)}` })),
+    )
+    const kernelIdentityMatch = /pub fn identity\(\) -> &'static str \{\s*"([^"]+)"\s*\}/.exec(kernelsRs)
+    if (!kernelIdentityMatch?.[1]) {
+      return yield* new InferenceBuildFailed({ message: `unable to extract kernel bundle identity from ${kernelsRsPath}` })
+    }
+
+    return yield* Schema.decodeUnknown(IcnBinaryIdentity)({
+      ...metadata,
+      native_build: combineBuildIdentity(engineRustBuild, kernelIdentityMatch[1]),
+    }).pipe(
+      Effect.mapError((cause) => new InferenceBuildFailed({ message: `assembled build identity is invalid: ${String(cause)}` })),
+    )
+  })
+
+const sameIdentity = (a: IcnBinaryIdentity, b: IcnBinaryIdentity): boolean =>
+  a.version === b.version &&
+  a.api_version === b.api_version &&
+  a.native_build === b.native_build &&
+  a.target === b.target &&
+  a.profile === b.profile &&
+  a.rustc === b.rustc &&
+  a.capabilities.length === b.capabilities.length &&
+  a.capabilities.every((value, index) => value === b.capabilities[index])
+
+const canExecuteTarget = (host: ReleaseHost): boolean => {
+  const targetOs = host.id.startsWith("darwin-")
+    ? "darwin"
+    : host.id.startsWith("linux-")
+      ? "linux"
+      : "win32"
+  if (process.platform !== targetOs) return false
+  const targetArch = host.rustTarget.startsWith("aarch64-") ? "arm64" : "x64"
+  if (process.arch === targetArch) return true
+  // Apple Silicon runs x64 binaries under Rosetta 2 (used by darwin-x64 release builds).
+  return process.platform === "darwin" && process.arch === "arm64" && targetArch === "x64"
+}
+
 const readIdentity = (binary: string) =>
   Command.make(binary, "version", "--json").pipe(
     Command.env({ LD_LIBRARY_PATH: "", DYLD_LIBRARY_PATH: "" }),
@@ -127,15 +257,19 @@ const readIdentity = (binary: string) =>
     Effect.mapError((cause) => new InferenceBuildFailed({ message: `the identity probe of ${binary} failed: ${String(cause)}` })),
   )
 
-const windowsRuntime = (files: readonly string[]) => Effect.gen(function* () {
+const windowsRedistArch = (host: ReleaseHost): "arm64" | "x64" =>
+  host.rustTarget.startsWith("aarch64-") ? "arm64" : "x64"
+
+const windowsRuntime = (host: ReleaseHost, files: readonly string[]) => Effect.gen(function* () {
   const redistributable = process.env.VCToolsRedistDir
   if (!redistributable) {
     return yield* new InferenceBuildFailed({ message: "Windows builds require the Visual Studio compiler environment (VCToolsRedistDir)" })
   }
+  const arch = windowsRedistArch(host)
   // Seismic loads nvcuda.dll and vulkan-1.dll at runtime; neither may be an import.
   return yield* collectWindowsRuntime({
     files,
-    redistributable: resolve(redistributable, "x64", "Microsoft.VC143.CRT"),
+    redistributable: resolve(redistributable, arch, "Microsoft.VC143.CRT"),
   }).pipe(Effect.mapError((cause) => new InferenceBuildFailed({ message: `Windows runtime closure failed: ${cause.message}` })))
 })
 
@@ -194,7 +328,20 @@ export const buildInference = ({
       return yield* new InferenceBuildFailed({ message: `Cargo reported ${executables.length} ${ICN_EXECUTABLE_NAME} executables` })
     }
     const binary = executables[0]!
-    const identity = yield* readIdentity(binary)
+    const buildIdentity = yield* readBuildIdentity(messages)
+    let identity = buildIdentity
+    if (canExecuteTarget(host)) {
+      const probedIdentity = yield* readIdentity(binary)
+      if (!sameIdentity(probedIdentity, buildIdentity)) {
+        const encodeIdentity = Schema.encode(Schema.parseJson(IcnBinaryIdentity))
+        const artifactJson = yield* encodeIdentity(buildIdentity).pipe(Effect.orElseSucceed(() => String(buildIdentity)))
+        const binaryJson = yield* encodeIdentity(probedIdentity).pipe(Effect.orElseSucceed(() => String(probedIdentity)))
+        return yield* new InferenceBuildFailed({
+          message: `build-artifact identity drifted from ${binary} version --json:\n  artifact: ${artifactJson}\n  binary:   ${binaryJson}`,
+        })
+      }
+      identity = probedIdentity
+    }
     const nvrtc = yield* Option.match(host.nvrtc, {
       onNone: () => Effect.succeed({ libraries: [], notices: [] }),
       onSome: (redistributable) => stageNvrtc(redistributable, NVRTC_CACHE).pipe(
@@ -203,7 +350,7 @@ export const buildInference = ({
       ),
     })
     const crt = host.id.startsWith("windows-")
-      ? yield* windowsRuntime([binary, ...nvrtc.libraries])
+      ? yield* windowsRuntime(host, [binary, ...nvrtc.libraries])
       : []
     return { binary, identity, runtimeLibraries: [...nvrtc.libraries, ...crt], runtimeNotices: nvrtc.notices }
   })

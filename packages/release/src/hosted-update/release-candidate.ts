@@ -18,14 +18,14 @@ export const hostedDesktopManifests = (
   for (const host of releaseHosts) {
     const arch = host.id.includes("arm64") ? "arm64" : "x64"
     const os = host.id.startsWith("darwin-") ? "darwin" : host.id.startsWith("linux-") ? "linux" : "windows"
-    expected.set(`cli-only-${host.id}`, { host: host.id, target: os === "windows" ? { os, arch: "x64", package: "cli-only" } : { os, arch, package: "cli-only" } })
+    expected.set(`cli-only-${host.id}`, { host: host.id, target: { os, arch, package: "cli-only" } })
     if (host.id.startsWith("darwin-")) {
       expected.set(`desktop-${host.id}`, { host: host.id, target: { os: "darwin", arch, package: "dmg" } })
       expected.set(`desktop-update-${host.id}`, { host: host.id, target: { os: "darwin", arch, package: "mac-zip" } })
     } else if (host.id.startsWith("linux-")) {
       for (const format of linuxPackageFormats(arch)) expected.set(`desktop-${host.id}-${format}`, { host: host.id, target: { os: "linux", arch, package: format } })
-    } else if (host.id === "windows-x64-msvc") {
-      expected.set(`desktop-${host.id}`, { host: host.id, target: { os: "windows", arch: "x64", package: "windows-exe" } })
+    } else if (host.id.startsWith("windows-")) {
+      expected.set(`desktop-${host.id}`, { host: host.id, target: { os: "windows", arch, package: "windows-exe" } })
     } else return yield* new HostedCandidateInvalid({ message: "Configured release host has no accepted desktop publication contract" })
   }
   const desktops = release.artifacts.filter(artifact => artifact.kind === "desktop")

@@ -19,7 +19,7 @@ export const resolveDesktopDistribution = (host: HostId) => Effect.gen(function*
     ? yield* appleSigning.pipe(Effect.map((signing) =>
       signing.mode === "developer-id" ? Option.some(signing.team) : Option.none<AppleTeamId>()))
     : Option.none<AppleTeamId>()
-  const windowsPublisher = host === "windows-x64-msvc"
+  const windowsPublisher = host.startsWith("windows-")
     ? yield* windowsSigning.pipe(Effect.map((signing) =>
       signing.mode === "artifact-signing" ? Option.some(signing.publisher) : Option.none<WindowsPublisher>()))
     : Option.none<WindowsPublisher>()

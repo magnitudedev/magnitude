@@ -1,4 +1,4 @@
-//! Windows x64: `GlobalMemoryStatusEx`, the memory performance counters,
+//! Windows: `GlobalMemoryStatusEx`, the memory performance counters,
 //! the memory nodes' free pages, job-object memory limits, hard faults and
 //! the low-memory resource notification, each read through [`Sys`].
 //!
@@ -39,9 +39,11 @@ pub(crate) trait Sys {
     fn os_version(&self) -> OSVERSIONINFOW;
     /// The processor's identifying fields ([`super::cpu_identity`]):
     /// `GetNativeSystemInfo`'s architecture, count, level and revision with
-    /// CPUID's vendor, signature and feature, and brand leaves.
+    /// CPUID leaves on x86_64 or the `CentralProcessor\0` registry identity
+    /// (`CP 4000` / `MIDR_EL1` and `ProcessorNameString`) on aarch64.
     fn cpu_identity(&self) -> String;
-    /// Human-readable CPU brand string from CPUID extended leaves; none when
+    /// Human-readable CPU brand string (CPUID extended leaves on x86_64,
+    /// `CentralProcessor\0\ProcessorNameString` on aarch64); none when
     /// unavailable.
     fn cpu_brand(&self) -> Option<String>;
     /// The records `GetLogicalProcessorInformationEx(relationship)` writes,
@@ -134,9 +136,104 @@ fn always(what: &str, answered: bool) {
     );
 }
 
-/// CPUID brand string (leaves `0x8000_0002..=0x8000_0004`), trimmed; none
-/// where the CPU does not support the extended brand leaves or on non-x86_64.
-fn cpuid_brand_string() -> Option<String> {
+#[cfg(target_arch = "aarch64")]
+mod aarch64_registry {
+    use std::ffi::c_void;
+
+    const HKEY_LOCAL_MACHINE: *mut c_void = -2147483646i32 as isize as *mut c_void;
+    const RRF_RT_REG_SZ: u32 = 2;
+    const RRF_RT_QWORD: u32 = 72;
+    const ERROR_SUCCESS: u32 = 0;
+    const CPU0_SUBKEY: &str = r"HARDWARE\DESCRIPTION\System\CentralProcessor\0";
+
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn RegGetValueW(
+            hkey: *mut c_void,
+            lpsubkey: *const u16,
+            lpvalue: *const u16,
+            dwflags: u32,
+            pdwtype: *mut u32,
+            pvdata: *mut c_void,
+            pcbdata: *mut u32,
+        ) -> u32;
+    }
+
+    fn encode_wide(value: &str) -> Vec<u16> {
+        value.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    /// Reads `HKLM\HARDWARE\DESCRIPTION\System\CentralProcessor\0\ProcessorNameString`.
+    pub(super) fn processor_name_string() -> Option<String> {
+        let subkey = encode_wide(CPU0_SUBKEY);
+        let value = encode_wide("ProcessorNameString");
+        let mut bytes = 0u32;
+        // SAFETY: querying the required byte count for a NUL-terminated subkey/value name.
+        let status = unsafe {
+            RegGetValueW(
+                HKEY_LOCAL_MACHINE,
+                subkey.as_ptr(),
+                value.as_ptr(),
+                RRF_RT_REG_SZ,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut bytes,
+            )
+        };
+        if status != ERROR_SUCCESS || bytes == 0 {
+            return None;
+        }
+        let mut wide = vec![0u16; (bytes as usize).div_ceil(2)];
+        bytes = u32::try_from(wide.len().checked_mul(2)?).ok()?;
+        // SAFETY: `wide` holds `bytes` writable bytes for `RegGetValueW` to fill.
+        let status = unsafe {
+            RegGetValueW(
+                HKEY_LOCAL_MACHINE,
+                subkey.as_ptr(),
+                value.as_ptr(),
+                RRF_RT_REG_SZ,
+                std::ptr::null_mut(),
+                wide.as_mut_ptr().cast(),
+                &mut bytes,
+            )
+        };
+        if status != ERROR_SUCCESS {
+            return None;
+        }
+        let units = (bytes as usize / 2).min(wide.len());
+        let slice = &wide[..units];
+        let end = slice.iter().position(|&unit| unit == 0).unwrap_or(slice.len());
+        let text = String::from_utf16_lossy(&slice[..end]).trim().to_owned();
+        (!text.is_empty()).then_some(text)
+    }
+
+    /// Reads `HKLM\HARDWARE\DESCRIPTION\System\CentralProcessor\0\CP 4000`
+    /// (Windows ARM64's cached `MIDR_EL1` system register value).
+    pub(super) fn midr_el1() -> Option<u64> {
+        let subkey = encode_wide(CPU0_SUBKEY);
+        let value = encode_wide("CP 4000");
+        let mut midr = 0u64;
+        let mut bytes = std::mem::size_of::<u64>() as u32;
+        // SAFETY: `midr` provides 8 writable bytes for a REG_QWORD value.
+        let status = unsafe {
+            RegGetValueW(
+                HKEY_LOCAL_MACHINE,
+                subkey.as_ptr(),
+                value.as_ptr(),
+                RRF_RT_QWORD,
+                std::ptr::null_mut(),
+                (&mut midr as *mut u64).cast(),
+                &mut bytes,
+            )
+        };
+        (status == ERROR_SUCCESS && bytes == std::mem::size_of::<u64>() as u32).then_some(midr)
+    }
+}
+
+/// Human-readable CPU brand string, trimmed: CPUID extended leaves
+/// (`0x8000_0002..=0x8000_0004`) on x86_64, `CentralProcessor\0\ProcessorNameString`
+/// on aarch64, or none when unavailable.
+fn cpu_brand_string() -> Option<String> {
     #[cfg(target_arch = "x86_64")]
     unsafe {
         use std::arch::x86_64::__cpuid;
@@ -156,7 +253,11 @@ fn cpuid_brand_string() -> Option<String> {
         let text = String::from_utf8_lossy(&bytes[..end]).trim().to_owned();
         (!text.is_empty()).then_some(text)
     }
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(target_arch = "aarch64")]
+    {
+        aarch64_registry::processor_name_string()
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     {
         None
     }
@@ -193,42 +294,72 @@ impl Sys for LiveSys {
         let mut system: SYSTEM_INFO = unsafe { std::mem::zeroed() };
         unsafe { GetNativeSystemInfo(&mut system) };
         let architecture = unsafe { system.Anonymous.Anonymous.wProcessorArchitecture };
-        // CPUID's vendor, model/stepping and brand leaves identify the Windows
-        // x64 backend's processor; GetNativeSystemInfo supplies its width.
-        let mut cpu: Vec<(u32, u32, u32, u32, u32)> = Vec::new();
         #[cfg(target_arch = "x86_64")]
-        unsafe {
-            use std::arch::x86_64::__cpuid;
-            let max = __cpuid(0).eax;
-            for leaf in [0, 1] {
-                if leaf <= max {
-                    let report = __cpuid(leaf);
-                    // Leaf 1 EBX contains the executing core's APIC ID. It is
-                    // not part of the machine-wide hardware identity.
-                    let ebx = if leaf == 0 { report.ebx } else { 0 };
-                    cpu.push((leaf, report.eax, ebx, report.ecx, report.edx));
+        {
+            // CPUID's vendor, model/stepping and brand leaves identify the Windows
+            // x64 backend's processor; GetNativeSystemInfo supplies its width.
+            let mut cpu: Vec<(u32, u32, u32, u32, u32)> = Vec::new();
+            unsafe {
+                use std::arch::x86_64::__cpuid;
+                let max = __cpuid(0).eax;
+                for leaf in [0, 1] {
+                    if leaf <= max {
+                        let report = __cpuid(leaf);
+                        // Leaf 1 EBX contains the executing core's APIC ID. It is
+                        // not part of the machine-wide hardware identity.
+                        let ebx = if leaf == 0 { report.ebx } else { 0 };
+                        cpu.push((leaf, report.eax, ebx, report.ecx, report.edx));
+                    }
+                }
+                let extended = __cpuid(0x8000_0000).eax;
+                for leaf in 0x8000_0002..=0x8000_0004 {
+                    if leaf <= extended {
+                        let report = __cpuid(leaf);
+                        cpu.push((leaf, report.eax, report.ebx, report.ecx, report.edx));
+                    }
                 }
             }
-            let extended = __cpuid(0x8000_0000).eax;
-            for leaf in 0x8000_0002..=0x8000_0004 {
-                if leaf <= extended {
-                    let report = __cpuid(leaf);
-                    cpu.push((leaf, report.eax, report.ebx, report.ecx, report.edx));
-                }
-            }
+            serde_json::to_string(&(
+                architecture,
+                system.dwNumberOfProcessors,
+                system.wProcessorLevel,
+                system.wProcessorRevision,
+                cpu,
+            ))
+            .unwrap_or_else(|error| panic!("invariant violated: integers serialize: {error}"))
         }
-        serde_json::to_string(&(
-            architecture,
-            system.dwNumberOfProcessors,
-            system.wProcessorLevel,
-            system.wProcessorRevision,
-            cpu,
-        ))
-        .unwrap_or_else(|error| panic!("invariant violated: integers serialize: {error}"))
+        #[cfg(target_arch = "aarch64")]
+        {
+            // Windows ARM64 caches MIDR_EL1 (`CP 4000`) and `ProcessorNameString`
+            // under `CentralProcessor\0`; combine with `GetNativeSystemInfo`.
+            let midr = aarch64_registry::midr_el1();
+            let brand = aarch64_registry::processor_name_string();
+            serde_json::to_string(&(
+                architecture,
+                system.dwNumberOfProcessors,
+                system.wProcessorLevel,
+                system.wProcessorRevision,
+                midr,
+                brand,
+            ))
+            .unwrap_or_else(|error| {
+                panic!("invariant violated: aarch64 identity serializes: {error}")
+            })
+        }
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        {
+            serde_json::to_string(&(
+                architecture,
+                system.dwNumberOfProcessors,
+                system.wProcessorLevel,
+                system.wProcessorRevision,
+            ))
+            .unwrap_or_else(|error| panic!("invariant violated: integers serialize: {error}"))
+        }
     }
 
     fn cpu_brand(&self) -> Option<String> {
-        cpuid_brand_string()
+        cpu_brand_string()
     }
 
     fn processor_records(
@@ -497,7 +628,8 @@ pub(super) fn cpu_identity(sys: &impl Sys) -> String {
     sys.cpu_identity()
 }
 
-/// Human-readable CPU brand string from CPUID, falling back to `"CPU (<arch>)"`.
+/// Human-readable CPU brand string (CPUID on x86_64, registry on aarch64),
+/// falling back to `"CPU (<arch>)"`.
 pub(super) fn cpu_model(sys: &impl Sys) -> String {
     resolve(
         &[((), &|| sys.cpu_brand())],

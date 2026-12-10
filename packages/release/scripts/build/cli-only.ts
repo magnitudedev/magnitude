@@ -77,7 +77,7 @@ export const stageCliOnlyPayload = (options: {
     if (Option.isSome(file.sign)) yield* signAppleCode(staged, file.sign.value.identifier, file.sign.value.profile)
     sources.push({ path: file.path, source: staged, mode: file.mode })
   }
-  if (options.host.id === "windows-x64-msvc") {
+  if (options.host.id.startsWith("windows-")) {
     yield* Effect.forEach(["desktop-host.node", "magnitude-launcher.exe"], name => signWindowsCode(join(options.stage, name)), { discard: true })
   }
   const notarization = options.host.id.startsWith("darwin-")

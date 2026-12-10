@@ -1,12 +1,14 @@
 param(
   [Parameter(Mandatory=$true)][string]$Headers,
   [Parameter(Mandatory=$true)][string]$NodeLibrary,
-  [Parameter(Mandatory=$true)][string]$Output
+  [Parameter(Mandatory=$true)][string]$Output,
+  [ValidateSet("amd64", "arm64")][string]$TargetArchitecture = "amd64"
 )
 $ErrorActionPreference = 'Stop'
-. (Join-Path $PSScriptRoot 'windows-toolchain.ps1')
+. (Join-Path $PSScriptRoot 'windows-toolchain.ps1') -TargetArchitecture $TargetArchitecture
+$linkerMachine = if ($TargetArchitecture -eq 'arm64') { 'ARM64' } else { 'X64' }
 $packageRoot = Split-Path -Parent $PSScriptRoot
-if (-not (Test-Path (Join-Path $Headers 'node_api.h')) -or -not (Test-Path $NodeLibrary)) { throw 'Node-API headers and an x64 Node import library are required.' }
+if (-not (Test-Path (Join-Path $Headers 'node_api.h')) -or -not (Test-Path $NodeLibrary)) { throw "Node-API headers and a $TargetArchitecture Node import library are required." }
 $Headers = (Resolve-Path $Headers).Path
 $NodeLibrary = (Resolve-Path $NodeLibrary).Path
 $Output = [IO.Path]::GetFullPath($Output)
@@ -27,8 +29,9 @@ try {
   $versionResource = Join-Path $buildRoot 'desktop-host.res'
   & (Join-Path $PSScriptRoot 'windows-version-resource.ps1') `
     -FileDescription 'Magnitude Desktop Host' -InternalName 'desktop-host' `
-    -OriginalFilename 'desktop-host.node' -FileType dll -OutputRes $versionResource
-  & link.exe /nologo /DLL /MACHINE:X64 /DYNAMICBASE /NXCOMPAT /DELAYLOAD:node.exe "/OUT:$Output" `
+    -OriginalFilename 'desktop-host.node' -FileType dll `
+    -ProcessorArchitecture $TargetArchitecture -OutputRes $versionResource
+  & link.exe /nologo /DLL "/MACHINE:$linkerMachine" /DYNAMICBASE /NXCOMPAT /DELAYLOAD:node.exe "/OUT:$Output" `
     desktop-host.obj application-memory.obj windows-job.obj windows-job-napi.obj windows-security.obj windows-update-signature.obj windows-update-napi.obj windows-process-napi.obj windows-pipe.obj windows-pipe-napi.obj windows-delay-load.obj $versionResource $NodeLibrary delayimp.lib advapi32.lib shell32.lib ole32.lib user32.lib wintrust.lib crypt32.lib
   if ($LASTEXITCODE -ne 0) { throw 'Native Windows addon linking failed.' }
 } finally {

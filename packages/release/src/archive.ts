@@ -62,7 +62,7 @@ const validateLayout = (
 ): Effect.Effect<void, ReleaseAcquisitionError> => {
   const extension = Option.exists(
     artifact.host,
-    (host) => host === "windows-x64-msvc",
+    (host) => host.startsWith("windows-"),
   ) ? ".exe" : ""
   if (artifact.kind === "cli" || artifact.kind === "acn") {
     if (artifact.kind === "acn" && Option.exists(artifact.host, (host) => host.startsWith("darwin-"))) {

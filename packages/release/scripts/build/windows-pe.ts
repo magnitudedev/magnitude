@@ -1,14 +1,16 @@
 import { readFile } from "node:fs/promises"
 
+export type WindowsPeArchitecture = "x86" | "x64" | "arm64"
+
 export interface EmbeddedPeSummary {
   readonly offset: number
-  readonly architecture: "x86" | "x64"
+  readonly architecture: WindowsPeArchitecture
   readonly signed: boolean
   readonly certTableSize: number
 }
 
 export interface WindowsPeInspection {
-  readonly architecture: "x86" | "x64"
+  readonly architecture: WindowsPeArchitecture
   readonly signed: boolean
   readonly certTableSize: number
   readonly hasResourceSection: boolean
@@ -16,6 +18,15 @@ export interface WindowsPeInspection {
   readonly hasManifest: boolean
   readonly versionStrings: Readonly<Record<string, string>>
   readonly embeddedPesInBun: readonly EmbeddedPeSummary[]
+}
+
+const decodeCoffMachine = (machine: number): WindowsPeArchitecture | undefined => {
+  switch (machine) {
+    case 0x014c: return "x86"
+    case 0x8664: return "x64"
+    case 0xaa64: return "arm64"
+    default: return undefined
+  }
 }
 
 const VERSION_KEYS = [
@@ -61,9 +72,10 @@ const scanEmbeddedPes = (section: Buffer): readonly EmbeddedPeSummary[] => {
     const peOff = section.readUInt32LE(idx + 0x3c)
     if (peOff >= 0x40 && peOff < 0x400 && idx + peOff + 26 < section.length) {
       if (section.readUInt32LE(idx + peOff) === 0x00004550) {
+        const architecture = decodeCoffMachine(section.readUInt16LE(idx + peOff + 4))
         const optOff = idx + peOff + 24
         const magic = section.readUInt16LE(optOff)
-        if (magic === 0x10b || magic === 0x20b) {
+        if (architecture !== undefined && (magic === 0x10b || magic === 0x20b) && (architecture === "x86") !== (magic === 0x20b)) {
           const isPe32Plus = magic === 0x20b
           const ddOff = optOff + (isPe32Plus ? 112 : 96)
           const numRvaOff = optOff + (isPe32Plus ? 108 : 92)
@@ -71,7 +83,7 @@ const scanEmbeddedPes = (section: Buffer): readonly EmbeddedPeSummary[] => {
           const certSize = numRva > 4 && ddOff + 40 <= section.length ? section.readUInt32LE(ddOff + 4 * 8 + 4) : 0
           found.push({
             offset: idx,
-            architecture: isPe32Plus ? "x64" : "x86",
+            architecture,
             signed: certSize > 0,
             certTableSize: certSize,
           })
@@ -92,6 +104,11 @@ export const inspectWindowsPeBuffer = (data: Buffer): WindowsPeInspection => {
   if (peOff < 0x40 || peOff + 24 > data.length || data.readUInt32LE(peOff) !== 0x00004550) {
     throw new Error("Not a valid Windows PE binary (missing PE signature)")
   }
+  const machine = data.readUInt16LE(peOff + 4)
+  const architecture = decodeCoffMachine(machine)
+  if (architecture === undefined) {
+    throw new Error(`Unsupported Windows PE COFF machine: 0x${machine.toString(16).padStart(4, "0")}`)
+  }
   const numSections = data.readUInt16LE(peOff + 6)
   const optHeaderSize = data.readUInt16LE(peOff + 20)
   const optOff = peOff + 24
@@ -103,6 +120,9 @@ export const inspectWindowsPeBuffer = (data: Buffer): WindowsPeInspection => {
     throw new Error(`Unsupported Windows PE optional header magic: 0x${magic.toString(16)}`)
   }
   const isPe32Plus = magic === 0x20b
+  if ((architecture === "x86") === isPe32Plus) {
+    throw new Error(`Windows PE COFF machine ${architecture} does not match optional header magic 0x${magic.toString(16)}`)
+  }
   const numRva = data.readUInt32LE(optOff + (isPe32Plus ? 108 : 92))
   const ddOff = optOff + (isPe32Plus ? 112 : 96)
   const certTableSize = numRva > 4 && ddOff + 40 <= data.length ? data.readUInt32LE(ddOff + 4 * 8 + 4) : 0
@@ -137,7 +157,7 @@ export const inspectWindowsPeBuffer = (data: Buffer): WindowsPeInspection => {
   }
 
   return {
-    architecture: isPe32Plus ? "x64" : "x86",
+    architecture,
     signed: certTableSize > 0,
     certTableSize,
     hasResourceSection: rsrcBuf.length > 0,
@@ -149,6 +169,7 @@ export const inspectWindowsPeBuffer = (data: Buffer): WindowsPeInspection => {
 }
 
 export interface WindowsPeExpectations {
+  readonly expectedArchitecture?: WindowsPeArchitecture
   readonly requireSigned?: boolean
   readonly requireEmbeddedSigned?: boolean
   readonly requireVersionInfo?: boolean
@@ -162,6 +183,9 @@ export const verifyWindowsPeBinary = async (
   expectations: WindowsPeExpectations,
 ): Promise<WindowsPeInspection> => {
   const inspection = inspectWindowsPeBuffer(await readFile(filePath))
+  if (expectations.expectedArchitecture && inspection.architecture !== expectations.expectedArchitecture) {
+    throw new Error(`${filePath} PE architecture is ${inspection.architecture}, expected ${expectations.expectedArchitecture}`)
+  }
   if (expectations.requireSigned && !inspection.signed) {
     throw new Error(`${filePath} is missing an Authenticode signature`)
   }
