@@ -120,17 +120,47 @@ impl LocalLogitSummary {
             0.0
         };
         let k = top_k.max(1).min(local_logits.len());
-        let mut candidates: Vec<LogitCandidate> = local_logits
-            .iter()
-            .enumerate()
-            .filter(|(_, &l)| l.is_finite())
-            .map(|(i, &logit)| LogitCandidate {
-                token_id: (shard.range.start + i as u64) as u32,
-                logit,
-            })
-            .collect();
-        candidates.sort_by(cmp_logit_candidate);
-        candidates.truncate(k);
+        let candidates: Vec<LogitCandidate> = if k <= 256 {
+            let mut top: Vec<LogitCandidate> = Vec::with_capacity(k);
+            for (i, &logit) in local_logits.iter().enumerate() {
+                if !logit.is_finite() {
+                    continue;
+                }
+                let cand = LogitCandidate {
+                    token_id: (shard.range.start + i as u64) as u32,
+                    logit,
+                };
+                if top.len() < k {
+                    let pos = top
+                        .binary_search_by(|existing| cmp_logit_candidate(existing, &cand))
+                        .unwrap_or_else(|pos| pos);
+                    top.insert(pos, cand);
+                } else if cmp_logit_candidate(&cand, &top[k - 1]) == Ordering::Less {
+                    let pos = top
+                        .binary_search_by(|existing| cmp_logit_candidate(existing, &cand))
+                        .unwrap_or_else(|pos| pos);
+                    top.pop();
+                    top.insert(pos, cand);
+                }
+            }
+            top
+        } else {
+            let mut all: Vec<LogitCandidate> = local_logits
+                .iter()
+                .enumerate()
+                .filter(|(_, &l)| l.is_finite())
+                .map(|(i, &logit)| LogitCandidate {
+                    token_id: (shard.range.start + i as u64) as u32,
+                    logit,
+                })
+                .collect();
+            if all.len() > k {
+                all.select_nth_unstable_by(k - 1, cmp_logit_candidate);
+                all.truncate(k);
+            }
+            all.sort_by(cmp_logit_candidate);
+            all
+        };
         Ok(Self {
             rank,
             v_start: shard.range.start,

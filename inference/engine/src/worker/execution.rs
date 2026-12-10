@@ -832,6 +832,13 @@ fn gumbel_score(value: f32, token: u32, draw: &[u32; 6]) -> f32 {
     value - (-uniform.ln()).ln()
 }
 
+/// Strict upper bound on `gumbel_score(v, token, draw) - v`:
+/// max `uniform` is `(8_388_607.5) * 2^-23 = 1 - 2^-24`, for which
+/// `-(-uniform.ln()).ln() = 16.635532 < 16.65`. Any token with
+/// `v + MAX_GUMBEL_NOISE < best_score` is guaranteed to lose without
+/// evaluating Philox4x32-10 or `ln`.
+const MAX_GUMBEL_NOISE: f32 = 16.65;
+
 /// Select one token from full `logits` using the exact same shaping
 /// (`shape_rows`) and Philox4x32-10 Gumbel-max categorical/greedy selection
 /// (`sample_rows`) as ordinary single-device `ExecutionOwner`.
@@ -839,12 +846,20 @@ pub(crate) fn select_token_from_spec(
     logits: &[f32],
     spec: &SelectSpec,
 ) -> Result<TokenId, String> {
-    if logits.is_empty() {
+    select_token_from_spec_owned(logits.to_vec(), spec)
+}
+
+/// Owned-buffer counterpart of [`select_token_from_spec`] avoiding an extra
+/// full-vocab `Vec<f32>` clone on the sharded decode hot path.
+pub(crate) fn select_token_from_spec_owned(
+    mut values: Vec<f32>,
+    spec: &SelectSpec,
+) -> Result<TokenId, String> {
+    if values.is_empty() {
         return Err("selection received empty logits".into());
     }
     let shaping = spec.shaping.validate().map_err(str::to_owned)?;
-    let vocab = logits.len();
-    let mut values = logits.to_vec();
+    let vocab = values.len();
 
     // 1. Apply history penalties to raw logits before temperature/cuts.
     if shaping.uses_history() {
@@ -873,12 +888,20 @@ pub(crate) fn select_token_from_spec(
     // 2. Apply temperature and optional mask, tracking maximum & non-finite status.
     let mask = spec.mask.as_deref();
     let tempered = shaping.temperature != 0.0;
+    let inv_temp = if tempered { 1.0 / shaping.temperature } else { 1.0 };
     let mut maximum = f32::NEG_INFINITY;
+    let mut max_token = u32::MAX;
     let mut nonfinite = false;
     for (token, slot) in values.iter_mut().enumerate() {
         let mut v = *slot;
         if tempered {
-            v /= shaping.temperature;
+            // Preserve exact IEEE division semantics (`v / temperature`, not
+            // multiply by reciprocal) for bit-exact parity with `shape_rows`.
+            v = if inv_temp == 1.0 {
+                v
+            } else {
+                v / shaping.temperature
+            };
         }
         if !(v < f32::INFINITY) {
             nonfinite = true;
@@ -890,7 +913,10 @@ pub(crate) fn select_token_from_spec(
             }
         }
         *slot = v;
-        maximum = maximum.max(v);
+        if v > maximum || (max_token == u32::MAX && v.is_finite()) {
+            maximum = v;
+            max_token = token as u32;
+        }
     }
     if nonfinite {
         return Err("selection logits contain NaN or +inf".into());
@@ -899,59 +925,6 @@ pub(crate) fn select_token_from_spec(
         return Err("selection has no competing finite token".into());
     }
 
-    // 3. Apply top-k, min-p, and fixed-point top-p cuts matching `shape_rows`.
-    let has_top_k = shaping.top_k > 0;
-    let has_min_p = shaping.min_p > 0.0;
-    let has_top_p = shaping.top_p < 1.0;
-    if tempered && (has_top_k || has_min_p || has_top_p) {
-        let need = shaping.top_k as usize;
-        let threshold = if has_top_k && need <= vocab {
-            let mut keys: Vec<u32> = values.iter().map(|&v| finite_ordered_key(v)).collect();
-            let (_, kth, _) = keys.select_nth_unstable_by(need - 1, |a, b| b.cmp(a));
-            *kth
-        } else {
-            0
-        };
-        if !has_top_p {
-            for v in &mut values {
-                if finite_ordered_key(*v) < threshold
-                    || (has_min_p && (*v - maximum).exp() < shaping.min_p)
-                {
-                    *v = f32::NEG_INFINITY;
-                }
-            }
-        } else {
-            let mut order: Vec<u64> = Vec::with_capacity(vocab);
-            let mut total = 0u64;
-            for (token, v) in values.iter_mut().enumerate() {
-                let key = finite_ordered_key(*v);
-                if key < threshold {
-                    *v = f32::NEG_INFINITY;
-                    continue;
-                }
-                let diff = *v - maximum;
-                if has_min_p && diff.exp() < shaping.min_p {
-                    *v = f32::NEG_INFINITY;
-                    continue;
-                }
-                order.push((u64::from(!key) << 32) | token as u64);
-                total += mass_from_diff(diff);
-            }
-            let target = top_p_target(shaping.top_p, total);
-            order.sort_unstable();
-            let mut before = 0u64;
-            for entry in order {
-                let token = (entry & 0xffff_ffff) as usize;
-                if before < target {
-                    before += mass_from_diff(values[token] - maximum);
-                } else {
-                    values[token] = f32::NEG_INFINITY;
-                }
-            }
-        }
-    }
-
-    // 4. Sample (Philox4x32-10 Gumbel-max for Categorical, argmax for Greedy).
     let draw = [
         match spec.sampling {
             Sampling::Greedy => 0u32,
@@ -964,24 +937,158 @@ pub(crate) fn select_token_from_spec(
         spec.domain,
     ];
     let noisy = matches!(spec.sampling, Sampling::Categorical);
-    let mut best_score = f32::NEG_INFINITY;
-    let mut best_token = u32::MAX;
+
+    // 3. Apply top-k, min-p, and fixed-point top-p cuts matching `shape_rows`,
+    //    and sample directly over surviving candidates (100% bit-exact).
+    let has_top_k = shaping.top_k > 0;
+    let has_min_p = shaping.min_p > 0.0;
+    let has_top_p = shaping.top_p < 1.0;
+
+    if tempered && (has_top_k || has_min_p || has_top_p) {
+        let need = shaping.top_k as usize;
+        let threshold = if has_top_k && need <= vocab {
+            if need <= 1024 && need < vocab {
+                let mut heap: std::collections::BinaryHeap<std::cmp::Reverse<u32>> =
+                    std::collections::BinaryHeap::with_capacity(need + 1);
+                for &v in &values {
+                    let key = finite_ordered_key(v);
+                    if heap.len() < need {
+                        heap.push(std::cmp::Reverse(key));
+                    } else if key > heap.peek().expect("non-empty heap").0 {
+                        heap.pop();
+                        heap.push(std::cmp::Reverse(key));
+                    }
+                }
+                heap.peek().expect("non-empty heap").0
+            } else {
+                let mut keys: Vec<u32> = values.iter().map(|&v| finite_ordered_key(v)).collect();
+                let (_, kth, _) = keys.select_nth_unstable_by(need - 1, |a, b| b.cmp(a));
+                *kth
+            }
+        } else {
+            0
+        };
+        // Fast lower bound for `diff.exp() < shaping.min_p`: skip `exp()`
+        // whenever `diff` is safely below `ln(min_p)`; check exact `exp()`
+        // near the boundary for bit-exact parity.
+        let min_p_ln_lo = if has_min_p {
+            shaping.min_p.ln() - 1e-3
+        } else {
+            f32::NEG_INFINITY
+        };
+
+        if has_top_p {
+            // Because `maximum` is finite and passes `top_k >= 1` and
+            // `min_p <= 1.0`, `total >= (1 << 32)` and `1 <= target <= total`.
+            // Every token with `mass_from_diff(diff) == 0` (including all
+            // `diff < -25.0` and `-inf`) sits strictly after every positive-mass
+            // token in descending key order where `before == total >= target`,
+            // so it can never survive `top_p < 1.0`. Skipping zero-mass tokens
+            // shrinks `order` from `V` (e.g. 248K) to typically ~50-500 entries.
+            let mut order: Vec<u64> = Vec::with_capacity(256);
+            let mut total = 0u64;
+            for (token, &v) in values.iter().enumerate() {
+                if !v.is_finite() {
+                    continue;
+                }
+                let diff = v - maximum;
+                if diff < -25.0 {
+                    continue;
+                }
+                let key = finite_ordered_key(v);
+                if key < threshold {
+                    continue;
+                }
+                if has_min_p && (diff < min_p_ln_lo || diff.exp() < shaping.min_p) {
+                    continue;
+                }
+                let mass = mass_from_diff(diff);
+                if mass == 0 {
+                    continue;
+                }
+                order.push((u64::from(!key) << 32) | token as u64);
+                total += mass;
+            }
+            let target = top_p_target(shaping.top_p, total);
+            order.sort_unstable();
+            let mut before = 0u64;
+            let mut best_score = f32::NEG_INFINITY;
+            let mut best_token = u32::MAX;
+            for entry in order {
+                if before >= target {
+                    break;
+                }
+                let tok = (entry & 0xffff_ffff) as u32;
+                let v = values[tok as usize];
+                before += mass_from_diff(v - maximum);
+                let score = if noisy { gumbel_score(v, tok, &draw) } else { v };
+                if best_token == u32::MAX
+                    || score > best_score
+                    || (score == best_score && tok < best_token)
+                {
+                    best_score = score;
+                    best_token = tok;
+                }
+            }
+            if best_token == u32::MAX {
+                return Err("selection produced no finite token".into());
+            }
+            return Ok(TokenId(best_token));
+        }
+
+        // `!has_top_p && (has_top_k || has_min_p)`: `max_token` always survives
+        // `top_k >= 1` and `min_p <= 1.0`. Seed with `max_token` to prune
+        // `gumbel_score` via `MAX_GUMBEL_NOISE`.
+        if !noisy {
+            return Ok(TokenId(max_token));
+        }
+        let mut best_token = max_token;
+        let mut best_score = gumbel_score(maximum, max_token, &draw);
+        for (token, &v) in values.iter().enumerate() {
+            if !v.is_finite() {
+                continue;
+            }
+            let tok = token as u32;
+            if tok == max_token || v + MAX_GUMBEL_NOISE < best_score {
+                continue;
+            }
+            if has_top_k && finite_ordered_key(v) < threshold {
+                continue;
+            }
+            if has_min_p {
+                let diff = v - maximum;
+                if diff < min_p_ln_lo || diff.exp() < shaping.min_p {
+                    continue;
+                }
+            }
+            let score = gumbel_score(v, tok, &draw);
+            if score > best_score || (score == best_score && tok < best_token) {
+                best_score = score;
+                best_token = tok;
+            }
+        }
+        return Ok(TokenId(best_token));
+    }
+
+    // 4. Unfiltered Greedy or Categorical selection.
+    if !noisy {
+        return Ok(TokenId(max_token));
+    }
+    let mut best_token = max_token;
+    let mut best_score = gumbel_score(maximum, max_token, &draw);
     for (token, &v) in values.iter().enumerate() {
         if !v.is_finite() {
             continue;
         }
         let tok = token as u32;
-        let score = if noisy { gumbel_score(v, tok, &draw) } else { v };
-        if best_token == u32::MAX
-            || score > best_score
-            || (score == best_score && tok < best_token)
-        {
+        if tok == max_token || v + MAX_GUMBEL_NOISE < best_score {
+            continue;
+        }
+        let score = gumbel_score(v, tok, &draw);
+        if score > best_score || (score == best_score && tok < best_token) {
             best_score = score;
             best_token = tok;
         }
-    }
-    if best_token == u32::MAX {
-        return Err("selection produced no finite token".into());
     }
     Ok(TokenId(best_token))
 }
@@ -1678,9 +1785,9 @@ impl<E: ShardedExecutorOps> ShardedExecutionOwner<E> {
 
         let samples = if needs_selection {
             let chosen = if let (Some(logits), Some(spec)) =
-                (step_out.full_logits.as_deref(), select_spec)
+                (step_out.full_logits, select_spec)
             {
-                match select_token_from_spec(logits, spec) {
+                match select_token_from_spec_owned(logits, spec) {
                     Ok(tok) => tok,
                     Err(err) => return Err((started.abandon(), err)),
                 }
@@ -2271,11 +2378,7 @@ impl<E: ShardedExecutorOps> Driven for ShardedExecutionOwner<E> {
         let capture_features = forward.demand.computes_features();
         let selects = forward.selects.clone();
         let needs_selection = !selects.is_empty();
-        let needs_logits = selects.iter().any(|s| {
-            s.mask.is_some()
-                || !matches!(s.sampling, Sampling::Greedy)
-                || !s.shaping.is_identity()
-        });
+        let needs_logits = selects.iter().any(|s| !s.is_raw_greedy());
         let out_rows = if selects.len() > 1 {
             tokens_i32.len()
         } else {
@@ -5909,5 +6012,280 @@ mod tests {
         owner.event(Event::MemoryPressure, 3);
         assert_eq!(owner.run(3).unwrap(), Reread::Settled);
         assert_eq!(owner.executor.as_ref().unwrap().poll_calls, 3);
+    }
+
+    #[test]
+    fn select_spec_is_raw_greedy_avoids_full_logits_for_zero_temp_greedy() {
+        use magnitude_executor::Shaping;
+        let base = |sampling, shaping| SelectSpec {
+            sampling,
+            seed: 42,
+            position: 7,
+            domain: 0,
+            mask: None,
+            shaping,
+            history: None,
+        };
+        assert!(base(Sampling::Greedy, Shaping::default()).is_raw_greedy());
+        assert!(base(
+            Sampling::Greedy,
+            Shaping {
+                temperature: 0.0,
+                ..Shaping::default()
+            }
+        )
+        .is_raw_greedy());
+        // `temperature == 0.0` ignores `top_p`/`top_k`/`min_p` when valid.
+        assert!(base(
+            Sampling::Greedy,
+            Shaping {
+                temperature: 0.0,
+                top_p: 0.95,
+                top_k: 40,
+                min_p: 0.05,
+                ..Shaping::default()
+            }
+        )
+        .is_raw_greedy());
+        // History penalties, mask, categorical sampling, or invalid shaping require full logits.
+        assert!(!base(
+            Sampling::Greedy,
+            Shaping {
+                temperature: 0.0,
+                repetition_penalty: 1.1,
+                ..Shaping::default()
+            }
+        )
+        .is_raw_greedy());
+        assert!(!base(Sampling::Categorical, Shaping::default()).is_raw_greedy());
+        assert!(!SelectSpec {
+            mask: Some(Arc::from([1u32])),
+            ..base(
+                Sampling::Greedy,
+                Shaping {
+                    temperature: 0.0,
+                    ..Shaping::default()
+                }
+            )
+        }
+        .is_raw_greedy());
+        assert!(!base(
+            Sampling::Greedy,
+            Shaping {
+                temperature: 0.0,
+                top_p: 0.0,
+                ..Shaping::default()
+            }
+        )
+        .is_raw_greedy());
+    }
+
+    #[test]
+    fn select_token_from_spec_fast_matches_bruteforce_reference_bit_for_bit() {
+        use magnitude_executor::Shaping;
+        fn ref_select(logits: &[f32], spec: &SelectSpec) -> Result<TokenId, String> {
+            let shaping = spec.shaping.validate().map_err(str::to_owned)?;
+            let vocab = logits.len();
+            let mut values = logits.to_vec();
+            if shaping.uses_history() {
+                if let Some(history) = spec.history.as_deref() {
+                    let mut recent: Vec<usize> = history
+                        .iter()
+                        .filter_map(|&t| (t >= 0 && (t as usize) < vocab).then_some(t as usize))
+                        .collect();
+                    recent.sort_unstable();
+                    let mut i = 0;
+                    while i < recent.len() {
+                        let token = recent[i];
+                        let count = recent[i..].iter().take_while(|&&o| o == token).count();
+                        let v = &mut values[token];
+                        *v = if *v < 0.0 {
+                            *v * shaping.repetition_penalty
+                        } else {
+                            *v / shaping.repetition_penalty
+                        };
+                        *v = *v
+                            - shaping.presence_penalty
+                            - shaping.frequency_penalty * count as f32;
+                        i += count;
+                    }
+                }
+            }
+            let mask = spec.mask.as_deref();
+            let tempered = shaping.temperature != 0.0;
+            let mut maximum = f32::NEG_INFINITY;
+            for (token, slot) in values.iter_mut().enumerate() {
+                let mut v = *slot;
+                if tempered {
+                    v /= shaping.temperature;
+                }
+                if !(v < f32::INFINITY) {
+                    return Err("nonfinite".into());
+                }
+                if let Some(m) = mask {
+                    let word = token / 32;
+                    let bit = token % 32;
+                    if word >= m.len() || ((m[word] >> bit) & 1) == 0 {
+                        v = f32::NEG_INFINITY;
+                    }
+                }
+                *slot = v;
+                maximum = maximum.max(v);
+            }
+            if maximum == f32::NEG_INFINITY {
+                return Err("no finite".into());
+            }
+            let has_top_k = shaping.top_k > 0;
+            let has_min_p = shaping.min_p > 0.0;
+            let has_top_p = shaping.top_p < 1.0;
+            if tempered && (has_top_k || has_min_p || has_top_p) {
+                let need = shaping.top_k as usize;
+                let threshold = if has_top_k && need <= vocab {
+                    let mut keys: Vec<u32> =
+                        values.iter().map(|&v| finite_ordered_key(v)).collect();
+                    let (_, kth, _) = keys.select_nth_unstable_by(need - 1, |a, b| b.cmp(a));
+                    *kth
+                } else {
+                    0
+                };
+                if !has_top_p {
+                    for v in &mut values {
+                        if finite_ordered_key(*v) < threshold
+                            || (has_min_p && (*v - maximum).exp() < shaping.min_p)
+                        {
+                            *v = f32::NEG_INFINITY;
+                        }
+                    }
+                } else {
+                    let mut order: Vec<u64> = Vec::with_capacity(vocab);
+                    let mut total = 0u64;
+                    for (token, v) in values.iter_mut().enumerate() {
+                        let key = finite_ordered_key(*v);
+                        if key < threshold {
+                            *v = f32::NEG_INFINITY;
+                            continue;
+                        }
+                        let diff = *v - maximum;
+                        if has_min_p && diff.exp() < shaping.min_p {
+                            *v = f32::NEG_INFINITY;
+                            continue;
+                        }
+                        order.push((u64::from(!key) << 32) | token as u64);
+                        total += mass_from_diff(diff);
+                    }
+                    let target = top_p_target(shaping.top_p, total);
+                    order.sort_unstable();
+                    let mut before = 0u64;
+                    for entry in order {
+                        let token = (entry & 0xffff_ffff) as usize;
+                        if before < target {
+                            before += mass_from_diff(values[token] - maximum);
+                        } else {
+                            values[token] = f32::NEG_INFINITY;
+                        }
+                    }
+                }
+            }
+            let draw = [
+                match spec.sampling {
+                    Sampling::Greedy => 0u32,
+                    Sampling::Categorical => 1u32,
+                },
+                spec.seed as u32,
+                (spec.seed >> 32) as u32,
+                spec.position as u32,
+                ((spec.position as u64) >> 32) as u32,
+                spec.domain,
+            ];
+            let noisy = matches!(spec.sampling, Sampling::Categorical);
+            let mut best_score = f32::NEG_INFINITY;
+            let mut best_token = u32::MAX;
+            for (token, &v) in values.iter().enumerate() {
+                if !v.is_finite() {
+                    continue;
+                }
+                let tok = token as u32;
+                let score = if noisy { gumbel_score(v, tok, &draw) } else { v };
+                if best_token == u32::MAX
+                    || score > best_score
+                    || (score == best_score && tok < best_token)
+                {
+                    best_score = score;
+                    best_token = tok;
+                }
+            }
+            Ok(TokenId(best_token))
+        }
+
+        // Deterministic PRNG producing peaked, flat, tied, and extreme-tail distributions.
+        let mut rng = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next_u64 = || {
+            rng ^= rng >> 12;
+            rng ^= rng << 25;
+            rng ^= rng >> 27;
+            rng.wrapping_mul(0x2545_f491_4f6c_dd1d)
+        };
+        let mut logits = vec![0.0f32; 2048];
+        for (i, l) in logits.iter_mut().enumerate() {
+            let u = (next_u64() >> 40) as f32 / ((1u32 << 24) as f32);
+            *l = if i % 64 == 0 {
+                12.0 + (u - 0.5) * 4.0
+            } else if i % 7 == 0 {
+                -40.0 + u * 20.0
+            } else {
+                -5.0 + u * 10.0
+            };
+        }
+        // Inject exact ties including -0.0 and +0.0.
+        logits[10] = -0.0;
+        logits[11] = 0.0;
+        logits[100] = 15.5;
+        logits[200] = 15.5;
+
+        let configs = [
+            (Sampling::Greedy, 0.0, 0, 1.0, 0.0, 1.0, 0.0),
+            (Sampling::Greedy, 0.7, 40, 0.95, 0.05, 1.15, 0.2),
+            (Sampling::Categorical, 0.7, 0, 1.0, 0.0, 1.0, 0.0),
+            (Sampling::Categorical, 0.7, 40, 1.0, 0.0, 1.0, 0.0),
+            (Sampling::Categorical, 0.7, 0, 0.95, 0.0, 1.0, 0.0),
+            (Sampling::Categorical, 0.7, 40, 0.95, 0.05, 1.0, 0.0),
+            (Sampling::Categorical, 1.0, 0, 0.5, 0.1, 1.2, 0.3),
+            (Sampling::Categorical, 0.2, 1, 0.1, 1.0, 1.0, 0.0),
+            (Sampling::Categorical, 1.5, 1500, 0.99, 0.0, 1.0, 0.0),
+            (Sampling::Categorical, 1.0, 0, 1.0, 0.02, 1.0, 0.0),
+        ];
+        let history: Arc<[i32]> = Arc::from([100i32, 200, 100, 10]);
+        let mask: Arc<[u32]> = Arc::from(vec![0xaaaa_aaaau32; 64]);
+        for (cfg_idx, &(sampling, temperature, top_k, top_p, min_p, rep, pres)) in
+            configs.iter().enumerate()
+        {
+            for use_mask in [false, true] {
+                for seed in 0..8u64 {
+                    let spec = SelectSpec {
+                        sampling,
+                        seed: seed * 1337 + cfg_idx as u64,
+                        position: cfg_idx * 17 + seed as usize,
+                        domain: 0,
+                        mask: use_mask.then(|| Arc::clone(&mask)),
+                        shaping: Shaping {
+                            temperature,
+                            top_p,
+                            top_k,
+                            min_p,
+                            repetition_penalty: rep,
+                            presence_penalty: pres,
+                            frequency_penalty: if pres > 0.0 { 0.1 } else { 0.0 },
+                        },
+                        history: Some(Arc::clone(&history)),
+                    };
+                    let expected = ref_select(&logits, &spec).unwrap();
+                    let actual = select_token_from_spec(&logits, &spec).unwrap();
+                    assert_eq!(
+                        actual, expected,
+                        "mismatch for cfg={cfg_idx} mask={use_mask} seed={seed}"
+                    );
+                }
+            }
+        }
     }
 }

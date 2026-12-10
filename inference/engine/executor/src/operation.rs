@@ -259,6 +259,19 @@ pub struct SelectSpec {
     pub history: Option<Arc<[i32]>>,
 }
 
+impl SelectSpec {
+    /// True when this selection is mathematically identical to unmasked,
+    /// unpenalized raw-logit argmax (`argmax_i logits[i]`), allowing
+    /// device-side sharded argmax without copying full logits to the host.
+    pub fn is_raw_greedy(&self) -> bool {
+        matches!(self.sampling, Sampling::Greedy)
+            && self.mask.is_none()
+            && self.shaping.validate().is_ok()
+            && !self.shaping.uses_history()
+            && (self.shaping.temperature == 0.0 || self.shaping.is_identity())
+    }
+}
+
 /// A decode pass's rows over one sequence: one exact row, the pending
 /// token, which always commits, then optional acceptable rows (a
 /// verification's proposals, each checked against the selection of the row

@@ -16249,7 +16249,7 @@ impl ShardedMeshExecutor {
             })()
         } else {
             (|| {
-                let mut summaries = Vec::with_capacity(p);
+                let mut shards = Vec::with_capacity(p);
                 let mut full = vec![0.0f32; self.vocab as usize];
                 for (r_idx, logit_opt) in logit_tensors.iter().enumerate() {
                     let rank = &self.ranks[r_idx];
@@ -16264,35 +16264,17 @@ impl ShardedMeshExecutor {
                     let raw_bytes = logit_t
                         .read_to_host()
                         .map_err(|e| format!("rank {r_idx} read logits: {e}"))?;
-                    let local_logits: Vec<f32> = raw_bytes
-                        .chunks_exact(4)
-                        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-                        .collect();
-                    let shard = crate::mesh::VocabShard {
-                        range: magnitude_cost_model::IndexRange::new(
-                            rank.vocab_start,
-                            rank.vocab_start + rank.vocab_len,
-                        ),
-                        alignment: self.shard_plan.ranks[r_idx].vocab.alignment,
-                        total_vocab: self.vocab,
-                    };
-                    let summary = LocalLogitSummary::from_local_logits(
+                    let (local_val, local_idx) = decode_rank_logits_into(
                         r_idx,
-                        &shard,
-                        &local_logits,
-                        1.0,
-                        64,
+                        rank.vocab_start,
+                        rank.vocab_len,
+                        &raw_bytes,
+                        &mut full,
                     )?;
-                    summaries.push(summary);
-                    let start = rank.vocab_start as usize;
-                    let end = start + local_logits.len();
-                    full[start..end].copy_from_slice(&local_logits);
+                    shards.push((r_idx, rank.vocab_start, local_val, local_idx));
                 }
-                let reduction = GlobalLogitReduction::reduce(&summaries, 1.0, 64)?;
-                let argmax_token = reduction
-                    .argmax_token()
-                    .ok_or("GlobalLogitReduction produced no argmax token")?;
-                Ok((vec![argmax_token], Some(vec![reduction]), Some(vec![full])))
+                let best_token = reduce_shard_argmax(&shards)?;
+                Ok((vec![best_token], None, Some(vec![full])))
             })()
         };
         let t5 = Instant::now();
@@ -18898,11 +18880,51 @@ impl ShardedMeshExecutor {
     }
 }
 
+/// Decode raw little-endian `f32` bytes for rank `rank`'s vocab shard directly
+/// into `full[start..end]` (zero intermediate `Vec<f32>` allocation), validate
+/// against `NaN` / `+inf`, and return `(local_best_val, local_best_idx)`.
+fn decode_rank_logits_into(
+    rank_idx: usize,
+    vocab_start: u64,
+    vocab_len: u64,
+    raw_bytes: &[u8],
+    full: &mut [f32],
+) -> Result<(f32, u32), String> {
+    let width = vocab_len as usize;
+    let expected_bytes = width.saturating_mul(4);
+    if raw_bytes.len() != expected_bytes {
+        return Err(format!(
+            "rank {rank_idx} raw logits len {} != expected {expected_bytes}",
+            raw_bytes.len()
+        ));
+    }
+    let start = vocab_start as usize;
+    let dst = &mut full[start..start + width];
+    let mut best_val = f32::NEG_INFINITY;
+    let mut best_idx = 0u32;
+    let mut found = false;
+    for (i, (chunk, slot)) in raw_bytes.chunks_exact(4).zip(dst.iter_mut()).enumerate() {
+        let l = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        if l.is_nan() || l == f32::INFINITY {
+            return Err(format!(
+                "rank {rank_idx} local logit[{i}] is non-finite ({l})"
+            ));
+        }
+        *slot = l;
+        if !found || crate::mesh::readout::better_logit(l, i as u32, best_val, best_idx) {
+            best_val = l;
+            best_idx = i as u32;
+            found = true;
+        }
+    }
+    Ok((best_val, best_idx))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn resolve_mesh_prefill_output(
     ranks: &[ShardedRank],
     collectives: &seismic_collectives::CollectiveGroup,
-    shard_plan: &MeshShardPlan,
+    _shard_plan: &MeshShardPlan,
     vocab: u64,
     logit_tensors: &[Option<Tensor>],
     argmax_participated: &[bool],
@@ -18923,7 +18945,7 @@ fn resolve_mesh_prefill_output(
         let best_token = reduce_shard_argmax(&shards)?;
         return Ok((best_token, None, None));
     }
-    let mut summaries = Vec::with_capacity(p);
+    let mut shards = Vec::with_capacity(p);
     let mut full = vec![0.0f32; vocab as usize];
     for (r_idx, logit_opt) in logit_tensors.iter().enumerate() {
         let rank = &ranks[r_idx];
@@ -18933,35 +18955,17 @@ fn resolve_mesh_prefill_output(
         let raw_bytes = logit_t
             .read_to_host()
             .map_err(|e| format!("rank {r_idx} read logits: {e}"))?;
-        let local_logits: Vec<f32> = raw_bytes
-            .chunks_exact(4)
-            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-            .collect();
-        let shard = crate::mesh::VocabShard {
-            range: magnitude_cost_model::IndexRange::new(
-                rank.vocab_start,
-                rank.vocab_start + rank.vocab_len,
-            ),
-            alignment: shard_plan.ranks[r_idx].vocab.alignment,
-            total_vocab: vocab,
-        };
-        let summary = LocalLogitSummary::from_local_logits(
+        let (local_val, local_idx) = decode_rank_logits_into(
             r_idx,
-            &shard,
-            &local_logits,
-            1.0,
-            64,
+            rank.vocab_start,
+            rank.vocab_len,
+            &raw_bytes,
+            &mut full,
         )?;
-        summaries.push(summary);
-        let start = rank.vocab_start as usize;
-        let end = start + local_logits.len();
-        full[start..end].copy_from_slice(&local_logits);
+        shards.push((r_idx, rank.vocab_start, local_val, local_idx));
     }
-    let reduction = GlobalLogitReduction::reduce(&summaries, 1.0, 64)?;
-    let argmax_token = reduction
-        .argmax_token()
-        .ok_or("GlobalLogitReduction produced no argmax token")?;
-    Ok((argmax_token, Some(reduction), Some(full)))
+    let argmax_token = reduce_shard_argmax(&shards)?;
+    Ok((argmax_token, None, Some(full)))
 }
 
 /// Coalesce a slice of physical KV row indices into contiguous `(start, count)`
@@ -28471,5 +28475,29 @@ mod tests {
 
         drop(seq_a);
         drop(seq_b);
+    }
+
+    #[test]
+    fn decode_rank_logits_into_matches_global_reduction_and_rejects_nonfinite() {
+        let r0 = [1.5f32, -0.0, 0.0, 3.25];
+        let r1 = [3.25f32, -2.0, 3.25, 0.5];
+        let raw0: Vec<u8> = r0.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let raw1: Vec<u8> = r1.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let mut full = vec![0.0f32; 8];
+        let (v0, i0) = decode_rank_logits_into(0, 0, 4, &raw0, &mut full).unwrap();
+        let (v1, i1) = decode_rank_logits_into(1, 4, 4, &raw1, &mut full).unwrap();
+        assert_eq!(full, [1.5, -0.0, 0.0, 3.25, 3.25, -2.0, 3.25, 0.5]);
+        assert_eq!((v0, i0), (3.25, 3));
+        assert_eq!((v1, i1), (3.25, 0));
+        // Tie-break prefers lower global token index (3 < 4).
+        let best = reduce_shard_argmax(&[(0, 0, v0, i0), (1, 4, v1, i1)]).unwrap();
+        assert_eq!(best, 3);
+
+        // Non-finite NaN or +inf is rejected.
+        let bad: Vec<u8> = [0.0f32, f32::NAN, 1.0, 2.0]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        assert!(decode_rank_logits_into(0, 0, 4, &bad, &mut full).is_err());
     }
 }
