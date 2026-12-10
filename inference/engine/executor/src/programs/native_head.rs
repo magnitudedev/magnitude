@@ -3625,13 +3625,25 @@ mod composition_tests {
     #[test]
     fn banked_head_with_fronts_omits_target_guesses_port() {
         use crate::planning::fixtures::{
-            qwen4exp_fixture_definition_of, streamed_experts_manifest, with_mtp_head,
+            expert_stacks, qwen4exp_fixture_definition_of, relaid_manifest,
+            stored_table_manifest, with_mtp_head,
         };
         let mut definition = with_mtp_head(qwen4exp_fixture_definition_of(3, 128));
-        let target_routed = definition.decoder.blocks[0].sublayers[1].clone();
-        definition.head.as_mut().unwrap().blocks[0].blocks[0].sublayers[1] = target_routed;
+        // Give the MTP head block the target's routed FFN operator while keeping
+        // the head's own `ResidualForm::Single` input norm and residual output.
+        let target_routed = definition.decoder.blocks[0].sublayers[1].op.clone();
+        definition.head.as_mut().unwrap().blocks[0].blocks[0].sublayers[1].op = target_routed;
 
-        let manifest = streamed_experts_manifest(&definition);
+        // Use raw Q4_0 expert stacks (not Q8_0) so `narrow_head_routed_experts`
+        // leaves `HeadSublayer` untransformed (`upload == source`) and
+        // `with_expert_bank` banks it instead of falling back to `Holding::Whole`.
+        let stacks = expert_stacks(&definition).into_iter().flatten().collect::<Vec<_>>();
+        let manifest = relaid_manifest(
+            stored_table_manifest(&definition),
+            &stacks,
+            magnitude_artifacts::gguf::Encoding::Q4_0,
+            18,
+        );
         let backend = BackendName::Cuda;
         let layout = crate::resident_layout(crate::ExecutionPath::Native, backend);
         let method = crate::PlannedMethod::Mtp {

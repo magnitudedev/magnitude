@@ -3571,6 +3571,9 @@ fn cpu_loads_whole_and_tier_placed_expert_banks() {
         if host_slots == 0 {
             use crate::domain::ElasticBank as _;
             use crate::planning::BankTier;
+            // Transition from `BankPhase::Loading` to `BankPhase::Serving` before
+            // exercising elastic growth (`cffa39e43` hard load-phase barrier).
+            served.seal_load(crate::LoadComplete::sealed());
             let wake = || crate::CompletionWake::new(|| {});
             // Hold traffic so both growths stay in flight while we assert
             // per-store isolation of `growth_waits(tier)` and `stop_host_growth()`.

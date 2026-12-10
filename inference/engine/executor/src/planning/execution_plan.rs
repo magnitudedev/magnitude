@@ -5860,7 +5860,7 @@ mod tests {
         use crate::planning::fixtures::{LIMITS, RoutedShape, gemma_moe_fixture_manifest, routed_fixture_definition};
         let (_, _, device) = recorded(seismic::fixtures::recorded::m4_pro(), BackendName::Metal, 0, seismic::GraphCost::None);
         let mut definition =
-            routed_fixture_definition(RoutedShape { layers: 4, experts: 64, selected: 4, hidden: 512, intermediate: 512 });
+            routed_fixture_definition(RoutedShape { layers: 4, experts: 128, selected: 2, hidden: 512, intermediate: 512 });
         definition.decoder.context_limit = 2048;
         let manifest = gemma_moe_fixture_manifest(&definition);
         let draft = ExecutionPlanner::prepare(
@@ -5875,56 +5875,67 @@ mod tests {
         )
         .unwrap();
         let budget = super::MemoryBudget::of_selected_stable(&device).unwrap();
-        let full = draft
-            .clone()
-            .streaming::<AssessmentMemoryCharge>(&definition, None, &budget)
+        let prices = synthetic();
+        // Exclude the unbanked resident plan and whole bank (`may_hold_homes == false`)
+        // using the same partial-bank bound for both floor references and `with_held_experts`.
+        let weight_cap = draft.load().weight_bytes().unwrap().saturating_sub(1);
+        let ceiling_bound = HeldBound::of(Some(WeightBound::Cap(weight_cap)), budget.capacity());
+        let ceiling = draft
+            .bank_ceiling(&definition, ceiling_bound, Some(&prices))
             .unwrap()
-            .streamed(&definition, &synthetic(), &budget)
-            .unwrap()
-            .into_draft();
-        let full_bank = full.load().expert_bank().unwrap();
-        let widest = full_bank.widest().get();
-        let round = full_bank.round_records();
-        assert_eq!(full_bank.window_slots(), widest);
-
-        // Compute the floor allocation bytes at W = widest and W = round_records.
-        let full_floor_bytes = full
-            .load()
-            .clone()
-            .with_load_slots(full_bank.floor(), full_bank.host_slots)
             .unwrap();
-        let full_floor_draft = ExecutionPlanDraft {
-            load: Box::new(full_floor_bytes),
-            ..full.clone()
-        };
+        let widest = ceiling.whole.bank().widest().get();
+        let round = ceiling.whole.bank().round_records();
+        assert_eq!(ceiling.whole.bank().window_slots(), widest);
+
+        // Compute the partial-bank floor allocation bytes at W = widest (at its
+        // initial ceiling paths) and at W = round_records (at its floor's settled
+        // paths so path settlement at low slots stays strictly under `cap`).
+        let full_floor_draft = ceiling
+            .whole
+            .resized(ceiling.whole.bank().floor(), ceiling.ceiling, PassLaunches::FLOOR)
+            .unwrap();
         let full_floor_alloc = full_floor_draft.allocation_bytes(&definition).unwrap();
 
-        let min_load = full.load().clone().banked_as(&definition, full_bank, round).unwrap();
-        let min_floor_load = min_load
-            .clone()
-            .with_load_slots(min_load.expert_bank().unwrap().floor(), min_load.expert_bank().unwrap().host_slots)
+        let min_ceiling = draft
+            .with_window(&ceiling.whole, &definition, ceiling_bound, round, CeilingPaths::Fixed)
+            .unwrap()
             .unwrap();
-        let min_floor_programs = min_floor_load
-            .program_plan(&definition, full.policy().codec())
+        let bank_prices = match &prices {
+            Priced::Measured(p) => match p.of_bank(&min_ceiling.whole, &definition).unwrap() {
+                Priced::Measured(bp) => bp,
+                _ => unreachable!("synthetic prices are measured"),
+            },
+            _ => unreachable!("synthetic prices are measured"),
+        };
+        let min_floor_paths = bank_paths(&bank_prices, min_ceiling.whole.bank(), min_ceiling.whole.bank().floor()).unwrap();
+        let min_settled_ceiling = draft
+            .rebuilt_from(&min_ceiling.whole, &definition, ceiling_bound, CeilingPaths::Fixed, |load| {
+                load.with_bank_paths(min_floor_paths)
+            })
+            .unwrap()
             .unwrap();
-        let min_floor_alloc = ExecutionPlanDraft {
-            load: Box::new(min_floor_load),
-            programs: Box::new(min_floor_programs),
-            ..full.clone()
-        }
-        .allocation_bytes(&definition)
-        .unwrap();
-        assert!(min_floor_alloc < full_floor_alloc, "smaller W reduces floor allocation: {min_floor_alloc} < {full_floor_alloc}");
+        let min_floor_draft = min_settled_ceiling
+            .whole
+            .resized(min_settled_ceiling.whole.bank().floor(), min_settled_ceiling.ceiling, PassLaunches::FLOOR)
+            .unwrap();
+        let min_floor_alloc = min_floor_draft.allocation_bytes(&definition).unwrap();
+        assert!(
+            min_floor_alloc < full_floor_alloc,
+            "smaller W reduces floor allocation: {min_floor_alloc} < {full_floor_alloc}"
+        );
 
-        // Place a device memory cap halfway between W_min's floor and W_widest's floor,
-        // with a weight cap just below the unbanked resident weights so the unbanked
-        // resident plan is excluded and the bank must settle by shrinking W.
+        // Place a device memory budget halfway between W_min's floor and W_widest's floor,
+        // with the same partial-bank weight cap so the bank must settle by shrinking W.
         let cap = min_floor_alloc + (full_floor_alloc - min_floor_alloc) / 2;
-        let weight_cap = draft.load().weight_bytes().unwrap().saturating_sub(1);
-        let bound = HeldBound::of(Some(WeightBound::Cap(weight_cap)), budget.capacity());
+        let tight_budget = super::MemoryBudget::fixed(cap, None);
+        let bound = HeldBound::of(Some(WeightBound::Cap(weight_cap)), tight_budget.capacity());
         let (settled, _) = draft
-            .with_held_experts(&definition, bound, &synthetic(), &budget, |_, charge| {
-                let bytes = charge.store_demands(draft.device().topology(), draft.device().executor()).unwrap().allocation_bytes();
+            .with_held_experts(&definition, bound, &prices, &tight_budget, |_, charge| {
+                let bytes = charge
+                    .store_demands(draft.device().topology(), draft.device().executor())
+                    .unwrap()
+                    .allocation_bytes();
                 Ok::<_, PlanError>(if bytes <= cap { Ok(()) } else { Err(NonZeroU64::new(bytes - cap).unwrap()) })
             })
             .unwrap()
