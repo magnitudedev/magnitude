@@ -3116,6 +3116,88 @@ fn continuous_marginal_valuation_prevents_bank_budget_thrash_with_prefix_and_idl
     }
 }
 
+/// Non-convex `Streamed -> Resident` coalition recovery: when an elastic bank
+/// whose ceiling reaches `whole` (`plan.whole_at(plan.ceiling)`) sits 2 slots
+/// short of `whole` and both `GraphSlots` (1 slot) and `Prefix` (1 slot) are
+/// held simultaneously, pricing the combined eviction across the
+/// `Streamed -> Resident` cliff ensures both caches yield so the bank recovers
+/// to 100% resident instead of deadlocking below `max_slots`.
+#[test]
+fn streamed_to_resident_coalition_elevates_graph_slots_and_prefix_together() {
+    use crate::domain::fixtures::{misses_at, price_growth};
+    use crate::memory::ledger::{CacheKind, CommittedKind, Reclaim};
+
+    for backend in bank_backends() {
+        let (mut domain, mut bindings) = banked(backend, 6, 4);
+        let row = bank_row(&domain);
+        let ledger = domain.resources.ledgers().device().clone();
+        let start = Instant::now();
+
+        price_growth(&mut domain, &mut bindings, misses_at(2, 10));
+        domain.served.borrow_mut().decode_steps = 500;
+        domain.served.borrow_mut().prompt_groups = 1;
+
+        let total = 8 * (1u64 << 30);
+        let read_dev = |at: Instant| {
+            let alloc = ledger.estimate().allocated();
+            ledger.read(
+                ledger.sampled(at),
+                Reading::device(total, total.saturating_sub(alloc), NO_LAG),
+            );
+        };
+        read_dev(start + Duration::from_millis(100));
+        read_dev(start + Duration::from_millis(200));
+
+        let keep_free = row * 2 + row / 4;
+        let filler_bytes = ledger.estimate().bank_free().saturating_sub(keep_free);
+        let filler = ledger
+            .change(|keeping| ledger.claim_at(&keeping.claims(), None, CommittedKind::Load, filler_bytes))
+            .expect("filler claim fits");
+        ledger
+            .change(|_| filler.entry().take(&filler.entry().change(), filler_bytes, seismic::memory::Wiring::Pageable))
+            .expect("filler allocates");
+        read_dev(start + Duration::from_millis(300));
+
+        let prefix = ledger
+            .cache(CacheKind::Prefix, row, Reclaim::Unbacked)
+            .expect("prefix fits");
+        prefix.value(crate::memory::ledger::Value::recompute(
+            0.000_001,
+            1,
+            std::num::NonZeroU64::new(row).unwrap(),
+        ));
+
+        domain.with_family_mut(|f| f.release_group_retired = true);
+        let idle_claim = ledger
+            .change(|keeping| ledger.claim_at(&keeping.claims(), None, CommittedKind::GroupClass, row))
+            .expect("idle graph slots fit");
+        ledger
+            .change(|_| idle_claim.entry().take(&idle_claim.entry().change(), row, seismic::memory::Wiring::Pageable))
+            .expect("idle graph slots allocate");
+        ledger.change(|_| {
+            domain
+                .idle_class
+                .idle(Some(std::num::NonZeroUsize::new(1).unwrap()), [idle_claim]);
+        });
+        domain.idle_class.record_rebuild(0.000_01, false);
+        read_dev(start + Duration::from_millis(400));
+
+        domain.value_cache(None).unwrap();
+        let est = ledger.estimate();
+        assert!(
+            est.graph_slots_yield_to_bank(),
+            "{backend:?}: coalition pricing must yield cold GraphSlots to unlock whole bank"
+        );
+        assert!(
+            est.prefix_yields_to_bank(),
+            "{backend:?}: coalition pricing must yield cold Prefix to unlock whole bank"
+        );
+
+        drop(prefix);
+        drop(filler);
+    }
+}
+
 #[test]
 fn growth_releases_idle_class_ignores_state_pool_spare() {
     use crate::domain::BankHolding;

@@ -355,8 +355,28 @@ fn promote_streamed_prefill<C: HeldCharge>(
         return streamed;
     }
     let base_elastic_home = !base_bank.whole() && base_bank.may_hold_homes();
-    let max_rows = if base_elastic_home && base_places >= 8 * STREAMED_PREFILL_MIN_PLACES {
-        streamed_prefill_max_rows(current_rows, base_places).max(4096)
+    let max_rows = if base_elastic_home {
+        // An elastic bank whose ceiling reaches `max_slots` runs short contexts
+        // at full `RunStage::Resident` speed (zero streaming misses to amortize).
+        // Gate prefill row promotion with the exact same single-owner headroom
+        // ladder (`vram_gated_prefill_rows`) used by `promote_whole_prefill` so
+        // tight discrete GPUs never double `GroupBuffers` + `prefill_arena` and
+        // crowd out `bank_free()`.
+        let short_headroom = streamed
+            .draft()
+            .short_context_whole_headroom_bytes(streamed.charge(), budget)
+            .unwrap_or(0);
+        let gated = vram_gated_prefill_rows(
+            selected.info.backend(),
+            manifest.service.prefill,
+            short_headroom,
+        );
+        let streamed_cap = if base_places >= 8 * STREAMED_PREFILL_MIN_PLACES {
+            streamed_prefill_max_rows(current_rows, base_places).max(4096)
+        } else {
+            streamed_prefill_max_rows(current_rows, base_places)
+        };
+        streamed_cap.min(gated)
     } else {
         streamed_prefill_max_rows(current_rows, base_places)
     };

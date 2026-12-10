@@ -256,8 +256,15 @@ pub trait ElasticBank {
 
     /// At a quiet step boundary (`in_gap()`), rehome displaced experts to
     /// `home(stack) + expert` and fill missing experts for any full group,
-    /// publishing `POLICY_WHOLE = 1`. Returns `Ok(true)` if any group moved.
-    fn settle_homes(&self, _ledgers: &crate::memory::ledger::DeviceLedgers) -> Result<bool, super::DomainError> {
+    /// publishing `POLICY_WHOLE = 1`. When `allow_disk_fill` is `false`
+    /// (during active request decode), groups requiring synchronous disk reads
+    /// are deferred so decode never stalls on SSD I/O. Returns `Ok(true)` if
+    /// any group moved.
+    fn settle_homes(
+        &self,
+        _ledgers: &crate::memory::ledger::DeviceLedgers,
+        _allow_disk_fill: bool,
+    ) -> Result<bool, super::DomainError> {
         Ok(false)
     }
 

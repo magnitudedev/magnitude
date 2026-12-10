@@ -745,11 +745,14 @@ impl ElasticBank for ServedBank {
     }
 
     fn wants_gap(&self) -> bool {
-        self.bank.watcher.shared().policy_staged() || self.bank.needs_rehome()
+        self.bank.watcher.shared().policy_staged()
+            || (self.bank.needs_rehome() && !(self.bank.plan.tiered() && self.bank.host_growing()))
     }
 
-    fn settle_homes(&self, ledgers: &DeviceLedgers) -> Result<bool, DomainError> {
-        self.bank.rehome_and_fill_homes(ledgers).map_err(DomainError::invariant)
+    fn settle_homes(&self, ledgers: &DeviceLedgers, allow_disk_fill: bool) -> Result<bool, DomainError> {
+        self.bank
+            .rehome_and_fill_homes(ledgers, allow_disk_fill)
+            .map_err(DomainError::invariant)
     }
 
     fn cover(&self) -> crate::ExpertCover {

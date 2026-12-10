@@ -386,14 +386,29 @@ impl ExpertBank {
     /// home slots (from `HostTier` first on discrete GPUs, then bounded
     /// `<= 16 MiB` disk import), publishing `POLICY_WHOLE = 1` and syncing
     /// `DeviceTableMirror`.
-    pub(crate) fn rehome_and_fill_homes(&self, ledgers: &crate::memory::ledger::DeviceLedgers) -> Result<bool, String> {
+    ///
+    /// When `allow_disk_fill` is `false` (during active request decode), any
+    /// group requiring synchronous SSD reads (`!plan.from_disk.is_empty()`) is
+    /// skipped so decode never stalls on disk I/O; groups whose missing experts
+    /// are already resident in VRAM or `HostTier` still rehome immediately.
+    /// On tiered banks while `HostTier` is actively growing (`host_growing()`),
+    /// disk fills are likewise deferred until `HostTier` lands.
+    pub(crate) fn rehome_and_fill_homes(
+        &self,
+        ledgers: &crate::memory::ledger::DeviceLedgers,
+        allow_disk_fill: bool,
+    ) -> Result<bool, String> {
         if !self.needs_rehome() || !self.watcher.shared().in_gap() {
             return Ok(false);
         }
+        let allow_disk = allow_disk_fill && !(self.plan.tiered() && self.host_growing());
         let changed = self.watcher.shared().run_rehome_transaction(|plans, committed| {
             ledgers.with_transient_charges(&self.device, crate::memory::ledger::CommittedKind::Upload, |charges| {
                 let mut transfer: Option<seismic::Transfer> = None;
                 for plan in plans {
+                    if !allow_disk && !plan.from_disk.is_empty() {
+                        continue;
+                    }
                     let group = plan.group;
                     committed.push(super::watcher::CommittedGroupRehome {
                         group,

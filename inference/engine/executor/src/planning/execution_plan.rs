@@ -1694,6 +1694,7 @@ impl ExecutionPlanDraft {
         linked_host: bool,
         fits_within: u64,
         slot_margin: u64,
+        short_whole_reserve: Option<u64>,
     ) -> Result<Option<FittedPassCandidate>, PlanError> {
         let mut fitted: Option<FittedPassCandidate> = None;
         for &(direct, chunk_div, experts_shared) in candidates {
@@ -1715,8 +1716,8 @@ impl ExecutionPlanDraft {
                 candidate.device.topology(),
                 candidate.device.executor(),
             );
-            let (charge, idle_demand, idle_class, chained_window, idle_host) = match pass == PassLaunches::FLOOR {
-                true => (floor_charge.clone(), crate::memory::ClaimDemand::default(), 0u64, 0u64, 0u64),
+            let (charge, idle_demand, idle_class, one_place_idle, chained_window, idle_host) = match pass == PassLaunches::FLOOR {
+                true => (floor_charge.clone(), crate::memory::ClaimDemand::default(), 0u64, 0u64, 0u64, 0u64),
                 false => {
                     let pass_structure = structure.at_pass(definition, &candidate).map_err(charge_error)?;
                     let charge = pass_structure.charge(definition, &candidate).map_err(charge_error)?;
@@ -1739,11 +1740,25 @@ impl ExecutionPlanDraft {
                             candidate.device.executor(),
                         )
                         .map_err(charge_error)?;
+                    let one_place = if short_whole_reserve.is_some() {
+                        pass_structure
+                            .idle_class_bytes(
+                                PassLaunches::FLOOR,
+                                candidate.policy().limits(),
+                                candidate.load(),
+                                graph_cost,
+                                candidate.device.topology(),
+                                candidate.device.executor(),
+                            )
+                            .map_err(charge_error)?
+                    } else {
+                        0
+                    };
                     let chained_window = pass_structure
                         .chained_window_state_bytes(definition.decoder.context_limit, pass)
                         .map_err(charge_error)?;
                     let host = demand.upload.saturating_add(demand.shared);
-                    (charge, demand, idle, chained_window, host)
+                    (charge, demand, idle, one_place, chained_window, host)
                 }
             };
             let demands = charge
@@ -1761,6 +1776,31 @@ impl ExecutionPlanDraft {
             let slack = charge
                 .bank_growth_slack(candidate.device.topology(), candidate.device.executor())
                 .map_err(PlanError::ResourcePlanning)?;
+            // Preserve short-context whole-bank residency (`RunStage::Resident`)
+            // when the floor pass can hold all experts beside startup state and
+            // 1-place prefill: reject multi-place pass forms whose 1-place
+            // device prefill buffers would overflow `elastic_budget` and evict
+            // the whole bank, letting the candidate ladder step into
+            // `pass_experts_shared` (host-mapped shared `merged.experts`) or a
+            // smaller pass instead.
+            if let Some(whole_above) = short_whole_reserve.filter(|_| pass > PassLaunches::FLOOR) {
+                let short_budget = elastic_budget.for_streamable_whole();
+                let short_steady = charge
+                    .short_context_decode_steady_bytes(
+                        whole_above,
+                        candidate.device.topology(),
+                        candidate.device.executor(),
+                    )
+                    .map_err(PlanError::ResourcePlanning)?;
+                let short_headroom = short_budget.device.available.saturating_sub(short_steady);
+                let short_margin = whole
+                    .bank()
+                    .tier_block_bytes(crate::planning::BankTier::Bank)
+                    .saturating_mul(2);
+                if one_place_idle.saturating_add(short_margin) > short_headroom {
+                    continue;
+                }
+            }
             // Serving-phase elastic bank room above the bank floor once
             // transient startup upload slack is released, bounded by
             // `budget.for_elastic_bank()` so pass selection, shortlist elision,
@@ -1948,6 +1988,31 @@ impl ExecutionPlanDraft {
         let backend = mandatory.device.backend();
         let linked_host = mandatory.device.host == Some(HostTier::Linked);
         let graph_cost = mandatory.device.graph_cost();
+        let short_whole_reserve = if *ceiling >= whole.bank().max_slots() {
+            let whole_above = reserved(whole.bank().max_slots())?.saturating_sub(reserved(points[0])?);
+            let short_budget = budget.for_elastic_bank().for_streamable_whole();
+            let short_steady = floor_charge
+                .short_context_decode_steady_bytes(
+                    whole_above,
+                    mandatory.device.topology(),
+                    mandatory.device.executor(),
+                )
+                .map_err(PlanError::ResourcePlanning)?;
+            let short_headroom = short_budget.device.available.saturating_sub(short_steady);
+            let floor_one_place = structure
+                .idle_class_bytes(
+                    PassLaunches::FLOOR,
+                    mandatory.policy().limits(),
+                    mandatory.load(),
+                    graph_cost,
+                    mandatory.device.topology(),
+                    mandatory.device.executor(),
+                )
+                .map_err(charge_error)?;
+            (floor_one_place <= short_headroom).then_some(whole_above)
+        } else {
+            None
+        };
         let mut chosen: Option<ChosenPassCandidate> = None;
         for pass in super::pass_ladder((*places).min(streamed_cap)) {
             // On backends whose graphs cannot update in flight (CUDA), always
@@ -1995,6 +2060,7 @@ impl ExecutionPlanDraft {
                 linked_host,
                 fits_within,
                 slot_margin,
+                short_whole_reserve,
             )?;
             let Some(FittedPassCandidate {
                 direct,
@@ -2234,6 +2300,34 @@ impl ExecutionPlanDraft {
             draft.bank_mut().prefill_idle_host_bytes = chosen_idle_host;
             (draft, charge, confirmed)
         }))
+    }
+
+    /// Remaining allocation-store headroom above a full whole-expert bank
+    /// (`max_slots`) and `startup_state_bytes` inside
+    /// `budget.for_elastic_bank().for_streamable_whole()` for an elastic
+    /// streamed bank that can settle to `max_slots` (`may_hold_homes()`).
+    /// Returns `None` for non-banked, already-whole, or capped banks.
+    pub fn short_context_whole_headroom_bytes(
+        &self,
+        charge: &AssessmentMemoryCharge,
+        budget: &super::MemoryBudget,
+    ) -> Option<u64> {
+        let bank = self.load.expert_bank()?;
+        if bank.whole() || !bank.may_hold_homes() {
+            return None;
+        }
+        let whole_bytes = bank.resident_charge(bank.max_slots()).ok()?;
+        let settled_bytes = bank.resident_charge(bank.slots).ok()?;
+        let extra_to_whole = whole_bytes.saturating_sub(settled_bytes);
+        let short_budget = budget.for_elastic_bank().for_streamable_whole();
+        let short_steady = charge
+            .short_context_decode_steady_bytes(
+                extra_to_whole,
+                self.device.topology(),
+                self.device.executor(),
+            )
+            .ok()?;
+        Some(short_budget.device.available.saturating_sub(short_steady))
     }
 
     /// Post-settlement, capacity-neutral conveyor widening across both unified

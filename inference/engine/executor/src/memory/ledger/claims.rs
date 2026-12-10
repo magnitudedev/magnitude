@@ -170,7 +170,24 @@ impl Ledger {
         );
         let key = PoolKey::of(class, self.rank);
         let mut state = self.state();
-        let room = state.room_for_in_pool(&self.store.identity, holding, Some(key), bytes, self.rank);
+        // State-pool cache (`Prefix` / `Spare`) may freely occupy already-
+        // allocated `spare` granules of its own state pool, but any excess
+        // beyond physical pool allocation must stay strictly within
+        // `bank_free()` (never raiding the `budget() - bank_budget()` driver /
+        // elastic reserve band, which would create phantom `external_over` and
+        // evict `CacheKind::Bank` slots).
+        let room = if matches!(kind, CacheKind::Prefix | CacheKind::Spare) {
+            let at = state.reading(&self.store.identity, None);
+            let estimate = state.estimate_at(at, self.rank);
+            let spare = state.spare_of(key);
+            let free = estimate
+                .bank_free()
+                .min(estimate.elastic_immediate_free())
+                .saturating_sub(estimate.guarantee());
+            free.saturating_add(spare)
+        } else {
+            state.room_for_in_pool(&self.store.identity, holding, Some(key), bytes, self.rank)
+        };
         if room < bytes {
             return Err(Over { bytes: bytes - room }.of(&self.store.identity, bytes));
         }

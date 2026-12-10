@@ -1035,6 +1035,12 @@ struct BankValueCache {
     live_steps: u64,
     held_step_seconds: Option<f64>,
     saved: f64,
+    /// Marginal step-time penalty per byte of evicting one bank block when the
+    /// bank currently holds every expert (`RunStage::Resident` fast path):
+    /// prevents `admit_or_reclaim` from smearing the `Resident -> Streamed`
+    /// cliff over the entire bank and evicting `CacheKind::Bank` before cold
+    /// `CacheKind::Prefix` entries.
+    marginal_evict: Option<(f64, std::num::NonZeroU64)>,
 }
 
 /// Initial and maximum backoff intervals for retrying bank growth after an
@@ -1658,7 +1664,32 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         };
         Ok(Some(match bank.live() {
             Some(live) => {
-                let compute = step(live.rows.round() as u32, live.depth)?;
+                let live_rows = live.rows.round().max(1.0) as u32;
+                let mut compute = step(live_rows, live.depth)?;
+                if let Some(plan) = self.expert_bank_plan() {
+                    if !plan.whole_at(bank.slots()) {
+                        if let Some(measured) = bank.measured() {
+                            if let Some(terms) = measured.terms_for(measured.verifying, measured.depth) {
+                                let measured_rows = (1 + measured.depth) as u32;
+                                // Calibrate `compute.streamed` with the actual measured streamed
+                                // compute wall time (excluding miss I/O), scaled by the analytical
+                                // ratio when mixed verify/plain passes shift `live_rows` relative
+                                // to `measured_rows`, capturing real streamed/self-gated overhead
+                                // without double-counting misses or altering `compute.resident`.
+                                if terms.compute.is_finite() {
+                                    let measured_prior = if measured_rows == live_rows {
+                                        compute.streamed
+                                    } else {
+                                        step(measured_rows, live.depth)?.streamed
+                                    };
+                                    if measured_prior > 0.0 && terms.compute > measured_prior {
+                                        compute.streamed *= terms.compute / measured_prior;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 magnitude_cost_model::DecodePrice::new(layers, live, read, compute)
             }
             None => magnitude_cost_model::DecodePrice::prior(layers, 1., read, step(1, 0)?),

@@ -351,18 +351,71 @@ pub(crate) fn import_expert_ranges_bounded(
         }
     };
     let [experts, n, k] = import_view(&weight.shape).map_err(|error| error.to_string())?;
-    if weight.host_prepared() || weight.source.is_planar() || !stored.parts().is_empty() {
+    if experts == 0 || !weight.slice.is_full() {
         return import_full();
     }
+    const CHUNK_TARGET_BYTES: u64 = 16 * 1024 * 1024;
+    if weight.host_prepared() || weight.source.is_planar() || !stored.parts().is_empty() {
+        let per_expert_transforms = weight.descriptor.transforms.iter().all(|t| {
+            matches!(
+                t,
+                magnitude_family_contracts::ImportTransform::ScaleBlocks { .. }
+                    | magnitude_family_contracts::ImportTransform::Rows(_)
+                    | magnitude_family_contracts::ImportTransform::AppendRows { .. }
+                    | magnitude_family_contracts::ImportTransform::PermuteRows { .. }
+                    | magnitude_family_contracts::ImportTransform::Scale { .. }
+                    | magnitude_family_contracts::ImportTransform::ScaleByTensor { .. }
+            )
+        });
+        if !per_expert_transforms || stored.slice_experts(0, 1).is_none() {
+            return import_full();
+        }
+        let total_stored_bytes = stored.source_bytes().saturating_add(
+            stored
+                .parts()
+                .iter()
+                .map(|p| p.nbytes.saturating_add(p.grid.as_ref().map_or(0, |g| g.nbytes)))
+                .sum::<u64>(),
+        );
+        let expert_bytes = (total_stored_bytes / experts).max(1);
+        let chunk_experts = (CHUNK_TARGET_BYTES / expert_bytes).clamp(1, experts);
+        if ranges == [(0, experts)] && chunk_experts == experts {
+            return import_full();
+        }
+        for &(range_start, range_end) in ranges {
+            let mut start = range_start;
+            while start < range_end {
+                let count = (range_end - start).min(chunk_experts);
+                let chunk_stored = stored
+                    .slice_experts(start, count)
+                    .ok_or_else(|| format!("expert slice [{start}..{}) exceeds stored tensor", start + count))?;
+                let mut chunk_weight = weight.clone();
+                chunk_weight.shape[0] = count;
+                chunk_weight.descriptor.shape[0] = count;
+                let source = crate::resources::filled_import(&chunk_weight, &chunk_stored, charges)
+                    .map_err(|error| error.to_string())?;
+                if handle.writes_records() {
+                    let dest = records
+                        .slice_leading(start, start + count)
+                        .map_err(|error| error.to_string())?;
+                    import_into(handle, charges, &source, &dest, None).map_err(|error| error.to_string())?;
+                } else {
+                    import_records(handle, charges, &source, &[count, n, k], &|i| record_at(start + i))
+                        .map_err(|error| error.to_string())?;
+                }
+                start += count;
+            }
+        }
+        return Ok(());
+    }
     let (file_source, offset, length) = stored.file_range();
-    if experts == 0 || length % experts != 0 {
+    if length % experts != 0 {
         return import_full();
     }
     let expert_bytes = length / experts;
     let matrix_elems = n
         .checked_mul(k)
         .ok_or_else(|| "expert matrix element count overflows".to_owned())?;
-    const CHUNK_TARGET_BYTES: u64 = 16 * 1024 * 1024;
     let chunk_experts = (CHUNK_TARGET_BYTES / expert_bytes.max(1)).clamp(1, experts);
     if ranges == [(0, experts)] && chunk_experts == experts {
         return import_full();

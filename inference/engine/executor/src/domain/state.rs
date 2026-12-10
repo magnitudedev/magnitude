@@ -1224,10 +1224,15 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             .chain_capacity()
             .get()
             .min(self.execution.load().pass(self.execution.policy().limits()).get());
+        // When an elastic bank already holds every expert in its home slots
+        // (`all_whole_published`, `RunStage::Resident`), there are zero
+        // streaming misses to amortize across chained chunks: run 1-place
+        // `RunStage::Resident` prefill (`capacity = 1`) exactly like a wholly
+        // resident `PlanForm::Whole` load, avoiding multi-place `GroupBuffers`,
+        // `merged.experts`, and `OnceStage::Pass` overhead that would otherwise
+        // crowd out KV cache and evict the whole bank on tight VRAM/RAM.
         if bank_whole {
-            if let Some(bank_plan) = self.execution.load().expert_bank() {
-                capacity = capacity.min(bank_plan.whole_pass_cap(self.execution.policy().limits().max_launch_rows as u64));
-            }
+            capacity = 1;
         }
         let needs_prefill_arena = self.operations_need_prefill_arena(operations);
         let (chunks, min_places) = match (operations, self.behind_within(operations, capacity)) {
@@ -1251,7 +1256,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         // so the group runs with one place until then. Opened with none, the
         // slots idle as cache again. One change: no reading sees them free.
         let changes = self.resources.ledgers().changes().clone();
-        changes.change(|keeping| {
+        let result = changes.change(|keeping| {
             let Some((idle_places, idle_arena_bytes, mut idle)) = self.idle_class.reclaim(&keeping) else {
                 if min_places == 1 {
                     let need = self
@@ -1277,7 +1282,6 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                 idle_arena_bytes,
                 quiet,
                 allow_park_drafter,
-                bank_whole,
             );
             match &mut self.group_class {
                 Some(class) => {
@@ -1294,7 +1298,16 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                 None => self.idle_class.idle_with_arena(idle_places, idle_arena_bytes, idle),
             }
             opened
-        })
+        });
+        if result.is_ok() && self.group_class.is_some() {
+            // Immediately refresh bank marginal valuation once `open_group`
+            // commits `GroupClass` bytes so a bank at `ceiling` whose
+            // `hold_without` just crossed `bank_budget()` never faces a stale
+            // `Some(Value::NONE)` marginal price and shrinks instead of
+            // evicting yielding caches (`Prefix` / `GraphSlots`).
+            let _ = self.value_cache(None);
+        }
+        result
     }
 
     /// Whether the drafter head can safely be parked in host RAM to free device
@@ -1384,7 +1397,6 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         idle_arena_bytes: u64,
         quiet: super::Quiet,
         allow_park_drafter: bool,
-        bank_whole: bool,
     ) -> Result<(), DomainError> {
         let device = self.domain.device().clone();
         let limits = self.execution.policy().limits();
@@ -1465,21 +1477,6 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                 {
                     places -= 1;
                     continue;
-                }
-                // When the expert bank is already wholly resident (`POLICY_WHOLE = 1`),
-                // prompt groups have zero streaming misses to amortize. Never open
-                // optional multi-place prompt chaining (`places > 1`) if it would
-                // exceed `bank_free()` (which would either evict `CacheKind::Bank`
-                // now or push `committed + other_cache + Bank` past `bank_budget()`
-                // on the next `follow_cache_targets` tick): step down `places` until
-                // the group class fits strictly within `bank_free()`.
-                if bank_whole && places > 1 {
-                    let est = ledgers.device().estimate();
-                    let non_bank_room = est.bank_free();
-                    if on_device.saturating_add(state_alloc) > non_bank_room {
-                        places -= 1;
-                        continue;
-                    }
                 }
                 let mut yielded = true;
                 let mut device_refused = false;
@@ -1658,7 +1655,13 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             }
             self.value_idle_class();
             Ok::<(), DomainError>(())
-        })
+        })?;
+        // Immediately refresh bank marginal valuation once `IdleClass` enters
+        // `CacheKind::GraphSlots` so an over-budget `IdleClass` cannot face a
+        // stale `Value::NONE` bank marginal price and trigger a bank shrink
+        // before the next valuation boundary.
+        let _ = self.value_cache(None);
+        Ok(())
     }
 
     /// The relief that covers `lacks` bytes of `resource`, the memory of

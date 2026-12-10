@@ -5959,3 +5959,70 @@ fn take_unclaimed_never_yields_bank_or_starves_committed_group_class_claim() {
         drop(load);
     });
 }
+
+/// Regression: `Ledger::cache_in_pool(CacheKind::Prefix, PoolClass::HistoryState, ...)`
+/// (used by `StateSlabs::settle`) may freely occupy already-allocated spare
+/// granules of its own state pool, but any excess beyond pool spare MUST stay
+/// strictly within `bank_free()` — never raiding the discrete `cache_reserve`
+/// band (`budget() - bank_budget()`), which would inflate `held()` above
+/// physical `allocated()` and trigger sawtooth bank eviction.
+#[test]
+fn cache_in_pool_prefix_respects_bank_budget_without_raiding_reserve() {
+    const MIB: u64 = 1 << 20;
+    const VRAM: u64 = 24 * GB;
+    const RESERVE: u64 = 512 * MIB;
+
+    let (_scope, ledger, pools) = host();
+    let mut clock = Clock::new();
+    ledger.read(
+        ledger.sampled(clock.next()),
+        Reading::device(VRAM, VRAM, NOW)
+            .with_cache_reserve(RESERVE)
+            .with_reserve_policy(crate::memory::supply::DiscreteCacheReservePolicy::Fixed),
+    );
+    let bank_budget = ledger.estimate().bank_budget();
+    assert_eq!(bank_budget, VRAM - RESERVE);
+
+    // Physically allocate one 1 GiB state pool block (`HistoryState`), holding
+    // a 512 MiB `RequestSlot` inside it so 512 MiB remains as spare granules.
+    ledger.change(|_| {
+        pools.state.took(&pools.state.change(), GB, Pageable);
+    });
+    let slot = ledger
+        .change(|keeping| ledger.claim_at(&keeping.claims(), None, CommittedKind::RequestSlot, 512 * MIB))
+        .expect("RequestSlot fits in HistoryState pool");
+    let bank_bytes = bank_budget - GB;
+    let bank = ledger
+        .cache(CacheKind::Bank, bank_bytes, Reclaim::Unbacked)
+        .expect("bank fills up to bank_budget");
+    assert_eq!(ledger.estimate().bank_free(), 0);
+    assert_eq!(ledger.estimate().free(), RESERVE);
+
+    // 1. Prefix fitting inside the state pool's already-allocated 512 MiB spare
+    //    granules admits cleanly even when `bank_free == 0`, with zero change
+    //    to `held()`!
+    let p1 = ledger
+        .cache_in_pool(CacheKind::Prefix, PoolClass::HistoryState, 512 * MIB, Reclaim::Unbacked)
+        .expect("prefix within spare pool granules must admit even when bank_free == 0");
+    assert_eq!(ledger.estimate().held(), bank_budget);
+    assert_eq!(ledger.estimate().cache_of(CacheKind::Prefix), 512 * MIB);
+
+    // 2. Additional prefix exceeding spare pool granules when `bank_free == 0`
+    //    MUST be refused instead of raiding the 512 MiB `budget - bank_budget`
+    //    CUDA reserve band.
+    assert!(
+        ledger
+            .cache_in_pool(CacheKind::Prefix, PoolClass::HistoryState, 160 * MIB, Reclaim::Unbacked)
+            .is_err(),
+        "cache_in_pool(Prefix) beyond pool spare must not raid budget - bank_budget reserve"
+    );
+    assert_eq!(ledger.estimate().held(), bank_budget);
+    assert_eq!(ledger.estimate().cache_of(CacheKind::Prefix), 512 * MIB);
+
+    ledger.change(|_| {
+        drop(p1);
+        drop(bank);
+        drop(slot);
+        pools.state.freed(&pools.state.change(), GB, Pageable);
+    });
+}

@@ -1044,7 +1044,7 @@ impl ExpertBank {
         let landed = self.slots();
         self.cache.fit(BankHolding::Experts, self.above_floor(BankTier::Bank, landed));
         if self.needs_rehome() {
-            self.rehome_and_fill_homes(ledgers).map_err(DomainError::invariant)?;
+            self.rehome_and_fill_homes(ledgers, true).map_err(DomainError::invariant)?;
         }
         Ok(landed)
     }
@@ -1104,7 +1104,7 @@ impl ExpertBank {
         let counts = &self.counts;
         let at = self.slots();
         if self.needs_rehome() && self.watcher.shared().in_gap() {
-            if self.rehome_and_fill_homes(ledgers).map_err(DomainError::invariant)? {
+            if self.rehome_and_fill_homes(ledgers, allow_grow).map_err(DomainError::invariant)? {
                 changed = true;
             }
         }

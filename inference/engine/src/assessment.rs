@@ -2093,6 +2093,7 @@ fn assess_mesh_pooled_fit(
                 lookup_disk_bytes: 0,
             },
             bank: None,
+            short_context_resident: true,
         };
         let request = AssessmentRequest {
             context_limit: tier,
@@ -2292,6 +2293,7 @@ fn build_pooled_streamed_mesh_fit(
             lookup_disk_bytes,
         },
         bank: Some(pooled_bank),
+        short_context_resident: false,
     };
     let summary = build_mesh_summary_with_weights(
         structure,
@@ -5398,6 +5400,7 @@ mod tests {
                 lookup_disk_bytes: 0,
             },
             bank: None,
+            short_context_resident: true,
         };
         let (summary, speedup) = evaluate_mesh_summary_for_fit(
             &prepared,
