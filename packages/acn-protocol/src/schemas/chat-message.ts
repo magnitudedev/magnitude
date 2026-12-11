@@ -1,6 +1,7 @@
 import { Array as Arr, DateTime, Option, Schema } from "effect"
 import { ModelLoadDetails } from "@magnitudedev/icn-protocol/schemas"
 import { Millis, optional, tagged } from "./codec"
+import { ChatImage } from "./attachments"
 import { MessageId } from "./identifier"
 import {
   type ResponseFailure,
@@ -37,7 +38,13 @@ export const appendOutput = (
     : Arr.append(content, part)
 }
 
-export const ChatUserMessage = tagged("user", { id: MessageId, text: Schema.String, time: Millis })
+export const ChatUserMessage = tagged("user", {
+  id: MessageId,
+  text: Schema.String,
+  time: Millis,
+  /** The images the message carried, as it stored them. */
+  images: optional(Schema.Array(ChatImage)),
+})
 export type ChatUserMessage = typeof ChatUserMessage.Type
 
 /** How a response ended, as observed. */
