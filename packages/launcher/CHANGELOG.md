@@ -1,5 +1,17 @@
 # @magnitudedev/cli
 
+## 0.3.27
+
+### Patch Changes
+
+- [`b51824f`](https://github.com/magnitudedev/magnitude/commit/b51824f33e0c196bf4bd8b2e761dfff007479efa) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Replace the 2-second `notify::PollWatcher` on Windows with a native IOCP `ReadDirectoryChangesW` watcher that opens watched directories in O(1) without directory traversal, passes `lpBytesReturned = NULL` for async calls, and drains all pending overlapped I/O via `CancelIoEx` before teardown; share a single ignored-directory predicate across model discovery and filesystem watching to skip OS volume/system directories (`$RECYCLE.BIN`, `System Volume Information`, `$WinREAgent`, `Config.Msi`, `Recovery`, `lost+found`) and hidden dot-directories; cap total visited entries during recursive model scans; offload async `rewatch()` setup via `spawn_blocking`; and stop `openLogFile` from appending past `maxBytes` when both rename and in-place truncate fail under an external file lock ([#502](https://github.com/magnitudedev/magnitude/issues/502)).
+
+- [`aa440ce`](https://github.com/magnitudedev/magnitude/commit/aa440ce9c1bf4c45e8c35a43bb03b587408ac9ac) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Fix Linux discrete Vulkan model load refusal under default `RLIMIT_MEMLOCK` (8 MiB under `systemd --user` and non-root containers) by removing POSIX `RLIMIT_MEMLOCK` clamping from `Device::host_tier_headroom()` and removing the dead `RLIMIT_MEMLOCK` probe/diagnostic, since neither Vulkan (`vkAllocateMemory` on `HOST_VISIBLE`/GTT heaps) nor CUDA (`cuMemHostRegister_v2`) uses POSIX `mlock(2)` ([#511](https://github.com/magnitudedev/magnitude/issues/511)).
+
+- [`0c9c5b9`](https://github.com/magnitudedev/magnitude/commit/0c9c5b97bde1026b02dab5a884f28ab105675e8e) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Eliminate reasoning/content grammar ambiguities across the differential autoparser (`GLM-5.3-Flash`, `Laguna-S-2.1`, `Qwen3`, delimiter-only templates) and the `Ministral 3`, `MiniMax-M3`, and `DeepSeek` specialized parsers so recursive tool schemas (such as `"arguments": {"type": "object"}`) certify with zero character-level lexemes instead of degrading to character-level Earley rules and overflowing llguidance's 50,000-item mask limit ([#512](https://github.com/magnitudedev/magnitude/issues/512)).
+
+- [#513](https://github.com/magnitudedev/magnitude/pull/513) [`4e3e04b`](https://github.com/magnitudedev/magnitude/commit/4e3e04bfeafc065a2ed735df699c3e82cd05fbd9) Thanks [@same-pxt](https://github.com/same-pxt)! - Size Metal grouped routed-expert `tables` scratch by `min(max(E, X), B)` rather than `min(E, B)` so bounded-window streamed prefill (`window_slots < widest`) with `PACK` or `INT8` forms does not overflow `tables` into adjacent `NativeGraph` workspace buffers and corrupt activations into non-finite logits.
+
 ## 0.3.26
 
 ### Patch Changes
