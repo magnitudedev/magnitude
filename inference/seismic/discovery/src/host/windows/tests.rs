@@ -292,7 +292,8 @@ fn without_the_records_the_processors_are_flat() {
             PciLocation {
                 domain: 0,
                 bus: 0,
-                device: 0
+                device: 0,
+                function: 0,
             }
         ),
         HostNode::Any

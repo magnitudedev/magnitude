@@ -401,7 +401,7 @@ fn every_streamed_record_converts_on_the_host_as_its_reference() {
             continue;
         }
         let manifest = target_manifest(component.file(), &target, identity);
-        for backend in BackendName::ALL {
+        for backend in BackendName::GRAPH_BACKENDS {
             let load = plain_load(&manifest, &definition, backend)
                 .unwrap_or_else(|error| panic!("{name}: its plain load plans on {}: {error}", backend.as_str()));
             let substrate = match recorded_substrate(&definition, backend) {
@@ -825,7 +825,7 @@ fn plan_and_charge_separate_draft(
             proposals,
             widths: crate::DraftWidths::Adaptive,
         };
-        for backend in BackendName::ALL {
+        for backend in BackendName::GRAPH_BACKENDS {
             let context = format!("{draft_file} {}", backend.as_str());
             let layout = resident_layout(ExecutionPath::Native, backend);
             let load = ModelLoadPlan::derive(&manifest, &definition, selection, layout, method, LIMITS)
@@ -1064,7 +1064,7 @@ fn every_catalog_variant_lists_kernels_over_every_finalized_readout() {
                     head,
                     vision: projector.is_some(),
                 };
-                for backend in BackendName::ALL {
+                for backend in BackendName::GRAPH_BACKENDS {
                     let context = format!("{context} {method} {}", backend.as_str());
                     let progressive =
                         crate::programs::graph::readout::reads_progressive_heads(backend).unwrap();

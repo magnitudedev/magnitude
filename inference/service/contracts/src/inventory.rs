@@ -124,6 +124,7 @@ mod schema {
         Metal,
         Cuda,
         Vulkan,
+        Hip,
     }
 
     /// One piece of hardware, with every executor that views it.
@@ -209,6 +210,7 @@ mod schema {
         MetalRecommendedWorkingSet,
         MetalWorkingSetUnallocated,
         CudaTotalMemory,
+        HipTotalMemory,
         CudaUsableMemory,
         CudaFree,
         VulkanHeap,

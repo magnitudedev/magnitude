@@ -95,7 +95,7 @@ pub(crate) fn normalize_os(os_build: &str) -> String {
 pub(crate) fn normalize_driver(backend: BackendName, driver: &str) -> String {
     match backend {
         BackendName::Metal | BackendName::Cpu => normalize_os(driver),
-        BackendName::Cuda => driver.trim().to_owned(),
+        BackendName::Cuda | BackendName::Hip => driver.trim().to_owned(),
         BackendName::Vulkan => normalize_vulkan_driver(driver),
     }
 }

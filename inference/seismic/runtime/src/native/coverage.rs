@@ -302,6 +302,7 @@ const VULKAN_WIDE: seismic_vulkan::FormationTarget = seismic_vulkan::FormationTa
 impl Former {
     fn open(backend: BackendName) -> Result<Self, CoverageError> {
         match backend {
+            BackendName::Hip => Err(CoverageError::ToolchainUnavailable("HIP uses the native LFM2 decoder".into())),
             BackendName::Vulkan => Ok(Self::Vulkan),
             BackendName::Cuda => {
                 let floor = u32::from(seismic_cuda::ComputeCapability::SM80.major) * 10

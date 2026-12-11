@@ -38,6 +38,7 @@ pub fn execution_backend(backend: BackendName) -> ExecutionBackend {
         BackendName::Metal => ExecutionBackend::Metal,
         BackendName::Cuda => ExecutionBackend::Cuda,
         BackendName::Vulkan => ExecutionBackend::Vulkan,
+        BackendName::Hip => ExecutionBackend::Hip,
     }
 }
 
@@ -130,6 +131,7 @@ pub fn reported_by(by: ReportedBy) -> HardwareReportedBy {
         ReportedBy::MetalRecommendedWorkingSet => HardwareReportedBy::MetalRecommendedWorkingSet,
         ReportedBy::MetalWorkingSetUnallocated => HardwareReportedBy::MetalWorkingSetUnallocated,
         ReportedBy::CudaTotalMemory => HardwareReportedBy::CudaTotalMemory,
+        ReportedBy::HipTotalMemory => HardwareReportedBy::HipTotalMemory,
         ReportedBy::CudaUsableMemory | ReportedBy::DxgiLocalBudget => {
             HardwareReportedBy::CudaUsableMemory
         }

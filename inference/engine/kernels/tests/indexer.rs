@@ -766,6 +766,7 @@ fn native(device: &Device, case: &Case) -> Outcome {
 fn trig(backend: BackendName) -> f64 {
     let ulp = 2.0 * Float::F32.unit();
     match backend {
+        seismic::BackendName::Hip => unreachable!("HIP has its own decoder kernel tests"),
         BackendName::Cpu => ulp,
         BackendName::Cuda => 2.0 * ulp,
         BackendName::Metal | BackendName::Vulkan => 2f64.powi(-11),

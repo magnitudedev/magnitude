@@ -262,6 +262,7 @@ fn reports(
         cpu,
         metal: Vec::new(),
         cuda: Vec::new(),
+        hip: Vec::new(),
         vulkan: Vec::new(),
         adapters: Vec::new(),
         volumes: Vec::new(),

@@ -1152,7 +1152,7 @@ pub(crate) mod tests {
     fn census_decode_demand_runs_on_every_backend() {
         let definition = crate::planning::fixtures::fixture_definition();
         let manifest = crate::planning::fixtures::fixture_manifest(&definition);
-        for backend in BackendName::ALL {
+        for backend in BackendName::GRAPH_BACKENDS {
             let load = ModelLoadPlan::derive(
                 &manifest,
                 &definition,

@@ -108,6 +108,8 @@ pub(crate) fn gather(paths: &[PathBuf], store: &dyn ArtifactStore) -> Result<Gat
     tracing::debug!(device_count = cuda.len(), "finished CUDA device discovery");
 
     #[cfg(not(target_os = "macos"))]
+    let mut pci_uuids = Vec::new();
+    #[cfg(not(target_os = "macos"))]
     let vulkan = {
         tracing::debug!("starting Vulkan device discovery");
         let described = seismic_vulkan::topology::describe(&mut diagnostics);
@@ -119,6 +121,7 @@ pub(crate) fn gather(paths: &[PathBuf], store: &dyn ArtifactStore) -> Result<Gat
             .into_iter()
             .map(|(mut report, _, pci)| {
                 if let Some(location) = pci {
+                    pci_uuids.push((location, report.uuid));
                     report.host_node = host::device_node(&host::LiveSys, location);
                     report.memory.drm = host::device_drm_memory(&host::LiveSys, location);
                 }
@@ -139,6 +142,35 @@ pub(crate) fn gather(paths: &[PathBuf], store: &dyn ArtifactStore) -> Result<Gat
         });
         Vec::new()
     };
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    let hip = match seismic_hip::discover() {
+        Ok(devices) => devices.into_iter().map(|device| {
+            let pci = pci_uuids.iter().filter(|(loc, _)| device.pci.eq_ignore_ascii_case(
+                &format!("{:04x}:{:02x}:{:02x}.{:x}", loc.domain, loc.bus, loc.device, loc.function)))
+                .collect::<Vec<_>>();
+            let (physical_uuid, host_node) = match pci.as_slice() {
+                [(loc, uuid)] => (*uuid, host::device_node(&host::LiveSys, *loc)),
+                _ => (device.uuid, HostNode::Any),
+            };
+            let admission = if device.architecture.split(':').next() == Some("gfx1201") {
+                seismic_hip::compiler_available()
+            } else { Err(format!("HIP decoder has not qualified target {}", device.architecture)) };
+            seismic_topology::HipReport {
+                uuid: device.uuid, physical_uuid, name: device.name,
+                target: format!("HIP {} {} {}", device.runtime, device.architecture, device.pci),
+                total: device.global_memory as u64, integrated: device.integrated, host_node, admission,
+            }
+        }).collect(),
+        Err(message) => {
+            diagnostics.push(seismic_topology::Diagnostic {
+                source: seismic_topology::DiagnosticSource::Backend(seismic_topology::BackendName::Hip), message,
+            });
+            Vec::new()
+        }
+    };
+    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+    let hip = Vec::new();
 
     #[cfg(windows)]
     let adapters = {
@@ -193,6 +225,7 @@ pub(crate) fn gather(paths: &[PathBuf], store: &dyn ArtifactStore) -> Result<Gat
             cpu,
             metal,
             cuda,
+            hip,
             vulkan,
             adapters,
             volumes,

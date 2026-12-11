@@ -8,6 +8,7 @@ license.workspace = true
 magnitude-source-identity = { path = "source-identity" }
 
 [dependencies]
+magnitude-executor-hip = { path = "executor/hip" }
 magnitude-service-utils.workspace = true
 magnitude-artifacts = { path = "artifacts" }
 magnitude-chat = { path = "chat" }
@@ -56,6 +57,9 @@ harness = false
 [[test]]
 name = "assessment_memory"
 harness = false
+
+[target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dependencies]
+seismic-hip.workspace = true
 
 [dev-dependencies]
 # Equality of header values, for the tests that compare them.

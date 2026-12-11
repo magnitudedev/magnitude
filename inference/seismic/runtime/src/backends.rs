@@ -249,7 +249,7 @@ pub fn unmeasured_graph_cost(backend: seismic_lang::registry::BackendName) -> Gr
         BackendName::Vulkan => seismic_vulkan::UNMEASURED_GRAPH_COST,
         #[cfg(target_os = "macos")]
         BackendName::Vulkan => unreachable!("no Vulkan executor is discovered on macOS"),
-        BackendName::Cpu | BackendName::Metal => GraphCost::None,
+        BackendName::Cpu | BackendName::Metal | BackendName::Hip => GraphCost::None,
     }
 }
 
@@ -275,6 +275,7 @@ pub(crate) fn open(
     // a program (graph cost, the analytical context), which forms through
     // them.
     let (kind, programs) = match selector {
+        ExecutorSelector::Hip { .. } => return Err(OpenError::Unavailable { selector, reason: "native HIP executes dense LFM2 through the HIP decoder; generic Seismic graphs are unavailable".into() }),
         ExecutorSelector::HostCpu => {
             let seismic_cpu::OpenedCpu {
                 service,

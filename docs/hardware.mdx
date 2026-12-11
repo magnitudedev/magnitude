@@ -12,7 +12,8 @@ Magnitude measures your machine and recommends models that run well on it. Start
 | Apple Silicon Mac | Metal GPU acceleration |
 | Intel Mac | CPU |
 | Windows x64 | CPU, supported NVIDIA CUDA GPUs, or supported Vulkan GPUs |
-| Linux x64 or ARM64 | CPU, supported NVIDIA CUDA GPUs, or supported Vulkan GPUs |
+| Linux x64 | CPU, supported NVIDIA CUDA or Vulkan GPUs, or native HIP for qualified Radeon models |
+| Linux ARM64 | CPU, supported NVIDIA CUDA GPUs, or supported Vulkan GPUs |
 
 See [macOS](/installation/macos), [Windows](/installation/windows), and [Linux](/installation/linux) for OS requirements and installers. In [Docker](/installation/docker), containers reach NVIDIA GPUs through the NVIDIA Container Toolkit and AMD and Intel GPUs through Vulkan. On any Mac, Docker runs containers in a Linux virtual machine that can't reach the Apple GPU, so the container runs models on the CPU; use the [macOS app](/installation/macos) for GPU speed.
 
@@ -30,9 +31,15 @@ On Linux and Windows, Magnitude uses CUDA on NVIDIA GPUs from the Ampere generat
 nvidia-smi
 ```
 
+## Native HIP on Radeon
+
+On Linux x64, Magnitude can run dense LFM2 and routed Qwen4Exp text models through the ROCm 7 HIP runtime and HIPRTC. Single-card tests on a Radeon AI PRO R9700 covered LFM2.5-1.2B-Instruct Q4_K_M and the two-shard Qwen3.8-Flash-Next GSQ-RCO IQ3_XXS model. The Qwen test used a 4,096-token context and one active sequence. The HIP executor reads PLE rows and routed experts from the GGUF files on demand.
+
+With the model loaded, run `magnitude hardware` to confirm `HIP acceleration · in use`. The standalone engine accepts `--device hip` or `hip:<UUID>`.
+
 ## AMD, Intel, and other Vulkan GPUs
 
-On Linux and Windows, Magnitude uses Vulkan 1.1 or later for other GPUs. Use your system's graphics driver and Vulkan runtime. Magnitude does not use ROCm.
+Magnitude also supports Vulkan compute on compatible AMD and Intel GPUs on Linux and Windows. The Vulkan loader and device must support version 1.3 or later and the engine's required compute features. On Linux, Radeon cards can use the Mesa RADV driver. Run `magnitude hardware` while the service is running to check the selected card for `Vulkan acceleration · in use`. This path works without a ROCm installation.
 
 ## CPU only
 

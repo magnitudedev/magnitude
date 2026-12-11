@@ -185,7 +185,7 @@ impl Devices {
             #[cfg(target_os = "macos")]
             ExecutorSelector::Vulkan { .. } => unreachable!("this build discovers no Vulkan executor"),
             // Their backends declare no probes.
-            ExecutorSelector::HostCpu | ExecutorSelector::Metal { .. } | ExecutorSelector::Cuda { .. } => {
+            ExecutorSelector::HostCpu | ExecutorSelector::Metal { .. } | ExecutorSelector::Cuda { .. } | ExecutorSelector::Hip { .. } => {
                 Ok(crate::probes::ProbeRun::default())
             }
         }

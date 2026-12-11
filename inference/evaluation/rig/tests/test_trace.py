@@ -97,6 +97,30 @@ def test_linux_grouping():
     assert linux_group("acpitz") == "other"
 
 
+def test_amdgpu_trace_and_inventory_use_physical_devices(tmp_path, monkeypatch):
+    driver = tmp_path / "drivers/amdgpu"
+    driver.mkdir(parents=True)
+    device = tmp_path / "pci/0000:c3:00.0"
+    device.mkdir(parents=True)
+    (device / "driver").symlink_to(driver)
+    (device / "product_name").write_text("AMD Radeon AI PRO R9700\n")
+    (device / "mem_info_vram_total").write_text("32061259776\n")
+    (device / "mem_info_vram_used").write_text("1048576\n")
+    for node in ("card4", "card4-DP-1", "renderD131"):
+        path = tmp_path / "drm" / node
+        path.mkdir(parents=True)
+        (path / "device").symlink_to(device)
+    monkeypatch.setattr("magnitude_rig.host.probes.nvidia_smi", lambda: None)
+    key = "gpu:0000:c3:00.0"
+    probe = LinuxProbe(tmp_path)
+    reading = probe.read()
+    assert reading.memory_bytes[key] == {"used": 1048576, "total": 32061259776}
+    assert key not in reading.utilization_pct
+    (device / "gpu_busy_percent").write_text("7\n")
+    assert probe.read().utilization_pct[key] == 7
+    assert facts._amdgpu_gpus(tmp_path) == [facts.Gpu("AMD Radeon AI PRO R9700", None, 32061259776)]
+
+
 def test_local_hardware_facts_are_typed_with_explicit_errors():
     record = facts.capture("alias-x").to_json()
     assert record["alias"] == "alias-x"

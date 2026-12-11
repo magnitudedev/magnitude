@@ -85,7 +85,7 @@ mod tests {
         let bundle = std::path::PathBuf::from(
             std::env::var_os("MAGNITUDE_CATALOG_BUNDLE").expect("set MAGNITUDE_CATALOG_BUNDLE"),
         );
-        let unsupported = BackendName::ALL
+        let unsupported = BackendName::GRAPH_BACKENDS
             .into_iter()
             .flat_map(|backend| {
                 catalog_kernel_requests(&bundle, backend)

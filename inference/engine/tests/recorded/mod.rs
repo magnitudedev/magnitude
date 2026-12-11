@@ -27,7 +27,7 @@ fn rtx3090_graph_cost(backend: BackendName) -> seismic::GraphCost {
     match backend {
         BackendName::Cuda => seismic::GraphCost::Pooled { graph: 92_663, launch: 8_102, granule: 2 << 20 },
         BackendName::Vulkan => seismic::GraphCost::Chunked { launch: 0, chunk: 256 << 10 },
-        BackendName::Metal | BackendName::Cpu => panic!("the RTX 3090 host's graphs are CUDA's or Vulkan's"),
+        BackendName::Hip | BackendName::Metal | BackendName::Cpu => panic!("the RTX 3090 host's graphs are CUDA's or Vulkan's"),
     }
 }
 

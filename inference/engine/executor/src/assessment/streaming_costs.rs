@@ -1696,7 +1696,7 @@ impl GraphMemory {
         match backend {
             seismic::BackendName::Cuda => &["graph", "launch", "granule"],
             seismic::BackendName::Vulkan => &["launch", "chunk"],
-            seismic::BackendName::Cpu | seismic::BackendName::Metal => &[],
+            seismic::BackendName::Cpu | seismic::BackendName::Metal | seismic::BackendName::Hip => &[],
         }
     }
 
@@ -1729,7 +1729,7 @@ impl GraphMemory {
         Ok(Some(match (backend, values.as_slice()) {
             (seismic::BackendName::Cuda, &[graph, launch, granule]) => seismic::GraphCost::Pooled { graph, launch, granule },
             (seismic::BackendName::Vulkan, &[launch, chunk]) => seismic::GraphCost::Chunked { launch, chunk },
-            (seismic::BackendName::Cpu | seismic::BackendName::Metal, &[]) => seismic::GraphCost::None,
+            (seismic::BackendName::Cpu | seismic::BackendName::Metal | seismic::BackendName::Hip, &[]) => seismic::GraphCost::None,
             (backend, _) => unreachable!("{backend:?}'s graph memory holds its terms"),
         }))
     }

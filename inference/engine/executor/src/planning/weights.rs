@@ -5916,7 +5916,7 @@ mod stored_table_tests {
             }];
             let index = TensorIndex::new(&inventory);
             let descriptor = WeightDescriptor::stored("ngram", [ROWS, 160]);
-            for backend in BackendName::ALL {
+            for backend in BackendName::GRAPH_BACKENDS {
                 let mut out = Vec::new();
                 push_stored_table(
                     &mut out,
@@ -6055,7 +6055,7 @@ mod stored_table_tests {
             offset += tensor.nbytes;
         }
         manifest.target.files[0].size = offset;
-        for backend in BackendName::ALL {
+        for backend in BackendName::GRAPH_BACKENDS {
             let load = ModelLoadPlan::derive(
                 &manifest,
                 &definition,
@@ -6422,7 +6422,7 @@ mod scale_grid_tests {
     #[test]
     fn mxfp8_is_planned_and_measured_on_every_backend() {
         let (descriptor, inventory) = gridded([32, 32]);
-        for backend in BackendName::ALL {
+        for backend in BackendName::GRAPH_BACKENDS {
             let layout = backend.resident_layout();
             let resident = Element::stored("mxfp8g32", layout).unwrap();
             let planned = plan(&inventory, &descriptor, layout);
@@ -6500,7 +6500,7 @@ mod scale_grid_tests {
             },
         ];
         let path = gguf(&[UE8M0_WEIGHT, f32_weights[0], f32_weights[1]], "mixed");
-        for backend in BackendName::ALL {
+        for backend in BackendName::GRAPH_BACKENDS {
             let layout = backend.resident_layout();
             let (plan, values) = import(&path, layout, &UE8M0_WEIGHT).unwrap();
             assert_eq!(plan.resident, Element::stored("mxfp8g32", layout).unwrap(), "{backend:?}");
@@ -6861,7 +6861,7 @@ mod scale_grid_tests {
             .collect();
         let index = TensorIndex::new(&inventory);
 
-        for backend in BackendName::ALL {
+        for backend in BackendName::GRAPH_BACKENDS {
             let layout = resident_layout(ExecutionPath::Native, backend);
             let form = ResidentForm {
                 activation: DType::BF16,

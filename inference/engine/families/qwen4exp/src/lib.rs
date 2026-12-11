@@ -291,9 +291,12 @@ fn block(
                 extensions.reads(geometry, &mut weight, extensions.blocks[layer as usize])?;
             Operator::Attention(Box::new(attention))
         }
-        MixerKind::Recurrent => Operator::GatedDelta(Box::new(
-            geometry.gated_delta(tensors, prefix, GateFunction::Sigmoid)?,
-        )),
+        MixerKind::Recurrent => {
+            let mut delta = geometry.gated_delta(tensors, prefix, GateFunction::Sigmoid)?;
+            // The Qwen4 GDN reference adds epsilon to the sum of squares.
+            delta.key_norm_epsilon = geometry.epsilon;
+            Operator::GatedDelta(Box::new(delta))
+        }
     };
     let attn_site = extensions.site(geometry, tensors, prefix, "hc_attn", true)?;
     let ffn_site = extensions.site(geometry, tensors, prefix, "hc_ffn", true)?;

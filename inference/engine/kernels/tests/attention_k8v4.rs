@@ -682,6 +682,7 @@ fn lane_admits(geometry: Geometry, slices: u64, limit: u64) -> bool {
 fn decode_configs(backend: BackendName, geometry: Geometry) -> Vec<Vec<(&'static str, u64)>> {
     let group = geometry.g;
     match backend {
+        seismic::BackendName::Hip => unreachable!("HIP has its own decoder kernel tests"),
         // The last configuration slices the query group as finely as the
         // group and the warps admit.
         BackendName::Cuda => {

@@ -108,7 +108,7 @@ pub fn describe(diagnostics: &mut Vec<Diagnostic>) -> Vec<(CudaReport, Option<Pc
                 )),
                 peers,
             },
-            Some(PciLocation { domain, bus, device }),
+            Some(PciLocation { domain, bus, device, function: 0 }),
         ));
     }
     tracing::debug!(device_count = reports.len(), "described CUDA topology");

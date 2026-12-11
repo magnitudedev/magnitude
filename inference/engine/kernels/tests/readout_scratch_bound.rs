@@ -107,6 +107,7 @@ fn wide_vocab_readout_prunes_dead_split_k_scratch_across_gpu_backends() {
 
     for device in &targets {
         let (max_project, max_head) = match device.backend {
+            seismic::BackendName::Hip => unreachable!("HIP has its own decoder kernel tests"),
             BackendName::Metal => (MAX_METAL_NON_PARTIALS_SCRATCH, MAX_METAL_NON_PARTIALS_SCRATCH),
             BackendName::Vulkan | BackendName::Cuda => {
                 (MAX_VULKAN_CUDA_HEAD_SCRATCH, MAX_VULKAN_CUDA_HEAD_SCRATCH)

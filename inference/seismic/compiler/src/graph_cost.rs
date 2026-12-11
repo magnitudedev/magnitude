@@ -26,7 +26,7 @@ use seismic_lang::registry::BackendName;
 pub const fn argument_bytes(backend: BackendName, buffers: u64, words: u64) -> u64 {
     match backend {
         BackendName::Vulkan => (8 * (buffers + 1) + words).next_multiple_of(16),
-        BackendName::Cuda | BackendName::Metal | BackendName::Cpu => 0,
+        BackendName::Cuda | BackendName::Metal | BackendName::Cpu | BackendName::Hip => 0,
     }
 }
 

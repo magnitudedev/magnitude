@@ -291,6 +291,8 @@ pub enum ColdSource {
 /// Why a streamed plan reads every cold expert from the model file.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FileOnly {
+    /// A file-backed executor reads directly into a bounded staging buffer.
+    OnDemand,
     /// Unified memory: device storage is host RAM, so the bank is the one
     /// store, and its misses land from the file straight into it.
     Unified,

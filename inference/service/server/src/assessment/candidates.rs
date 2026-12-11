@@ -1883,7 +1883,7 @@ impl ManagedModelCandidates {
                 .prepare_material(environment, target, drafter, method)
                 .await?;
             let context = match prepared.as_ref() {
-                PreparedModelAssessment::Planned { facts, .. } => facts.context_limit,
+                PreparedModelAssessment::Planned { facts, .. } | PreparedModelAssessment::Hip { facts, .. } => facts.context_limit,
                 PreparedModelAssessment::Unsupported { .. } => fallback_context,
             };
             let tiers_override = tiers_for_choice(&prepared, context_choice)?;
@@ -1968,7 +1968,7 @@ impl ManagedModelCandidates {
                     .as_ref()
                     .and_then(|package| package.properties.maximum_context_length)
                     .unwrap_or_default(),
-                PreparedModelAssessment::Planned { .. } => 0,
+                PreparedModelAssessment::Planned { .. } | PreparedModelAssessment::Hip { .. } => 0,
             };
             Ok((prepared, fallback_context))
         } else {

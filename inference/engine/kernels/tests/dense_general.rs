@@ -228,6 +228,7 @@ fn mappings(
 ) -> Vec<Mapping> {
     let split = |value| launches.split.then_some(entry("SPLIT", value));
     let mappings: Vec<Mapping> = match device.backend() {
+        seismic::BackendName::Hip => unreachable!("HIP has its own decoder kernel tests"),
         seismic::BackendName::Metal => [
             (4, 2, 32, 8, 2, 64, 64, 2),
             (16, 1, 16, 4, 4, 32, 128, 1),

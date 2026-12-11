@@ -50,11 +50,67 @@ pub fn now<F: std::future::Future>(future: F) -> F::Output {
 }
 
 impl ExecutionManifest {
+    /// The native HIP decoder owns one resident sequence on one device. Qualify
+    /// the model before preferring that device during automatic selection.
+    pub(crate) fn hip_executor(&self, catalog: &Devices) -> Result<Option<seismic::Executor>, String> {
+        use crate::options::{DeviceSelection, ResolvedMethod};
+        use magnitude_executor::platform::{select, DeviceRequest};
+
+        let request = self.primary_device_request();
+        if let DeviceSelection::Mesh(devices) = &self.device_selection {
+            if devices.len() > 1 && devices.iter().any(|d| d.backend() == BackendName::Hip) {
+                return Err("native HIP supports a single device per load".into());
+            }
+        }
+        let explicit = matches!(request, DeviceRequest::Backend(BackendName::Hip)
+            | DeviceRequest::Selector(ExecutorSelector::Hip { .. }));
+        if !explicit && (request != DeviceRequest::Automatic || !matches!(self.definition.family.0.as_str(), "lfm2" | "qwen4exp")) {
+            return Ok(None);
+        }
+
+        let topology = catalog.topology();
+        if !explicit && topology.executors().iter().any(|e| {
+            matches!(e.backend(), BackendName::Cuda | BackendName::Metal)
+                && matches!(e.availability(), seismic::Availability::Available)
+        }) {
+            return Ok(None);
+        }
+        let requested = if explicit { request } else { DeviceRequest::Backend(BackendName::Hip) };
+        let candidate = select(&topology, self.path, requested).map_err(|e| e.to_string()).and_then(|info| {
+            if self.model.method != ResolvedMethod::Plain || self.model.numerical_profile.is_some() {
+                return Err("native HIP requires plain execution with the default numerical profile".into());
+            }
+            if !self.model.kv_codec_automatic && self.model.kv_codec != magnitude_state::KvCodec::Dense {
+                return Err("native HIP requires the dense KV codec".into());
+            }
+            magnitude_executor_hip::required_bytes(&self.definition, &self.package.target.tensors)?;
+            Ok(info)
+        });
+        if explicit { candidate.map(Some) } else { Ok(candidate.ok()) }
+    }
+
     /// Preview a load of this manifest on `catalog`. Only the manifest is read, so a host that
     /// shares its host artifacts elsewhere can still preview.
     pub fn preview(&self, catalog: &Devices) -> Result<LoadPreview, PreviewError> {
         let _planning = seismic::PlanningSession::begin();
         let manifest = self;
+        if let Some(info) = self.hip_executor(catalog).map_err(internal)? {
+            let plan = magnitude_executor_hip::MemoryPlan::from_headers(&self.definition, &self.package.target.tensors)
+                .map_err(internal)?;
+            let context = self.definition.decoder.context_limit;
+            let topology = catalog.topology();
+            let store = topology.first_store(&info, seismic::Contract::DeviceOnly).ok_or_else(|| internal("HIP store unavailable"))?;
+            let capacity = topology.store(store).expect("device store").capacity().value;
+            let (required_bytes, _, _) = plan.placement(context, capacity, self.model.weight_bound.map(|b| b.bytes())).map_err(internal)?;
+            return Ok(LoadPreview {
+                context_tokens: self.definition.decoder.context_limit,
+                device: info.selector(),
+                devices: vec![info.selector()],
+                backend: BackendName::Hip,
+                required_bytes,
+                form: if plan.streaming.is_some() { PlanForm::Streamed } else { PlanForm::Whole },
+            });
+        }
         let selected = if !manifest.device_selection.is_single() {
             let candidates = crate::planning::select_mesh_devices(catalog, manifest)
                 .map_err(|error| PreviewError::from(classify_platform(error)))?;

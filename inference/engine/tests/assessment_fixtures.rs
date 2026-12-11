@@ -626,6 +626,7 @@ fn a_capped_streamed_load_fits_with_its_graphs_priced() {
         let policy = ModelPolicy { weight_bound: Some(WeightBound::Cap(6_890_894_474)), ..ModelPolicy::default() };
         let setup = rtx3090_setup(backend, ReleaseRate::of_machine(None), policy, standard_service_limits());
         let execution = match prepare_model_assessment(&package, &setup.structure) {
+            Ok(PreparedModelAssessment::Hip { .. }) => panic!("the recorded RTX 3090 fixture cannot select HIP"),
             Ok(PreparedModelAssessment::Planned { execution, .. }) => execution,
             Ok(PreparedModelAssessment::Unsupported { unsupported, .. }) => {
                 panic!("{backend:?}: Qwen3.6 35B streams on the RTX 3090 under the cap: {unsupported:?}")
@@ -719,6 +720,7 @@ fn a_weight_cap_grants_the_largest_bank_it_holds() {
     assert_eq!(weights(&bank, bank.floor(), bank.window_slots()), unpriced_floor);
     // The bank a cap grants, at the window the plan settles on for it.
     let granted = |cap: u64| match prepare(Some(cap)) {
+        PreparedModelAssessment::Hip { .. } => panic!("the recorded RTX 3090 fixture cannot select HIP"),
         PreparedModelAssessment::Planned { execution, .. } => {
             execution.draft().load().expert_bank().expect("a capped load streams").clone()
         }
@@ -772,6 +774,7 @@ fn a_linked_bank_streams_only_beside_its_tiers_landing_reserve() {
         prepare_model_assessment(&package, &setup.structure).unwrap_or_else(|error| panic!("operational failure: {error}"))
     };
     let draft = match prepare(None) {
+        PreparedModelAssessment::Hip { .. } => panic!("the recorded RTX 3090 fixture cannot select HIP"),
         PreparedModelAssessment::Planned { execution, .. } => execution.draft().clone(),
         PreparedModelAssessment::Unsupported { unsupported, .. } => panic!("Qwen3.6 35B streams on the RTX 3090 under the cap: {unsupported:?}"),
     };
@@ -809,6 +812,7 @@ fn a_linked_host_tier_holds_the_slots_host_memory_admits() {
         let prepared = prepare_model_assessment(&package, &setup.structure)
             .unwrap_or_else(|error| panic!("operational failure: {error}"));
         match prepared {
+            PreparedModelAssessment::Hip { .. } => panic!("the recorded RTX 3090 fixture cannot select HIP"),
             PreparedModelAssessment::Planned { execution, .. } => (setup, execution.definition().clone(), execution.draft().clone()),
             PreparedModelAssessment::Unsupported { unsupported, .. } => {
                 panic!("Qwen3.6 35B streams on the RTX 3090 under the cap: {unsupported:?}")

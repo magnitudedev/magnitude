@@ -479,7 +479,7 @@ const _: () = assert!(seismic_lang::cpu::CPU_Q8_BYTES % 4 == 0, "a Q8 block is w
 pub fn operand_carry_row_tile(backend: BackendName) -> u64 {
     match backend {
         BackendName::Cpu => seismic_lang::cpu::CPU_Q8_ROWS,
-        BackendName::Metal | BackendName::Cuda | BackendName::Vulkan => 1,
+        BackendName::Metal | BackendName::Cuda | BackendName::Vulkan | BackendName::Hip => 1,
     }
 }
 
@@ -1227,7 +1227,7 @@ impl NodeLaunches {
                 let mask = if static_launches >= 64 { u64::MAX } else { (1u64 << static_launches) - 1 };
                 Self::Mask(mask)
             }
-            BackendName::Vulkan | BackendName::Metal | BackendName::Cpu => Self::Count(static_launches as u64),
+            BackendName::Vulkan | BackendName::Metal | BackendName::Cpu | BackendName::Hip => Self::Count(static_launches as u64),
         }
     }
 
@@ -1620,7 +1620,7 @@ impl PlanShape {
     pub(crate) fn keyed(&self, backend: BackendName) -> u64 {
         match backend {
             BackendName::Cuda => self.layout,
-            BackendName::Vulkan | BackendName::Metal | BackendName::Cpu => self.identity,
+            BackendName::Vulkan | BackendName::Metal | BackendName::Cpu | BackendName::Hip => self.identity,
         }
     }
 }
@@ -1658,7 +1658,7 @@ pub fn recorded_census_of(
             timelines.iter().map(|&node| super::cuda::timeline_nodes(node)).sum::<u64>()
                 + u64::from(!nodes.is_empty() && upload_mirror),
         ),
-        BackendName::Vulkan | BackendName::Metal | BackendName::Cpu => (timelines.len() as u64, 0),
+        BackendName::Vulkan | BackendName::Metal | BackendName::Cpu | BackendName::Hip => (timelines.len() as u64, 0),
     };
     GraphCensus { graphs: 1 + graphs, launches: launches.launches + held, ..launches }
 }
@@ -1842,7 +1842,7 @@ fn recorded_census(
                 largest: 0,
             }
         }
-        BackendName::Vulkan | BackendName::Metal | BackendName::Cpu => GraphCensus {
+        BackendName::Vulkan | BackendName::Metal | BackendName::Cpu | BackendName::Hip => GraphCensus {
             graphs: 1 + timelines.len() as u64,
             ..launches
         },
@@ -5405,7 +5405,7 @@ impl NativeGraphPlan {
                     self.mirrors_upload(),
                 )
             }
-            BackendName::Vulkan | BackendName::Metal | BackendName::Cpu => self.recorded,
+            BackendName::Vulkan | BackendName::Metal | BackendName::Cpu | BackendName::Hip => self.recorded,
         }
     }
 

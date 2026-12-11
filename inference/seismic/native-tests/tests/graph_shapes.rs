@@ -105,6 +105,7 @@ fn a_chains_places_replay_their_shapes_graphs_bit_for_bit() {
         let places = PLACES as u64;
         let replayed = |recorded, updated| GraphReplays { recorded, updated };
         match backend {
+            seismic::BackendName::Hip => unreachable!("HIP has its own decoder kernel tests"),
             // A graph per place, recorded by the first chain, its places in
             // flight together, and updated to each chain's storage.
             BackendName::Cuda => {
@@ -303,6 +304,7 @@ fn interleaved_classes_slots_and_places_record_each_shape_once() {
             assert_eq!(read_f32(landed), values.iter().map(|value| 2.0 * value).collect::<Vec<_>>(), "{backend:?}");
         }
         let first = match backend {
+            seismic::BackendName::Hip => unreachable!("HIP has its own decoder kernel tests"),
             // The layout's graph for each of the chain's runs in flight at
             // once, which the decode steps reuse.
             BackendName::Cuda => PLACES as u64,
@@ -551,6 +553,7 @@ fn the_device_states_its_graph_cost() {
         let cost = device.graph_cost();
         eprintln!("graph cost {:?}: {cost:?}", device.backend());
         match device.backend() {
+            seismic::BackendName::Hip => unreachable!("HIP has its own decoder kernel tests"),
             BackendName::Cuda => assert!(matches!(cost, seismic::GraphCost::Pooled { .. }), "{cost:?}"),
             BackendName::Vulkan => assert!(matches!(cost, seismic::GraphCost::Chunked { .. }), "{cost:?}"),
             BackendName::Metal | BackendName::Cpu => assert_eq!(cost, seismic::GraphCost::None),

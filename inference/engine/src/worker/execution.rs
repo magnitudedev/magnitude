@@ -340,13 +340,13 @@ impl<F: ProgramFamily> Driven for ExecutionOwner<F> {
     }
 }
 
-struct HostFeatureReader<'a> {
+pub(super) struct HostFeatureReader<'a> {
     rows: Option<&'a FeatureRows>,
     boundary: Option<FeatureRef>,
 }
 
 impl<'a> HostFeatureReader<'a> {
-    fn empty() -> Self {
+    pub(super) fn empty() -> Self {
         Self {
             rows: None,
             boundary: None,

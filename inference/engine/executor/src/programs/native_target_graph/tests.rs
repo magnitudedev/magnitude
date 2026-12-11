@@ -1449,7 +1449,7 @@ mod sinkhorn_graph_tests {
         let codec = KvCodec::Dense;
         let selection = ComponentSelection { head: false, vision: false };
         let limits = crate::planning::fixtures::LIMITS;
-        for backend in BackendName::ALL {
+        for backend in BackendName::GRAPH_BACKENDS {
             let layout = resident_layout(ExecutionPath::Native, backend);
             let load = ModelLoadPlan::derive(&manifest, &definition, selection, layout, PlannedMethod::Plain, limits).unwrap();
             let capacity = ResourceCapacity { domain_bytes: 1 << 30, tensor_operations: crate::TensorOperations::Absent, allocations: seismic::NativeAllocations::EXACT };

@@ -2262,6 +2262,7 @@ dependencies = [
  "magnitude-chat",
  "magnitude-cost-model",
  "magnitude-executor",
+ "magnitude-executor-hip",
  "magnitude-family-common",
  "magnitude-family-contracts",
  "magnitude-family-dflash",
@@ -2285,6 +2286,7 @@ dependencies = [
  "quote",
  "seismic",
  "seismic-collectives",
+ "seismic-hip",
  "seismic-io",
  "seismic-threads",
  "serde",
@@ -2348,6 +2350,19 @@ dependencies = [
  "serde_json",
  "sha2 0.11.0",
  "tracing",
+]
+
+[[package]]
+name = "magnitude-executor-hip"
+version = "0.1.0"
+dependencies = [
+ "magnitude-artifacts",
+ "magnitude-executor",
+ "magnitude-family-contracts",
+ "magnitude-family-lfm2",
+ "magnitude-family-qwen4exp",
+ "magnitude-ggml",
+ "seismic-hip",
 ]
 
 [[package]]
@@ -4378,6 +4393,7 @@ dependencies = [
  "libc",
  "seismic-cpu",
  "seismic-cuda",
+ "seismic-hip",
  "seismic-io",
  "seismic-lang",
  "seismic-memory",
@@ -4409,6 +4425,15 @@ dependencies = [
  "seismic-estimator",
  "seismic-ir",
  "seismic-lang",
+]
+
+[[package]]
+name = "seismic-hip"
+version = "0.1.0"
+dependencies = [
+ "libloading",
+ "seismic-lang",
+ "seismic-native-target",
 ]
 
 [[package]]

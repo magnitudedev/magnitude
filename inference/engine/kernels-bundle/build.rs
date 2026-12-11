@@ -406,6 +406,7 @@ const fn entry_extension(backend: BackendName) -> &'static str {
         BackendName::Metal => "metal",
         BackendName::Cuda => "cu",
         BackendName::Vulkan => "comp",
+        BackendName::Hip => "hip",
     }
 }
 
@@ -415,6 +416,7 @@ const fn library_extension(backend: BackendName) -> &'static str {
         BackendName::Metal => "h",
         BackendName::Cuda => "cuh",
         BackendName::Vulkan => "glsl",
+        BackendName::Hip => "h",
     }
 }
 

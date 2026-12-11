@@ -41,7 +41,7 @@ pub fn costs() -> super::ExecutorCosts {
         interval: None,
         samples: 1,
     };
-    let mut formats = seismic::BackendName::ALL
+    let mut formats = seismic::BackendName::GRAPH_BACKENDS
         .into_iter()
         .flat_map(|backend| {
             let layout = crate::resident_layout(crate::ExecutionPath::Native, backend);

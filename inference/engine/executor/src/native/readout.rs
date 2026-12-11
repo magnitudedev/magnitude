@@ -242,7 +242,7 @@ mod tests {
     /// tied to its Q8_0 token embedding, without a device.
     #[test]
     fn every_backend_with_the_levels_admits_the_recipe() {
-        for backend in BackendName::ALL {
+        for backend in BackendName::GRAPH_BACKENDS {
             if !crate::programs::graph::readout::reads_progressive_heads(backend).unwrap() {
                 continue;
             }

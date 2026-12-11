@@ -1210,7 +1210,7 @@ pub(crate) fn fixture_ledgers(device: &seismic::Device, execution: &crate::Execu
 /// test.
 pub fn bank_backends() -> Vec<seismic::BackendName> {
     let catalog = seismic::Devices::discover(&[]).expect("devices are discovered");
-    seismic::BackendName::ALL.into_iter().filter(|&backend| available(&catalog, backend)).collect()
+    seismic::BackendName::GRAPH_BACKENDS.into_iter().filter(|&backend| available(&catalog, backend)).collect()
 }
 
 /// A fixture on `backend`'s device whose family holds a fake elastic bank

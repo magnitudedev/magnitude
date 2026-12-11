@@ -471,7 +471,8 @@ fn the_optional_sysctls_unreported_read_their_documented_values() {
             PciLocation {
                 domain: 0,
                 bus: 0,
-                device: 0
+                device: 0,
+                function: 0,
             }
         ),
         HostNode::Any

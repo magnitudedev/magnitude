@@ -229,6 +229,9 @@ pub fn in_process_priced<T>(
     let internal = |reason: String| LoadError::Internal { reason };
     let paths = vec![manifest.store().to_path_buf()];
     let catalog = seismic::Devices::discover(&paths).map_err(|error| internal(error.to_string()))?;
+    if manifest.hip_executor(&catalog).map_err(internal)?.is_some() {
+        return run();
+    }
     let mut jobs = InProcessJobs::of_load(&catalog, paths, manifest).map_err(internal)?;
     let has_jobs = jobs.is_some();
     match now(run_priced(
@@ -291,6 +294,7 @@ pub fn settle_load_measurements(manifest: &ExecutionManifest) -> Result<(), Load
     let catalog = Rc::new(
         seismic::Devices::discover(&paths).map_err(|error| internal(error.to_string()))?,
     );
+    if manifest.hip_executor(&catalog).map_err(internal)?.is_some() { return Ok(()); }
     request_load_points(&catalog, manifest, &package)?;
     let mut jobs = InProcessJobs::of_load(&catalog, paths, manifest)
         .map_err(internal)?

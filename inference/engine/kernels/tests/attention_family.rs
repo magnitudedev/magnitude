@@ -4771,6 +4771,7 @@ fn native_grouped_rows(
     // its row-bound extent WB.
     let shape = [("G", groups), ("K", inputs), ("N", outputs)];
     let statics = match device.backend() {
+        seismic::BackendName::Hip => unreachable!("HIP has its own decoder kernel tests"),
         BackendName::Cpu => statics,
         BackendName::Metal => shape
             .into_iter()

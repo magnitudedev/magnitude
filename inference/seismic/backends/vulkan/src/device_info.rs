@@ -1041,6 +1041,7 @@ pub(crate) fn describe(
             domain: pci_bus_info.pci_domain,
             bus: pci_bus_info.pci_bus,
             device: pci_bus_info.pci_device,
+            function: pci_bus_info.pci_function,
         }),
         memory,
         allocation,

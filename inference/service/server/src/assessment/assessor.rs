@@ -425,7 +425,7 @@ impl ModelAssessor {
                     | magnitude_artifacts::Error::DigestOfNonText),
                 ) => return Err(preparation_error(ModelAssessmentError::Artifact(error))),
             },
-            PreparedModelAssessment::Planned { .. } => 0,
+            PreparedModelAssessment::Planned { .. } | PreparedModelAssessment::Hip { .. } => 0,
         };
         Ok((prepared, fallback_context))
     }
@@ -654,7 +654,7 @@ pub(crate) async fn assess_rungs_prepared(
 ) -> Result<Option<(u32, Vec<ContextRungAssessment>)>, InventoryError> {
     let context_limit = match prepared.as_ref() {
         PreparedModelAssessment::Unsupported { .. } => return Ok(None),
-        PreparedModelAssessment::Planned { facts, .. } => facts.context_limit,
+        PreparedModelAssessment::Planned { facts, .. } | PreparedModelAssessment::Hip { facts, .. } => facts.context_limit,
     };
     let depths = performance_depths(context_limit);
     let engine_environment = Arc::clone(&environment);
@@ -677,7 +677,7 @@ pub(crate) fn tiers_for_choice(
     let ContextChoice::Fixed { tokens } = context_choice else {
         return Ok(None);
     };
-    let PreparedModelAssessment::Planned { facts, .. } = prepared else {
+    let (PreparedModelAssessment::Planned { facts, .. } | PreparedModelAssessment::Hip { facts, .. }) = prepared else {
         return Ok(None);
     };
     let valid = context_rungs(facts.context_limit);

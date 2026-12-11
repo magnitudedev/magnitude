@@ -16,6 +16,7 @@ pub enum ExecutorSelector {
     Cuda { uuid: [u8; 16] },
     /// The Vulkan device of this device UUID.
     Vulkan { uuid: [u8; 16] },
+    Hip { uuid: [u8; 16] },
 }
 
 impl ExecutorSelector {
@@ -26,6 +27,7 @@ impl ExecutorSelector {
             Self::Metal { .. } => BackendName::Metal,
             Self::Cuda { .. } => BackendName::Cuda,
             Self::Vulkan { .. } => BackendName::Vulkan,
+            Self::Hip { .. } => BackendName::Hip,
         }
     }
 }
@@ -37,6 +39,7 @@ impl fmt::Display for ExecutorSelector {
             Self::Metal { registry_id } => return write!(f, "metal:{registry_id:016x}"),
             Self::Cuda { uuid } => ("cuda", uuid),
             Self::Vulkan { uuid } => ("vulkan", uuid),
+            Self::Hip { uuid } => ("hip", uuid),
         };
         write!(f, "{backend}:")?;
         for (index, byte) in uuid.iter().enumerate() {
@@ -87,6 +90,7 @@ impl FromStr for ExecutorSelector {
         match backend {
             "cuda" => Ok(Self::Cuda { uuid }),
             "vulkan" => Ok(Self::Vulkan { uuid }),
+            "hip" => Ok(Self::Hip { uuid }),
             _ => Err(invalid()),
         }
     }

@@ -8262,6 +8262,7 @@ pub fn kernel_digest(
     }
     digest.update(format!("{specialization:?}").as_bytes());
     let dialect = match backend {
+        BackendName::Hip => return Err(declaration("HIP graph tuning is unavailable".into())),
         BackendName::Cpu => {
             let kernels = cpu.ok_or_else(|| {
                 declaration(format!(

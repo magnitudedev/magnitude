@@ -111,7 +111,7 @@ impl BackendSet {
         match backend {
             BackendName::Cpu => self.cpu,
             BackendName::Metal => self.metal,
-            BackendName::Cuda | BackendName::Vulkan => false,
+            BackendName::Cuda | BackendName::Vulkan | BackendName::Hip => false,
         }
     }
 }

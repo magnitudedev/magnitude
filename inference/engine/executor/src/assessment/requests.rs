@@ -338,6 +338,10 @@ fn walk_outstanding(topology: &DeviceTopology, executor: &Executor, store: &dyn 
 /// fixed per backend, and their samples share [`MEASUREMENT_SECONDS`](super::executor_costs::MEASUREMENT_SECONDS) of
 /// sampling ([`JobDeadlines`]).
 pub fn standing(topology: &DeviceTopology, executor: &Executor, storage: &Path) -> Result<Vec<PointRequest>, String> {
+    if executor.backend() == seismic::BackendName::Hip {
+        // The HIP decoder admits from resident buffer sizes and does not consume graph prices.
+        return Ok(Vec::new());
+    }
     let tiered = !topology.shared_ranges_lie_in_device_memory(executor);
     let memory = tiered.then(|| PointRequest::HostMemory { readers: MemoryCosts::readers(topology) });
     let site = match tiered {

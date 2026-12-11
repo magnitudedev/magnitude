@@ -176,10 +176,11 @@ pub enum HostNode {
     Any,
 }
 
-/// A PCI function's bus location (domain, bus, device; function 0).
+/// A PCI function's domain, bus, device and function numbers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct PciLocation {
     pub domain: u32,
     pub bus: u32,
     pub device: u32,
+    pub function: u32,
 }
