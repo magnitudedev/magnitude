@@ -55,7 +55,12 @@ pub struct Mtp {
     adaptive: Option<Arc<DraftLoad>>,
     /// Whether its generations decode in front passes ([`Self::fronting`]).
     fronting: bool,
-    defer_prefill_priming: Option<usize>,
+    /// Maximum rows any single `Operation::Head` emitted by this method may
+    /// carry (bound by the executor domain's `max_launch_rows`).
+    max_entry_rows: Option<usize>,
+    /// Whether non-closing prompt chunks defer host drafter priming until
+    /// prefill completes (e.g. drafter parked in host RAM or sharded mesh).
+    defer_prefill_priming: bool,
 }
 
 impl Mtp {
@@ -86,15 +91,23 @@ impl Mtp {
             },
             adaptive: None,
             fronting: false,
-            defer_prefill_priming: None,
+            max_entry_rows: None,
+            defer_prefill_priming: false,
         })
+    }
+    /// Cap every emitted `Operation::Head` to at most `max_entry_rows` rows
+    /// without deferring prompt-chunk priming.
+    pub fn with_max_entry_rows(mut self, max_entry_rows: usize) -> Self {
+        let cap = max_entry_rows.max(1);
+        self.max_entry_rows = Some(self.max_entry_rows.map_or(cap, |prev| prev.min(cap)));
+        self
     }
     /// Defer prompt-chunk drafter priming until target prefill completes,
     /// flushing in batches of at most `max_entry_rows` so the drafter can stay
     /// parked in host RAM during wide single-stream target prefill.
     pub fn with_deferred_prefill_priming(mut self, max_entry_rows: usize) -> Self {
-        self.defer_prefill_priming = Some(max_entry_rows.max(1));
-        self
+        self.defer_prefill_priming = true;
+        self.with_max_entry_rows(max_entry_rows)
     }
     /// Draft and verify `budget` each round; its generated width must fit
     /// this load.
@@ -165,7 +178,11 @@ impl Method for Mtp {
         checkpoint: Option<&MethodCheckpoint>,
     ) -> Result<Box<dyn MethodState>, String> {
         if self.fronting {
-            return Ok(Box::new(FrontState::restore(checkpoint)?));
+            return Ok(Box::new(FrontState::restore(
+                self.proposals,
+                self.max_entry_rows,
+                checkpoint,
+            )?));
         }
         Ok(Box::new(DrafterState::restore(
             self.drafter,
@@ -173,6 +190,7 @@ impl Method for Mtp {
             self.proposals,
             self.budget,
             self.adaptive.clone(),
+            self.max_entry_rows,
             self.defer_prefill_priming,
             checkpoint,
         )?))
@@ -725,18 +743,21 @@ pub(crate) struct DrafterState {
     round: RoundStage,
     history: HistoryState,
     suffix: SuffixTable,
-    defer_prefill_priming: Option<usize>,
+    max_entry_rows: Option<usize>,
+    defer_prefill_priming: bool,
     priming_draft_from: Option<usize>,
 }
 
 impl DrafterState {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn restore(
         drafter: Drafter,
         proposals: usize,
         max_verify_proposals: usize,
         budget: DraftBudget,
         adaptive: Option<Arc<DraftLoad>>,
-        defer_prefill_priming: Option<usize>,
+        max_entry_rows: Option<usize>,
+        defer_prefill_priming: bool,
         checkpoint: Option<&MethodCheckpoint>,
     ) -> Result<Self, String> {
         let checkpoint = match checkpoint {
@@ -799,6 +820,7 @@ impl DrafterState {
             round: RoundStage::Idle,
             history,
             suffix: SuffixTable::default(),
+            max_entry_rows,
             defer_prefill_priming,
             priming_draft_from: None,
         })
@@ -827,7 +849,7 @@ impl DrafterState {
         let HistoryState::OwnHistory { position, tail, .. } = &mut self.history else {
             return Ok(MethodEffects::default());
         };
-        let Some((to_enter, next_tail)) = tail.split_flush(keep, self.defer_prefill_priming)? else {
+        let Some((to_enter, next_tail)) = tail.split_flush(keep, self.max_entry_rows)? else {
             return Ok(MethodEffects::default());
         };
         let transaction = HeadTransaction::new(
@@ -880,7 +902,7 @@ impl MethodState for DrafterState {
     }
 
     fn priming_position(&self) -> Option<usize> {
-        if self.defer_prefill_priming.is_some() {
+        if self.defer_prefill_priming {
             return None;
         }
         // A drafter without history has no entry to draft behind a chunk.
@@ -1046,7 +1068,7 @@ impl MethodState for DrafterState {
                             pending,
                             open: OpenFeature::Host(last),
                         };
-                        if self.defer_prefill_priming.is_some() {
+                        if self.defer_prefill_priming {
                             return Ok(MethodEffects::default());
                         }
                         (0, draft_from)
@@ -1054,10 +1076,16 @@ impl MethodState for DrafterState {
                 }
             }
         };
-        if self.defer_prefill_priming.is_some() {
+        if self.defer_prefill_priming {
             self.priming_draft_from = Some(draft_from);
         }
-        self.flush(request, keep, HeadPhase::Priming { draft_from }, None)
+        let effects = self.flush(request, keep, HeadPhase::Priming { draft_from }, None)?;
+        if let HistoryState::OwnHistory { tail, .. } = &self.history {
+            if tail.pending_len() > keep {
+                self.priming_draft_from = Some(draft_from);
+            }
+        }
+        Ok(effects)
     }
 
     fn propose(&mut self, request: RequestId, selects: &[SelectSpec]) -> Propose {
@@ -1237,6 +1265,13 @@ impl MethodState for DrafterState {
                 }
             }
         };
+        let draft_entry_bound = match self.max_entry_rows {
+            Some(cap) => match self.drafter.form() {
+                DraftForm::Chained => entry_bound.min(cap.saturating_sub(generated.get().saturating_sub(1)).max(1)),
+                DraftForm::Block => entry_bound.min(cap),
+            },
+            None => entry_bound,
+        };
         let (position, device_pairs, host_pairs) = match &self.history {
             HistoryState::OwnHistory {
                 position,
@@ -1245,7 +1280,7 @@ impl MethodState for DrafterState {
             } => {
                 // Rounds that drafted nothing left their pairs pending: the drafter
                 // enters them now, then this round drafts from its anchor.
-                if rows.tokens.len() > entry_bound {
+                if rows.tokens.len() > draft_entry_bound {
                     let phase = self
                         .priming_draft_from
                         .map_or(HeadPhase::Generation, |draft_from| HeadPhase::Priming { draft_from });
@@ -1262,7 +1297,7 @@ impl MethodState for DrafterState {
                 tail: OwnHistoryTail::AnchoredDevice { tokens, features },
                 ..
             } => {
-                if tokens.len() > entry_bound {
+                if tokens.len() > draft_entry_bound {
                     let effects = self
                         .flush(request, 1, HeadPhase::Generation, Some(generated))
                         .expect("pending pairs slice by their own rows");

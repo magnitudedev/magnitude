@@ -2893,10 +2893,7 @@ impl<'a> Preparation<'a> {
         let Some(limits) = self.selection_limits else {
             return EVERY_ROW;
         };
-        let slot_bound = limits
-            .max_launch_slots
-            .min(limits.max_launch_rows)
-            .min(limits.max_drafting_slots);
+        let slot_bound = crate::programs::native_shared_head::shared_head_slot_bound(limits);
         let max_slots = magnitude_batching::row_classes(slot_bound)
             .last()
             .copied()
@@ -2914,18 +2911,13 @@ impl<'a> Preparation<'a> {
     fn head_served_bounds(&self, head_plan: &HeadProgramPlan) -> Option<(Range<u64>, Range<u64>)> {
         let limits = self.selection_limits?;
         let row_classes = magnitude_batching::row_classes(limits.max_launch_rows);
-        let max_rows = (*row_classes.last()?) as u64;
         let slot_bound = limits.max_launch_slots.min(limits.max_launch_rows);
         let slot_classes = magnitude_batching::row_classes(slot_bound);
         let method = self.method?;
         let model = self.tuning.model();
         let proposals = method.draft_rows();
         let fronts = model.load.chains_front();
-        let draft_row_bound = if head_plan.has_bank() {
-            max_rows.min(magnitude_kernels::constants::VERIFY_ROWS)
-        } else {
-            max_rows
-        };
+        let banked = head_plan.has_bank();
         let front_max = if fronts {
             row_classes
                 .iter()
@@ -2938,24 +2930,23 @@ impl<'a> Preparation<'a> {
         };
         let mut max_draft_slots = 0u64;
         let mut max_draft_rows = front_max;
-        for slots in slot_classes
-            .iter()
-            .map(|&slots| slots as u64)
-            .filter(|&slots| slots <= (limits.max_drafting_slots as u64).min(draft_row_bound))
-        {
+        for slots in slot_classes.iter().map(|&slots| slots as u64) {
+            let Some(entry_bound) = crate::programs::native_head::head_draft_entry_bound(
+                limits,
+                proposals,
+                banked,
+                slots,
+            ) else {
+                continue;
+            };
             max_draft_slots = max_draft_slots.max(slots);
-            let raw = (slots as usize)
-                .saturating_mul(proposals + 1)
-                .min(draft_row_bound as usize);
-            if let Some(entry_bound) = magnitude_batching::row_class(raw) {
-                if let Some(entry_max) = row_classes
-                    .iter()
-                    .map(|&rows| rows as u64)
-                    .filter(|&rows| rows >= slots && rows <= entry_bound as u64)
-                    .max()
-                {
-                    max_draft_rows = max_draft_rows.max(entry_max);
-                }
+            if let Some(entry_max) = row_classes
+                .iter()
+                .map(|&rows| rows as u64)
+                .filter(|&rows| rows >= slots && rows <= entry_bound)
+                .max()
+            {
+                max_draft_rows = max_draft_rows.max(entry_max);
             }
         }
         if max_draft_rows == 0 {
@@ -2973,15 +2964,11 @@ impl<'a> Preparation<'a> {
         let limits = self.selection_limits?;
         let model = self.tuning.model();
         let draft = model.definition.draft.as_ref()?;
-        let row_classes = magnitude_batching::row_classes(limits.max_launch_rows);
-        let max_rows = (*row_classes.last()?) as u64;
-        let block_row_bound = if draft_plan.has_bank() {
-            max_rows.min(magnitude_kernels::constants::VERIFY_ROWS)
-        } else {
-            max_rows
-        };
+        let method = self.method?;
+        let max_proposals = method.draft_rows();
+        let banked = draft_plan.has_bank();
         let slot_classes = magnitude_batching::row_classes(limits.max_drafting_slots);
-        let generated = self.method?.block_widths();
+        let generated = method.block_widths();
         let mut max_block_rows = 0u64;
         let mut max_output_rows = 0u64;
         let mut max_mask_outputs = 0u64;
@@ -2991,7 +2978,16 @@ impl<'a> Preparation<'a> {
             let mask_rows = block.saturating_sub(1);
             for &slots in &slot_classes {
                 let slots = slots as u64;
-                if slots * block <= block_row_bound {
+                if crate::programs::native_draft::draft_entry_bound(
+                    limits,
+                    max_proposals,
+                    draft,
+                    banked,
+                    slots,
+                    g as u64,
+                )
+                .is_some()
+                {
                     max_slots = max_slots.max(slots);
                     max_block_rows = max_block_rows.max(slots * block);
                     max_output_rows = max_output_rows.max(slots * (g as u64));

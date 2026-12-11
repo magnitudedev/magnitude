@@ -64,6 +64,12 @@ pub(crate) struct FrontState {
     /// The in-flight round work, if any: a target pass started from the
     /// level/skipped head, or a host head transaction entering pairs.
     round: FrontRound,
+    /// Proposal count bound of this fronting MTP head (sizes drafting entry
+    /// row classes to `proposals + 1`).
+    proposals: usize,
+    /// Maximum rows any single `Operation::Head` emitted by this state may
+    /// carry (bound by the executor domain's `max_launch_rows`).
+    max_entry_rows: Option<usize>,
 }
 
 /// The form of a pass ([`FrontState::front`]).
@@ -92,7 +98,11 @@ enum FrontRound {
 }
 
 impl FrontState {
-    pub(crate) fn restore(checkpoint: Option<&MethodCheckpoint>) -> Result<Self, String> {
+    pub(crate) fn restore(
+        proposals: usize,
+        max_entry_rows: Option<usize>,
+        checkpoint: Option<&MethodCheckpoint>,
+    ) -> Result<Self, String> {
         let state = match checkpoint {
             None => {
                 return Ok(Self {
@@ -101,6 +111,8 @@ impl FrontState {
                     tail: DraftTail::EMPTY,
                     pending_device: None,
                     round: FrontRound::Idle,
+                    proposals,
+                    max_entry_rows,
                 });
             }
             Some(MethodCheckpoint::Mtp(state)) => state,
@@ -112,7 +124,17 @@ impl FrontState {
             tail: state.tail.clone(),
             pending_device: None,
             round: FrontRound::Idle,
+            proposals,
+            max_entry_rows,
         })
+    }
+
+    fn draft_entry_cap(&self, proposals: usize) -> usize {
+        let base = self.proposals + 1;
+        match self.max_entry_rows {
+            Some(cap) => base.min(cap.saturating_sub(proposals.saturating_sub(1)).max(1)),
+            None => base,
+        }
     }
 
     /// Enter `pairs` as a head transaction at the head's position, drafting
@@ -272,18 +294,42 @@ impl MethodState for FrontState {
         let last = rows
             .slice(tokens.len() - 1, 1)
             .map_err(|error| error.to_string())?;
-        self.tail = match next {
-            Some(next) => {
-                pending = Some(PendingRows::joined(pending, vec![next], last)?);
-                DraftTail::Entered(next)
+        let split_pending = |pending: Option<PendingRows>| -> Result<(Option<PendingRows>, Option<PendingRows>), String> {
+            match (pending, self.max_entry_rows) {
+                (Some(pairs), Some(cap)) if pairs.tokens.len() > cap => {
+                    let (head, remainder) = pairs.split_prefix(cap)?;
+                    Ok((Some(head), remainder))
+                }
+                (pairs, _) => Ok((pairs, None)),
             }
-            None => DraftTail::Trailing {
-                pending: None,
-                open: Some(OpenFeature::Host(last)),
-            },
         };
+        let (to_enter, next_tail) = match next {
+            Some(next) => {
+                let pending = Some(PendingRows::joined(pending, vec![next], last)?);
+                let (to_enter, excess) = split_pending(pending)?;
+                let tail = match excess {
+                    Some(remainder) => DraftTail::Trailing {
+                        pending: Some(remainder),
+                        open: None,
+                    },
+                    None => DraftTail::Entered(next),
+                };
+                (to_enter, tail)
+            }
+            None => {
+                let (to_enter, excess) = split_pending(pending)?;
+                (
+                    to_enter,
+                    DraftTail::Trailing {
+                        pending: excess,
+                        open: Some(OpenFeature::Host(last)),
+                    },
+                )
+            }
+        };
+        self.tail = next_tail;
         let draft_from = draft_from.saturating_sub(self.skipped);
-        match pending {
+        match to_enter {
             Some(pairs) => self.enter(request, pairs, HeadPhase::Priming { draft_from }, &[]),
             None => Ok(MethodEffects::default()),
         }
@@ -345,6 +391,27 @@ impl MethodState for FrontState {
             if device.tokens.last() != Some(&pending) {
                 return Err("MTP trails a decode with no pair of its pending token to enter".into());
             }
+            let draft_entry_cap = self.draft_entry_cap(selects.len());
+            if device.tokens.len() > draft_entry_cap {
+                let rows = device
+                    .features
+                    .read_rows_to_host(device.tokens.len())
+                    .map_err(|error| error.to_string())?;
+                let pairs = PendingRows::joined(None, device.tokens, rows)?;
+                let flush_len = match self.max_entry_rows {
+                    Some(cap) => (pairs.tokens.len() - 1).min(cap),
+                    None => pairs.tokens.len() - 1,
+                };
+                let (to_enter, remainder) = pairs.split_prefix(flush_len)?;
+                self.tail = DraftTail::Trailing {
+                    pending: remainder,
+                    open: None,
+                };
+                return Ok(FrontEntry::Pending(
+                    self.enter(request, to_enter, HeadPhase::Generation, &[])?
+                        .operations,
+                ));
+            }
             self.tail = DraftTail::Entered(pending);
             return Ok(FrontEntry::Pending(
                 self.enter_device(request, device.tokens, device.features, HeadPhase::Generation, selects)?
@@ -389,7 +456,7 @@ impl MethodState for FrontState {
             DraftTail::Trailing { .. } => {}
         }
         let DraftTail::Trailing { pending: pairs, open } =
-            std::mem::replace(&mut self.tail, DraftTail::Entered(pending))
+            std::mem::replace(&mut self.tail, DraftTail::EMPTY)
         else {
             unreachable!("matched above");
         };
@@ -398,6 +465,23 @@ impl MethodState for FrontState {
             (Some(pairs), None) if pairs.tokens.last() == Some(&pending) => pairs,
             _ => return Err("MTP trails a decode with no pair of its pending token to enter".into()),
         };
+        let draft_entry_cap = self.draft_entry_cap(selects.len());
+        if pairs.tokens.len() > draft_entry_cap {
+            let flush_len = match self.max_entry_rows {
+                Some(cap) => (pairs.tokens.len() - 1).min(cap),
+                None => pairs.tokens.len() - 1,
+            };
+            let (to_enter, remainder) = pairs.split_prefix(flush_len)?;
+            self.tail = DraftTail::Trailing {
+                pending: remainder,
+                open: None,
+            };
+            return Ok(FrontEntry::Pending(
+                self.enter(request, to_enter, HeadPhase::Generation, &[])?
+                    .operations,
+            ));
+        }
+        self.tail = DraftTail::Entered(pending);
         Ok(FrontEntry::Pending(
             self.enter(request, pairs, HeadPhase::Generation, selects)?
                 .operations,
@@ -619,6 +703,8 @@ mod tests {
             tail: DraftTail::Entered(TokenId(10)),
             pending_device: None,
             round: FrontRound::Idle,
+            proposals: 3,
+            max_entry_rows: None,
         };
 
         // Start a Verify pass of 3 tokens [10, 11, 12], accepting all 3 and producing next = 13.
@@ -725,6 +811,8 @@ mod tests {
             tail: DraftTail::Entered(TokenId(10)),
             pending_device: None,
             round: FrontRound::Idle,
+            proposals: 3,
+            max_entry_rows: None,
         };
 
         // Depth-0 Plain grant returns Plain (no ChainEntry) and leaves state unmutated until observe.
@@ -774,7 +862,7 @@ mod tests {
         assert_eq!((draft_cp.position(), draft_cp.target_rows()), (5, 7));
 
         // Checkpoint restores cleanly with skipped preserved.
-        let mut restored = FrontState::restore(Some(&cp)).unwrap();
+        let mut restored = FrontState::restore(3, None, Some(&cp)).unwrap();
         assert_eq!((restored.position, restored.skipped), (5, 2));
 
         // Transitioning back to Front(2) re-anchors with ChainEntry at contiguous head position 5.
@@ -861,6 +949,8 @@ mod tests {
             tail: DraftTail::Entered(TokenId(10)),
             pending_device: None,
             round: FrontRound::Idle,
+            proposals: 3,
+            max_entry_rows: None,
         };
         assert!(!state.trails());
         assert!(!state.can_front());
@@ -889,5 +979,145 @@ mod tests {
             .front(req, TokenId(11), FrontGrant::Verify(1), &[select()])
             .unwrap();
         assert_eq!(verify, FrontEntry::Verify);
+    }
+
+    /// Regression test for Issue #497: resuming from `OpenFeature::Host` on a
+    /// 512-row closing chunk creates `1 (open) + 511 (rest) + 1 (next) = 513`
+    /// pairs. `FrontState::prime` must cap the emitted `Operation::Head` to
+    /// `max_entry_rows = 512`, leave the 1 excess pair in `self.tail`, and let
+    /// `FrontState::front` enter that final pair + draft cleanly.
+    #[test]
+    fn front_prime_and_front_split_head_transactions_at_max_entry_rows() {
+        let domain = ResourceDomainId::new("front-497-test").unwrap();
+        let req = RequestId(1);
+        let mut reader = CountingReader { reads: 0, row_bytes: 4 };
+
+        let open = FeatureRows::new(vec![0u8; 4].into(), 1).unwrap();
+        let mut state = FrontState {
+            position: 100,
+            skipped: 0,
+            tail: DraftTail::Trailing {
+                pending: None,
+                open: Some(OpenFeature::Host(open)),
+            },
+            pending_device: None,
+            round: FrontRound::Idle,
+            proposals: 3,
+            max_entry_rows: Some(512),
+        };
+        let chunk: Vec<TokenId> = (1..=512).map(TokenId).collect();
+        let next = TokenId(999);
+        let features = FeatureRef::logical(domain, 512, 1).unwrap();
+        let effects = state
+            .prime(req, &chunk, Some(next), Some(features), 612, None, &mut reader)
+            .unwrap();
+        let [prime_op @ Operation::Head { tokens, proposals, position: 100, .. }] =
+            effects.operations.as_slice()
+        else {
+            panic!("expected single bounded priming Head op: {:?}", effects.operations);
+        };
+        assert_eq!(tokens.len(), 512);
+        assert!(proposals.is_empty());
+        assert!(prime_op.row_count() <= 512);
+        assert!(state.trails(), "1 overflow pair must remain in tail");
+
+        state
+            .reconcile(
+                prime_op,
+                Outcome::Head {
+                    proposals: Vec::new(),
+                    confidence: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(state.position, 612);
+
+        // Next decode round enters the 1 remaining pair (`next`) and drafts cleanly.
+        let FrontEntry::Pending(ops) = state
+            .front(req, next, FrontGrant::UpTo(3), &[select(), select(), select()])
+            .unwrap()
+        else {
+            panic!("expected pending drafting Head op for remaining anchor pair");
+        };
+        let [draft_op @ Operation::Head { tokens, proposals, position: 612, .. }] = ops.as_slice()
+        else {
+            panic!("expected single drafting Head op: {ops:?}");
+        };
+        assert_eq!(tokens, &[next]);
+        assert_eq!(proposals.len(), 3);
+        assert!(draft_op.row_count() <= 512);
+        state
+            .reconcile(
+                draft_op,
+                Outcome::Head {
+                    proposals: vec![
+                        Selected::Token(TokenId(1000)),
+                        Selected::Token(TokenId(1001)),
+                        Selected::Token(TokenId(1002)),
+                    ],
+                    confidence: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(state.position, 613);
+        assert!(!state.trails());
+
+        // Also verify `FrontState::front` splits excess host pairs above `draft_entry_cap`
+        // (e.g. 10 pending pairs with `max_entry_rows = 4`, `proposals = 3`) into <=4-row
+        // entry-only chunks before drafting.
+        let extra_tokens: Vec<TokenId> = (1..=10).map(TokenId).collect();
+        let extra_features = FeatureRows::new(vec![0u8; 40].into(), 10).unwrap();
+        let mut bounded = FrontState {
+            position: 0,
+            skipped: 0,
+            tail: DraftTail::Trailing {
+                pending: Some(PendingRows::joined(None, extra_tokens, extra_features).unwrap()),
+                open: None,
+            },
+            pending_device: None,
+            round: FrontRound::Idle,
+            proposals: 3,
+            max_entry_rows: Some(4),
+        };
+        let mut drafted = false;
+        for _ in 0..8 {
+            let FrontEntry::Pending(ops) = bounded
+                .front(req, TokenId(10), FrontGrant::UpTo(3), &[select(), select(), select()])
+                .unwrap()
+            else {
+                panic!("expected pending head op");
+            };
+            let [op @ Operation::Head { proposals, .. }] = ops.as_slice() else {
+                panic!("expected one Head op");
+            };
+            assert!(
+                op.row_count() <= 4,
+                "every FrontState Head op must stay <= max_entry_rows (got {})",
+                op.row_count()
+            );
+            let outcome = if proposals.is_empty() {
+                Outcome::Head {
+                    proposals: Vec::new(),
+                    confidence: None,
+                }
+            } else {
+                drafted = true;
+                Outcome::Head {
+                    proposals: vec![
+                        Selected::Token(TokenId(20)),
+                        Selected::Token(TokenId(21)),
+                        Selected::Token(TokenId(22)),
+                    ],
+                    confidence: None,
+                }
+            };
+            bounded.reconcile(op, outcome).unwrap();
+            if drafted {
+                break;
+            }
+        }
+        assert!(drafted);
+        assert_eq!(bounded.position, 10);
+        assert!(!bounded.trails());
     }
 }

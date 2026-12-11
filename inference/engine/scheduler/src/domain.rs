@@ -268,4 +268,61 @@ mod tests {
         );
         assert!(trailing.split_last().is_err());
     }
+
+    #[test]
+    fn group_splits_banked_dspark_head_launches_into_admitted_slot_batches() {
+        use magnitude_executor::{
+            DraftForm, FeatureRows, HeadPhase, ResourceLimits, Sampling, SelectSpec, Shaping,
+            fixtures,
+        };
+        let limits = ResourceLimits {
+            max_launch_rows: 32,
+            max_prefill_rows: 32,
+            max_launch_slots: 8,
+            max_selected_rows: 16,
+            max_drafting_slots: 8,
+            ..fixtures::limits(32, 1, false)
+        };
+        let (domain, _bindings) = fixtures::banked_dspark_fixture(limits, 5);
+        assert!(domain.draft_has_bank());
+        let select = SelectSpec {
+            sampling: Sampling::Greedy,
+            seed: 0,
+            position: 0,
+            domain: 0,
+            mask: None,
+            shaping: Shaping::default(),
+            history: None,
+        };
+        let head = |id: u64| Operation::Head {
+            request: RequestId(id),
+            phase: HeadPhase::Generation,
+            tokens: vec![TokenId(1)],
+            conditioning: FeatureRows::new(vec![0u8; 4].into(), 1).unwrap().into(),
+            position: 1,
+            proposals: vec![select.clone(); 5],
+            form: DraftForm::Block,
+        };
+
+        // 3 concurrent requests split cleanly into [2, 1].
+        let groups_3 = group(&domain, vec![head(1), head(2), head(3)]);
+        let sizes_3: Vec<usize> = groups_3.iter().map(|g| g.operations().len()).collect();
+        assert_eq!(sizes_3, vec![2, 1]);
+
+        // 4 concurrent requests split cleanly into [2, 2], preserving full 5-proposal drafting.
+        let groups_4 = group(&domain, vec![head(1), head(2), head(3), head(4)]);
+        let sizes_4: Vec<usize> = groups_4.iter().map(|g| g.operations().len()).collect();
+        assert_eq!(sizes_4, vec![2, 2]);
+
+        for g in groups_3.iter().chain(&groups_4) {
+            assert_eq!(g.lane(), DomainLane::Head);
+            let ops = g.operations();
+            for i in 0..ops.len() {
+                assert!(
+                    domain.shares_launch(&ops[..i], &ops[i]),
+                    "every grouped launch must satisfy ExecutorDomain::shares_launch"
+                );
+            }
+        }
+    }
 }

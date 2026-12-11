@@ -1049,6 +1049,15 @@ struct Launch {
     selections: usize,
 }
 
+/// Physical rows that composed `work` charges against the round's row budget
+/// (matching [`Launch::join`]).
+fn composed_rows(work: &[Operation]) -> usize {
+    work.iter()
+        .filter(|operation| matches!(operation, Operation::Forward { .. } | Operation::Head { .. }))
+        .map(Operation::row_count)
+        .sum()
+}
+
 impl Launch {
     fn new(selections: usize) -> Self {
         Self {
@@ -1075,11 +1084,7 @@ impl Launch {
                 return Ok(());
             }
         };
-        self.rows += work
-            .iter()
-            .filter(|operation| matches!(operation, Operation::Forward { .. } | Operation::Head { .. }))
-            .map(Operation::row_count)
-            .sum::<usize>();
+        self.rows += composed_rows(&work);
         let charge = selection_charge(&work);
         self.members.insert(id, member);
         self.operations.append(&mut work);
@@ -3237,10 +3242,20 @@ impl<F: ProgramFamily> Service<F> {
             attempted += 1;
             let Request { record, state } = self.requests.remove(&id).expect("selected request");
             let candidate = Candidate::from_state(state);
+            let launch_empty = launch.rows == 0 && reserved.is_empty();
             // On a fatal error every selected request, started or not, goes
             // back where the owner terminates it with that error: one held
             // here would be dropped without its outcome.
-            let reservation = match self.reserve(id, record, candidate, allowance, launch.selections, bindings) {
+            let reservation = match self.reserve(
+                id,
+                record,
+                candidate,
+                allowance,
+                remaining_rows,
+                launch_empty,
+                launch.selections,
+                bindings,
+            ) {
                 Ok(reservation) => reservation,
                 Err((_, error)) => {
                     self.return_reserved(reserved);
@@ -3283,12 +3298,17 @@ impl<F: ProgramFamily> Service<F> {
                 return Err((Some(launch.members), error));
             }
         }
-        if let Err(error) = selection.retain(&requests[..attempted]) {
-            return Err((Some(launch.members), invariant("scheduler")(error)));
-        }
         if launch.operations.is_empty() {
             self.scheduler.completed(selection, 0);
             return Ok(Selected::Retry);
+        }
+        let joined: Vec<RequestId> = requests[..attempted]
+            .iter()
+            .copied()
+            .filter(|id| launch.members.contains_key(id))
+            .collect();
+        if let Err(error) = selection.retain(&joined) {
+            return Err((Some(launch.members), invariant("scheduler")(error)));
         }
         Ok(Selected::Round(Round {
             selection,
@@ -3307,23 +3327,29 @@ impl<F: ProgramFamily> Service<F> {
     }
 
     /// Reserve a selected request's start: everything that can turn it
-    /// back, its work's selection charge, its residency and its round's
+    /// back, its work's selection charge, row budget, residency and its round's
     /// ([`ReservedRound::reserve`]), so whatever it reserves joins the
     /// launch.
+    #[allow(clippy::too_many_arguments)]
     fn reserve(
         &mut self,
         id: RequestId,
         mut record: Record,
         candidate: Candidate,
         allowance: usize,
+        remaining_rows: usize,
+        launch_empty: bool,
         selections: usize,
         bindings: &mut StateBindings,
     ) -> Result<Reservation, Fatal> {
-        // Work composed before this round joins as it is, or waits.
-        if candidate
-            .composed()
-            .is_some_and(|work| selection_charge(work) > selections)
-        {
+        // Work composed before this round joins as it is, or waits. Admit on
+        // an empty launch even if composed work exceeds `remaining_rows` so a
+        // parked request never starves, while preventing a peer from pushing a
+        // non-empty launch past its row budget.
+        if candidate.composed().is_some_and(|work| {
+            selection_charge(work) > selections
+                || (!launch_empty && composed_rows(work) > remaining_rows)
+        }) {
             return Ok(Reservation::Returned(Request {
                 record,
                 state: candidate.into_state(),
@@ -7559,6 +7585,178 @@ let Ok(residency) = service.make_resident(id, &mut record, generation, bindings)
             ),
             "persistently refused request must fail with RequestError::Capacity, got {pub_msg:?}"
         );
+    }
+
+    #[inline(never)]
+    fn setup_parked_full_budget_owner() -> (Box<Owner<fixtures::TestFamily>>, usize) {
+        let mut definition = fixtures::tiny_definition();
+        definition.decoder.context_limit = 2048;
+        let vocabulary = definition.decoder.vocabulary as usize;
+        let domain_limits = magnitude_executor::ResourceLimits {
+            max_launch_rows: 512,
+            max_prefill_rows: 512,
+            max_launch_slots: 4,
+            max_selected_rows: 4,
+            max_drafting_slots: 4,
+            ..fixtures::limits(512, 1, false)
+        };
+        let (domain, bindings) = fixtures::fixture_of(
+            definition,
+            domain_limits,
+            None,
+            false,
+            magnitude_executor::platform::DeviceRequest::Automatic,
+        );
+        let service_limits = ServiceLimits {
+            prefill: PrefillAllowance::Explicit(512),
+            decode_tokens: 4,
+            ..limits()
+        };
+        let owner = Box::new(Owner::new(domain, bindings, service_limits, Arc::new(NoWakes)).unwrap());
+        (owner, vocabulary)
+    }
+
+    #[inline(never)]
+    fn run_owner_to(
+        owner: Box<Owner<fixtures::TestFamily>>,
+        at_ns: u64,
+        context: &str,
+    ) -> Box<Owner<fixtures::TestFamily>> {
+        let (owner, _) = (*owner)
+            .run(at_ns)
+            .unwrap_or_else(|e| panic!("{context} failed: {e}"));
+        Box::new(owner)
+    }
+
+    #[inline(never)]
+    fn run_parked_full_budget_case(peer_chunk_rows: usize) {
+        let (mut owner, vocabulary) = setup_parked_full_budget_owner();
+        let make_gen = |prompt_len: usize| {
+            let prompt: Vec<TokenId> = (0..prompt_len)
+                .map(|i| TokenId((i % vocabulary) as u32))
+                .collect();
+            let layout = InputLayout::new(prompt.len(), Vec::new()).unwrap();
+            Generation::new_with_method(
+                prompt,
+                layout,
+                Options {
+                    max_tokens: 1,
+                    output_capacity: 4,
+                    context_limit: 2048,
+                    vocabulary,
+                    stop_tokens: BTreeSet::new(),
+                    suppressed_tokens: BTreeSet::new(),
+                    sampling: Sampling::Greedy,
+                    shaping: Shaping {
+                        temperature: 0.0,
+                        ..Default::default()
+                    },
+                    seed: 1,
+                    forced_quantum: 0,
+                    method: MethodChoice::Plain,
+                    end_of_generation: EndOfGeneration::Stop,
+                    reasoning_budget: None,
+                },
+                None,
+                Arc::new(magnitude_generation::Plain),
+            )
+            .unwrap()
+        };
+        // Use 1024-token prompts so both chunks are pure non-closing prefill
+        // chunks (no output logits required by `TestFamily`). Admit `peer`
+        // first so it is selected ahead of `parked`.
+        let (peer, mut peer_rx) = owner
+            .admit(make_gen(1024), PreparedModelInput::continuation_only(), PrefixRetention::Transient, 4, 0)
+            .unwrap();
+        let (parked, mut parked_rx) = owner
+            .admit(make_gen(1024), PreparedModelInput::continuation_only(), PrefixRetention::Transient, 4, 0)
+            .unwrap();
+        let Pipeline::Idle(bindings) = &mut owner.pipeline else { panic!("idle owner") };
+        let service = &mut owner.service;
+        assert_eq!(residency(service, bindings, peer), Some(true));
+        assert_eq!(residency(service, bindings, parked), Some(true));
+        // Mark both requests as active mid-prefill (`service_ns = 1`), matching
+        // two concurrent prefill streams: Round 1 picks `peer` (id=1) first,
+        // returning `parked` (512 > remaining); after Round 1, `peer` has more
+        // service time than `parked`, so Round 2 picks `parked` first and runs
+        // its 512-row chunk cleanly.
+        service.requests.get_mut(&peer).unwrap().record.service_ns = 1;
+        service.requests.get_mut(&parked).unwrap().record.service_ns = 1;
+        // For `peer_chunk_rows == 1`, pre-compose a 1-row prompt-boundary
+        // chunk for `peer` so `1 + 512 = 513` is tested; for `256`, leave
+        // `peer` Ready so `Service::select` gives it `512 / 2 = 256` rows
+        // (`256 + 512 = 768`).
+        if peer_chunk_rows == 1 {
+            let Request { record, state: State::Between(generation, Stage::Ready) } =
+                service.requests.remove(&peer).unwrap()
+            else {
+                panic!("resident peer request");
+            };
+            let Ok(RoundStart::Target(round)) = generation.start_round(peer, 1, FrontGrant::UpTo(0)) else {
+                panic!("1-row prefill round");
+            };
+            let work = lower_round(&round, peer, round.generation().resident_position(), None).unwrap();
+            assert_eq!(work.row_count(), 1);
+            service.requests.insert(
+                peer,
+                Request {
+                    record,
+                    state: State::Parked(round, Work::new(vec![work]).unwrap(), None),
+                },
+            );
+        }
+        let Request { record, state: State::Between(generation, Stage::Ready) } =
+            service.requests.remove(&parked).unwrap()
+        else {
+            panic!("resident parked request");
+        };
+        let Ok(RoundStart::Target(round)) = generation.start_round(parked, 512, FrontGrant::UpTo(0)) else {
+            panic!("512-row prefill round");
+        };
+        let work = lower_round(&round, parked, round.generation().resident_position(), None).unwrap();
+        assert_eq!(work.row_count(), 512);
+        service.requests.insert(
+            parked,
+            Request {
+                record,
+                state: State::Parked(round, Work::new(vec![work]).unwrap(), None),
+            },
+        );
+
+        // Round 1 runs `peer` alone (returning `parked` so launch stays <= 512);
+        // Round 2 runs `parked`'s 512-row chunk cleanly without `RowsTooLarge`.
+        let owner = run_owner_to(owner, 10, &format!("peer_chunk_rows={peer_chunk_rows} round 1"));
+        assert!(
+            matches!(owner.service.requests.get(&parked).map(|r| &r.state), Some(State::Parked(..))),
+            "peer_chunk_rows={peer_chunk_rows}: parked 512-row forward must wait during round 1"
+        );
+        let owner = run_owner_to(owner, 20, &format!("peer_chunk_rows={peer_chunk_rows} round 2"));
+        let owner = run_owner_to(owner, 30, &format!("peer_chunk_rows={peer_chunk_rows} round 3"));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        for (name, rx) in [("peer", &mut peer_rx), ("parked", &mut parked_rx)] {
+            if let std::task::Poll::Ready(Some(Publication::Failed(err))) = rx.poll_next(&mut cx) {
+                panic!("peer_chunk_rows={peer_chunk_rows} {name} failed: {err}");
+            }
+        }
+        assert!(
+            owner.snapshot(peer).unwrap().resident_position >= peer_chunk_rows,
+            "peer_chunk_rows={peer_chunk_rows}: peer must advance"
+        );
+        assert!(
+            owner.snapshot(parked).unwrap().resident_position >= 512,
+            "peer_chunk_rows={peer_chunk_rows}: parked 512-row forward must complete in next round"
+        );
+    }
+
+    /// Regression test for Issue #497: a parked full-budget (512-row) `Forward`
+    /// behind a 1-row (`1 + 512 = 513`) or 256-row (`256 + 512 = 768`) peer
+    /// must wait for the next round instead of joining the non-empty launch and
+    /// failing `LaunchClass::covering` with `RowsTooLarge`.
+    #[test]
+    fn parked_full_budget_forward_waits_for_next_round_instead_of_exceeding_launch_rows() {
+        for peer_chunk_rows in [1usize, 256usize] {
+            run_parked_full_budget_case(peer_chunk_rows);
+        }
     }
 }
 

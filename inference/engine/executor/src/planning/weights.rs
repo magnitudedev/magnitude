@@ -2386,6 +2386,28 @@ impl ModelLoadPlan {
         self.bank.as_ref()
     }
 
+    /// Whether any separate-draft routed layer streams its experts through the
+    /// expert bank (`WeightScope::DraftSublayer`), matching
+    /// [`crate::DraftProgramPlan::has_bank`].
+    pub fn draft_has_bank(&self) -> bool {
+        self.bank.as_ref().is_some_and(|bank| {
+            bank.layers()
+                .iter()
+                .any(|layer| matches!(layer.scope, WeightScope::DraftSublayer(_)))
+        })
+    }
+
+    /// Whether any embedded causal head routed layer streams its experts
+    /// through the expert bank (`WeightScope::HeadSublayer`), matching
+    /// [`crate::HeadProgramPlan::has_bank`].
+    pub fn head_has_bank(&self) -> bool {
+        self.bank.as_ref().is_some_and(|bank| {
+            bank.layers()
+                .iter()
+                .any(|layer| matches!(layer.scope, WeightScope::HeadSublayer(_)))
+        })
+    }
+
     /// The plan of the load's components other than its target, which hold
     /// no routed experts: without the expert bank.
     pub fn without_expert_bank(mut self) -> Self {

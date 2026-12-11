@@ -194,13 +194,121 @@ impl HeadGraphClass {
     }
 }
 
+/// Maximum rows a causal head's drafting pass may run: capped at
+/// [`VERIFY_ROWS`] when the head's routed FFN streams through the expert bank
+/// so every drafting pass uses the streamed decode path.
+pub(crate) fn head_draft_row_bound(limits: ResourceLimits, banked: bool) -> Option<u64> {
+    let max_rows = row_class(limits.max_launch_rows)? as u64;
+    Some(if banked {
+        max_rows.min(VERIFY_ROWS)
+    } else {
+        max_rows
+    })
+}
+
+/// Entry-row class upper bound for a drafting causal head class of `slots_class`
+/// slots, or `None` if `slots_class` is not admitted for drafting under
+/// `limits`, `max_proposals`, and `banked`.
+pub(crate) fn head_draft_entry_bound(
+    limits: ResourceLimits,
+    max_proposals: usize,
+    banked: bool,
+    slots_class: u64,
+) -> Option<u64> {
+    let draft_row_bound = head_draft_row_bound(limits, banked)?;
+    if slots_class == 0 || slots_class > (limits.max_drafting_slots as u64).min(draft_row_bound) {
+        return None;
+    }
+    let raw = (slots_class as usize)
+        .saturating_mul(max_proposals + 1)
+        .min(draft_row_bound as usize);
+    row_class(raw).map(|rows| rows as u64)
+}
+
+/// Whether a `(slots_class, entry_rows_class, steps)` causal head transaction
+/// class is prepared under `limits`, `max_proposals`, and `banked`.
+pub(crate) fn head_class_admits(
+    limits: ResourceLimits,
+    max_proposals: usize,
+    banked: bool,
+    slots_class: u64,
+    entry_rows_class: u64,
+    steps: u64,
+) -> bool {
+    let Some(max_rows) = row_class(limits.max_launch_rows).map(|rows| rows as u64) else {
+        return false;
+    };
+    let Some(max_slot_class) =
+        row_class(limits.max_launch_slots.min(limits.max_launch_rows)).map(|slots| slots as u64)
+    else {
+        return false;
+    };
+    if slots_class == 0
+        || slots_class > max_slot_class
+        || entry_rows_class == 0
+        || entry_rows_class > max_rows
+        || entry_rows_class < slots_class
+    {
+        return false;
+    }
+    if steps == 0 {
+        return true;
+    }
+    if steps > max_proposals as u64 {
+        return false;
+    }
+    let Some(entry_bound) = head_draft_entry_bound(limits, max_proposals, banked, slots_class) else {
+        return false;
+    };
+    entry_rows_class <= entry_bound
+}
+
+/// Single-owner launch-fit predicate for an embedded causal head (MTP):
+/// whether a launch of `actual_slots` requests entering `entry_tokens` total
+/// rows and chaining `steps` proposals per slot (`0` for causal-only) fits
+/// both the launch bounds and a prepared [`HeadGraphClass`].
+pub(crate) fn head_admits_launch(
+    limits: ResourceLimits,
+    max_proposals: usize,
+    banked: bool,
+    actual_slots: usize,
+    entry_tokens: usize,
+    steps: usize,
+) -> bool {
+    if actual_slots == 0
+        || actual_slots > limits.max_launch_slots
+        || entry_tokens == 0
+        || entry_tokens > limits.max_launch_rows
+    {
+        return false;
+    }
+    if steps > 0 && actual_slots > limits.max_drafting_slots {
+        return false;
+    }
+    let Some(slots_class) = row_class(actual_slots).map(|slots| slots as u64) else {
+        return false;
+    };
+    let Some(entry_rows_class) = row_class(entry_tokens).map(|rows| rows as u64) else {
+        return false;
+    };
+    head_class_admits(
+        limits,
+        max_proposals,
+        banked,
+        slots_class,
+        entry_rows_class,
+        steps as u64,
+    )
+}
+
 /// The admitted head classes used by both prepared formation and metadata
 /// assessment. A causal head has one pass, conditioned by host rows or, for
 /// one slot, by the target's features on the device. A drafting head chains
 /// up to the method's proposal bound. A load that `fronts`
 /// (`ModelLoadPlan::fronts`) runs both of a pass's forms (§7.1): its head
 /// selects in front launches behind front passes, and drafts in
-/// transactions the proposals a verify pass runs on.
+/// transactions the proposals a verify pass runs on. Transaction admissibility
+/// is governed by [`head_class_admits`], shared with [`head_admits_launch`].
 pub(crate) fn head_graph_classes(
     limits: ResourceLimits,
     history: HeadHistoryGeometry,
@@ -212,12 +320,12 @@ pub(crate) fn head_graph_classes(
         .into_iter()
         .map(|rows| rows as u64)
         .collect::<Vec<_>>();
-    let max_rows = *row_classes.last().ok_or_else(|| {
-        format!(
+    if row_classes.is_empty() {
+        return Err(format!(
             "launch row bound {} has no row class",
             limits.max_launch_rows
-        )
-    })?;
+        ));
+    }
     let slot_bound = limits.max_launch_slots.min(limits.max_launch_rows);
     let slot_classes = magnitude_batching::row_classes(slot_bound)
         .into_iter()
@@ -230,7 +338,9 @@ pub(crate) fn head_graph_classes(
         launch: HeadLaunchClass::Transaction { slots, steps, shaped, scored, device, prefix },
     };
     for &entry_rows in &row_classes {
-        for &slots in slot_classes.iter().filter(|slots| **slots <= entry_rows) {
+        for &slots in slot_classes.iter().filter(|&&slots| {
+            head_class_admits(limits, proposals, banked, slots, entry_rows, 0)
+        }) {
             classes.push(transaction(entry_rows, slots, 0, (false, false), false, false));
         }
         for prefix in [false, true] {
@@ -262,29 +372,11 @@ pub(crate) fn head_graph_classes(
         }
     }
     // Drafting passes project the draft vocabulary per slot: their slots are
-    // bounded by the selection bound, not the launch's request slots. When
-    // the head's routed FFN streams through the expert bank, drafting rows
-    // stay within the decode form (`VERIFY_ROWS`) so every drafting pass runs
-    // through the streamed decode path.
-    let draft_row_bound = if banked {
-        max_rows.min(VERIFY_ROWS)
-    } else {
-        max_rows
-    };
-    for &slots in slot_classes
-        .iter()
-        .filter(|slots| **slots <= (limits.max_drafting_slots as u64).min(draft_row_bound))
-    {
-        let entry_bound = row_class(
-            (slots as usize)
-                .saturating_mul(proposals + 1)
-                .min(draft_row_bound as usize),
-        )
-        .ok_or("head entry row bound has no class")? as u64;
-        for &entry_rows in row_classes
-            .iter()
-            .filter(|rows| **rows >= slots && **rows <= entry_bound)
-        {
+    // bounded by the selection bound, not the launch's request slots.
+    for &slots in &slot_classes {
+        for &entry_rows in row_classes.iter().filter(|&&entry_rows| {
+            proposals > 0 && head_class_admits(limits, proposals, banked, slots, entry_rows, 1)
+        }) {
             for steps in 1..=(proposals as u64) {
                 for &selection in &selecting {
                     classes.push(transaction(entry_rows, slots, steps, selection, false, false));
@@ -3814,5 +3906,79 @@ mod composition_tests {
                 binding.attention.as_key_value_only(binding.attention.norm)
             )
         );
+    }
+
+    #[test]
+    fn head_admits_launch_matches_head_graph_classes_for_banked_and_unbanked_mtp() {
+        let limits = ResourceLimits {
+            max_launch_rows: 512,
+            max_prefill_rows: 512,
+            max_launch_slots: 32,
+            max_selected_rows: 32,
+            max_drafting_slots: 32,
+            exported_logits_rows: 0,
+            max_images_per_request: 1,
+            max_image_cells: 0,
+            lookahead: false,
+            chain_capacity: std::num::NonZeroUsize::MIN,
+            conversations: std::num::NonZeroUsize::MIN,
+        };
+        let geometry = HeadHistoryGeometry {
+            tokens: DomainRows {
+                read: 0,
+                rows: 64,
+                slab_rows: 16,
+            },
+            indexer: None,
+            span_limit: 4,
+        };
+        let proposals = 3usize;
+        for banked in [false, true] {
+            let classes = head_graph_classes(limits, geometry, proposals, false, banked).unwrap();
+            let set: std::collections::BTreeSet<_> = classes.iter().copied().collect();
+            for actual_slots in [1usize, 2, 3, 4, 8, 16, 17, 32, 33] {
+                for entry_tokens in [1usize, 2, 4, 8, 16, 17, 32, 64, 512, 513] {
+                    for steps in [0usize, 1, 2, 3, 4] {
+                        let admitted = head_admits_launch(
+                            limits,
+                            proposals,
+                            banked,
+                            actual_slots,
+                            entry_tokens,
+                            steps,
+                        );
+                        let within_raw = actual_slots <= limits.max_launch_slots
+                            && entry_tokens <= limits.max_launch_rows
+                            && (steps == 0 || actual_slots <= limits.max_drafting_slots);
+                        let has_class = within_raw
+                            && row_class(actual_slots).is_some()
+                            && row_class(entry_tokens).is_some()
+                            && set.contains(&HeadGraphClass {
+                                entry_rows: row_class(entry_tokens).unwrap() as u64,
+                                history: geometry,
+                                launch: HeadLaunchClass::Transaction {
+                                    slots: row_class(actual_slots).unwrap() as u64,
+                                    steps: steps as u64,
+                                    shaped: false,
+                                    scored: false,
+                                    device: false,
+                                    prefix: false,
+                                },
+                            });
+                        assert_eq!(
+                            admitted, has_class,
+                            "head divergence banked={banked} slots={actual_slots} entry={entry_tokens} steps={steps}"
+                        );
+                    }
+                }
+            }
+        }
+        // Sibling 2: banked embedded causal MTP head caps drafting entry_rows & slots at VERIFY_ROWS (16),
+        // while causal-only (steps = 0) still admits up to max_launch_rows (512).
+        assert!(head_admits_launch(limits, proposals, true, 4, 16, 3));
+        assert!(!head_admits_launch(limits, proposals, true, 4, 17, 3));
+        assert!(!head_admits_launch(limits, proposals, true, 17, 17, 3));
+        assert!(head_admits_launch(limits, proposals, true, 16, 512, 0));
+        assert!(!head_admits_launch(limits, proposals, true, 16, 513, 0));
     }
 }

@@ -89,27 +89,70 @@ pub(crate) struct SharedHeadGraphClass {
     pub shaped: bool,
 }
 
+/// Maximum active drafting slots of a head reading target history.
+pub(crate) fn shared_head_slot_bound(limits: ResourceLimits) -> usize {
+    limits
+        .max_launch_slots
+        .min(limits.max_launch_rows)
+        .min(limits.max_drafting_slots)
+}
+
+/// Whether a `(slots_class, steps)` shared-head graph class is prepared under
+/// `limits` and `max_proposals`.
+pub(crate) fn shared_head_class_admits(
+    limits: ResourceLimits,
+    max_proposals: usize,
+    slots_class: u64,
+    steps: u64,
+) -> bool {
+    let Some(max_slot_class) = row_class(shared_head_slot_bound(limits)).map(|slots| slots as u64)
+    else {
+        return false;
+    };
+    slots_class >= 1 && slots_class <= max_slot_class && steps >= 1 && steps <= max_proposals as u64
+}
+
+/// Single-owner launch-fit predicate for a shared head reading target history:
+/// whether a launch of `actual_slots` requests drafting `steps` proposals per
+/// slot fits both the launch bounds and a prepared [`SharedHeadGraphClass`].
+pub(crate) fn shared_head_admits_launch(
+    limits: ResourceLimits,
+    max_proposals: usize,
+    actual_slots: usize,
+    steps: usize,
+) -> bool {
+    let slot_bound = shared_head_slot_bound(limits);
+    if actual_slots == 0 || actual_slots > slot_bound {
+        return false;
+    }
+    let Some(slots_class) = row_class(actual_slots).map(|slots| slots as u64) else {
+        return false;
+    };
+    shared_head_class_admits(limits, max_proposals, slots_class, steps as u64)
+}
+
 /// The admitted classes used by both prepared formation and metadata
 /// assessment: every drafting slot class with every proposal count up to the
-/// method's bound.
+/// method's bound. Admissibility is governed by [`shared_head_class_admits`],
+/// shared with [`shared_head_admits_launch`].
 pub(crate) fn shared_head_graph_classes(
     limits: ResourceLimits,
     proposals: usize,
 ) -> Result<Vec<SharedHeadGraphClass>, String> {
-    let slot_bound = limits
-        .max_launch_slots
-        .min(limits.max_launch_rows)
-        .min(limits.max_drafting_slots);
-    let slot_classes = magnitude_batching::row_classes(slot_bound);
+    let slot_classes = magnitude_batching::row_classes(shared_head_slot_bound(limits));
     if slot_classes.is_empty() || proposals == 0 {
         return Err("a head reading target history has no drafting class".into());
     }
     let mut classes = Vec::new();
     for slots in slot_classes {
+        let slots = slots as u64;
         for steps in 1..=(proposals as u64) {
+            if !shared_head_class_admits(limits, proposals, slots, steps) {
+                continue;
+            }
             for shaped in [false, true] {
                 classes.push(SharedHeadGraphClass {
-                    slots: slots as u64,
+                    slots,
                     steps,
                     shaped,
                 });
@@ -1620,5 +1663,45 @@ impl HeadProgram for NativeSharedHeadProgram {
             workspace,
             output,
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shared_head_admits_launch_matches_shared_head_graph_classes() {
+        let limits = ResourceLimits {
+            max_launch_rows: 16,
+            max_prefill_rows: 16,
+            max_launch_slots: 8,
+            max_selected_rows: 8,
+            max_drafting_slots: 4,
+            exported_logits_rows: 0,
+            max_images_per_request: 1,
+            max_image_cells: 0,
+            lookahead: false,
+            chain_capacity: std::num::NonZeroUsize::MIN,
+            conversations: std::num::NonZeroUsize::MIN,
+        };
+        let proposals = 3usize;
+        let classes = shared_head_graph_classes(limits, proposals).unwrap();
+        let set: std::collections::BTreeSet<_> = classes.iter().copied().collect();
+        for actual_slots in 0..=6 {
+            for steps in 0..=5 {
+                let admitted = shared_head_admits_launch(limits, proposals, actual_slots, steps);
+                let expected = actual_slots >= 1
+                    && actual_slots <= shared_head_slot_bound(limits)
+                    && row_class(actual_slots).is_some_and(|slots| {
+                        set.contains(&SharedHeadGraphClass {
+                            slots: slots as u64,
+                            steps: steps as u64,
+                            shaped: false,
+                        })
+                    });
+                assert_eq!(admitted, expected, "slots={actual_slots} steps={steps}");
+            }
+        }
     }
 }

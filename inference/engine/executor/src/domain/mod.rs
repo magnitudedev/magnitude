@@ -2498,6 +2498,25 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         self.execution.policy().limits().chained_rows()
     }
 
+    /// Whether the prepared separate draft streams any routed layer through the
+    /// expert bank (`DraftProgramPlan::has_bank` / `ModelLoadPlan::draft_has_bank`).
+    pub fn draft_has_bank(&self) -> bool {
+        self.execution
+            .programs()
+            .draft()
+            .map_or_else(|| self.execution.load().draft_has_bank(), crate::DraftProgramPlan::has_bank)
+    }
+
+    /// Whether the prepared embedded causal head streams any routed layer
+    /// through the expert bank (`HeadProgramPlan::has_bank` /
+    /// `ModelLoadPlan::head_has_bank`).
+    pub fn head_has_bank(&self) -> bool {
+        self.execution
+            .programs()
+            .head()
+            .map_or_else(|| self.execution.load().head_has_bank(), crate::HeadProgramPlan::has_bank)
+    }
+
     /// Whether the load's drafter is a head that keeps no history and reads
     /// each request's accepted target history instead (`HeadHistory::Target`).
     pub(super) fn head_reads_target(&self) -> bool {
@@ -4626,31 +4645,175 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
     }
 
     /// Whether `operation` may join `launch`, the operations of one launch
-    /// so far (none: whether it may launch at all): the one owner of which operations share a launch, which
-    /// [`Self::requirements`] holds every launch to. A launch runs one
-    /// executable, its operations alike in commitment and draft shape, one
-    /// operation a request. An image's encoding and a primed prompt chunk
-    /// (whose drafter entry reads the chunk's own features) launch alone. A
-    /// step whose forwards chain runs one front head launch behind it, whose
+    /// so far (none: whether it may launch at all): the one owner of which
+    /// operations share a launch, which [`Self::requirements`] holds every
+    /// launch to. A launch runs one executable, its operations alike in
+    /// commitment, draft shape and draft form, one operation a request, within
+    /// the load's row, slot, selection, logit-export, chained-row and prepared
+    /// drafter graph-class bounds. An image's encoding and a primed prompt
+    /// chunk (whose drafter entry reads the chunk's own features) launch alone.
+    /// A step whose forwards chain runs one front head launch behind it, whose
     /// entry rows are the forwards' selected rows (`Operation::entry_rows`,
     /// `HeadPasses::Front`): every forward chains or none, within a chained
     /// launch's rows ([`Self::chained_rows`]).
     pub fn shares_launch(&self, launch: &[Operation], operation: &Operation) -> bool {
-        let rows = launch.iter().chain([operation]).map(Operation::entry_rows).sum::<usize>() <= self.chained_rows();
-        let Some(first) = launch.first() else {
-            return rows;
+        let limits = self.execution.policy().limits();
+        let chained_rows = launch
+            .iter()
+            .chain([operation])
+            .map(Operation::entry_rows)
+            .sum::<usize>();
+        if chained_rows > self.chained_rows() {
+            return false;
+        }
+        if let Some(first) = launch.first() {
+            let alone = |operation: &Operation| {
+                matches!(
+                    operation,
+                    Operation::Encode { .. } | Operation::Forward { prime: Some(_), .. }
+                )
+            };
+            if first.executable() != operation.executable()
+                || first.commitment() != operation.commitment()
+                || first.draft_shape() != operation.draft_shape()
+                || alone(first)
+                || alone(operation)
+                || launch.iter().any(|item| item.request() == operation.request())
+                || first.chain().is_some() != operation.chain().is_some()
+            {
+                return false;
+            }
+        }
+        let max_rows = limits.max_launch_rows.min(magnitude_batching::MAX_CLASS_ROWS);
+        match operation.executable() {
+            crate::ExecutableKind::Target => {
+                let slots = launch.len() + 1;
+                if slots > limits.max_launch_slots {
+                    return false;
+                }
+                let total_rows = launch
+                    .iter()
+                    .chain([operation])
+                    .map(Operation::row_count)
+                    .sum::<usize>();
+                if total_rows == 0 || total_rows > max_rows {
+                    return false;
+                }
+                let selected = launch
+                    .iter()
+                    .chain([operation])
+                    .map(Operation::selected_rows)
+                    .sum::<usize>();
+                if selected > limits.max_selected_rows {
+                    return false;
+                }
+                if readout::exports_logits(limits) {
+                    let projected = launch
+                        .iter()
+                        .chain([operation])
+                        .map(|op| projected_rows(std::slice::from_ref(op)))
+                        .sum::<usize>();
+                    if projected > limits.exported_logits_rows {
+                        return false;
+                    }
+                }
+                true
+            }
+            crate::ExecutableKind::Head => self.head_launch_admitted(launch, operation, limits, max_rows),
+            crate::ExecutableKind::Encoder => true,
+        }
+    }
+
+    /// Single-owner launch admissibility for `Operation::Head`, delegating to
+    /// the prepared drafter program's graph-class predicate so grouped head
+    /// launches always name a prepared graph class and fit `limits`.
+    fn head_launch_admitted(
+        &self,
+        launch: &[Operation],
+        operation: &Operation,
+        limits: crate::ResourceLimits,
+        max_rows: usize,
+    ) -> bool {
+        let actual_slots = launch.len() + 1;
+        if actual_slots > limits.max_launch_slots {
+            return false;
+        }
+        let Operation::Head { form: op_form, .. } = operation else {
+            return false;
         };
-        let alone = |operation: &Operation| {
-            matches!(operation, Operation::Encode { .. } | Operation::Forward { prime: Some(_), .. })
-        };
-        first.executable() == operation.executable()
-            && first.commitment() == operation.commitment()
-            && first.draft_shape() == operation.draft_shape()
-            && !alone(first)
-            && !alone(operation)
-            && launch.iter().all(|item| item.request() != operation.request())
-            && first.chain().is_some() == operation.chain().is_some()
-            && rows
+        let mut total_rows = 0usize;
+        let mut entry_tokens = 0usize;
+        let mut steps = 0usize;
+        let mut all_single_anchor_drafting = true;
+        for item in launch.iter().chain([operation]) {
+            let Operation::Head {
+                tokens,
+                proposals,
+                form,
+                ..
+            } = item
+            else {
+                return false;
+            };
+            if form != op_form {
+                return false;
+            }
+            let Some(next_total) = total_rows.checked_add(item.row_count()) else {
+                return false;
+            };
+            total_rows = next_total;
+            let Some(next_entry) = entry_tokens.checked_add(tokens.len()) else {
+                return false;
+            };
+            entry_tokens = next_entry;
+            steps = steps.max(proposals.len());
+            if tokens.len() != 1 || proposals.is_empty() {
+                all_single_anchor_drafting = false;
+            }
+        }
+        if total_rows == 0 || total_rows > max_rows || entry_tokens == 0 {
+            return false;
+        }
+        let method = self.execution.policy().method();
+        let max_proposals = method.draft_rows();
+        if self.head_reads_target() {
+            return *op_form == crate::DraftForm::Chained
+                && all_single_anchor_drafting
+                && crate::programs::native_shared_head::shared_head_admits_launch(
+                    limits,
+                    max_proposals,
+                    actual_slots,
+                    steps,
+                );
+        }
+        if let Some(draft) = self.definition.draft.as_ref() {
+            if *op_form != crate::DraftForm::Block {
+                return false;
+            }
+            if steps > 0 && !method.block_widths().iter().any(|&width| usize::from(width) == steps) {
+                return false;
+            }
+            return crate::programs::native_draft::draft_admits_launch(
+                limits,
+                max_proposals,
+                draft,
+                self.draft_has_bank(),
+                actual_slots,
+                entry_tokens,
+                steps,
+            );
+        }
+        if *op_form != crate::DraftForm::Chained {
+            return false;
+        }
+        crate::programs::native_head::head_admits_launch(
+            limits,
+            max_proposals,
+            self.head_has_bank(),
+            actual_slots,
+            entry_tokens,
+            steps,
+        )
     }
 
     /// Host timing of the most recently finished target step.

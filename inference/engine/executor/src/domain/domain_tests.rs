@@ -3469,7 +3469,22 @@ fn selected_histories_follow_blocks_across_rollback() {
 /// with "a causal head in a drafting batch has no selection".)
 #[test]
 fn causal_heads_launch_apart_from_chained_drafts() {
-    let (domain, _bindings) = fixture_with(None, false, true);
+    let definition = crate::planning::fixtures::with_mtp_head(tiny_definition());
+    let manifest = tiny_manifest(&definition);
+    let method = crate::PlannedMethod::Mtp {
+        greedy_proposals: 3,
+        sampled_proposals: 3,
+        widths: crate::DraftWidths::Adaptive,
+    };
+    let (domain, _bindings) = fixture_over(
+        definition,
+        manifest,
+        limits(8, 1, false),
+        method,
+        None,
+        false,
+        platform::DeviceRequest::Backend(seismic::BackendName::Cpu),
+    );
     let select = SelectSpec {
         sampling: crate::Sampling::Greedy,
         seed: 0,
@@ -4865,4 +4880,193 @@ fn parked_drafter_restore_reclaims_bank_or_preserves_parked_for_target_only_deco
     drop(bindings);
     drop(domain);
     let _ = std::fs::remove_dir_all(&directory);
+}
+
+#[test]
+fn shares_launch_enforces_target_row_slot_selection_and_logits_bounds() {
+    let select = SelectSpec {
+        sampling: crate::Sampling::Greedy,
+        seed: 0,
+        position: 0,
+        domain: 0,
+        mask: None,
+        shaping: crate::Shaping::default(),
+        history: None,
+    };
+    let make_forward = |request: u64, rows: usize, selects: usize, logits: bool| Operation::Forward {
+        request: RequestId(request),
+        kind: if rows > 1 && selects <= 1 {
+            WorkKind::Prefill
+        } else {
+            WorkKind::Decode
+        },
+        tokens: vec![TokenId(1); rows],
+        position: 0,
+        conditioning: None,
+        demand: if logits {
+            crate::batching::Demand::LOGITS
+        } else if selects > 0 {
+            crate::batching::Demand::SELECT
+        } else {
+            crate::batching::Demand::NONE
+        },
+        select: vec![select.clone(); selects],
+        committed: rows,
+        prime: None,
+        front: Vec::new(),
+        chain: None,
+    };
+    let test_limits = ResourceLimits {
+        max_launch_rows: 4,
+        max_prefill_rows: 4,
+        max_launch_slots: 3,
+        max_selected_rows: 2,
+        max_drafting_slots: 2,
+        exported_logits_rows: 2,
+        ..limits(4, 1, false)
+    };
+    let (domain, _bindings) = fixture_of(
+        tiny_definition(),
+        test_limits,
+        None,
+        false,
+        platform::DeviceRequest::Backend(seismic::BackendName::Cpu),
+    );
+
+    // Row limit (4): 4 + 1 = 5 rejected; lone 5 rejected.
+    assert!(domain.shares_launch(&[], &make_forward(1, 4, 0, false)));
+    assert!(!domain.shares_launch(&[], &make_forward(1, 5, 0, false)));
+    assert!(!domain.shares_launch(&[make_forward(1, 4, 0, false)], &make_forward(2, 1, 0, false)));
+    assert!(domain.shares_launch(&[make_forward(1, 2, 0, false)], &make_forward(2, 2, 0, false)));
+
+    // Slot limit (3): 3 slots admitted, 4th rejected.
+    let s1 = make_forward(1, 1, 0, false);
+    let s2 = make_forward(2, 1, 0, false);
+    let s3 = make_forward(3, 1, 0, false);
+    let s4 = make_forward(4, 1, 0, false);
+    assert!(domain.shares_launch(&[s1.clone(), s2.clone()], &s3));
+    assert!(!domain.shares_launch(&[s1, s2, s3], &s4));
+
+    // Selection limit (2): 2 selected admitted, 3rd rejected.
+    let sel1 = make_forward(1, 1, 1, false);
+    let sel2 = make_forward(2, 1, 1, false);
+    let sel3 = make_forward(3, 1, 1, false);
+    assert!(domain.shares_launch(std::slice::from_ref(&sel1), &sel2));
+    assert!(!domain.shares_launch(&[sel1, sel2], &sel3));
+
+    // Exported logits limit (2): 2 projected admitted, 3rd rejected.
+    let log1 = make_forward(1, 1, 0, true);
+    let log2 = make_forward(2, 1, 0, true);
+    let log3 = make_forward(3, 1, 0, true);
+    assert!(domain.shares_launch(std::slice::from_ref(&log1), &log2));
+    assert!(!domain.shares_launch(&[log1, log2], &log3));
+}
+
+#[test]
+fn shares_launch_enforces_head_launch_class_bounds_for_dspark_mtp_and_injection() {
+    let select = SelectSpec {
+        sampling: crate::Sampling::Greedy,
+        seed: 0,
+        position: 0,
+        domain: 0,
+        mask: None,
+        shaping: crate::Shaping::default(),
+        history: None,
+    };
+    let head = |request: u64, tokens: usize, proposals: usize, form: crate::DraftForm| Operation::Head {
+        request: RequestId(request),
+        phase: crate::HeadPhase::Generation,
+        tokens: vec![TokenId(1); tokens],
+        conditioning: crate::FeatureRows::new(vec![0u8; tokens * 4].into(), tokens)
+            .unwrap()
+            .into(),
+        position: 1,
+        proposals: vec![select.clone(); proposals],
+        form,
+    };
+
+    // Exact #488 reproduction: banked DSpark with proposals = 5, block_rows(5) = 5, VERIFY_ROWS = 16.
+    // slots = 1 (5 <= 16) and slots = 2 (10 <= 16) admitted; 3rd slot (row_class(3) = 4 -> 20 > 16) rejected.
+    let dspark_limits = ResourceLimits {
+        max_launch_rows: 32,
+        max_prefill_rows: 32,
+        max_launch_slots: 8,
+        max_selected_rows: 16,
+        max_drafting_slots: 8,
+        ..limits(32, 1, false)
+    };
+    let (dspark, _bindings) = banked_dspark_fixture(dspark_limits, 5);
+    assert!(dspark.draft_has_bank(), "banked DSpark fixture must expose draft_has_bank");
+    let d1 = head(1, 1, 5, crate::DraftForm::Block);
+    let d2 = head(2, 1, 5, crate::DraftForm::Block);
+    let d3 = head(3, 1, 5, crate::DraftForm::Block);
+    assert!(dspark.shares_launch(&[], &d1));
+    assert!(dspark.shares_launch(std::slice::from_ref(&d1), &d2));
+    assert!(
+        !dspark.shares_launch(&[d1.clone(), d2.clone()], &d3),
+        "banked DSpark must reject 3rd drafting slot (row_class(3)*5 = 20 > VERIFY_ROWS = 16)"
+    );
+    // Sibling 3: injection-only Operation::Head exceeding max_launch_rows or max_launch_slots.
+    let inj1 = head(1, 17, 0, crate::DraftForm::Block);
+    let inj2 = head(2, 16, 0, crate::DraftForm::Block);
+    assert!(dspark.shares_launch(&[], &inj1));
+    assert!(
+        !dspark.shares_launch(&[inj1], &inj2),
+        "injection-only Head launch exceeding max_launch_rows (33 > 32) must be rejected"
+    );
+    let eight_inj: Vec<Operation> = (1..=8)
+        .map(|id| head(id, 1, 0, crate::DraftForm::Block))
+        .collect();
+    assert!(dspark.shares_launch(&eight_inj[..7], &eight_inj[7]));
+    assert!(
+        !dspark.shares_launch(&eight_inj, &head(9, 1, 0, crate::DraftForm::Block)),
+        "injection-only Head launch exceeding max_launch_slots (9 > 8) must be rejected"
+    );
+
+    // Sibling 1: unbanked wide-block DFlash (block_rows(5) = 6, max_launch_rows = 16).
+    // slots = 1 (6 <= 16) and slots = 2 (12 <= 16) admitted; 3rd slot (row_class(3) = 4 -> 24 > 16) rejected.
+    let wide_limits = ResourceLimits {
+        max_launch_rows: 16,
+        max_prefill_rows: 16,
+        max_launch_slots: 4,
+        max_selected_rows: 8,
+        max_drafting_slots: 4,
+        ..limits(16, 1, false)
+    };
+    let (dflash, _bindings) = unbanked_dflash_fixture(wide_limits, 5);
+    assert!(!dflash.draft_has_bank());
+    assert!(dflash.shares_launch(std::slice::from_ref(&d1), &d2));
+    assert!(!dflash.shares_launch(&[d1, d2], &d3));
+
+    // Sibling 2: banked embedded causal MTP head (HeadSublayer banked -> entry_rows capped at VERIFY_ROWS = 16).
+    let mtp_limits = ResourceLimits {
+        max_launch_rows: 32,
+        max_prefill_rows: 32,
+        max_launch_slots: 8,
+        max_selected_rows: 8,
+        max_drafting_slots: 8,
+        ..limits(32, 1, false)
+    };
+    let (mtp, _bindings) = banked_mtp_fixture(mtp_limits, 3);
+    assert!(mtp.head_has_bank(), "banked MTP fixture must expose head_has_bank");
+    // 4 slots × 4 entry tokens = 16 entry rows (<= VERIFY_ROWS = 16) admitted; adding 5th slot -> 20 entry rows (row_class = 32 > 16) rejected.
+    let m1 = head(1, 4, 3, crate::DraftForm::Chained);
+    let m2 = head(2, 4, 3, crate::DraftForm::Chained);
+    let m3 = head(3, 4, 3, crate::DraftForm::Chained);
+    let m4 = head(4, 4, 3, crate::DraftForm::Chained);
+    let m5 = head(5, 4, 3, crate::DraftForm::Chained);
+    assert!(mtp.shares_launch(&[m1.clone(), m2.clone(), m3.clone()], &m4));
+    assert!(
+        !mtp.shares_launch(&[m1, m2, m3, m4], &m5),
+        "banked MTP drafting launch with entry_rows > VERIFY_ROWS (16) must be rejected"
+    );
+    // Causal-only (proposals = 0) on the same banked MTP head still admits > VERIFY_ROWS up to max_launch_rows.
+    assert!(mtp.shares_launch(
+        &[head(1, 16, 0, crate::DraftForm::Chained)],
+        &head(2, 16, 0, crate::DraftForm::Chained),
+    ));
+    assert!(!mtp.shares_launch(
+        &[head(1, 16, 0, crate::DraftForm::Chained)],
+        &head(2, 17, 0, crate::DraftForm::Chained),
+    ));
 }

@@ -2590,6 +2590,104 @@ fn dflash_deferred_prefill_priming_accumulates_chunks_and_flushes_in_bounded_bat
     assert_eq!(flushed_batches, vec![4, 4], "8 priming pairs flushed in 4+4 batches before final 2-row draft");
 }
 
+/// Regression test for Issue #497: `DrafterState::prime` with
+/// `with_max_entry_rows(512)` (without deferring prefill priming) must cap
+/// every emitted `Operation::Head` at `<= 512` rows even when a resumed prefix
+/// carries an existing pending pair + open feature + 512-row chunk (`513` pairs
+/// to flush after keeping 1 anchor).
+#[test]
+fn drafter_prime_splits_overflowing_prefix_resume_at_max_entry_rows_without_deferral() {
+    let make_checkpoint = |method: Arc<dyn Method>, choice: MethodChoice| {
+        let prompt = tokens(&[1, 2, 3, 4]);
+        let layout = InputLayout::new(prompt.len(), Vec::new()).unwrap();
+        let mut configured = options();
+        configured.max_tokens = 16;
+        configured.output_capacity = 8;
+        configured.context_limit = 1024;
+        configured.method = choice;
+        let gen = resident(Generation::new_with_method(prompt, layout, configured, None, method).unwrap());
+        // Non-closing 2-token chunk with deferred prefill priming produces a real
+        // prefix-cache checkpoint holding `pending: Some(1)` + `open: Host(1)`.
+        let round = start(gen, 2);
+        let (gen, effects) = resolve(round, &[], Some(feature(2)));
+        assert!(effects.is_empty());
+        gen.method_checkpoint().unwrap()
+    };
+
+    let checkpoint_mtp = make_checkpoint(
+        Arc::new(Mtp::new("mtp-497", 3).unwrap().with_deferred_prefill_priming(512)),
+        MethodChoice::Mtp { proposals: 3 },
+    );
+    let checkpoint_dflash = make_checkpoint(
+        Arc::new(DFlash::new("dflash-497", 3).unwrap().with_deferred_prefill_priming(512)),
+        MethodChoice::DFlash { proposals: 3 },
+    );
+
+    let cases: Vec<(Arc<dyn Method>, MethodCheckpoint, MethodChoice)> = vec![
+        (
+            Arc::new(Mtp::new("mtp-497", 3).unwrap().with_max_entry_rows(512)),
+            checkpoint_mtp,
+            MethodChoice::Mtp { proposals: 3 },
+        ),
+        (
+            Arc::new(DFlash::new("dflash-497", 3).unwrap().with_max_entry_rows(512)),
+            checkpoint_dflash,
+            MethodChoice::DFlash { proposals: 3 },
+        ),
+    ];
+
+    for (method, checkpoint, choice) in cases {
+        let prompt: Vec<TokenId> = (0..514).map(|i| TokenId(((i % 16) + 1) as u32)).collect();
+        let layout = InputLayout::new(prompt.len(), Vec::new()).unwrap();
+        let mut configured = options();
+        configured.max_tokens = 16;
+        configured.output_capacity = 8;
+        configured.context_limit = 1024;
+        configured.method = choice;
+        let mut generation = Generation::new_with_method(prompt, layout, configured, None, method).unwrap();
+        // Resume at position 2 (1 pending + 1 open), leaving 512 prompt tokens
+        // for the closing chunk -> 1 + 1 + 511 + 1 = 514 pairs (keep 1 anchor
+        // -> 513 pairs to flush > 512!).
+        generation.resume_at(Some((2, &checkpoint))).unwrap();
+        let round = start(generation, 512);
+        let chunk_features = FeatureRef::logical(
+            ResourceDomainId::new("generation-7").unwrap(),
+            512,
+            4,
+        )
+        .unwrap();
+        let (mut generation, effects) = resolve(round, &[10], Some(chunk_features));
+        assert_eq!(effects.len(), 1);
+        let Operation::Head { tokens: entered, proposals, .. } = &effects[0] else {
+            panic!("expected bounded priming Head op");
+        };
+        assert_eq!(entered.len(), 512, "priming flush must cap at max_entry_rows=512");
+        assert!(proposals.is_empty());
+        assert!(effects[0].row_count() <= 512);
+
+        let tr = generation
+            .prepare_method_transition(
+                &effects[0],
+                &Outcome::Head {
+                    proposals: Vec::new(),
+                    confidence: None,
+                },
+            )
+            .unwrap();
+        generation.commit_method_transition(tr);
+
+        // Next round drafts with the remaining 2 pairs (1 overflow + 1 anchor <= entry_bound = 4).
+        let (_generation, ops) = draft(generation, 4);
+        assert_eq!(ops.len(), 1);
+        let Operation::Head { tokens, proposals, .. } = &ops[0] else {
+            panic!("expected drafting Head op");
+        };
+        assert_eq!(tokens.len(), 2);
+        assert_eq!(proposals.len(), 3);
+        assert!(ops[0].row_count() <= 512);
+    }
+}
+
 fn tokens(tokens: &[u32]) -> Vec<TokenId> {
     tokens.iter().copied().map(TokenId).collect()
 }

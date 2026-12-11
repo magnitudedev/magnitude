@@ -2834,7 +2834,7 @@ impl ExecutionPlanDraft {
     /// CPU sites), keeping its resident `ProgramPlan` so CPU tests exercise
     /// banked residency (`import_whole`, empty and populated host-tier
     /// slices, and multi-slab home views) without needing a GPU.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "fixtures"))]
     pub(crate) fn test_bank_substrate(
         backend: seismic::BackendName,
         host: super::bank::HostTier,
@@ -2850,7 +2850,7 @@ impl ExecutionPlanDraft {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "fixtures"))]
     pub(crate) fn with_test_bank(
         &self,
         definition: &ModelDefinition,
@@ -2878,8 +2878,10 @@ impl ExecutionPlanDraft {
             .clone()
             .with_sites(refused)
             .map_err(PlanError::ResourcePlanning)?;
+        let programs = load.program_plan(definition, self.policy.codec)?;
         Ok(Self {
             load: Box::new(load),
+            programs: Box::new(programs),
             ..self.clone()
         })
     }

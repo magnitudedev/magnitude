@@ -410,6 +410,461 @@ pub fn fixture_with_state_block_granules(
     )
 }
 
+/// Build a minimal 1-block routed MoE `GeneralRouted` (`shared = None`)
+/// operator at `hidden` width with `experts = 16`, `selected = 2`,
+/// `intermediate = 64` (fast to prepare on CPU in debug tests).
+fn tiny_routed_op(hidden: u64, prefix: &str) -> magnitude_family_contracts::Operator {
+    use magnitude_family_contracts::{
+        ActivationFunction, ExpertSelection, FeedForwardUp, Operator, RouteNormalization,
+        RoutedFfn, Router, RouterInput, ScoreFunction, WeightDescriptor,
+    };
+    const EXPERTS: u64 = 16;
+    const INTERMEDIATE: u64 = 64;
+    Operator::RoutedFfn(Box::new(RoutedFfn {
+        experts: EXPERTS,
+        selected: 2,
+        intermediate: INTERMEDIATE,
+        router: Router {
+            weight: WeightDescriptor::stored(format!("{prefix}.ffn_gate_inp"), [EXPERTS, hidden]),
+            input: RouterInput::Operator,
+            score: ScoreFunction::Softmax,
+            selection: ExpertSelection::TopK { bias: None },
+            media_bias: None,
+            normalization: RouteNormalization::Sum,
+            scale: 1.0,
+        },
+        expert_up: FeedForwardUp::Gated {
+            activation: ActivationFunction::Silu,
+            limit: None,
+            gate: WeightDescriptor::stored(
+                format!("{prefix}.ffn_gate_exps"),
+                [EXPERTS, INTERMEDIATE, hidden],
+            ),
+            up: WeightDescriptor::stored(
+                format!("{prefix}.ffn_up_exps"),
+                [EXPERTS, INTERMEDIATE, hidden],
+            ),
+        },
+        expert_down: WeightDescriptor::stored(
+            format!("{prefix}.ffn_down_exps"),
+            [EXPERTS, hidden, INTERMEDIATE],
+        ),
+        expert_scale: None,
+        expert_output_norm: None,
+        input_basis: None,
+        latent: None,
+        shared: None,
+    }))
+}
+
+fn tiny_routed_definition() -> ModelDefinition {
+    let mut definition = tiny_definition();
+    let hidden = definition.decoder.hidden;
+    definition.decoder.blocks[0].sublayers[1].op = tiny_routed_op(hidden, "blk.0");
+    definition
+}
+
+/// A separate-draft (DSpark) fixture whose draft routed MoE layers stream
+/// through the expert bank (`domain.draft_has_bank() == true`) with
+/// `BlockLayout::AnchorFirst` (`block_rows(proposals) == proposals.max(2)`).
+pub fn banked_dspark_fixture(limits: ResourceLimits, proposals: u8) -> Fixture {
+    use crate::planning::fixtures::streamed_experts_manifest;
+    use magnitude_family_contracts::{
+        BlockAttention, BlockLayout, DraftDefinition, DraftEmbedding, DraftFusion, DraftMask,
+        DraftMethod, InputNorm, OutputForm, ResidualForm, RmsNorm, TapPoint, WeightDescriptor,
+    };
+    let mut definition = tiny_routed_definition();
+    let hidden = definition.decoder.hidden;
+    let norm = |name: &str| RmsNorm {
+        weight: WeightDescriptor::stored(name, [hidden]),
+        epsilon: 1e-6,
+    };
+    let mut draft_block = definition.decoder.blocks[0].clone();
+    draft_block.sublayers[0].input = InputNorm::Rms(norm("draft_attn_norm"));
+    draft_block.sublayers[0].output = OutputForm::Residual;
+    draft_block.sublayers[1].input = InputNorm::Rms(norm("draft_ffn_norm"));
+    draft_block.sublayers[1].output = OutputForm::Residual;
+    draft_block.sublayers[1].op = tiny_routed_op(hidden, "draft.blk.0");
+    definition.draft = Some(DraftDefinition {
+        method: DraftMethod::DFlash,
+        convolutions: None,
+        taps: vec![TapPoint::Exit],
+        fusion: DraftFusion::Linear {
+            projection: WeightDescriptor::stored("draft_fusion", [hidden, hidden]),
+            norm: norm("draft_fusion_norm"),
+        },
+        context_projections: None,
+        embedding: DraftEmbedding::Target,
+        output: None,
+        embedding_scale: 1.0,
+        residual: ResidualForm::Single,
+        blocks: vec![draft_block],
+        block_attention: vec![BlockAttention::Bidirectional],
+        output_norm: norm("draft_output_norm"),
+        logit_softcap: None,
+        block_size: u64::from(proposals).max(2),
+        mask: DraftMask::Token(crate::TokenId(0)),
+        layout: BlockLayout::AnchorFirst,
+    });
+    definition.validate().unwrap();
+    let mut manifest = streamed_experts_manifest(&definition);
+    attach_draft_manifest(&definition, &mut manifest, true);
+    let method = PlannedMethod::DFlash {
+        proposals,
+        widths: crate::DraftWidths::Adaptive,
+    };
+    plan_only_fixture(
+        definition,
+        manifest,
+        limits,
+        method,
+        Some(32),
+    )
+}
+
+fn attach_draft_manifest(
+    definition: &ModelDefinition,
+    manifest: &mut PackageManifest,
+    q4_experts: bool,
+) {
+    let draft = definition.draft.as_ref().expect("draft definition present");
+    let mut offset = 0u64;
+    let tensors = crate::operators::draft::fusion_weights(draft)
+        .into_iter()
+        .chain(crate::operators::draft::draft_weights(draft).unwrap())
+        .map(|(role, descriptor)| {
+            let is_expert = q4_experts
+                && matches!(
+                    role.kind,
+                    magnitude_family_contracts::WeightKind::ExpertGate
+                        | magnitude_family_contracts::WeightKind::ExpertUp
+                        | magnitude_family_contracts::WeightKind::ExpertDown
+                );
+            let elements: u64 = descriptor.shape.iter().product();
+            let (encoding, nbytes) = if is_expert {
+                (magnitude_artifacts::gguf::Encoding::Q4_0, (elements / 32) * 18)
+            } else {
+                (magnitude_artifacts::gguf::Encoding::F16, elements * 2)
+            };
+            let tensor = magnitude_artifacts::gguf::TensorDescriptor {
+                name: descriptor.name.clone(),
+                shape: descriptor.shape.clone(),
+                encoding,
+                offset,
+                nbytes,
+            };
+            offset += nbytes;
+            tensor
+        })
+        .collect();
+    manifest.draft = Some(magnitude_artifacts::ComponentManifest {
+        files: vec![magnitude_artifacts::ComponentFile {
+            path: "draft-fixture.gguf".into(),
+            size: offset,
+        }],
+        identity: magnitude_artifacts::ArtifactIdentity([9; 32]),
+        tensors,
+    });
+}
+
+/// An unbanked separate-draft (DFlash) fixture with `BlockLayout::MaskSlots`
+/// (`block_rows(proposals) == proposals + 1`).
+pub fn unbanked_dflash_fixture(limits: ResourceLimits, proposals: u8) -> Fixture {
+    use magnitude_family_contracts::{
+        BlockAttention, BlockLayout, DraftDefinition, DraftEmbedding, DraftFusion, DraftMask,
+        DraftMethod, ResidualForm, RmsNorm, TapPoint, WeightDescriptor,
+    };
+    let mut definition = tiny_definition();
+    let hidden = definition.decoder.hidden;
+    let norm = |name: &str| RmsNorm {
+        weight: WeightDescriptor::stored(name, [hidden]),
+        epsilon: 1e-6,
+    };
+    definition.draft = Some(DraftDefinition {
+        method: DraftMethod::DFlash,
+        convolutions: None,
+        taps: vec![TapPoint::Exit],
+        fusion: DraftFusion::Linear {
+            projection: WeightDescriptor::stored("draft_fusion", [hidden, hidden]),
+            norm: norm("draft_fusion_norm"),
+        },
+        context_projections: None,
+        embedding: DraftEmbedding::Target,
+        output: None,
+        embedding_scale: 1.0,
+        residual: ResidualForm::Single,
+        blocks: definition.decoder.blocks.clone(),
+        block_attention: vec![BlockAttention::Bidirectional],
+        output_norm: norm("draft_output_norm"),
+        logit_softcap: None,
+        block_size: u64::from(proposals) + 1,
+        mask: DraftMask::Token(crate::TokenId(0)),
+        layout: BlockLayout::MaskSlots,
+    });
+    definition.validate().unwrap();
+    let mut manifest = crate::planning::fixtures::stored_table_manifest(&definition);
+    attach_draft_manifest(&definition, &mut manifest, false);
+    let method = PlannedMethod::DFlash {
+        proposals,
+        widths: crate::DraftWidths::Adaptive,
+    };
+    plan_only_fixture(
+        definition,
+        manifest,
+        limits,
+        method,
+        None,
+    )
+}
+
+/// An embedded causal MTP head fixture whose routed `HeadSublayer` streams
+/// through the expert bank (`domain.head_has_bank() == true`).
+pub fn banked_mtp_fixture(limits: ResourceLimits, proposals: u8) -> Fixture {
+    use crate::planning::fixtures::{relaid_manifest, streamed_experts_manifest, with_mtp_head};
+    let mut definition = with_mtp_head(tiny_routed_definition());
+    let hidden = definition.decoder.hidden;
+    definition.head.as_mut().unwrap().blocks[0].blocks[0].sublayers[1].op =
+        tiny_routed_op(hidden, "head.blk.0");
+    definition.validate().unwrap();
+    let head_stacks = vec![
+        "head.blk.0.ffn_gate_exps".to_owned(),
+        "head.blk.0.ffn_up_exps".to_owned(),
+        "head.blk.0.ffn_down_exps".to_owned(),
+    ];
+    let manifest = relaid_manifest(
+        streamed_experts_manifest(&definition),
+        &head_stacks,
+        magnitude_artifacts::gguf::Encoding::Q4_0,
+        18,
+    );
+    let method = PlannedMethod::Mtp {
+        greedy_proposals: proposals,
+        sampled_proposals: proposals,
+        widths: crate::DraftWidths::Adaptive,
+    };
+    plan_only_fixture(
+        definition,
+        manifest,
+        limits,
+        method,
+        Some(32),
+    )
+}
+
+/// A lightweight `TestFamily` fixture that prepares its dummy `AttestedPrograms`
+/// from `tiny_definition()` (`Plain`, `max_launch_rows = 2`, sub-second in debug
+/// builds) while planning `ExecutionPlan` (policy, limits, method, load plan,
+/// expert bank, and `ModelDefinition`) from the caller's real `definition` and
+/// `manifest`. Suitable for testing `ExecutorDomain` policy/grouping logic
+/// (`shares_launch`, `scheduler::domain::group`) without compiling MoE or wide
+/// drafter kernels in debug mode.
+fn plan_only_fixture(
+    definition: ModelDefinition,
+    manifest: PackageManifest,
+    limits: ResourceLimits,
+    method: PlannedMethod,
+    bank_slots: Option<u64>,
+) -> Fixture {
+    let device_request = platform::DeviceRequest::Backend(seismic::BackendName::Cpu);
+    let catalog = seismic::Devices::discover(&[]).expect("devices are discovered");
+    let release = platform::ReleaseRate::of_machine(None);
+    let selected = platform::select_device(&catalog, ExecutionPath::Native, device_request, &release)
+        .unwrap_or_else(|error| panic!("{device_request} selects a device: {error}"));
+    let device = Rc::new(
+        crate::test_support::open(&catalog, catalog.resolve(selected.info.selector()).unwrap())
+            .unwrap_or_else(|error| panic!("the selected device opens: {error}")),
+    );
+    let capacity_bytes = ResourceCapacity {
+        domain_bytes: crate::MemoryBudget::of_selected_stable(&selected)
+            .unwrap()
+            .capacity()
+            .min(512 * 1024 * 1024),
+        tensor_operations: crate::TensorOperations::of(selected.info.forms_tensor_operations()),
+        allocations: seismic::NativeAllocations::EXACT,
+    };
+
+    // Prepare minimal dummy programs and resource plan from `tiny_definition()`
+    // so debug-mode Cranelift compilation stays sub-second.
+    let base_definition = tiny_definition();
+    let base_manifest = tiny_manifest(&base_definition);
+    let base_limits = self::limits(2, 1, false);
+    let base_draft = ExecutionPlanner::prepare(
+        &selected,
+        &base_manifest,
+        &base_definition,
+        ComponentSelection {
+            head: false,
+            vision: false,
+        },
+        ExecutionPath::Native,
+        PlannedMethod::Plain,
+        KvCodec::Dense,
+        base_limits,
+    )
+    .unwrap();
+    let base_state = ResourcePlanner::state_plan(
+        &base_definition,
+        base_draft.load(),
+        base_draft.policy().method(),
+        KvCodec::Dense,
+        base_limits,
+        capacity_bytes,
+    )
+    .unwrap();
+    let mut programs = AttestedPrograms::prepare_draft(
+        &base_draft,
+        &seismic::Charges::tally(&device),
+        crate::TuningContext {
+            definition: &base_definition,
+            weights: &crate::ZeroTuningWeights,
+            observer: &crate::UnreportedTuning,
+            cache: None,
+            numerical_profile: crate::ResolvedNumericalProfile::standard(),
+            settings: crate::TuningSettings::STANDARD,
+        },
+        crate::UnpreparedUnits::ServeDefaults,
+    )
+    .unwrap();
+    let target_graphs = programs
+        .prepare_target_graphs(
+            &device,
+            base_draft.load(),
+            &base_definition.decoder,
+            &base_state,
+            base_draft.programs().target(),
+            base_limits,
+            base_draft.load().pass(base_limits),
+            &seismic::Workers::new(1),
+        )
+        .unwrap();
+    let target_readout_graphs = programs
+        .prepare_target_readout_graphs(&device, base_draft.load(), &base_definition.decoder, base_limits)
+        .unwrap();
+    programs
+        .prepare_auxiliary_graphs(
+            &device,
+            base_draft.load(),
+            &base_definition,
+            base_draft.programs(),
+            &base_state,
+            base_limits,
+            PlannedMethod::Plain,
+        )
+        .unwrap();
+    let resources_plan = ResourcePlanner::plan_with_state(
+        base_state,
+        &target_graphs,
+        &target_readout_graphs,
+        programs.drafter_graphs(),
+        None,
+        programs.state_graphs().unwrap(),
+    )
+    .unwrap();
+
+    // Plan the caller's actual model/method/limits (and optional expert bank).
+    let definition = Rc::new(definition);
+    let draft = ExecutionPlanner::prepare(
+        &selected,
+        &manifest,
+        &definition,
+        ComponentSelection {
+            head: method.drafts(),
+            vision: false,
+        },
+        ExecutionPath::Native,
+        method,
+        KvCodec::Dense,
+        limits,
+    )
+    .unwrap();
+    let draft = match bank_slots {
+        Some(slots) => {
+            let substrate = crate::ExecutionPlanDraft::test_bank_substrate(
+                selected.info.backend(),
+                crate::planning::HostTier::Unified(crate::planning::Parking::InKernels),
+            );
+            draft
+                .with_test_bank(&definition, substrate, slots, slots, 0, None)
+                .unwrap()
+        }
+        None => draft,
+    };
+    let execution = Rc::new(draft.admit(resources_plan).unwrap());
+    let id = ResourceDomainId::new("controlled-target-domain").unwrap();
+    let (pressed, clock) = (Pressed::default(), TestClock::new());
+    let reading = Rc::new(StillHost::of(catalog, &device, pressed.clone(), clock.clone()));
+    let ledgers = fixture_ledgers_at(&device, &execution, &*reading, &clock);
+    assert!(reading.ledgers.set(ledgers.clone()).is_ok(), "a fixture opens its ledgers once");
+    let mut recorded = crate::memory::ledger::Recorded::default();
+    let target_plan = execution.resources().target_state();
+    let (pool, recurrent_pool) = ledgers
+        .open_state_pools_at(
+            None,
+            &device,
+            seismic::Contract::DeviceOnly,
+            target_plan.granule,
+            target_plan.recurrent_granule,
+        )
+        .expect("the fixture's device opens its state pool");
+    let state_pools = magnitude_state::StatePools {
+        history: pool.clone(),
+        recurrent: recurrent_pool,
+    };
+    let scratch = execution.resources().scratch_demand().unwrap();
+    let arena = crate::memory::ledger::CommittedKind::Arena;
+    let resources = fixture_charged(&device, &ledgers, &mut recorded, arena, scratch, |charges| {
+        ResourceAllocator::allocate(
+            &execution,
+            charges,
+            id,
+            &target_graphs,
+            &target_readout_graphs,
+            programs.drafter_graphs(),
+            None,
+            programs.state_graphs().unwrap(),
+            &ledgers,
+        )
+    })
+    .unwrap();
+    let target_state = execution.resources().target_state();
+    let request_slot = request_slot(&ledgers, &device, &execution, 0);
+    let tables = crate::memory::ClaimDemand {
+        device: target_state.table_bytes().unwrap(),
+        ..Default::default()
+    };
+    let kind = crate::memory::ledger::CommittedKind::StateTables;
+    let store = fixture_charged(&device, &ledgers, &mut recorded, kind, tables, |charges| {
+        target_state.allocate(charges, state_pools)
+    })
+    .unwrap();
+    let (domain, bindings) = ExecutorDomain::with_family(
+        execution,
+        definition,
+        resources,
+        DeviceReader::open(reading.clone(), release, device).unwrap(),
+        store,
+        None,
+        None,
+        None,
+        TestFamily {
+            control: None,
+            programs,
+            bank: None,
+            waiting: usize::MAX,
+            optional: None,
+            release_group_retired: false,
+            pressed,
+            clock,
+            reading,
+        },
+        recorded,
+        request_slot,
+    )
+    .expect("the fixture holds its arena");
+    settle_ledgers(domain.domain.device(), domain.resources.ledgers(), &*domain.family.reading);
+    (domain, bindings)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn fixture_over_with_state_block_granules(
     definition: ModelDefinition,

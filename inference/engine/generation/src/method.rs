@@ -252,6 +252,33 @@ impl PendingRows {
         });
         (rest, open)
     }
+
+    /// Split off the leading `count` pairs (`1 <= count <= self.tokens.len()`),
+    /// returning the prefix and any remaining suffix.
+    pub(crate) fn split_prefix(self, count: usize) -> Result<(Self, Option<Self>), String> {
+        if count == 0 || count > self.tokens.len() {
+            return Err("invalid pending-row split boundary".into());
+        }
+        if count == self.tokens.len() {
+            return Ok((self, None));
+        }
+        let rest_len = self.tokens.len() - count;
+        let head = Self {
+            tokens: self.tokens[..count].to_vec(),
+            features: self
+                .features
+                .slice(0, count)
+                .map_err(|error| error.to_string())?,
+        };
+        let tail = Self {
+            tokens: self.tokens[count..].to_vec(),
+            features: self
+                .features
+                .slice(count, rest_len)
+                .map_err(|error| error.to_string())?,
+        };
+        Ok((head, Some(tail)))
+    }
 }
 
 impl DraftCheckpoint {

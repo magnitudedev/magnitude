@@ -181,13 +181,124 @@ pub(crate) fn skips_windowed_layers(draft: &DraftDefinition) -> Result<bool, Str
     Ok(skippable_layers(draft)?.contains(&true))
 }
 
+/// Maximum block rows (`slots * draft.block_rows(proposals)`) a drafting
+/// launch may run: capped at [`VERIFY_ROWS`](magnitude_kernels::constants::VERIFY_ROWS)
+/// when the draft's routed MoE layers stream through the expert bank so every
+/// drafting pass uses the streamed decode form.
+pub(crate) fn draft_block_row_bound(limits: ResourceLimits, banked: bool) -> Option<u64> {
+    let max_rows = row_class(limits.max_launch_rows)? as u64;
+    Some(if banked {
+        max_rows.min(magnitude_kernels::constants::VERIFY_ROWS)
+    } else {
+        max_rows
+    })
+}
+
+/// Entry-row class upper bound for a drafting class of `slots_class` slots and
+/// `proposals > 0` proposals, or `None` if that slot/proposal combination is
+/// not admitted under `limits`, `draft`, and `banked`.
+pub(crate) fn draft_entry_bound(
+    limits: ResourceLimits,
+    max_proposals: usize,
+    draft: &DraftDefinition,
+    banked: bool,
+    slots_class: u64,
+    proposals: u64,
+) -> Option<u64> {
+    let max_rows = row_class(limits.max_launch_rows)? as u64;
+    let max_slot_class = row_class(limits.max_drafting_slots)? as u64;
+    let block_row_bound = draft_block_row_bound(limits, banked)?;
+    if proposals == 0 || slots_class == 0 || slots_class > max_slot_class {
+        return None;
+    }
+    let block_rows = slots_class.checked_mul(draft.block_rows(proposals))?;
+    if block_rows > block_row_bound {
+        return None;
+    }
+    row_class(
+        (slots_class as usize)
+            .saturating_mul(max_proposals + 1)
+            .min(max_rows as usize),
+    )
+    .map(|rows| rows as u64)
+}
+
+/// Whether a `(slots_class, entry_rows_class, proposals)` draft graph class is
+/// prepared under `limits`, `max_proposals`, `draft`, and `banked`.
+pub(crate) fn draft_class_admits(
+    limits: ResourceLimits,
+    max_proposals: usize,
+    draft: &DraftDefinition,
+    banked: bool,
+    slots_class: u64,
+    entry_rows_class: u64,
+    proposals: u64,
+) -> bool {
+    let Some(max_rows) = row_class(limits.max_launch_rows).map(|rows| rows as u64) else {
+        return false;
+    };
+    if entry_rows_class == 0 || entry_rows_class > max_rows {
+        return false;
+    }
+    if proposals == 0 {
+        return slots_class == 0;
+    }
+    let Some(entry_bound) =
+        draft_entry_bound(limits, max_proposals, draft, banked, slots_class, proposals)
+    else {
+        return false;
+    };
+    entry_rows_class >= slots_class && entry_rows_class <= entry_bound
+}
+
+/// Single-owner launch-fit predicate for a separate draft (DFlash / DSpark):
+/// whether a launch of `actual_slots` requests entering `entry_tokens` total
+/// rows and drafting `proposals` tokens per slot (`0` for injection-only) fits
+/// both the launch bounds and a prepared [`DraftGraphClass`].
+pub(crate) fn draft_admits_launch(
+    limits: ResourceLimits,
+    max_proposals: usize,
+    draft: &DraftDefinition,
+    banked: bool,
+    actual_slots: usize,
+    entry_tokens: usize,
+    proposals: usize,
+) -> bool {
+    if actual_slots == 0
+        || actual_slots > limits.max_launch_slots
+        || entry_tokens == 0
+        || entry_tokens > limits.max_launch_rows
+    {
+        return false;
+    }
+    let Some(entry_rows_class) = row_class(entry_tokens).map(|rows| rows as u64) else {
+        return false;
+    };
+    if proposals == 0 {
+        return draft_class_admits(limits, max_proposals, draft, banked, 0, entry_rows_class, 0);
+    }
+    if actual_slots > limits.max_drafting_slots {
+        return false;
+    }
+    let Some(slots_class) = row_class(actual_slots).map(|slots| slots as u64) else {
+        return false;
+    };
+    draft_class_admits(
+        limits,
+        max_proposals,
+        draft,
+        banked,
+        slots_class,
+        entry_rows_class,
+        proposals as u64,
+    )
+}
+
 /// The admitted draft classes: every entry row class injecting only, and
 /// every slot class whose blocks fit a launch drafting one of the
 /// `generated` proposal counts after entry rows up to its proposal rows. A
-/// load generating none admits no drafting class. When `banked` is true, the
-/// draft's routed MoE layers stream through the expert bank, whose unsplit
-/// decode form serves up to [`VERIFY_ROWS`](magnitude_kernels::constants::VERIFY_ROWS)
-/// block rows (`slots * block_rows <= VERIFY_ROWS`).
+/// load generating none admits no drafting class. Admissibility is governed by
+/// [`draft_class_admits`], shared with [`draft_admits_launch`].
 pub(crate) fn draft_graph_classes(
     limits: ResourceLimits,
     proposals: usize,
@@ -200,17 +311,12 @@ pub(crate) fn draft_graph_classes(
         .into_iter()
         .map(|rows| rows as u64)
         .collect::<Vec<_>>();
-    let max_rows = *row_classes.last().ok_or_else(|| {
-        format!(
+    if row_classes.is_empty() {
+        return Err(format!(
             "launch row bound {} has no row class",
             limits.max_launch_rows
-        )
-    })?;
-    let block_row_bound = if banked {
-        max_rows.min(magnitude_kernels::constants::VERIFY_ROWS)
-    } else {
-        max_rows
-    };
+        ));
+    }
     // Drafting classes project the draft vocabulary per proposing row: their
     // slots are bounded by the selection bound.
     let slot_classes = magnitude_batching::row_classes(limits.max_drafting_slots)
@@ -219,6 +325,7 @@ pub(crate) fn draft_graph_classes(
         .collect::<Vec<_>>();
     let mut classes = row_classes
         .iter()
+        .filter(|&&entry_rows| draft_class_admits(limits, proposals, draft, banked, 0, entry_rows, 0))
         .flat_map(|&entry_rows| {
             [(true, false), (false, false), (true, true), (false, true)]
                 .into_iter()
@@ -234,20 +341,11 @@ pub(crate) fn draft_graph_classes(
         })
         .collect::<Vec<_>>();
     for &generated in generated {
-        for &slots in slot_classes
-            .iter()
-            .filter(|&&slots| slots * draft.block_rows(generated as u64) <= block_row_bound)
-        {
-            let entry_bound = row_class(
-                (slots as usize)
-                    .saturating_mul(proposals + 1)
-                    .min(max_rows as usize),
-            )
-            .ok_or("draft entry row bound has no class")? as u64;
-            for &entry_rows in row_classes
-                .iter()
-                .filter(|rows| **rows >= slots && **rows <= entry_bound)
-            {
+        let generated_u64 = generated as u64;
+        for &slots in &slot_classes {
+            for &entry_rows in row_classes.iter().filter(|&&entry_rows| {
+                draft_class_admits(limits, proposals, draft, banked, slots, entry_rows, generated_u64)
+            }) {
                 for shaped in [false, true] {
                     for device in [false, true] {
                         if device && slots != 1 {
@@ -256,7 +354,7 @@ pub(crate) fn draft_graph_classes(
                         classes.push(DraftGraphClass {
                             entry_rows,
                             slots,
-                            proposals: generated as u64,
+                            proposals: generated_u64,
                             shaped,
                             windowed: true,
                             device,
@@ -7190,6 +7288,111 @@ mod composition_tests {
                 .all(|block| block.bank().is_none()),
             "resident load leaves DraftBlockBinding::bank() as None"
         );
+    }
+
+    #[test]
+    fn draft_admits_launch_matches_draft_graph_classes_for_banked_dspark_and_wide_unbanked() {
+        let (definition, _manifest) = deepseek41_dspark_fixture_with_experts(3, 32);
+        let draft = definition.draft.as_ref().unwrap();
+        assert_eq!(draft.block_rows(5), 5, "DSpark block_rows(5) == 5");
+
+        // Exact #488 reproduction: banked DSpark with proposals = 5, VERIFY_ROWS = 16.
+        let banked_limits = ResourceLimits {
+            max_launch_rows: 512,
+            max_prefill_rows: 512,
+            max_launch_slots: 4,
+            max_selected_rows: 16,
+            max_drafting_slots: 4,
+            exported_logits_rows: 0,
+            max_images_per_request: 1,
+            max_image_cells: 0,
+            lookahead: false,
+            chain_capacity: std::num::NonZeroUsize::MIN,
+            conversations: std::num::NonZeroUsize::MIN,
+        };
+        let method = crate::PlannedMethod::DFlash {
+            proposals: 5,
+            widths: crate::DraftWidths::Adaptive,
+        };
+        assert_eq!(draft_block_row_bound(banked_limits, true), Some(16));
+        assert!(draft_admits_launch(banked_limits, method.draft_rows(), draft, true, 1, 1, 5));
+        assert!(draft_admits_launch(banked_limits, method.draft_rows(), draft, true, 2, 2, 5));
+        assert!(
+            !draft_admits_launch(banked_limits, method.draft_rows(), draft, true, 3, 3, 5),
+            "row_class(3) = 4, 4 * 5 = 20 > VERIFY_ROWS (16) must be rejected"
+        );
+        assert!(
+            !draft_admits_launch(banked_limits, method.draft_rows(), draft, true, 4, 4, 5),
+            "row_class(4) = 4, 4 * 5 = 20 > VERIFY_ROWS (16) must be rejected"
+        );
+
+        let banked_classes = draft_graph_classes(
+            banked_limits,
+            method.draft_rows(),
+            &method.block_widths(),
+            draft,
+            true,
+        )
+        .unwrap();
+        let banked_set: std::collections::BTreeSet<_> = banked_classes.iter().copied().collect();
+        let widths: Vec<usize> = std::iter::once(0usize)
+            .chain(method.block_widths().into_iter().map(usize::from))
+            .collect();
+        for actual_slots in 1..=6 {
+            for entry_tokens in [1, 2, 3, 4, 6, 8, 12, 16, 17, 64, 512, 513] {
+                for &proposals in &widths {
+                    let admitted = draft_admits_launch(
+                        banked_limits,
+                        method.draft_rows(),
+                        draft,
+                        true,
+                        actual_slots,
+                        entry_tokens,
+                        proposals,
+                    );
+                    let within_raw = actual_slots <= banked_limits.max_launch_slots
+                        && entry_tokens <= banked_limits.max_launch_rows
+                        && (proposals == 0 || actual_slots <= banked_limits.max_drafting_slots);
+                    let has_class = within_raw
+                        && row_class(entry_tokens).is_some_and(|entry_rows| {
+                            let slots = if proposals == 0 {
+                                0
+                            } else {
+                                row_class(actual_slots).unwrap() as u64
+                            };
+                            banked_set.contains(&DraftGraphClass {
+                                entry_rows: entry_rows as u64,
+                                slots,
+                                proposals: proposals as u64,
+                                shaped: false,
+                                windowed: true,
+                                device: false,
+                            })
+                        });
+                    assert_eq!(
+                        admitted, has_class,
+                        "banked divergence at slots={actual_slots}, entry={entry_tokens}, proposals={proposals}"
+                    );
+                }
+            }
+        }
+
+        // Sibling 1: unbanked wide-block draft where slots * block_rows(proposals) > max_launch_rows.
+        let wide_limits = ResourceLimits {
+            max_launch_rows: 16,
+            max_prefill_rows: 16,
+            max_launch_slots: 8,
+            max_selected_rows: 8,
+            max_drafting_slots: 8,
+            ..banked_limits
+        };
+        assert_eq!(draft_block_row_bound(wide_limits, false), Some(16));
+        assert!(draft_admits_launch(wide_limits, 5, draft, false, 2, 2, 5));
+        assert!(!draft_admits_launch(wide_limits, 5, draft, false, 3, 3, 5));
+        // Sibling 3: injection-only exceeding max_launch_rows or max_launch_slots.
+        assert!(draft_admits_launch(wide_limits, 5, draft, false, 8, 16, 0));
+        assert!(!draft_admits_launch(wide_limits, 5, draft, false, 8, 17, 0));
+        assert!(!draft_admits_launch(wide_limits, 5, draft, false, 9, 9, 0));
     }
 
 }
