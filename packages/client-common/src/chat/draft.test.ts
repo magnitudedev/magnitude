@@ -13,7 +13,7 @@ import {
 } from "./draft"
 
 const id = MessageId.make("response")
-const draft: ChatDraft = { text: "Submitted text", settings: {}, submitted: null }
+const draft: ChatDraft = { text: "Submitted text", uploads: [], settings: {}, submitted: null }
 const failed = Schema.decodeUnknownSync(ChatAssistantMessage)({
   type: "assistant",
   id,
