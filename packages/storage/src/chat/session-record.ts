@@ -42,7 +42,8 @@ export const cacheChange = (events: ReadonlyArray<SessionEvent>): Option.Option<
 export const createdRecord = (id: SessionId, events: ReadonlyArray<SessionEvent>): Option.Option<ChatSessionRecord> =>
   Option.map(Option.all([Array.head(events), Array.findFirst(events, isMessage)]), ([first, message]) => ({
     id,
-    title: titleOf(message.text),
+    // A message of images alone titles its chat by what it is, since it has no text to title it.
+    title: titleOf(message.text) || (Option.exists(message.images, (images) => images.length > 0) ? "Image" : ""),
     time: { created: first.time, updated: first.time },
     messageCount: 0,
   }))
