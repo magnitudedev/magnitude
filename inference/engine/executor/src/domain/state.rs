@@ -752,22 +752,67 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         }
         let granularity = self.domain.device().native_allocations().granularity.max(1);
         for choice in [GrowthChoice::Preferred, GrowthChoice::Minimum] {
-            let (history_alloc, recurrent_alloc) =
-                store_growth_alloc_bytes(store, granularity, demands, queued, banks, choice)?;
             // Ensure both logical pooled coverage (`lacks == 0`) and physical
             // allocatable room (`allocatable >= alloc_bytes`) hold for each
             // state pool before the store allocates its new pool block(s);
             // preferred growth falls back to minimum where it does not.
-            let changes = self.resources.ledgers().changes().clone();
-            let ledger = self.resources.ledgers().device();
-            if let Err(short) = changes.change(|keeping| {
-                self.state_slabs
-                    .reserve(&keeping.claims(), ledger, history_alloc, recurrent_alloc)
-            }) {
+            //
+            // Re-check `store_growth_alloc_bytes` across synchronous state
+            // cache reclaim (`make_spare_reclaimer` / `make_prefix_reclaimer`):
+            // - A failed `reserve` may have evicted retained prefixes whose
+            //   rows freed pages inside existing slabs, reducing the required
+            //   block growth (possibly to zero) without returning a whole block.
+            // - A succeeded `reserve` may have shrunk spare slabs or returned
+            //   free pool granules via `shrink_by_pool` / `return_freed_sync`,
+            //   increasing the blocks `provision_with_growth` must allocate.
+            let mut reserved = false;
+            for _ in 0..2 {
+                let (history_alloc, recurrent_alloc) =
+                    store_growth_alloc_bytes(store, granularity, demands, queued, banks, choice)?;
+                if history_alloc == 0 && recurrent_alloc == 0 {
+                    reserved = true;
+                    break;
+                }
+                let changes = self.resources.ledgers().changes().clone();
+                let ledger = self.resources.ledgers().device();
+                if let Err(short) = changes.change(|keeping| {
+                    self.state_slabs
+                        .reserve(&keeping.claims(), ledger, history_alloc, recurrent_alloc)
+                }) {
+                    let (after_h, after_r) =
+                        store_growth_alloc_bytes(store, granularity, demands, queued, banks, choice)?;
+                    if after_h < history_alloc || after_r < recurrent_alloc {
+                        continue;
+                    }
+                    if choice == GrowthChoice::Preferred {
+                        break;
+                    }
+                    return Err(DomainError::short(short, self.resources.ledgers()));
+                }
+                let (after_h, after_r) =
+                    store_growth_alloc_bytes(store, granularity, demands, queued, banks, choice)?;
+                if after_h <= history_alloc && after_r <= recurrent_alloc {
+                    reserved = true;
+                    break;
+                }
+                changes.change(|_| self.state_slabs.discard_pending());
+            }
+            if !reserved {
                 if choice == GrowthChoice::Preferred {
                     continue;
                 }
-                return Err(DomainError::short(short, self.resources.ledgers()));
+                let (history_alloc, recurrent_alloc) =
+                    store_growth_alloc_bytes(store, granularity, demands, queued, banks, choice)?;
+                if history_alloc > 0 || recurrent_alloc > 0 {
+                    let changes = self.resources.ledgers().changes().clone();
+                    let ledger = self.resources.ledgers().device();
+                    changes
+                        .change(|keeping| {
+                            self.state_slabs
+                                .reserve(&keeping.claims(), ledger, history_alloc, recurrent_alloc)
+                        })
+                        .map_err(|short| DomainError::short(short, self.resources.ledgers()))?;
+                }
             }
             let grown = self.change_state(|_, _| store.provision_with_growth(demands, queued, banks, choice));
             match grown {
@@ -899,33 +944,60 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         };
         // `provision` resolved the queued steps: only another history can
         // block.
-        let Some(state) = self.resident(request).and_then(|resident| resident.lane(head)) else {
-            return Ok(());
-        };
-        let demands = state.relocation_demands();
-        if demands.is_empty() {
-            return Ok(());
-        }
-        self.grant_state_growth(bindings, head, &demands, &[], 0)?;
-        for demand in demands {
-            let state = self
-                .resident_mut(request)
-                .and_then(|resident| resident.lane_mut(head).take())
-                .expect("state checked above");
-            let relocation = match OwnedTailRelocation::prepare(state, demand.domain) {
-                Ok(relocation) => relocation,
-                Err((state, error)) => {
-                    *self.resident_mut(request).expect("state checked above").lane_mut(head) = Some(state);
-                    return Err(error.into());
-                }
+        loop {
+            let Some(state) = self.resident(request).and_then(|resident| resident.lane(head)) else {
+                return Ok(());
             };
-            if let Err(error) = self.submit_store_copy(&store, relocation.copy()) {
-                *self.resident_mut(request).expect("state checked above").lane_mut(head) = Some(relocation.abort());
+            let demands = state.relocation_demands();
+            if demands.is_empty() {
+                return Ok(());
+            }
+            if let Err(error) = self.grant_state_growth(bindings, head, &demands, &[], 0) {
+                // Synchronous `CacheKind::Prefix` reclaim during growth can
+                // evict the retained checkpoint blocking a partial last page
+                // (unblocking it even if no whole pool block returned to the
+                // OS). Re-check `blocked_tails()` before propagating a
+                // capacity refusal.
+                if matches!(error, DomainError::Capacity(_))
+                    && self
+                        .resident(request)
+                        .and_then(|resident| resident.lane(head))
+                        .is_some_and(|state| state.blocked_tails().len() < demands.len())
+                {
+                    continue;
+                }
                 return Err(error);
             }
-            *self.resident_mut(request).expect("state checked above").lane_mut(head) = Some(relocation.commit());
+            // Re-read `blocked_tails()` after `grant_state_growth`: synchronous
+            // `CacheKind::Prefix` reclaim inside growth may have evicted the
+            // retained checkpoint blocking a partial last page, leaving it free
+            // to grow in place. `OwnedTailRelocation::prepare` rejects an
+            // unblocked page.
+            let blocked = self
+                .resident(request)
+                .and_then(|resident| resident.lane(head))
+                .expect("state checked above")
+                .blocked_tails();
+            for domain in blocked {
+                let state = self
+                    .resident_mut(request)
+                    .and_then(|resident| resident.lane_mut(head).take())
+                    .expect("state checked above");
+                let relocation = match OwnedTailRelocation::prepare(state, domain) {
+                    Ok(relocation) => relocation,
+                    Err((state, error)) => {
+                        *self.resident_mut(request).expect("state checked above").lane_mut(head) = Some(state);
+                        return Err(error.into());
+                    }
+                };
+                if let Err(error) = self.submit_store_copy(&store, relocation.copy()) {
+                    *self.resident_mut(request).expect("state checked above").lane_mut(head) = Some(relocation.abort());
+                    return Err(error);
+                }
+                *self.resident_mut(request).expect("state checked above").lane_mut(head) = Some(relocation.commit());
+            }
+            return Ok(());
         }
-        Ok(())
     }
 
     /// Commit the successor banks a newly opened request needs. Free banks
@@ -2705,6 +2777,14 @@ impl StateSlabs {
             inner.recurrent.pending = recurrent_pending;
         }
         Ok(())
+    }
+
+    /// Drop any unsettled pending backing claims (e.g. before re-reserving
+    /// after synchronous spare/prefix reclaim changed the store's slab count).
+    pub(super) fn discard_pending(&mut self) {
+        let mut inner = self.inner.borrow_mut();
+        inner.history.pending = None;
+        inner.recurrent.pending = None;
     }
 
     /// What yields took of the retained prefixes' cache that the slabs

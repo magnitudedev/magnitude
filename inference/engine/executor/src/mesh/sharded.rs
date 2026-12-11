@@ -10606,15 +10606,14 @@ fn relocate_mesh_blocked_tails(
     devices: &[&Device],
     mut work_seq: MeshSequenceState,
 ) -> Result<MeshSequenceState, (MeshSequenceState, String)> {
-    let blocked = work_seq.blocked_tails();
-    if blocked.is_empty() {
+    let reloc_demands = work_seq.relocation_demands();
+    if reloc_demands.is_empty() {
         return Ok(work_seq);
     }
-    let reloc_demands = work_seq.relocation_demands();
     if let Err(e) = mesh_state.provision(&reloc_demands, 0) {
         return Err((work_seq, format!("mesh tail relocation provision: {e}")));
     }
-    for domain in blocked {
+    for domain in work_seq.blocked_tails() {
         let relocation = match magnitude_state::MeshOwnedTailRelocation::prepare(work_seq, domain) {
             Ok(reloc) => reloc,
             Err((seq_back, e)) => {
