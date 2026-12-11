@@ -2131,11 +2131,19 @@ impl ManagedLocalModels {
         }
     }
 
+    async fn rewatch_async(&self) {
+        if let Some(models) = self.this.upgrade() {
+            let _ = tokio::task::spawn_blocking(move || models.rewatch()).await;
+        } else {
+            self.rewatch();
+        }
+    }
+
     async fn rescan_after_change(self: Arc<Self>, affected: BTreeSet<PathBuf>) {
         if let Err(error) = self.inventory().rescan_model_roots(affected).await {
             tracing::warn!(%error, "model location rescan failed");
         }
-        self.rewatch();
+        self.rewatch_async().await;
     }
 
     fn snapshot(&self) -> Result<LocalModelsResponse, InventoryError> {
@@ -2177,7 +2185,7 @@ impl LocalModels for ManagedLocalModels {
                     .fetch_add(1, Ordering::AcqRel);
                 self.resolver.publish_local_change();
                 self.resolver.upstream.wake();
-                self.rewatch();
+                self.rewatch_async().await;
             }
             Ok(configuration)
         })
@@ -2190,7 +2198,7 @@ impl LocalModels for ManagedLocalModels {
     fn refresh_local(&self) -> BoxFuture<'_, Result<LocalModelsResponse, InventoryError>> {
         Box::pin(async move {
             self.inventory().rescan_model_inventory().await?;
-            self.rewatch();
+            self.rewatch_async().await;
             self.snapshot()
         })
     }

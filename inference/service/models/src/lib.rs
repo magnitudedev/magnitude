@@ -41,6 +41,8 @@ mod test_gguf;
 mod upstream_updates;
 mod validation;
 mod weight_lineage;
+#[cfg(any(windows, test))]
+mod windows_watch;
 
 pub use cache::{
     CachedModelAssessment, CachedModelPresentation, ModelCache, ModelCacheWorkspace, ModelIndexKind,

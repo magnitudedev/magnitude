@@ -15,7 +15,6 @@ hf-hub.workspace = true
 magnitude-artifacts = { path = "../../engine/artifacts" }
 magnitude-service-contracts.workspace = true
 magnitude-service-utils.workspace = true
-notify.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -30,8 +29,20 @@ tokio = { workspace = true, features = ["fs", "io-util", "time"] }
 tracing.workspace = true
 tempfile = "3.24.0"
 
+[target.'cfg(not(windows))'.dependencies]
+notify.workspace = true
+
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_Threading",
+] }
 
 [dev-dependencies]
 magnitude-family-registry = { path = "../../engine/families/registry" }

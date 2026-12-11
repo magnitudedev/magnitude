@@ -1,6 +1,6 @@
 import * as FileSystem from "@effect/platform/FileSystem"
 import * as Path from "@effect/platform/Path"
-import { Chunk, Effect, Exit, Fiber, Queue, Ref, Scope } from "effect"
+import { Chunk, Data, Effect, Exit, Fiber, Queue, Ref, Scope } from "effect"
 import { redactSecrets } from "./redact-secrets"
 
 export interface LogFile {
@@ -11,6 +11,15 @@ const encoder = new TextEncoder()
 const decoder = new TextDecoder()
 const REOPEN_COOLDOWN_MS = 500
 const END_OF_LOG = new Uint8Array(0)
+
+class LogRotationError extends Data.TaggedError("LogRotationError")<{
+  readonly file: string
+  readonly maxBytes: number
+}> {
+  override get message() {
+    return `failed to rotate log file ${this.file} at maxBytes (${this.maxBytes})`
+  }
+}
 
 /**
  * A diagnostic log of at most `maxBytes`, rotated once to `<file>.1`. Appending never blocks or fails
@@ -46,6 +55,12 @@ export const openLogFile = (file: string, maxBytes: number) => Effect.gen(functi
     const size = yield* fs.stat(file).pipe(Effect.map(info => Number(info.size)), Effect.orElseSucceed(() => 0))
     const shouldRotate = size > 0 && (rotate || size >= maxBytes)
     const rotated = shouldRotate ? yield* rotateFile : false
+    if (shouldRotate && !rotated) {
+      // Both rename and in-place truncate failed (e.g. an external reader holds the file locked on
+      // Windows). Never reopen for append past `maxBytes` — fail into cooldown and drop writes
+      // until rotation succeeds.
+      return yield* new LogRotationError({ file, maxBytes })
+    }
     const scope = yield* Scope.make()
     const handle = yield* fs.open(file, { flag: "a", mode: 0o600 }).pipe(
       Scope.extend(scope),

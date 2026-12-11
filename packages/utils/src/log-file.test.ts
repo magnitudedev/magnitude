@@ -122,4 +122,78 @@ describe("openLogFile", () => {
 
     await Effect.runPromise(program.pipe(Effect.provide(NodeContext.layer)))
   })
+
+  test("caps file size and enters cooldown when both rename and truncate fail during rotation, then recovers", async () => {
+    const dir = makeDir()
+    const file = join(dir, "inference.log")
+
+    const program = Effect.gen(function* () {
+      const baseFs = yield* FileSystem.FileSystem
+      let locked = true
+      let openCount = 0
+      const wrappedFs = FileSystem.make({
+        ...baseFs,
+        open: (p, opts) => {
+          if (p === file) openCount += 1
+          return baseFs.open(p, opts)
+        },
+        rename: (from, to) => locked
+          ? Effect.fail({ _tag: "SystemError" } as any)
+          : baseFs.rename(from, to),
+        truncate: (p, len) => locked
+          ? Effect.fail({ _tag: "SystemError" } as any)
+          : baseFs.truncate(p, len),
+      })
+      yield* Effect.scoped(Effect.gen(function* () {
+        const log = yield* openLogFile(file, 10)
+        yield* log.append("12345678\n") // 9 bytes <= 10
+        yield* Effect.sleep("20 millis")
+        // Next writes would exceed maxBytes while both rename & truncate fail:
+        // file must not grow past maxBytes and handle must not thrash open/close.
+        for (let i = 0; i < 10; i++) {
+          yield* log.append("overflow!!\n")
+        }
+        yield* Effect.sleep("50 millis")
+        const sizeWhileLocked = Number((yield* baseFs.stat(file)).size)
+        expect(sizeWhileLocked).toBe(9)
+        expect(openCount).toBe(1)
+
+        // Release lock and wait past REOPEN_COOLDOWN_MS (500ms); rotation must succeed and resume.
+        locked = false
+        yield* Effect.sleep("550 millis")
+        yield* log.append("after\n")
+        yield* Effect.sleep("30 millis")
+      })).pipe(Effect.provideService(FileSystem.FileSystem, wrappedFs))
+
+      const content = yield* baseFs.readFileString(file)
+      expect(content.length).toBeLessThanOrEqual(10)
+      expect(content).toContain("after")
+    })
+
+    await Effect.runPromise(program.pipe(Effect.provide(NodeContext.layer)))
+  })
+
+  test("does not append past maxBytes at startup when pre-existing file cannot rotate", async () => {
+    const dir = makeDir()
+    const file = join(dir, "inference.log")
+    writeFileSync(file, "0123456789ab") // 12 bytes > maxBytes (10)
+
+    const program = Effect.gen(function* () {
+      const baseFs = yield* FileSystem.FileSystem
+      const wrappedFs = FileSystem.make({
+        ...baseFs,
+        rename: () => Effect.fail({ _tag: "SystemError" } as any),
+        truncate: () => Effect.fail({ _tag: "SystemError" } as any),
+      })
+      yield* Effect.scoped(Effect.gen(function* () {
+        const log = yield* openLogFile(file, 10)
+        yield* log.append("must-drop\n")
+        yield* Effect.sleep("30 millis")
+      })).pipe(Effect.provideService(FileSystem.FileSystem, wrappedFs))
+
+      expect(yield* baseFs.readFileString(file)).toBe("0123456789ab")
+    })
+
+    await Effect.runPromise(program.pipe(Effect.provide(NodeContext.layer)))
+  })
 })

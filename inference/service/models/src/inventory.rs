@@ -38,6 +38,9 @@ pub(crate) const UNSUPPORTED_FORMAT_CODE: &str = "unsupported_format";
 /// The failure code of a found model whose file can't be opened.
 const UNREADABLE_CODE: &str = "unreadable";
 const MAX_SCAN_ENTRIES: usize = 100_000;
+/// Upper bound on total filesystem entries visited during one recursive model scan, keeping
+/// broad directories (such as a drive root) bounded even when few `.gguf` files are present.
+const MAX_SCAN_VISITED_ENTRIES: usize = 100_000;
 const MAX_SCAN_DEPTH: usize = 8;
 const BACKGROUND_RECONCILIATION_RETRY_DELAY: std::time::Duration =
     std::time::Duration::from_secs(1);
@@ -2853,12 +2856,40 @@ fn collect_gguf(
     output: &mut Vec<PathBuf>,
     unreadable: &mut UnreadableDirectories,
 ) {
-    if depth > MAX_SCAN_DEPTH || output.len() >= MAX_SCAN_ENTRIES {
+    let mut visited = 0_usize;
+    collect_gguf_bounded(
+        directory,
+        containment_root,
+        linked_files,
+        depth,
+        MAX_SCAN_VISITED_ENTRIES,
+        &mut visited,
+        output,
+        unreadable,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_gguf_bounded(
+    directory: &Path,
+    containment_root: &Path,
+    linked_files: LinkedFiles,
+    depth: usize,
+    max_visited: usize,
+    visited: &mut usize,
+    output: &mut Vec<PathBuf>,
+    unreadable: &mut UnreadableDirectories,
+) {
+    if depth > MAX_SCAN_DEPTH || output.len() >= MAX_SCAN_ENTRIES || *visited >= max_visited {
         return;
     }
     for entry in readable_entries(directory, unreadable) {
+        if *visited >= max_visited || output.len() >= MAX_SCAN_ENTRIES {
+            break;
+        }
+        *visited += 1;
         let path = entry.path();
-        if entry.file_name().to_string_lossy().starts_with('.')
+        if crate::local_roots::is_ignored_dir_name(&entry.file_name())
             || crate::local_roots::is_partial_download(&path)
         {
             continue;
@@ -2885,11 +2916,13 @@ fn collect_gguf(
                 output.push(path);
             }
         } else if file_type.is_dir() {
-            collect_gguf(
+            collect_gguf_bounded(
                 &path,
                 containment_root,
                 linked_files,
                 depth + 1,
+                max_visited,
+                visited,
                 output,
                 unreadable,
             );
@@ -2901,7 +2934,7 @@ fn collect_gguf(
         {
             output.push(path);
         }
-        if output.len() >= MAX_SCAN_ENTRIES {
+        if output.len() >= MAX_SCAN_ENTRIES || *visited >= max_visited {
             break;
         }
     }
@@ -5090,5 +5123,71 @@ mod tests {
         assert!(HUB_HTTP_REQUEST_TIMEOUT >= HUB_HTTP_CONNECT_TIMEOUT);
         assert!(HUB_HTTP_REQUEST_TIMEOUT <= std::time::Duration::from_secs(120));
         let _client = build_metadata_http_client().expect("metadata http client builds");
+    }
+
+    #[test]
+    fn collect_gguf_skips_volume_system_dirs_and_dot_dirs() {
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path();
+        let good = root.join("models").join("valid.gguf");
+        fs::create_dir_all(good.parent().unwrap()).unwrap();
+        fs::write(&good, b"gguf").unwrap();
+
+        for ignored_dir in [
+            "$RECYCLE.BIN",
+            "System Volume Information",
+            "$WinREAgent",
+            "Config.Msi",
+            "Recovery",
+            "lost+found",
+            ".Spotlight-V100",
+            ".Trashes",
+        ] {
+            let dir = root.join(ignored_dir);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("ignored.gguf"), b"gguf").unwrap();
+        }
+
+        let mut files = Vec::new();
+        let mut unreadable = UnreadableDirectories::new();
+        collect_gguf(
+            root,
+            &stable_path(root),
+            LinkedFiles::Anywhere,
+            0,
+            &mut files,
+            &mut unreadable,
+        );
+        assert_eq!(files, vec![good]);
+        assert!(unreadable.is_empty());
+    }
+
+    #[test]
+    fn collect_gguf_enforces_total_visited_entry_bound() {
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path();
+        for idx in 0..20 {
+            fs::write(root.join(format!("file-{idx:02}.txt")), b"x").unwrap();
+        }
+        // Sorted after all `file-*.txt` entries, so a cap of 5 visited entries must stop before
+        // reaching `zzz-model.gguf`.
+        fs::write(root.join("zzz-model.gguf"), b"gguf").unwrap();
+
+        let mut visited = 0;
+        let mut files = Vec::new();
+        let mut unreadable = UnreadableDirectories::new();
+        collect_gguf_bounded(
+            root,
+            &stable_path(root),
+            LinkedFiles::Anywhere,
+            0,
+            5,
+            &mut visited,
+            &mut files,
+            &mut unreadable,
+        );
+        assert_eq!(visited, 5);
+        assert!(files.is_empty());
+        assert!(unreadable.is_empty());
     }
 }

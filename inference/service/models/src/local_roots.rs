@@ -36,6 +36,40 @@ const OLLAMA_MANIFEST_TREES: [&str; 2] = ["manifests", "manifests-v2"];
 const MAX_OLLAMA_MANIFEST_BYTES: u64 = 1024 * 1024;
 const MAX_LLAMA_CPP_MANIFEST_BYTES: u64 = 1024 * 1024;
 
+/// Volume and OS system directories that never hold user models and commonly carry restricted
+/// ACLs or continuous OS churn when a model location is pointed at a drive or volume root.
+const IGNORED_SYSTEM_DIRS: &[&str] = &[
+    "$RECYCLE.BIN",
+    "System Volume Information",
+    "$WinREAgent",
+    "Config.Msi",
+    "Recovery",
+    "lost+found",
+];
+
+/// Whether a single directory or file entry name should be skipped during model discovery and
+/// filesystem watching: dot-prefixed hidden entries (`.Spotlight-V100`, `.Trashes`, `.fseventsd`,
+/// `.git`, etc.) and OS volume/system directories (`$RECYCLE.BIN`, `System Volume Information`,
+/// `$WinREAgent`, `Config.Msi`, `Recovery`, `lost+found`).
+pub(crate) fn is_ignored_dir_name_str(name: &str, case_insensitive: bool) -> bool {
+    if name.starts_with('.') {
+        return true;
+    }
+    if case_insensitive {
+        IGNORED_SYSTEM_DIRS
+            .iter()
+            .any(|ignored| name.eq_ignore_ascii_case(ignored))
+    } else {
+        IGNORED_SYSTEM_DIRS.contains(&name)
+    }
+}
+
+/// Whether `name` is an ignored hidden or OS volume/system directory name on this platform.
+pub(crate) fn is_ignored_dir_name(name: &std::ffi::OsStr) -> bool {
+    let name = name.to_string_lossy();
+    is_ignored_dir_name_str(&name, cfg!(any(target_os = "macos", windows)))
+}
+
 /// Name suffixes and infixes download tools give files that are still being written.
 pub(crate) fn is_partial_download(path: &Path) -> bool {
     let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
