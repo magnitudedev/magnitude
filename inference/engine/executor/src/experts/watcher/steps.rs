@@ -403,6 +403,32 @@ impl Begun {
 }
 
 impl State {
+    /// Publish the exact active step set (`frontier..=last` minus `ended`) and
+    /// whether any grouped step is active to `pulse`, so `Pulse` beats only
+    /// live step slots and skips multi-lane scratch tables during decode.
+    fn sync_pulse(&self, pulse: &crate::experts::exchange::Pulse) {
+        if self.pulsed_running == 0 {
+            pulse.set_active(false);
+            return;
+        }
+        let mut grouped = false;
+        let mut sequences = Vec::new();
+        for (&first, group) in &self.groups {
+            if !group.pulsed || group.ended >= group.steps {
+                continue;
+            }
+            if matches!(group.kind, GroupKind::Grouped { .. }) {
+                grouped = true;
+            }
+            for seq in first..first + group.steps {
+                if !self.ended.contains(&seq) {
+                    sequences.push(seq);
+                }
+            }
+        }
+        pulse.set_steps(&sequences, grouped);
+    }
+
     fn served(&self, from: Step, until: Step, layer: usize, progress: Point) -> bool {
         let (from, until) = (from.max(self.frontier), until.min(self.last + 1));
         if from >= until {
@@ -948,9 +974,7 @@ impl Steps {
         }
         if pulsed {
             state.pulsed_running -= 1;
-            if state.pulsed_running == 0 {
-                self.pulse.set_active(false);
-            }
+            state.sync_pulse(&self.pulse);
         }
         state.forget();
         let earliest = state
@@ -1213,11 +1237,8 @@ impl Steps {
         state.groups.insert(first, begun);
         state.last = first + count - 1;
         state.running += count as usize;
-        let pulse_was_idle = state.pulsed_running == 0;
         state.pulsed_running += count as usize;
-        if pulse_was_idle && state.pulsed_running > 0 {
-            self.pulse.set_active(true);
-        }
+        state.sync_pulse(&self.pulse);
         first
     }
 
@@ -1254,9 +1275,7 @@ impl Steps {
         }
         if pulsed {
             state.pulsed_running -= 1;
-            if state.pulsed_running == 0 {
-                self.pulse.set_active(false);
-            }
+            state.sync_pulse(&self.pulse);
         }
     }
 
@@ -1576,11 +1595,8 @@ impl Shared {
             state.last = first + count - 1;
             state.running += launches.len();
             if pulsed {
-                let pulse_was_idle = state.pulsed_running == 0;
                 state.pulsed_running += launches.len();
-                if pulse_was_idle && state.pulsed_running > 0 {
-                    self.steps.pulse.activate_slots(self.steps.slot(first), launches.len());
-                }
+                state.sync_pulse(&self.steps.pulse);
             }
             Ok((first, index, merges))
         })();

@@ -60,44 +60,46 @@ pub(super) struct Pulsed {
     id: u64,
 }
 
-/// A live table: its words, and every lane's SLOT_PULSE among them, grouped
-/// contiguously by slot (`slot * lanes .. (slot + 1) * lanes`).
+/// A live table: its words and slot/lane geometry.
 struct Beaten {
     id: u64,
     words: Words,
-    slots: usize,
-    lanes: usize,
-    pulses: Vec<usize>,
+    table: SlotTable,
 }
 
 impl Beaten {
     /// Store `beat` as every lane's SLOT_PULSE: a wait reads only that it
     /// moves, so no beat orders anything.
-    fn beat(&self, beat: i32) {
+    fn beat_all(&self, beat: i32) {
         let words = self.words.in_place();
-        for &pulse in &self.pulses {
-            words[pulse].store(beat as u32, Ordering::Relaxed);
+        for slot in 0..self.table.slots() {
+            for lane in 0..self.table.lanes() {
+                let idx = (self.table.lane(slot, lane) + constants::SLOT_PULSE) as usize;
+                words[idx].store(beat as u32, Ordering::Relaxed);
+            }
         }
     }
 
-    /// Store `beat` only in the `count` contiguous slots starting at
-    /// `first_slot` (wrapping modulo `self.slots`): avoids O(chain_places)
-    /// pinned-memory writes on the submission thread when activating a single
-    /// step or small prompt group on a high-context load.
-    fn beat_slots(&self, beat: i32, first_slot: usize, count: usize) {
-        if self.slots == 0 || count == 0 {
+    /// Store `beat` only for the currently active `sequences` (skipping
+    /// multi-lane scratch tables when no grouped step is in flight). Tiny
+    /// tables (`slots <= 16`, e.g. per-layer CPU site tables) beat all slots
+    /// unconditionally at negligible cost so slot indexing cannot drift.
+    fn beat_steps(&self, beat: i32, sequences: &[u64], grouped: bool) {
+        if self.table.lanes() > 1 && !grouped {
             return;
         }
-        if count >= self.slots {
-            self.beat(beat);
+        let slots = self.table.slots();
+        if slots <= 16 {
+            self.beat_all(beat);
             return;
         }
         let words = self.words.in_place();
-        for offset in 0..count {
-            let slot = (first_slot + offset) % self.slots;
-            let start = slot * self.lanes;
-            for &pulse in &self.pulses[start..start + self.lanes] {
-                words[pulse].store(beat as u32, Ordering::Relaxed);
+        let lanes = self.table.lanes();
+        for &sequence in sequences {
+            let slot = sequence % slots;
+            for lane in 0..lanes {
+                let idx = (self.table.lane(slot, lane) + constants::SLOT_PULSE) as usize;
+                words[idx].store(beat as u32, Ordering::Relaxed);
             }
         }
     }
@@ -106,8 +108,10 @@ impl Beaten {
     /// stored as they ended on their still pulse.
     #[cfg(test)]
     fn expiries(&self) -> Vec<u64> {
-        let expired = constants::SLOT_EXPIRED as usize - constants::SLOT_PULSE as usize;
-        self.pulses.iter().map(|&pulse| self.words.load_u64(pulse + expired)).collect()
+        (0..self.table.slots())
+            .flat_map(|slot| (0..self.table.lanes()).map(move |lane| (slot, lane)))
+            .map(|(slot, lane)| self.words.load_u64((self.table.lane(slot, lane) + constants::SLOT_EXPIRED) as usize))
+            .collect()
     }
 }
 
@@ -168,18 +172,36 @@ enum Beater {
     Driven,
 }
 
+/// Which slots and tables a live pulse beats.
+enum PulseScope {
+    /// Zero steps in flight: pulse thread parks with zero wakeups.
+    Idle,
+    /// Beat every slot and lane of every table (default for standalone tables
+    /// and tests).
+    All,
+    /// Beat only the active in-flight `sequences` (`seq % table.slots()`),
+    /// skipping multi-lane scratch tables when `!grouped`.
+    Steps { sequences: Vec<u64>, grouped: bool },
+}
+
+impl PulseScope {
+    fn is_active(&self) -> bool {
+        !matches!(self, Self::Idle)
+    }
+}
+
 /// The tables a pulse beats, what beats them, its thread while a table
 /// lives and the generation it serves (each last table's drop ends one, so
-/// a thread it ends never beats a table joined after), whether any step is
-/// active (an idle load parks its thread with zero wakeups), the last beat,
-/// and when it came.
+/// a thread it ends never beats a table joined after), which slots are
+/// currently active (an idle load parks its thread with zero wakeups), the
+/// last beat, and when it came.
 struct Beating {
     tables: Vec<Beaten>,
     next_id: u64,
     beater: Beater,
     thread: Option<JoinHandle<()>>,
     generation: u64,
-    active: bool,
+    scope: PulseScope,
     beat: i32,
     beaten: Instant,
     /// A test's starvation of the host ([`Pulse::starve`]).
@@ -216,8 +238,8 @@ impl Beating {
 }
 
 impl Beating {
-    /// Beat every live table with the next beat, which came `gap` after
-    /// the last: counted in `late` when later than [`late`].
+    /// Beat every live table within `self.scope` with the next beat, which
+    /// came `gap` after the last: counted in `late` when later than [`late`].
     fn beat_tables(&mut self, gap: Duration, late_beats: &AtomicU64) {
         if gap > late() {
             late_beats.fetch_add(1, Ordering::AcqRel);
@@ -227,9 +249,24 @@ impl Beating {
                 late()
             );
         }
+        self.beat_scope_now();
+    }
+
+    fn beat_scope_now(&mut self) {
         self.beat = self.beat.wrapping_add(1);
-        for table in &self.tables {
-            table.beat(self.beat);
+        let beat = self.beat;
+        match &self.scope {
+            PulseScope::Idle => {}
+            PulseScope::All => {
+                for table in &self.tables {
+                    table.beat_all(beat);
+                }
+            }
+            PulseScope::Steps { sequences, grouped } => {
+                for table in &self.tables {
+                    table.beat_steps(beat, sequences, *grouped);
+                }
+            }
         }
     }
 }
@@ -278,7 +315,7 @@ impl Pulse {
             beater,
             thread: None,
             generation: 0,
-            active: true,
+            scope: PulseScope::All,
             beat: 1,
             beaten: Instant::now(),
             #[cfg(test)]
@@ -303,32 +340,36 @@ impl Pulse {
         if matches!(beating.beater, Beater::Driven) {
             return;
         }
-        if beating.active == active {
+        let target_active = active;
+        if beating.scope.is_active() == target_active && (!target_active || matches!(beating.scope, PulseScope::All)) {
             return;
         }
-        beating.active = active;
-        if active {
+        beating.scope = if target_active { PulseScope::All } else { PulseScope::Idle };
+        if target_active {
             beating.beaten = Instant::now();
             #[cfg(test)]
             let starved = beating.starved.is_some();
             #[cfg(not(test))]
             let starved = false;
             if !starved && !beating.tables.is_empty() {
-                beating.beat = beating.beat.wrapping_add(1);
-                for table in &beating.tables {
-                    table.beat(beating.beat);
-                }
+                beating.beat_scope_now();
             }
         }
         self.inner.changed.notify_all();
     }
 
-    /// Activate the pulse for `count` newly submitted slots starting at
-    /// `first_slot`, beating only those slots synchronously on the submitting
-    /// thread before waking the pulse thread so high-context loads with
-    /// thousands of chain places pay O(count) rather than O(chain_places)
-    /// activation latency.
-    pub(crate) fn activate_slots(&self, first_slot: usize, count: usize) {
+    /// Update the active in-flight step sequences beaten by this pulse.
+    ///
+    /// When `sequences` is empty the pulse parks (`PulseScope::Idle`). When
+    /// non-empty, only the active step slots (`seq % table.slots()`) are
+    /// beaten — skipping multi-lane scratch tables when `!grouped` — and the
+    /// active slots are beaten immediately on update so newly submitted steps
+    /// observe a fresh beat with zero wake latency.
+    pub(crate) fn set_steps(&self, sequences: &[u64], grouped: bool) {
+        if sequences.is_empty() {
+            self.set_active(false);
+            return;
+        }
         let mut beating = self.inner.beating.lock().expect("a pulse never panics");
         if matches!(beating.beater, Beater::Unread) {
             return;
@@ -337,22 +378,24 @@ impl Pulse {
         if matches!(beating.beater, Beater::Driven) {
             return;
         }
-        if beating.active {
-            return;
+        let was_idle = !beating.scope.is_active();
+        beating.scope = PulseScope::Steps {
+            sequences: sequences.to_vec(),
+            grouped,
+        };
+        if was_idle {
+            beating.beaten = Instant::now();
         }
-        beating.active = true;
-        beating.beaten = Instant::now();
         #[cfg(test)]
         let starved = beating.starved.is_some();
         #[cfg(not(test))]
         let starved = false;
         if !starved && !beating.tables.is_empty() {
-            beating.beat = beating.beat.wrapping_add(1);
-            for table in &beating.tables {
-                table.beat_slots(beating.beat, first_slot, count);
-            }
+            beating.beat_scope_now();
         }
-        self.inner.changed.notify_all();
+        if was_idle {
+            self.inner.changed.notify_all();
+        }
     }
 
     /// How many beats have come late ([`late`]) since the pulse was made.
@@ -369,14 +412,8 @@ impl Pulse {
         if let Beater::Unread = beating.beater {
             return Ok(Pulsed { inner: self.inner.clone(), id });
         }
-        let slots = table.slots() as usize;
-        let lanes = table.lanes() as usize;
-        let pulses = (0..table.slots())
-            .flat_map(|slot| (0..table.lanes()).map(move |lane| (slot, lane)))
-            .map(|(slot, lane)| (table.lane(slot, lane) + constants::SLOT_PULSE) as usize)
-            .collect();
-        let beaten = Beaten { id, words, slots, lanes, pulses };
-        beaten.beat(beating.beat);
+        let beaten = Beaten { id, words, table };
+        beaten.beat_all(beating.beat);
         beating.tables.push(beaten);
         if let Beater::Stopped = beating.beater {
             beating.beaten = Instant::now();
@@ -431,20 +468,20 @@ fn beat(inner: &Inner, generation: u64) {
     loop {
         beating = inner
             .changed
-            .wait_while(beating, |beating| beating.generation == generation && !beating.active)
+            .wait_while(beating, |beating| beating.generation == generation && !beating.scope.is_active())
             .expect("a pulse never panics");
         if beating.generation != generation {
             return;
         }
         beating = inner
             .changed
-            .wait_timeout_while(beating, period, |beating| beating.generation == generation && beating.active)
+            .wait_timeout_while(beating, period, |beating| beating.generation == generation && beating.scope.is_active())
             .expect("a pulse never panics")
             .0;
         if beating.generation != generation {
             return;
         }
-        if !beating.active {
+        if !beating.scope.is_active() {
             continue;
         }
         // A starved host's pulse stands still; its next beat comes late.
@@ -509,31 +546,83 @@ mod tests {
         assert_eq!(beat_word(), after_stop, "deactivated pulse must stop beating");
     }
 
-    /// `activate_slots` beats only the requested slot range synchronously
-    /// (leaving untouched slots unchanged until the periodic thread fires)
-    /// while waking the periodic thread cleanly.
+    /// Step-scoped pulsing beats only active step slots (`seq % slots`) and
+    /// skips multi-lane scratch tables when `!grouped`, while beating small
+    /// tables (`slots <= 16`) and multi-lane scratch tables when `grouped`.
     #[test]
-    fn activate_slots_beats_only_requested_slots_synchronously() {
+    fn step_scoped_pulse_beats_only_active_slots_and_skips_scratch_during_decode() {
         let device = crate::test_support::open_backend(&Devices::discover(&[]).unwrap(), BackendName::Cpu).unwrap();
-        let table = SlotTable::file(8, 1);
-        let words = Words::new(
-            Tensor::shared(&seismic::Charges::tally(&device), Element::i32(), &[table.words()]).unwrap(),
-            table.words(),
-            0,
-        )
-        .unwrap();
+        let decode_table = SlotTable::file(64, 1);
+        let scratch_table = SlotTable::scratch(64, 4);
+        let tiny_table = SlotTable::file(4, 1);
+
+        let make_words = |table: SlotTable| {
+            Words::new(
+                Tensor::shared(&seismic::Charges::tally(&device), Element::i32(), &[table.words()]).unwrap(),
+                table.words(),
+                0,
+            )
+            .unwrap()
+        };
+        let decode_words = make_words(decode_table);
+        let scratch_words = make_words(scratch_table);
+        let tiny_words = make_words(tiny_table);
+
         let pulse = Pulse::new();
         pulse.set_active(false);
-        let _pulsed = pulse.join(words.clone(), table).unwrap();
+        let _p1 = pulse.join(decode_words.clone(), decode_table).unwrap();
+        let _p2 = pulse.join(scratch_words.clone(), scratch_table).unwrap();
+        let _p3 = pulse.join(tiny_words.clone(), tiny_table).unwrap();
 
-        let slot_word = |slot: u64, lane: u64| words.load((table.lane(slot, lane) + constants::SLOT_PULSE) as usize);
-        let initial = slot_word(0, 0);
-        // Wrap around the tail (slots 7 and 0) before the periodic timer elapses.
-        pulse.activate_slots(7, 2);
-        assert_ne!(slot_word(7, 0), initial, "slot 7 must be beaten immediately");
-        assert_ne!(slot_word(0, 0), initial, "wrapped slot 0 must be beaten immediately");
-        assert_eq!(slot_word(3, 0), initial, "unrequested slot 3 must not be touched synchronously");
-        assert_eq!(pulse.late_beats(), 0);
-        pulse.set_active(false);
+        let read_beat = |words: &Words, table: SlotTable, slot: u64, lane: u64| {
+            words.load((table.lane(slot, lane) + constants::SLOT_PULSE) as usize)
+        };
+        let decode_init = read_beat(&decode_words, decode_table, 0, 0);
+        let scratch_init = read_beat(&scratch_words, scratch_table, 3, 2);
+        let tiny_init = read_beat(&tiny_words, tiny_table, 2, 0);
+
+        // Decode step sequence 67 maps to slot 3 (67 % 64), non-grouped.
+        pulse.set_steps(&[67], false);
+        assert_ne!(
+            read_beat(&decode_words, decode_table, 3, 0),
+            decode_init,
+            "active decode slot must be beaten immediately"
+        );
+        assert_eq!(
+            read_beat(&decode_words, decode_table, 4, 0),
+            decode_init,
+            "inactive decode slots must not be touched"
+        );
+        assert_eq!(
+            read_beat(&scratch_words, scratch_table, 3, 2),
+            scratch_init,
+            "multi-lane scratch table must be skipped during non-grouped decode"
+        );
+        assert_ne!(
+            read_beat(&tiny_words, tiny_table, 2, 0),
+            tiny_init,
+            "tiny tables (slots <= 16) beat all slots unconditionally"
+        );
+
+        // Grouped step beats active slot across every lane of multi-lane scratch table.
+        pulse.set_steps(&[67], true);
+        for lane in 0..scratch_table.lanes() {
+            assert_ne!(
+                read_beat(&scratch_words, scratch_table, 3, lane),
+                scratch_init,
+                "grouped step must beat every lane of active scratch slot"
+            );
+        }
+        assert_eq!(
+            read_beat(&scratch_words, scratch_table, 4, 0),
+            scratch_init,
+            "inactive scratch slots stay untouched during grouped step"
+        );
+
+        // Empty step set parks the pulse cleanly.
+        pulse.set_steps(&[], false);
+        let after_stop = read_beat(&decode_words, decode_table, 3, 0);
+        std::thread::sleep(Duration::from_millis(5 * constants::PULSE_MS));
+        assert_eq!(read_beat(&decode_words, decode_table, 3, 0), after_stop);
     }
 }
