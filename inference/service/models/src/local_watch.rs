@@ -255,6 +255,15 @@ pub(crate) struct RootWatcher {
     _watcher: PlatformWatcher,
 }
 
+/// Whether a path is a filesystem root, which names a whole volume: `/` on Unix, or `C:\` on
+/// Windows. Such a path has no parent to watch it through and no subtree to bound it.
+fn is_filesystem_root(path: &Path) -> bool {
+    path.parent().is_none()
+}
+
+/// The reason a filesystem root is not watched, as `watch_errors` records it.
+const FILESYSTEM_ROOT_REASON: &str = "a filesystem root is rescanned periodically instead of watched";
+
 /// Whether a watch failure on `path` with `error` should emit a warning given the previous
 /// watcher's recorded errors: warns once when a path enters an error state (or its error changes),
 /// stays silent while the error is unchanged, and re-arms once the path becomes watchable again.
@@ -300,6 +309,20 @@ impl RootWatcher {
         let mut unwatched = BTreeSet::new();
         let mut watch_errors = BTreeMap::new();
         for (target, watch_path) in targets.iter().zip(&watch_paths) {
+            // A location that names a whole volume is not watched: a recursive poll of it costs the
+            // machine a full walk of the volume every poll interval, and finds only what a periodic
+            // rescan finds anyway. It is rescanned like a location whose watch could not start.
+            if is_filesystem_root(watch_path) {
+                if should_warn_watch_error(prior_errors, watch_path, FILESYSTEM_ROOT_REASON) {
+                    tracing::warn!(
+                        path = %watch_path.display(),
+                        "model location is a filesystem root; it is rescanned periodically instead of watched"
+                    );
+                }
+                watch_errors.insert(watch_path.clone(), String::from(FILESYSTEM_ROOT_REASON));
+                unwatched.insert(target.interest.clone());
+                continue;
+            }
             let mode = if target.recursive {
                 RecursiveMode::Recursive
             } else {
@@ -382,6 +405,15 @@ mod tests {
             paths: vec![path],
             attrs: Default::default(),
         }
+    }
+
+    #[test]
+    fn a_filesystem_root_is_not_a_watchable_location() {
+        assert!(is_filesystem_root(Path::new("/")));
+        #[cfg(windows)]
+        assert!(is_filesystem_root(Path::new("C:\\")));
+        let temporary = tempfile::tempdir().unwrap();
+        assert!(!is_filesystem_root(temporary.path()));
     }
 
     #[test]
