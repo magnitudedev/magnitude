@@ -135,6 +135,7 @@ export class ChatBusy extends Schema.TaggedError<ChatBusy>()("ChatBusy", {
 export const InvalidChatReason = Schema.Literal(
   "model_unavailable",
   "reasoning_unsupported",
+  "images_unsupported",
   "ids_in_use",
   "not_latest_response",
   "no_such_response",
@@ -145,6 +146,7 @@ export type InvalidChatReason = typeof InvalidChatReason.Type
 const invalidRequests: { readonly [Reason in InvalidChatReason]: string } = {
   model_unavailable: "This model is unavailable for text chat. Choose an installed text model.",
   reasoning_unsupported: "This model does not support that reasoning level.",
+  images_unsupported: "This model does not read images. Choose a model with a vision projector, or send the message without them.",
   ids_in_use: "These IDs were already used for other messages.",
   not_latest_response: "Only the last response can be retried.",
   no_such_response: "This chat has no such response.",
