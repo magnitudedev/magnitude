@@ -3,6 +3,7 @@ import * as Path from '@effect/platform/Path'
 import { type PlatformError } from '@effect/platform/Error'
 import { Effect } from 'effect'
 
+import { rotatedJsonLinesFile } from '../io/jsonl-rotation'
 import { makeStorageIo, type JsonLinesError } from '../io/storage'
 import { GlobalStorage } from '../services'
 import type { StoredLogEntry } from '../types/log'
@@ -26,7 +27,11 @@ export function makeLogStorage(): Effect.Effect<
         }),
 
       clearSession: (sessionId) =>
-        io.removeFileIfExists(g.sessionLogFile(sessionId)),
+        Effect.gen(function* () {
+          const logFile = g.sessionLogFile(sessionId)
+          yield* io.removeFileIfExists(logFile)
+          yield* io.removeFileIfExists(rotatedJsonLinesFile(logFile))
+        }),
 
       getSessionPath: (sessionId) => g.sessionLogFile(sessionId),
     }
