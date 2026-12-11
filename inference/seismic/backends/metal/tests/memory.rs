@@ -4,7 +4,6 @@
 //! memory is a reading of the work under test.
 #![cfg(target_os = "macos")]
 
-use seismic_compiler::executable::DeviceService;
 use seismic_metal::toolchain::MetalToolchain;
 use seismic_metal::{DeviceHandle, DirectBatch, DirectLaunch, MetalDevice};
 use seismic_memory::entry::{Entry, Tally};
@@ -16,25 +15,22 @@ use std::sync::Mutex;
 /// One test reads the process at a time.
 static ALONE: Mutex<()> = Mutex::new(());
 
-const SOFTFLOAT: &str = include_str!("../src/softfloat.metal");
-
 fn opened() -> (MetalDevice, MetalToolchain) {
     let device = MetalDevice::open(
         DeviceHandle::system_default().unwrap(),
         std::sync::Arc::new(seismic_memory::entry::Tally::unbounded(seismic_topology::StoreIdentity::HostRam)),
     ).unwrap();
     let description = seismic_metal::profile::open_device(&device, &seismic_native_target::MemoryStore::default()).unwrap();
-    let toolchain = MetalToolchain::new(device.clone(), description.device_info());
+    let toolchain = MetalToolchain::new(device.clone(), &description);
     (device, toolchain)
 }
 
-/// A program of a real kernel source's size (the soft-float prelude every
-/// rendered source carries) that no compile before it has seen: its
-/// kernel's text carries `index`. Two instances of one templated kernel.
+/// A program that no compile before it has seen: its kernel's text carries
+/// `index`. Two instances of one templated kernel.
 fn program(index: usize) -> ProgramSource {
     ProgramSource {
         text: format!(
-            "#include <metal_stdlib>\nusing namespace metal;\n{SOFTFLOAT}\n\
+            "#include <metal_stdlib>\nusing namespace metal;\n\
              template <uint TILE> kernel void residue_probe(device float* x [[buffer(0)]], \
              uint i [[thread_position_in_grid]]) {{ x[i] = x[i] * float(TILE) + float({index}); }}\n"
         ),

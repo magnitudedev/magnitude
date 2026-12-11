@@ -20,7 +20,7 @@
 //! node 1, read as fast as host-NUMA allocations of the device's node).
 
 use crate::driver::{Context, DriverError};
-use seismic_compiler::errors::{ExecutionError, RefusalReading};
+use seismic_native_target::errors::{ExecutionError, RefusalReading};
 use seismic_memory::entry::{Backed, Entry, Wiring};
 use seismic_memory::{HostBlock, PageSize};
 use std::ffi::{c_int, c_uint, c_void};
@@ -180,7 +180,7 @@ impl Drop for Registered {
 #[cfg(test)]
 mod tests {
     use super::{drop_block_if_unregistered, host_allocation_error};
-    use seismic_compiler::errors::{ExecutionError, RefusalReading};
+    use seismic_native_target::errors::{ExecutionError, RefusalReading};
     use seismic_memory::AllocationFailure;
     use std::mem::ManuallyDrop;
     use std::sync::atomic::{AtomicUsize, Ordering};

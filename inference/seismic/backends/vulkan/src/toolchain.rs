@@ -49,14 +49,57 @@ pub struct SpirvPipelines {
 }
 
 impl SpirvPipelines {
+    /// Assemble a Vulkan artifact from each entry's `(symbol, spirv_words)`
+    /// and the driver's serialized `VkPipelineCache` data.
+    pub fn new(modules: Vec<(String, Vec<u32>)>, pipelines: Vec<u8>) -> Self {
+        Self { modules, pipelines }
+    }
+
+    /// Each entry's `(symbol, spirv_words)` held by this artifact.
+    pub fn modules(&self) -> &[(String, Vec<u32>)] {
+        &self.modules
+    }
+
+    /// The driver's serialized `VkPipelineCache` data held by this artifact.
+    pub fn pipelines(&self) -> &[u8] {
+        &self.pipelines
+    }
+
     /// Its bytes, as [`Artifact::decode`] reads them: the pipeline cache
     /// data, length-prefixed, then the modules ([`pack`]).
-    fn encode(&self) -> Vec<u8> {
+    pub fn encode(&self) -> Vec<u8> {
         let length = u32::try_from(self.pipelines.len()).expect("pipeline cache data fits u32");
         let mut bytes = length.to_le_bytes().to_vec();
         bytes.extend_from_slice(&self.pipelines);
         bytes.extend(pack(&self.modules));
         bytes
+    }
+
+    /// Hydrate `entries` from this artifact's SPIR-V modules and pipeline cache
+    /// data on `device` without compiling (`FAIL_ON_PIPELINE_COMPILE_REQUIRED`).
+    /// Declines as a cache miss if any entry is absent or the driver rejects
+    /// the stored pipeline cache header/UUID.
+    pub fn load(
+        &self,
+        device: &Device,
+        entries: &[ProgramEntry],
+    ) -> Result<DirectModule, Declined> {
+        let held = entries
+            .iter()
+            .map(|entry| {
+                self.modules
+                    .iter()
+                    .find(|(symbol, _)| *symbol == entry.symbol)
+                    .map(|(_, words)| (words.as_slice(), entry))
+                    .ok_or_else(|| Declined(format!("the Vulkan artifact holds no `{}`", entry.symbol)))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        DirectModule::load(device, &held, &self.pipelines)?.ok_or_else(|| {
+            Declined(
+                "the driver does not create a pipeline from the stored cache data without compiling"
+                    .into(),
+            )
+        })
     }
 }
 
@@ -124,30 +167,12 @@ impl Toolchain for VulkanToolchain {
 
     fn compile(
         &self,
-        source: &ProgramSource,
+        _source: &ProgramSource,
     ) -> Result<(SpirvPipelines, DirectModule), NativeCompilationError> {
-        let environment = self.device.formation().environment();
-        let modules = source
-            .entries
-            .iter()
-            .map(|entry| formation::form(&source.text, entry, environment))
-            .collect::<Result<Vec<_>, _>>()?;
-        let entries = modules
-            .iter()
-            .map(Vec::as_slice)
-            .zip(&source.entries)
-            .collect::<Vec<_>>();
-        let (program, pipelines) = DirectModule::compile(&self.device, &entries)?;
-        let artifact = SpirvPipelines {
-            modules: source
-                .entries
-                .iter()
-                .map(|entry| entry.symbol.clone())
-                .zip(modules)
-                .collect(),
-            pipelines,
-        };
-        Ok((artifact, program))
+        Err(NativeCompilationError::ToolchainFailure(
+            "legacy GLSL frontend removed; compile SPIR-V directly via DirectModule::compile_entries"
+                .into(),
+        ))
     }
 
     fn artifact(&self, artifact: SpirvPipelines) -> Result<Vec<u8>, NativeCompilationError> {
@@ -158,19 +183,7 @@ impl Toolchain for VulkanToolchain {
     /// the driver would have to compile past, is declined: a miss,
     /// compiled again.
     fn load(&self, artifact: &SpirvPipelines, entries: &[ProgramEntry]) -> Result<DirectModule, Declined> {
-        let held = entries
-            .iter()
-            .map(|entry| {
-                artifact
-                    .modules
-                    .iter()
-                    .find(|(symbol, _)| *symbol == entry.symbol)
-                    .map(|(_, words)| (words.as_slice(), entry))
-                    .ok_or_else(|| Declined(format!("the Vulkan artifact holds no `{}`", entry.symbol)))
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        DirectModule::load(&self.device, &held, &artifact.pipelines)?
-            .ok_or_else(|| Declined("the driver does not create a pipeline from the stored cache data without compiling".into()))
+        artifact.load(&self.device, entries)
     }
 
     fn statistics(program: &DirectModule, entry: usize) -> &[ProgramStatistic] {
@@ -194,24 +207,17 @@ mod tests {
                 Device::open(description.info.uuid, crate::unbounded_stores(&description.info), &Default::default())
                     .expect("a device meeting the floor opens")
             };
-            let source = ProgramSource {
-                text: "#version 460\nlayout(local_size_x_id = 0, local_size_y_id = 1, local_size_z_id = 2) in;\n\
-                       shared float x[64];\n\
-                       void main() { x[gl_LocalInvocationID.x] = 1.0; }\n"
-                    .into(),
-                entries: vec![ProgramEntry {
-                    symbol: "main".into(),
-                    group_size: Some([64, 1, 1]),
-                    constants: Vec::new(),
-                }],
+            let entry = ProgramEntry {
+                symbol: "main".into(),
+                group_size: Some([64, 1, 1]),
+                constants: Vec::new(),
             };
-            let bytes = VulkanToolchain::new(open())
-                .compile(&source)
-                .expect("the program compiles")
-                .0
-                .encode();
+            let words = crate::graph_cost::empty_compute_spirv();
+            let (_, pipelines) = DirectModule::compile(&open(), &[(words.as_slice(), &entry)])
+                .expect("the program compiles");
+            let bytes = SpirvPipelines::new(vec![("main".into(), words)], pipelines).encode();
             let artifact = SpirvPipelines::decode(&bytes, None).expect("the artifact decodes");
-            if let Err(declined) = VulkanToolchain::new(open()).load(&artifact, &source.entries) {
+            if let Err(declined) = VulkanToolchain::new(open()).load(&artifact, &[entry]) {
                 assert!(declined.0.contains("without compiling"), "a load is served or the driver declines its data: {declined}");
             }
         }
@@ -242,5 +248,19 @@ mod tests {
         );
         assert_eq!(unpack(&packed[..packed.len() - 1]), None);
         assert_eq!(unpack(b"xy"), None);
+    }
+
+    #[test]
+    fn spirv_pipelines_new_round_trips_modules_and_cache_blob() {
+        let words = vec![0x0723_0203u32, 0x0001_0600, 0, 1, 0];
+        let cache_blob = b"vk-pipeline-cache-payload-bytes".to_vec();
+        let artifact = SpirvPipelines::new(vec![("kernel_entry".into(), words.clone())], cache_blob.clone());
+        let encoded = artifact.encode();
+        let decoded = SpirvPipelines::decode(&encoded, None).expect("encoded SpirvPipelines decodes");
+        assert_eq!(decoded.modules(), &[("kernel_entry".to_owned(), words)]);
+        assert_eq!(decoded.pipelines(), cache_blob.as_slice());
+        // Truncated pipeline blob or module payload fails closed to None (cache miss).
+        assert!(SpirvPipelines::decode(&encoded[..3], None).is_none());
+        assert!(SpirvPipelines::decode(&encoded[..encoded.len() - 1], None).is_none());
     }
 }

@@ -1,34 +1,22 @@
-//! Immutable target descriptions and native artifact formation contracts.
-//!
-//! This crate deliberately has no compiler, estimator, solver, executor, or
-//! concrete-backend dependency.  A target family describes types.  A
-//! [`DeviceDescription`] contains immutable facts.  A [`NativeCompiler`]
-//! consumes closed IR using an explicit live context and produces a candidate
-//! which can only become a [`NativeKernel`] after reflection is reconciled.
+//! Native artifact formation contracts and shared target/execution contracts.
 
-mod description;
+pub mod blocks;
+pub mod direct_launch;
 mod error;
+pub mod errors;
 mod gate;
-mod native;
+pub mod graph_cost;
+pub mod invocation;
+pub mod numerics;
 pub mod process;
 mod program;
 mod store;
 pub mod workers;
 
-pub use description::{
-    CompatibilityIdentity, DeviceDescription, DeviceDescriptionIdentity, DeviceDescriptionParts,
-    NativeNumericalModeIdentity, NumericalEnvironmentIdentity, TargetFamily,
-};
 pub use error::{NativeCompilationError, TargetDescriptionError, ToolchainUnavailable};
 pub use gate::{AnsweredBy, GateOpening, ParkAnswer};
-pub use native::{
-    form_native_kernel, reconcile_native_kernel, ClusterPortability, NativeArtifactMetrics,
-    NativeClusterDomain, NativeCompiler, NativeFormation, NativeKernel, NativeKernelCandidate,
-    NativeKernelDescription, NativeKernelIdentity, NativeKernelReflection, NativeLaunchDomain,
-    NativeResourceUsage, NativeResources,
-};
 pub use program::{
-    Artifact, Compile, Declined, Formed, LaunchProgram, ProgramEntry, ProgramSource, ProgramStatistic, Programs,
-    StatisticValue, Toolchain, ToolchainIdentity,
+    Artifact, Compile, Declined, Formed, LaunchProgram, ProgramEntry, ProgramSource,
+    ProgramStatistic, Programs, StatisticValue, Toolchain, ToolchainIdentity,
 };
 pub use store::{ArtifactKey, ArtifactStore, HeldFile, MemoryStore, PROBES};

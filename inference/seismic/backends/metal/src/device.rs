@@ -4,7 +4,6 @@
 //! The service allocates, writes, reads and measures buffers. It infers
 //! nothing about what a buffer holds.
 
-use crate::Metal;
 use objc2::rc::Retained;
 use objc2::Message;
 use objc2::runtime::ProtocolObject;
@@ -17,8 +16,7 @@ use objc2_metal::{
     MTLDevice, MTLDispatchType, MTLResidencySet, MTLResidencySetDescriptor, MTLResource,
     MTLResourceOptions, MTLResourceUsage,
 };
-use seismic_compiler::errors::{ExecutionError, TargetError};
-use seismic_compiler::executable::DeviceService;
+use seismic_native_target::errors::{ExecutionError, TargetError};
 use std::fmt;
 use seismic_memory::entry::{Backed, DropInChange, Entry, ScopedDrop, Store, Wiring};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
@@ -117,7 +115,7 @@ impl DeviceHandle {
     pub(crate) fn refused(&self, bytes: u64) -> ExecutionError {
         ExecutionError::DeviceRefused {
             required: bytes,
-            reading: seismic_compiler::errors::RefusalReading::WorkingSet {
+            reading: seismic_native_target::errors::RefusalReading::WorkingSet {
                 recommended: self.recommended_working_set_bytes(),
                 allocated: self.current_allocated_bytes(),
             },
@@ -202,6 +200,7 @@ struct SetResidency {
 
 struct SetState {
     set: Retained<ProtocolObject<dyn MTLResidencySet>>,
+    renew: bool,
     renewer: Option<JoinHandle<()>>,
     generation: u64,
     /// Explicit residency requests made on changes and host readings.
@@ -221,10 +220,11 @@ struct DeclaredBuffers(Vec<Retained<ProtocolObject<dyn MTLBuffer>>>);
 unsafe impl Send for DeclaredBuffers {}
 
 impl Residency {
-    fn set(set: Retained<ProtocolObject<dyn MTLResidencySet>>) -> Arc<Self> {
+    fn set(set: Retained<ProtocolObject<dyn MTLResidencySet>>, renew: bool) -> Arc<Self> {
         Arc::new(Self::Set(SetResidency {
             state: Mutex::new(SetState {
                 set,
+                renew,
                 renewer: None,
                 generation: 0,
                 #[cfg(test)]
@@ -271,7 +271,7 @@ impl Residency {
                 let mut state = set_residency.state.lock().expect("Metal residency lock poisoned");
                 crate::pooled(|| state.set.addAllocation(ProtocolObject::from_ref(buffer)));
                 state.changed();
-                if state.renewer.is_none() {
+                if state.renew && state.renewer.is_none() {
                     let residency = Arc::clone(self);
                     let generation = state.generation;
                     let renewer = seismic_threads::spawn("metal-residency", move || residency.renew(generation))
@@ -571,60 +571,78 @@ fn host_page_usize() -> Result<usize, ExecutionError> {
     })
 }
 
+/// Build a Metal no-copy buffer deallocator block that retains `owner` until
+/// Objective-C deallocates the `MTLBuffer` itself (after every in-flight
+/// `MTLCommandBuffer` or `MTLResidencySet` retaining it has released its
+/// reference).
+fn no_copy_deallocator<T: Send + 'static>(
+    owner: T,
+) -> block2::RcBlock<dyn Fn(NonNull<std::ffi::c_void>, usize)> {
+    let owner = Mutex::new(Some(owner));
+    block2::RcBlock::new(move |_pointer: NonNull<std::ffi::c_void>, _length: usize| {
+        drop(
+            owner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take(),
+        );
+    })
+}
+
 /// A new buffer of `length` bytes over a mapping of its own, rounded up to
 /// whole host pages (`page`), every page backed, charged exactly to `entry` as
-/// `wiring`: no-copy, so Metal takes exactly the mapping's bytes. A refusal allocates and
-/// charges nothing.
+/// `wiring`: no-copy, so Metal takes exactly the mapping's bytes and unmaps
+/// them only when Objective-C deallocates the `MTLBuffer`. A refusal allocates
+/// and charges nothing.
 fn mapped_buffer(
     handle: &DeviceHandle,
     length: usize,
     page: usize,
     entry: &Arc<dyn Entry>,
     wiring: Wiring,
-) -> Result<(ChargedBuffer, Mapping), ExecutionError> {
+) -> Result<ChargedBuffer, ExecutionError> {
     let length = length.checked_next_multiple_of(page).ok_or_else(|| ExecutionError::AllocationFailed(format!("{length} bytes exceed the host address space")))?;
-    let mut mapping = None;
-    let buffer = Backed::take(entry, length as u64, wiring, |_| {
+    Backed::take(entry, length as u64, wiring, |_| {
         let made = Mapping::anonymous(handle, length)?;
         made.back(page);
-        let buffer = crate::pooled(|| unsafe {
-            handle.raw().newBufferWithBytesNoCopy_length_options_deallocator(made.pointer.cast(), length, MTLResourceOptions::StorageModeShared, None)
+        let pointer = made.pointer.cast();
+        let deallocator = no_copy_deallocator(made);
+        crate::pooled(|| unsafe {
+            handle.raw().newBufferWithBytesNoCopy_length_options_deallocator(
+                pointer,
+                length,
+                MTLResourceOptions::StorageModeShared,
+                Some(&deallocator),
+            )
         })
-        .ok_or_else(|| handle.refused(length as u64))?;
-        mapping = Some(made);
-        Ok::<_, ExecutionError>(buffer)
-    })?;
-    Ok((buffer, mapping.expect("a charged buffer has its mapping")))
+        .ok_or_else(|| handle.refused(length as u64))
+    })
 }
 
 /// A charged `StorageModeShared` buffer of `length` bytes: backed by its own
 /// anonymous [`Mapping`] whenever `force_mapped` or `length > page` so its
-/// pages return to the OS within the drop (`release lag == 0`), avoiding IOGPU's
-/// ~3 s release lag on `newBufferWithLength_options`. Sub-page buffers
-/// (`length <= page` and `!force_mapped`) stay on `charged_buffer` to avoid
-/// per-buffer `mmap` VMAs.
+/// pages return to the OS as soon as the `MTLBuffer` is deallocated
+/// (`release lag == 0`), avoiding IOGPU's ~3 s release lag on
+/// `newBufferWithLength_options`. Sub-page buffers (`length <= page` and
+/// `!force_mapped`) stay on `charged_buffer` to avoid per-buffer `mmap` VMAs.
 fn shared_buffer(
     handle: &DeviceHandle,
     length: usize,
     entry: &Arc<dyn Entry>,
     wiring: Wiring,
     force_mapped: bool,
-) -> Result<(ChargedBuffer, Option<Mapping>), ExecutionError> {
+) -> Result<ChargedBuffer, ExecutionError> {
     let page = host_page_usize()?;
     if force_mapped || length > page {
-        let (charged, mapping) = mapped_buffer(handle, length, page, entry, wiring)?;
-        Ok((charged, Some(mapping)))
+        mapped_buffer(handle, length, page, entry, wiring)
     } else {
-        Ok((charged_buffer(handle, length, MTLResourceOptions::StorageModeShared, entry, wiring)?, None))
+        charged_buffer(handle, length, MTLResourceOptions::StorageModeShared, entry, wiring)
     }
 }
 
 struct WiredAllocationInner {
     residency: Arc<Residency>,
     buffer: ChargedBuffer,
-    /// A pool block's mapping, unmapped as it is released:
-    /// after the buffer over it. Held only for its drop.
-    _mapping: Option<Mapping>,
 }
 
 impl DropInChange for WiredAllocationInner {
@@ -650,13 +668,11 @@ impl WiredAllocation {
     fn wire(
         residency: &Arc<Residency>,
         buffer: ChargedBuffer,
-        mapping: Option<Mapping>,
     ) -> Self {
         residency.add(&buffer);
         Self(ScopedDrop::new(WiredAllocationInner {
             residency: residency.clone(),
             buffer,
-            _mapping: mapping,
         }))
     }
 
@@ -698,10 +714,9 @@ enum BufferBacking {
     },
     /// Read-only host mapping in shared storage: `contents()` is host-readable,
     /// and its pages stay file-backed outside the residency set (resident only
-    /// where bound, so no record table addresses it).
-    HostMapped {
-        _owner: Arc<dyn Any + Send + Sync>,
-    },
+    /// where bound, so no record table addresses it). Its backing owner is held
+    /// by the `MTLBuffer`'s Objective-C deallocator block.
+    HostMapped,
 }
 
 /// Derive the transient staging chunk size (bytes) for a host-to-private blit
@@ -738,7 +753,6 @@ const STAGING_CHUNK: usize = 16 << 20;
 
 struct StagedBufferInner {
     buffer: ChargedBuffer,
-    _mapping: Option<Mapping>,
 }
 
 impl DropInChange for StagedBufferInner {
@@ -815,15 +829,12 @@ impl Staging {
     /// contents where given. Uses [`shared_buffer`] so chunks above page size
     /// are unmapped immediately on drop (`release lag == 0`).
     fn staged(&self, length: usize, bytes: Option<&[u8]>) -> Result<StagedBuffer, ExecutionError> {
-        let (buffer, mapping) = shared_buffer(&self.handle, length, &self.entry, Wiring::Pageable, false)?;
+        let buffer = shared_buffer(&self.handle, length, &self.entry, Wiring::Pageable, false)?;
         if let Some(bytes) = bytes {
             // SAFETY: `buffer` is a writable shared buffer of at least `length` bytes.
             unsafe { host_write(buffer.contents().as_ptr().cast::<u8>(), length as u64, 0, bytes) };
         }
-        Ok(StagedBuffer(ScopedDrop::new(StagedBufferInner {
-            buffer,
-            _mapping: mapping,
-        })))
+        Ok(StagedBuffer(ScopedDrop::new(StagedBufferInner { buffer })))
     }
 
     /// Write `bytes` at `offset` of `buffer`, of `length` bytes, staged in
@@ -1072,12 +1083,18 @@ impl MetalDevice {
         let raw_queue = handle.raw().newCommandQueue().ok_or_else(|| {
             TargetError::DeviceUnavailable("could not create a Metal command queue".into())
         })?;
+        let os = crate::profile::operating_system();
+        let errata = crate::errata::detect(&crate::errata::DriverInfo {
+            operating_system: &os,
+            supports_residency_sets: handle.supports_residency_sets(),
+        });
+        crate::errata::log_matched(&handle.name(), &errata);
         // A GPU that cannot create a residency set runs all the same, its
         // buffers declared to each encoder instead ([`Residency::Declared`]).
         let residency = match handle.raw().newResidencySetWithDescriptor_error(&MTLResidencySetDescriptor::new()) {
             Ok(set) => {
                 raw_queue.addResidencySet(&set);
-                Residency::set(set)
+                Residency::set(set, errata.renew_residency_set())
             }
             Err(_) => Residency::declared(),
         };
@@ -1253,8 +1270,8 @@ impl MetalDevice {
         // The wired charge and the residency commit in held() must become
         // observable together. Backed::take joins this change.
         let _change = entry.change();
-        let (charged, mapping) = shared_buffer(&self.handle, length, entry, wiring, block)?;
-        Ok(self.held(charged, mapping, bytes, None))
+        let charged = shared_buffer(&self.handle, length, entry, wiring, block)?;
+        Ok(self.held(charged, bytes, None))
     }
 
     /// A private buffer of `bytes` in the device's own memory, its bytes as
@@ -1273,7 +1290,7 @@ impl MetalDevice {
         if fill == seismic_memory::SlabFill::Zeroed {
             self.staging.zero(&charged, length)?;
         }
-        Ok(self.held(charged, None, bytes, Some(self.staging.clone())))
+        Ok(self.held(charged, bytes, Some(self.staging.clone())))
     }
 
     /// `charged`, of `len` requested bytes, kept resident until its last
@@ -1281,12 +1298,11 @@ impl MetalDevice {
     fn held(
         &self,
         charged: ChargedBuffer,
-        mapping: Option<Mapping>,
         len: u64,
         staging: Option<Arc<Staging>>,
     ) -> WritableMetalBuffer {
         let buffer = Retained::clone(&charged);
-        let wired = Arc::new(WiredAllocation::wire(&self.residency, charged, mapping));
+        let wired = Arc::new(WiredAllocation::wire(&self.residency, charged));
         let backing = match staging {
             None => BufferBacking::Shared { _wired: wired },
             Some(staging) => BufferBacking::Private { staging, _wired: wired },
@@ -1358,6 +1374,7 @@ impl MetalDevice {
                 "Metal host mapping exceeds maximum buffer length".into(),
             ));
         }
+        let deallocator = no_copy_deallocator(owner);
         let buffer = crate::pooled(|| unsafe {
             self.handle
                 .raw()
@@ -1365,7 +1382,7 @@ impl MetalDevice {
                     pointer.cast(),
                     length,
                     MTLResourceOptions::StorageModeShared,
-                    None,
+                    Some(&deallocator),
                 )
         })
         .ok_or_else(|| {
@@ -1374,55 +1391,49 @@ impl MetalDevice {
         Ok(MetalBuffer {
             buffer,
             len: length as u64,
-            backing: BufferBacking::HostMapped { _owner: owner },
+            backing: BufferBacking::HostMapped,
         })
     }
 }
 
-impl DeviceService<Metal> for MetalDevice {
-    type Buffer = MetalBuffer;
-    type Writable = WritableMetalBuffer;
-
+impl MetalDevice {
     /// Shared storage, or private storage on a device with memory of its
     /// own ([`crate::topology::kinds`]).
-    fn allocate(
+    pub fn allocate(
         &self,
         kind: u32,
         bytes: u64,
         _alignment: u64,
         entry: &Arc<dyn Entry>,
-    ) -> Result<Self::Writable, ExecutionError> {
-        // The profile advertises the alignment returned by
-        // `heapBufferSizeAndAlignWithLength:options:` for this same shared
-        // buffer class; direct device buffers satisfy that requirement.
+    ) -> Result<WritableMetalBuffer, ExecutionError> {
         self.allocate_kind(kind, bytes, entry, false, seismic_memory::SlabFill::Zeroed)
     }
 
-    fn write(
+    pub fn write(
         &self,
-        buffer: &Self::Writable,
+        buffer: &WritableMetalBuffer,
         offset: u64,
         bytes: &[u8],
     ) -> Result<(), ExecutionError> {
         buffer.write_bytes(offset, bytes)
     }
 
-    fn read(
+    pub fn read(
         &self,
-        buffer: &Self::Buffer,
+        buffer: &MetalBuffer,
         offset: u64,
         into: &mut [u8],
     ) -> Result<(), ExecutionError> {
         buffer.read_bytes(offset, into)
     }
 
-    fn buffer_len(&self, buffer: &Self::Buffer) -> u64 {
+    pub fn buffer_len(&self, buffer: &MetalBuffer) -> u64 {
         buffer.len()
     }
 
     /// A shared buffer's `contents()`, which the host addresses for the
     /// buffer's whole lifetime; none for a private one.
-    fn host_address(&self, buffer: &Self::Writable) -> Option<NonNull<u8>> {
+    pub fn host_address(&self, buffer: &WritableMetalBuffer) -> Option<NonNull<u8>> {
         buffer.host_base()
     }
 }
@@ -1492,6 +1503,52 @@ mod mapped_tests {
     }
 
     #[test]
+    fn host_mapping_owner_outlives_rust_wrapper_while_mtl_buffer_is_retained() {
+        let Ok(handle) = DeviceHandle::system_default() else {
+            return;
+        };
+        let device = MetalDevice::open(handle, crate::test_support::store()).unwrap();
+        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
+        let pointer = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                page,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANON,
+                -1,
+                0,
+            )
+        };
+        assert_ne!(pointer, libc::MAP_FAILED);
+        let pointer = NonNull::new(pointer.cast::<u8>()).unwrap();
+        unsafe {
+            *pointer.as_ptr() = 91;
+        }
+        assert_eq!(
+            unsafe { libc::mprotect(pointer.as_ptr().cast(), page, libc::PROT_READ) },
+            0
+        );
+        let mapping = Arc::new(Mapping { pointer, len: page });
+        let weak = Arc::downgrade(&mapping);
+        let buffer =
+            unsafe { device.wrap_read_only_host_mapping(pointer, page, mapping.clone()) }.unwrap();
+        drop(mapping);
+        // Simulate an in-flight MTLCommandBuffer or MTLResidencySet retaining the MTLBuffer.
+        let retained_mtl = Retained::clone(&buffer.buffer);
+        drop(buffer);
+        assert!(
+            weak.upgrade().is_some(),
+            "backing owner must stay alive while Objective-C still retains the MTLBuffer"
+        );
+        assert_eq!(unsafe { *retained_mtl.contents().as_ptr().cast::<u8>() }, 91);
+        drop(retained_mtl);
+        assert!(
+            weak.upgrade().is_none(),
+            "backing owner must drop once Objective-C deallocates the MTLBuffer"
+        );
+    }
+
+    #[test]
     fn an_allocated_buffer_is_wired_until_its_last_handle_is_dropped() {
         let Ok(handle) = DeviceHandle::system_default() else {
             return;
@@ -1530,7 +1587,7 @@ mod mapped_tests {
         };
         let device = MetalDevice::open(handle, crate::test_support::store()).unwrap();
         let buffer = device.allocate_private(3 << 12, &crate::test_support::entry(), seismic_memory::SlabFill::Zeroed).unwrap();
-        assert!(<MetalDevice as DeviceService<Metal>>::host_address(&device, &buffer).is_none());
+        assert!(device.host_address(&buffer).is_none());
         assert_eq!(device.residency.count(), 1);
         let mut read = vec![1u8; 3 << 12];
         buffer.read_bytes(0, &mut read).unwrap();
@@ -2018,7 +2075,7 @@ mod mapped_tests {
 
     #[test]
     fn mmap_enomem_maps_to_device_refused_and_other_errno_to_allocation_failed() {
-        use seismic_compiler::errors::RefusalReading;
+        use seismic_native_target::errors::RefusalReading;
 
         let oom = super::classify_mmap_error(
             4096,
@@ -2041,7 +2098,7 @@ mod mapped_tests {
     fn command_buffer_oom_maps_to_device_refused_and_other_error_to_fallback() {
         use objc2_foundation::NSError;
         use objc2_metal::{MTLCommandBufferError, MTLCommandBufferErrorDomain};
-        use seismic_compiler::errors::RefusalReading;
+        use seismic_native_target::errors::RefusalReading;
 
         crate::pooled(|| {
             let domain = unsafe { MTLCommandBufferErrorDomain };

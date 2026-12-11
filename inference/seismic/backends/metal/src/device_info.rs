@@ -86,10 +86,10 @@ pub struct MetalDeviceInfo {
     /// trivial compute pipeline's `maxTotalThreadsPerThreadgroup` (<= 1024).
     pub(crate) max_total_threads_per_threadgroup: u64,
     /// `MTLDevice.maxBufferLength`.
-    pub(crate) max_buffer_bytes: u64,
+    pub max_buffer_bytes: u64,
     /// `MTLDevice.heapBufferSizeAndAlignWithLength:options:` alignment for
     /// the shared buffer class used by the production allocator.
-    pub(crate) buffer_alignment: u64,
+    pub buffer_alignment: u64,
     /// Scalar dtypes the compiler accepts in `simd_sum/max/min/shuffle`.
     pub(crate) scalar_collective_dtypes: BTreeSet<DType>,
     /// Whether `bfloat` arithmetic compiles at the probed language version.
@@ -99,6 +99,9 @@ pub struct MetalDeviceInfo {
     pub(crate) matrix_dtypes: BTreeSet<DType>,
     /// Multiply-accumulate combinations the compiler accepts.
     pub(crate) matrix_combinations: BTreeSet<MatrixCombination>,
+    /// Whether Metal 4 NAX `32x32x32` `S8 x S8 -> S32` `matmul2d` formed a
+    /// compute pipeline during device probing.
+    pub(crate) tensor_int8_matmul_forms: bool,
     /// The device's properties (`seismic_lang::device::metal`): its
     /// threadgroup memory and whether it executes Metal 4 tensor operations
     /// (`matmul2d` on threadgroup and device tensors into cooperative
@@ -150,6 +153,39 @@ impl MetalDeviceInfo {
         &self.properties
     }
 
+    /// Whether `bfloat` arithmetic compiled at the probed language version.
+    pub fn bfloat_arithmetic(&self) -> bool {
+        self.bfloat_arithmetic
+    }
+
+    /// Multiply-accumulate combinations the Metal compiler accepted during probing.
+    pub fn matrix_combinations(&self) -> &BTreeSet<MatrixCombination> {
+        &self.matrix_combinations
+    }
+
+    /// Whether Metal 4 NAX `32x32x32` `S8 x S8 -> S32` `matmul2d` formed a
+    /// compute pipeline on this GPU during device probing.
+    pub fn tensor_int8_matmul_forms(&self) -> bool {
+        self.tensor_int8_matmul_forms
+    }
+
+    /// The Metal Shading Language version accepted by the device's compiler.
+    pub fn language(&self) -> LanguageVersion {
+        self.language
+    }
+
+    /// Whether the Metal 3.2 `coherent(system)` capability is available above
+    /// the Metal 3.1 baseline.
+    pub fn supports_coherent_system(&self) -> bool {
+        self.language >= LanguageVersion::V3_2
+    }
+
+    /// Whether Metal 4.0 NAX (`matmul2d` tensor operations) is available above
+    /// the Metal 3.1 baseline.
+    pub fn supports_nax(&self) -> bool {
+        self.language >= LanguageVersion::V4_0 && self.properties.tensor_ops.holds()
+    }
+
     /// Every device capability and limit, serialized deterministically for the profile fingerprint.
     pub fn fingerprint_material(&self) -> String {
         let families = self
@@ -180,7 +216,7 @@ impl MetalDeviceInfo {
         format!(
             "backend={};arch={};os={};unified={};families={families};msl={};threads={:?};\
              max_total_threads={};buffer={};alignment={};scalar={};bfloat={};matrix={};mma={combinations};\
-             {};args={};reserved={}",
+             tensor_int8={};{};args={};reserved={}",
             self.backend_revision,
             self.architecture,
             self.operating_system,
@@ -193,6 +229,7 @@ impl MetalDeviceInfo {
             dtypes(&self.scalar_collective_dtypes),
             self.bfloat_arithmetic,
             dtypes(&self.matrix_dtypes),
+            self.tensor_int8_matmul_forms,
             self.properties.identity(),
             self.argument_table_entries,
             self.reserved_argument_entries,

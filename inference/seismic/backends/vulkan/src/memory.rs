@@ -1,5 +1,5 @@
 //! The owned block allocator (§8.2, §15.4) over the shared block core
-//! (`seismic_compiler::blocks`).
+//! (`seismic_native_target::blocks`).
 //!
 //! Device memory is allocated in blocks, each one `VkBuffer` with a device
 //! address; an allocation is a range of a block, and its address is the
@@ -14,7 +14,7 @@
 //! Every block is charged whole to its store's own ledger entry before its
 //! memory is allocated, and each allocation's range is carved from it for
 //! the entry the allocation names, so a block's free space is the device's
-//! own bytes ([`seismic_compiler::blocks::charge_block`]); a pool block of
+//! own bytes ([`seismic_native_target::blocks::charge_block`]); a pool block of
 //! a passable type is no larger than its heap's budget leaves.
 //! Host-visible blocks are persistently mapped.
 //! Every block holds at least the heaps' bytes over
@@ -24,11 +24,11 @@
 use crate::device::Inner;
 use crate::instance::Instance;
 use ash::vk;
-use seismic_compiler::blocks::{
+use seismic_native_target::blocks::{
     charge_block, charge_block_for, first_fit_where, largest_shared_where, takes_own_block,
     FreeRanges, PackedBlock, BLOCK_CAP_BYTES, FIRST_BLOCK_BYTES,
 };
-use seismic_compiler::errors::{ExecutionError, RefusalReading};
+use seismic_native_target::errors::{ExecutionError, RefusalReading};
 use seismic_memory::entry::{CarvableCharge, Carved, Change, Charge, Entry, Store, Wiring};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
@@ -1131,10 +1131,10 @@ impl Memory {
     /// A new block of `pool` for an allocation of `bytes`, sized by its heaps'
     /// budgets as the driver reports them now. When `entry` is `Some`, the
     /// first allocation's `bytes` are charged directly to `entry`
-    /// ([`seismic_compiler::blocks::charge_block_for`]) and only the uncarved
+    /// ([`seismic_native_target::blocks::charge_block_for`]) and only the uncarved
     /// remainder is charged to the store's own entry; otherwise the whole block
     /// is charged to the store's own entry
-    /// ([`seismic_compiler::blocks::charge_block`]). A passable type is passed
+    /// ([`seismic_native_target::blocks::charge_block`]). A passable type is passed
     /// over when its heap's budget cannot hold the allocation or its heap
     /// refuses the block, and a non-dedicated block holds only the allocation
     /// where its heap's budget cannot hold the grown slab (including on

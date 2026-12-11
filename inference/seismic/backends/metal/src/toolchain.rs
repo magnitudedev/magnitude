@@ -400,7 +400,7 @@ mod tests {
     fn native_tensor_operations_use_the_probed_language() {
         let device = crate::test_support::metal_device();
         let description = crate::profile::open_device(&device, crate::test_support::probes()).unwrap();
-        if !description.device_info().properties().tensor_ops.holds() {
+        if !description.properties().tensor_ops.holds() {
             return;
         }
         let source = ProgramSource {
@@ -416,7 +416,7 @@ mod tests {
                    out[0] = float(acc.get_capacity()); }\n".into(),
             entries: vec![ProgramEntry::named("tensor_probe")],
         };
-        let toolchain = MetalToolchain::new(device, description.device_info());
+        let toolchain = MetalToolchain::new(device, &description);
         assert_eq!(toolchain.compile(&source).unwrap().1.len(), 1);
     }
 
@@ -427,7 +427,7 @@ mod tests {
     #[test]
     fn a_stored_archive_serves_its_pipelines_without_compiling() {
         let device = crate::test_support::metal_device();
-        let specs = crate::profile::open_device(&device, crate::test_support::probes()).unwrap().device_info().clone();
+        let specs = crate::profile::open_device(&device, crate::test_support::probes()).unwrap();
         let source = ProgramSource {
             text: "#include <metal_stdlib>\nusing namespace metal;\n\
                    template <uint TILE> kernel void probe(device float* x [[buffer(0)]], \
@@ -460,7 +460,7 @@ mod tests {
     #[test]
     fn what_an_archive_does_not_serve_is_a_miss() {
         let device = crate::test_support::metal_device();
-        let specs = crate::profile::open_device(&device, crate::test_support::probes()).unwrap().device_info().clone();
+        let specs = crate::profile::open_device(&device, crate::test_support::probes()).unwrap();
         let toolchain = MetalToolchain::new(device, &specs);
         let source = ProgramSource {
             text: "kernel void probe(device float* x [[buffer(0)]]) { x[0] = 1; }\n".into(),
@@ -484,10 +484,7 @@ mod tests {
     #[test]
     fn an_entry_group_size_bounds_its_pipeline() {
         let device = crate::test_support::metal_device();
-        let specs = crate::profile::open_device(&device, crate::test_support::probes())
-            .unwrap()
-            .device_info()
-            .clone();
+        let specs = crate::profile::open_device(&device, crate::test_support::probes()).unwrap();
         let toolchain = MetalToolchain::new(device, &specs);
         let source = ProgramSource {
             text: "#include <metal_stdlib>\nusing namespace metal;\n\
@@ -525,10 +522,7 @@ mod tests {
     #[test]
     fn every_requested_instance_forms_a_pipeline() {
         let device = crate::test_support::metal_device();
-        let specs = crate::profile::open_device(&device, crate::test_support::probes())
-            .unwrap()
-            .device_info()
-            .clone();
+        let specs = crate::profile::open_device(&device, crate::test_support::probes()).unwrap();
         let toolchain = MetalToolchain::new(device, &specs);
         let source = ProgramSource {
             text: "#include <metal_stdlib>\nusing namespace metal;\n\

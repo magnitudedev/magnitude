@@ -21,7 +21,7 @@ use crate::buffer::Buffer;
 use crate::direct::HostWord;
 use crate::driver::{Event, Stream};
 use crate::executor::{Device, PooledEvent};
-use seismic_compiler::errors::ExecutionError;
+use seismic_native_target::errors::ExecutionError;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
@@ -77,6 +77,10 @@ struct QueueState {
     fault: Option<String>,
     /// Latest batch value queued on `stream`.
     queued: u32,
+    /// Retained graph/module owners from `launch_on_stream` batches, released
+    /// once `done` reaches each entry's queued completion value (or quarantined
+    /// if the queue faults or fails to synchronize on drop).
+    retained: std::collections::VecDeque<(u32, Vec<Arc<dyn std::any::Any + Send + Sync>>)>,
 }
 
 /// A device's copy queue and its completion word.
@@ -137,7 +141,11 @@ impl TransferQueue {
             stream,
             done: std::mem::ManuallyDrop::new(HostWord::new(device)?),
             faulted: AtomicBool::new(false),
-            state: std::sync::Mutex::new(QueueState { fault: None, queued: 0 }),
+            state: std::sync::Mutex::new(QueueState {
+                fault: None,
+                queued: 0,
+                retained: std::collections::VecDeque::new(),
+            }),
         })
     }
 
@@ -357,7 +365,7 @@ impl TransferQueue {
                 let res = f(&mut batch);
                 match res {
                     Ok(out) => {
-                        batch.disarm();
+                        let retained = batch.disarm();
                         let signaled = self
                             .queue(&[], value)
                             .and_then(|()| {
@@ -370,10 +378,22 @@ impl TransferQueue {
                             .map_err(submission);
                         match signaled {
                             Ok(()) => {
+                                let reached = self.done.load();
+                                while state
+                                    .retained
+                                    .front()
+                                    .is_some_and(|(v, _)| (reached.wrapping_sub(*v) as i32) >= 0)
+                                {
+                                    state.retained.pop_front();
+                                }
+                                if !retained.is_empty() {
+                                    state.retained.push_back((value, retained));
+                                }
                                 state.queued = value;
                                 Ok((out, event))
                             }
                             Err(err) => {
+                                crate::direct::quarantine_owners(retained);
                                 state.fault = Some(err.to_string());
                                 self.faulted.store(true, Ordering::Release);
                                 faulted_now = true;
@@ -568,6 +588,14 @@ impl Drop for TransferQueue {
         if self.stream.synchronize().is_ok() {
             // SAFETY: dropped once, here; the stream writes it no more.
             unsafe { std::mem::ManuallyDrop::drop(&mut self.done) };
+        } else {
+            let state = self
+                .state
+                .get_mut()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for (_, owners) in state.retained.drain(..) {
+                crate::direct::quarantine_owners(owners);
+            }
         }
     }
 }
@@ -667,7 +695,7 @@ extern "C" __global__ void spin(unsigned int* out, Words words, unsigned int* sc
     /// a transfer alone.
     #[test]
     fn a_transfer_runs_beside_a_running_kernel() {
-        let Some((_exclusive, crate::OpenedCuda { service: device, device: description })) = crate::test_device() else { return };
+        let Some((_exclusive, crate::OpenedCuda { service: device, info: description })) = crate::test_device() else { return };
         let (source, destination) = buffers(&device, |at| at as u8);
         let queue = TransferQueue::new(&device).unwrap();
         // The rate alone, over a warm batch and a timed one.
@@ -685,7 +713,7 @@ extern "C" __global__ void spin(unsigned int* out, Words words, unsigned int* sc
         eprintln!("transfer rate: {rate:.2} GB/s over {} MiB", BYTES >> 20);
 
         // A kernel spinning about 0.5 s, then a transfer queued behind it.
-        let capability = description.device_info().compute_capability;
+        let capability = description.compute_capability;
         let architecture = u32::from(capability.major) * 10 + u32::from(capability.minor);
         let cubin = crate::nvrtc::compile_cubin_named(SPIN, "spin.cu", architecture, &["spin"]).unwrap();
         let module = DirectModule::load(&device, &cubin.image, &[cubin.lowered_names[0].as_str()]).unwrap();
@@ -747,7 +775,7 @@ extern "C" __global__ void sum(const unsigned long long* data, unsigned long lon
             return;
         }
         let device = opened.service;
-        let capability = opened.device.device_info().compute_capability;
+        let capability = opened.info.compute_capability;
         let architecture = u32::from(capability.major) * 10 + u32::from(capability.minor);
         let cubin = crate::nvrtc::compile_cubin_named(SUM, "sum.cu", architecture, &["sum"]).unwrap();
         let module = DirectModule::load(&device, &cubin.image, &[cubin.lowered_names[0].as_str()]).unwrap();

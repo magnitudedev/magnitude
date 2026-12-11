@@ -32,9 +32,9 @@
 use crate::driver::{self, Edge, KernelNodeParams};
 use crate::executor::Device;
 use crate::CudaPtxPrograms;
-use seismic_compiler::errors::ExecutionError;
+use seismic_native_target::errors::ExecutionError;
 use seismic_native_target::{ProgramEntry, ProgramSource};
-use seismic_compiler::graph_cost::{GraphCensus, GraphCost};
+use seismic_native_target::graph_cost::{GraphCensus, GraphCost};
 use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::sync::Mutex;
@@ -90,7 +90,7 @@ pub fn graph_cost(device: &Device, programs: &CudaPtxPrograms) -> Result<GraphCo
 fn resolve_census_bytes(
     device_cost: Option<GraphCost>,
     ordinal: u32,
-    census: seismic_compiler::graph_cost::GraphCensus,
+    census: seismic_native_target::graph_cost::GraphCensus,
 ) -> u64 {
     let cost = device_cost.unwrap_or_else(|| {
         let costs = COSTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -102,7 +102,7 @@ fn resolve_census_bytes(
 /// The driver memory graphs of `census` take on `device`, at its resolved cost
 /// (supplied on opening or measured in this process), else at [`UNMEASURED`]'s
 /// bound. Measures nothing.
-pub(crate) fn census_bytes(device: &Device, census: seismic_compiler::graph_cost::GraphCensus) -> u64 {
+pub(crate) fn census_bytes(device: &Device, census: seismic_native_target::graph_cost::GraphCensus) -> u64 {
     resolve_census_bytes(device.resolved_graph_cost(), device.ordinal(), census)
 }
 

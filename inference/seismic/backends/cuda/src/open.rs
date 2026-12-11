@@ -1,22 +1,23 @@
 //! CUDA backend composition over one exact native context and stream.
 
-use crate::{Cuda, CudaStores, Device};
-use seismic_compiler::errors::{ExecutionError, TargetError};
-use seismic_compiler::evaluation::AnalyticalEvaluationContext;
+use crate::{CudaDeviceInfo, CudaStores, Device};
+use seismic_native_target::errors::{ExecutionError, TargetError};
 
 pub struct OpenedCuda {
     pub service: Device,
-    pub device: std::sync::Arc<seismic_native_target::DeviceDescription<Cuda>>,
+    pub info: CudaDeviceInfo,
 }
 
 /// Device `ordinal`, what it holds that no caller names charged to its
 /// `stores`' own entries.
 pub fn open(ordinal: u32, stores: CudaStores) -> Result<OpenedCuda, TargetError> {
     let service = Device::open(ordinal, stores)?;
-    let device = crate::profile::device_for_opened(ordinal).map_err(|error| {
-        TargetError::DeviceUnavailable(ExecutionError::SubmissionFailed(error.to_string()).to_string())
+    let info = crate::profile::device_for_opened(ordinal).map_err(|error| {
+        TargetError::DeviceUnavailable(
+            ExecutionError::SubmissionFailed(error.to_string()).to_string(),
+        )
     })?;
-    Ok(OpenedCuda { service, device })
+    Ok(OpenedCuda { service, info })
 }
 
 /// The device memory this process can use for its own work: the device's
@@ -147,15 +148,7 @@ fn usable_capacity(free_with_context: u64, accounting: Option<DeviceAccounting>)
         .max(free_with_context)
 }
 
-/// The analytical evaluation context of `service`, its probe kernels formed
-/// through `programs`, the device's.
-pub fn open_analytical(
-    service: &Device,
-    device: std::sync::Arc<seismic_native_target::DeviceDescription<Cuda>>,
-    programs: &crate::CudaPtxPrograms,
-) -> Result<AnalyticalEvaluationContext<Cuda>, TargetError> {
-    crate::profile::profile_for_opened(service, device, programs)
-}
+
 
 #[cfg(test)]
 mod tests {

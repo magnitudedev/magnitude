@@ -28,7 +28,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::thread::Thread;
 
 use crate::buffer::WritableBuffer;
-use seismic_compiler::errors::ExecutionError;
+use seismic_native_target::errors::ExecutionError;
 use seismic_memory::entry::Entry;
 use crate::profile::SCRATCH_ALIGNMENT;
 
@@ -117,6 +117,7 @@ pub type LaunchEntry = unsafe extern "C-unwind" fn(
 struct BarrierState {
     arrived: usize,
     generation: u64,
+    cancelled: bool,
 }
 
 /// A reusable barrier over the members of one team.
@@ -125,6 +126,8 @@ pub struct TeamBarrier {
     released: Condvar,
     /// Members of the current workgroup; `1` short-circuits every wait.
     size: AtomicUsize,
+    /// Fast-path mirror of `BarrierState::cancelled`, always mutated under
+    /// `self.state` so `cancel` can never lose a wakeup against `wait`.
     cancelled: AtomicBool,
 }
 
@@ -134,6 +137,7 @@ impl TeamBarrier {
             state: Mutex::new(BarrierState {
                 arrived: 0,
                 generation: 0,
+                cancelled: false,
             }),
             released: Condvar::new(),
             size: AtomicUsize::new(1),
@@ -152,13 +156,16 @@ impl TeamBarrier {
     }
 
     fn reset(&self, members: usize) {
-        self.cancelled.store(false, Ordering::Release);
-        self.size.store(members, Ordering::Release);
         let mut state = self.lock();
         state.arrived = 0;
+        state.cancelled = false;
+        self.cancelled.store(false, Ordering::Release);
+        self.size.store(members, Ordering::Release);
     }
 
     fn cancel(&self) {
+        let mut state = self.lock();
+        state.cancelled = true;
         self.cancelled.store(true, Ordering::Release);
         self.released.notify_all();
     }
@@ -172,7 +179,7 @@ impl TeamBarrier {
             return true;
         }
         let mut state = self.lock();
-        if self.cancelled.load(Ordering::Acquire) {
+        if state.cancelled {
             return false;
         }
         state.arrived += 1;
@@ -183,7 +190,7 @@ impl TeamBarrier {
             return true;
         }
         let generation = state.generation;
-        while state.generation == generation && !self.cancelled.load(Ordering::Acquire) {
+        while state.generation == generation && !state.cancelled {
             // Cancellation retains the original panic payload on `Shared`.
             // Recovering a poisoned bookkeeping guard lets every peer
             // observe cancellation and leave instead of manufacturing a
@@ -193,7 +200,7 @@ impl TeamBarrier {
                 .wait(state)
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
         }
-        !self.cancelled.load(Ordering::Acquire)
+        !state.cancelled
     }
 }
 
@@ -437,7 +444,7 @@ fn grow(scratch: &mut Option<WritableBuffer>, bytes: u64, entry: &Arc<dyn Entry>
 fn scratch_pointer(scratch: &Option<WritableBuffer>) -> *mut u8 {
     scratch
         .as_ref()
-        .map(|scratch| scratch.data_pointer())
+        .map(|scratch| scratch.data_pointer_mut())
         .unwrap_or(std::ptr::NonNull::<u8>::dangling().as_ptr())
 }
 
@@ -1577,5 +1584,18 @@ mod tests {
 
         workers.run_native(&entry, &MixedCohort).expect("mixed cohort fits 700 KiB cap");
         assert_eq!(tally.held(), 2 * 256 * 1024 + 2 * 64 * 1024);
+    }
+
+    #[test]
+    fn team_barrier_cancel_never_loses_wakeup() {
+        let barrier = Arc::new(TeamBarrier::new());
+        for _ in 0..2000 {
+            barrier.reset(2);
+            let b = Arc::clone(&barrier);
+            let waiter = std::thread::spawn(move || b.wait());
+            // Race `cancel()` directly against `wait()` entering `Condvar::wait`.
+            barrier.cancel();
+            assert!(!waiter.join().expect("waiter must not panic"));
+        }
     }
 }

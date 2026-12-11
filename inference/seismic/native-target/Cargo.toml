@@ -5,8 +5,8 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-seismic-ir.workspace = true
 seismic-lang.workspace = true
+seismic-memory.workspace = true
 seismic-threads.workspace = true
 serde.workspace = true
 sha2.workspace = true
@@ -18,6 +18,9 @@ windows-sys = { version = "0.61", features = [
   "Win32_System_ProcessStatus",
   "Win32_System_Threading",
 ] }
+
+[dev-dependencies]
+seismic-topology.workspace = true
 
 [lints]
 workspace = true

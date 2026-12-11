@@ -27,7 +27,7 @@
 use crate::device::{barrier, call, Device};
 use crate::Buffer;
 use ash::vk;
-use seismic_compiler::errors::ExecutionError;
+use seismic_native_target::errors::ExecutionError;
 use std::any::Any;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;

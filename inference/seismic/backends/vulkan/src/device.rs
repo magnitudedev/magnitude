@@ -9,7 +9,7 @@ use crate::device_info::{self, Description, DeviceInfo, FormationTarget, Probed,
 use crate::instance::{Instance, LoaderError};
 use crate::memory::{Buffer, DevicePools, Memory, MemoryStores, Pool, Range};
 use ash::vk;
-use seismic_compiler::errors::ExecutionError;
+use seismic_native_target::errors::ExecutionError;
 use seismic_memory::entry::{Charge, Entry};
 use seismic_native_target::GateOpening;
 use std::ffi::CStr;
@@ -69,7 +69,7 @@ fn classify_vk_error(
             let budget = budget();
             ExecutionError::DeviceRefused {
                 required,
-                reading: seismic_compiler::errors::RefusalReading::HeapBudget {
+                reading: seismic_native_target::errors::RefusalReading::HeapBudget {
                     budget: budget.heap_budget_bytes,
                     usage: budget.heap_usage_bytes,
                 },
@@ -78,14 +78,14 @@ fn classify_vk_error(
         vk::Result::ERROR_OUT_OF_HOST_MEMORY | vk::Result::ERROR_MEMORY_MAP_FAILED => {
             ExecutionError::DeviceRefused {
                 required,
-                reading: seismic_compiler::errors::RefusalReading::Host,
+                reading: seismic_native_target::errors::RefusalReading::Host,
             }
         }
         vk::Result::ERROR_TOO_MANY_OBJECTS => {
             let (limit, held) = objects();
             ExecutionError::DeviceRefused {
                 required,
-                reading: seismic_compiler::errors::RefusalReading::MemoryObjects { limit, held },
+                reading: seismic_native_target::errors::RefusalReading::MemoryObjects { limit, held },
             }
         }
         other => fallback(format!("{what} failed: {other}")),
@@ -1668,9 +1668,16 @@ impl Device {
     /// The recording lock, with what completed submissions used retired
     /// for reuse; the device's loss where it cannot say which completed.
     pub(crate) fn recording(&self) -> Result<MutexGuard<'_, Recording>, ExecutionError> {
-        let mut recording = self.locked();
         let completed = self.completed()?;
-        self.inner.retire_up_to(&mut recording, completed);
+        let mut recording = self.locked();
+        let deferred_opens = self.inner.retire_up_to(&mut recording, completed);
+        if !deferred_opens.is_empty() {
+            // Release `self.recording` before dropping any `Arc<Opened>` so a final
+            // `Opened::drop` calling `retire_completed_best_effort` cannot self-deadlock.
+            drop(recording);
+            drop(deferred_opens);
+            recording = self.locked();
+        }
         Ok(recording)
     }
 
@@ -1982,6 +1989,7 @@ impl Inner {
         info: DeviceInfo,
         properties: Properties,
     ) -> Result<Self, OpenError> {
+        crate::errata::log_matched(&info.name, &info.errata());
         let target = info.formation(&properties);
         let usage_before = memory_budget(
             &instance,
@@ -2003,6 +2011,12 @@ impl Inner {
         if properties.fma_32.holds() {
             extensions.push(device_info::SHADER_FMA_EXTENSION);
         }
+        let bfloat16 = info.shader_bfloat16();
+        let enable_bfloat16_coop_mat = matrix && bfloat16.bfloat16_type && bfloat16.cooperative_matrix;
+        let enable_bfloat16 = bfloat16.bfloat16_type || bfloat16.dot_product || enable_bfloat16_coop_mat;
+        if enable_bfloat16 {
+            extensions.push(device_info::SHADER_BFLOAT16_EXTENSION);
+        }
         if target.subgroup_uniform_control_flow {
             extensions.push(ash::khr::shader_subgroup_uniform_control_flow::NAME);
         }
@@ -2023,6 +2037,10 @@ impl Inner {
         shader_fma.float16 = info.shader_fma().float16.into();
         shader_fma.float32 = properties.fma_32.holds().into();
         shader_fma.float64 = info.shader_fma().float64.into();
+        let mut shader_bfloat16 = device_info::ShaderBfloat16Features::default();
+        shader_bfloat16.shader_bfloat16_type = bfloat16.bfloat16_type.into();
+        shader_bfloat16.shader_bfloat16_dot_product = bfloat16.dot_product.into();
+        shader_bfloat16.shader_bfloat16_cooperative_matrix = enable_bfloat16_coop_mat.into();
 
         let mut explicit = vk::PhysicalDeviceWorkgroupMemoryExplicitLayoutFeaturesKHR::default()
             .workgroup_memory_explicit_layout(true)
@@ -2052,12 +2070,12 @@ impl Inner {
             .shader_buffer_int64_atomics(true)
             .shader_shared_int64_atomics(target.shared_int64_atomics);
         let mut f13 = vk::PhysicalDeviceVulkan13Features::default()
-            .synchronization2(true)
-            .maintenance4(true)
-            .pipeline_creation_cache_control(true)
-            .subgroup_size_control(true)
-            .compute_full_subgroups(true)
-            .shader_integer_dot_product(true);
+            .synchronization2(info.vulkan13.synchronization2)
+            .maintenance4(info.vulkan13.maintenance4)
+            .pipeline_creation_cache_control(info.vulkan13.pipeline_creation_cache_control)
+            .subgroup_size_control(info.vulkan13.subgroup_size_control)
+            .compute_full_subgroups(info.vulkan13.compute_full_subgroups)
+            .shader_integer_dot_product(info.vulkan13.shader_integer_dot_product);
         let mut features = vk::PhysicalDeviceFeatures2::default()
             .features(
                 vk::PhysicalDeviceFeatures::default()
@@ -2066,8 +2084,10 @@ impl Inner {
             )
             .push_next(&mut f11)
             .push_next(&mut f12)
-            .push_next(&mut f13)
             .push_next(&mut explicit);
+        if info.is_vulkan_1_3() {
+            features = features.push_next(&mut f13);
+        }
         if matrix {
             features = features.push_next(&mut cooperative);
         }
@@ -2076,6 +2096,9 @@ impl Inner {
         }
         if properties.fma_32.holds() {
             features = features.push_next(&mut shader_fma);
+        }
+        if enable_bfloat16 {
+            features = features.push_next(&mut shader_bfloat16);
         }
         if target.subgroup_uniform_control_flow {
             features = features.push_next(&mut uniform_control_flow);
@@ -2216,8 +2239,10 @@ impl Inner {
         Ok(inner)
     }
 
-    fn retire_up_to(&self, recording: &mut Recording, completed: u64) {
+    #[must_use]
+    fn retire_up_to(&self, recording: &mut Recording, completed: u64) -> Vec<Arc<Opened>> {
         let mut touched_opens: Vec<Arc<Opened>> = Vec::new();
+        let mut deferred_opens: Vec<Arc<Opened>> = Vec::new();
         let mut index = 0;
         while index < recording.retired.len() {
             if recording.retired[index].0.value <= completed {
@@ -2248,9 +2273,10 @@ impl Inner {
                                 .expect("free chunks lock is never poisoned")
                                 .extend(retired.arguments);
                             if !touched_opens.iter().any(|existing| Arc::ptr_eq(existing, &opened)) {
-                                touched_opens.push(opened);
+                                touched_opens.push(Arc::clone(&opened));
                             }
                         }
+                        deferred_opens.push(opened);
                     }
                     None => {
                         for chunk in retired.arguments {
@@ -2288,18 +2314,23 @@ impl Inner {
             for chunk in excess_chunks {
                 self.memory.release(&self.device, &chunk);
             }
+            deferred_opens.push(opened);
         }
+        deferred_opens
     }
 
     fn retire_completed_best_effort(&self) {
         let Ok(completed) = (unsafe { self.device.get_semaphore_counter_value(self.timeline) }) else {
             return;
         };
-        let mut recording = self
-            .recording
-            .lock()
-            .expect("recording lock is never poisoned");
-        self.retire_up_to(&mut recording, completed);
+        let deferred_opens = {
+            let mut recording = self
+                .recording
+                .lock()
+                .expect("recording lock is never poisoned");
+            self.retire_up_to(&mut recording, completed)
+        };
+        drop(deferred_opens);
     }
 
     fn create_staging(&self, pools: &DevicePools, stores: &MemoryStores) -> Result<Staging, ExecutionError> {
@@ -2642,7 +2673,7 @@ mod reconcile_tests {
 
     #[test]
     fn classify_vk_error_maps_all_oom_and_device_loss_codes() {
-        use seismic_compiler::errors::RefusalReading;
+        use seismic_native_target::errors::RefusalReading;
 
         let budget = || crate::MemoryBudget {
             heap_budget_bytes: 1000,

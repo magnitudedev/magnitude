@@ -10,28 +10,18 @@
 //! read ([`crate::Device::open`]). Opening a device runs no probe, and a
 //! load never does.
 
+mod spirv;
+
 use crate::device::Device;
 use crate::direct::{DirectBatch, DirectLaunch};
-use crate::formation::{self, DirectModule};
+use crate::direct_module::DirectModule;
 use crate::memory::Buffer;
-use crate::seal::Environment;
 use seismic_lang::device::ProbeResult;
 use seismic_native_target::{ProgramEntry, StatisticValue};
 
 /// The revision of these probes: their kernels and expected results. It
 /// keys their stored results, so a change runs them again.
-pub const REVISION: u32 = 4;
-
-/// What every probe kernel declares: the floor's extensions it uses and the
-/// argument block.
-const HEAD: &str = include_str!("probe/head.glsl");
-/// The extensions `wide_accumulators` adds, declared before [`HEAD`].
-const WIDE_EXTENSIONS: &str = "#extension GL_EXT_shared_memory_block : require\n\
-     #extension GL_KHR_memory_scope_semantics : require\n\
-     #extension GL_KHR_shader_subgroup_basic : require\n\
-     #extension GL_KHR_shader_subgroup_vote : require\n\
-     #extension GL_KHR_shader_subgroup_shuffle : require\n\
-     #extension GL_KHR_cooperative_matrix : require\n";
+pub const REVISION: u32 = 5;
 
 /// Run probe `name` on `device`: its answer checked against what is
 /// expected of it (a `Support` probe answers 0 or 1), or why it cannot
@@ -52,25 +42,12 @@ pub fn run(device: &Device, name: &str) -> Result<ProbeResult<u64>, String> {
     }
 }
 
-/// The pipeline of `body` (after the head and `extensions`, with `defines`)
-/// formed for `environment` as every launch is ([`formation::form`]), one
-/// workgroup of `threads`. The driver's compiler rejecting it is the
-/// probe's finding, not an error: it rejected what it reports supporting.
-/// The host's formation failing is the probe's own bug, which says nothing
-/// of the device: it panics.
-fn form(
-    device: &Device,
-    defines: &str,
-    extensions: &str,
-    body: &str,
-    environment: Environment,
-    threads: u32,
-) -> Result<DirectModule, String> {
-    let source = format!("#version 460\n{defines}{extensions}{HEAD}{body}");
+/// Compile a direct SPIR-V probe module for one workgroup of `threads`.
+/// The driver's compiler rejecting it is the probe's finding, not an error:
+/// it rejected what it reports supporting.
+fn compile_probe(device: &Device, words: &[u32], threads: u32) -> Result<DirectModule, String> {
     let entry = ProgramEntry { symbol: "main".into(), group_size: Some([threads, 1, 1]), constants: Vec::new() };
-    let words = formation::form(&source, &entry, environment)
-        .unwrap_or_else(|error| panic!("a probe kernel does not form on the host: {error}\n{source}"));
-    DirectModule::compile(device, &[(&words[..], &entry)]).map(|(module, _)| module).map_err(|error| error.to_string())
+    DirectModule::compile(device, &[(words, &entry)]).map(|(module, _)| module).map_err(|error| error.to_string())
 }
 
 /// Run `module`'s one pipeline over `groups` workgroups with `buffers` and
@@ -139,8 +116,8 @@ fn ulps(expected: f32, actual: f32) -> u64 {
 /// measurement job keeps as unanswerable: the mode is not declared.
 fn rte_32_division(device: &Device) -> Result<ProbeResult<u64>, String> {
     const COUNT: usize = 4096;
-    let environment = Environment { rounding_rte_32: true, ..device.formation().environment() };
-    let module = match form(device, "", "", include_str!("probe/rte_32_division.glsl"), environment, 64) {
+    let words = spirv::rte_32_division(&device.formation());
+    let module = match compile_probe(device, &words, 64) {
         Ok(module) => module,
         Err(reason) => {
             eprintln!("rte_32_division does not form: {reason}");
@@ -219,14 +196,8 @@ fn check_coopmat_attention(device: &Device, width: usize) -> Result<Result<bool,
     let q = (0..ROWS * width).map(|_| operand()).collect::<Vec<_>>();
     let k = (0..KEYS * width).map(|_| operand()).collect::<Vec<_>>();
     let v = (0..KEYS * width).map(|_| operand()).collect::<Vec<_>>();
-    let module = match form(
-        device,
-        &format!("#define W {width}u\n#define SUBGROUPS {SUBGROUPS}u\n"),
-        WIDE_EXTENSIONS,
-        include_str!("probe/wide_accumulators.glsl"),
-        target.environment(),
-        SUBGROUPS as u32 * crate::SUBGROUP_WIDTH,
-    ) {
+    let words = spirv::coopmat_attention(width as u32, SUBGROUPS as u32, &target);
+    let module = match compile_probe(device, &words, SUBGROUPS as u32 * crate::SUBGROUP_WIDTH) {
         Ok(module) => module,
         Err(reason) => return Ok(Err(format!("width {width} does not form: {reason}"))),
     };
@@ -321,16 +292,10 @@ fn registers(device: &Device, threads: u32) -> ProbeResult<u64> {
     }
     // A kernel that does not form answers no count.
     let count = |live: u32, threads: u32| -> Option<u64> {
-        let module = form(
-            device,
-            &format!("#define LIVE {live}u\n"),
-            "",
-            include_str!("probe/registers.glsl"),
-            device.formation().environment(),
-            threads,
-        )
-        .inspect_err(|reason| eprintln!("registers: {live} live at {threads} threads does not form: {reason}"))
-        .ok()?;
+        let words = spirv::registers(live, &device.formation());
+        let module = compile_probe(device, &words, threads)
+            .inspect_err(|reason| eprintln!("registers: {live} live at {threads} threads does not form: {reason}"))
+            .ok()?;
         let statistic = module.statistics(0).iter().find(|statistic| statistic.name == "Register Count")?;
         match statistic.value {
             StatisticValue::Uint(value) => Some(value),

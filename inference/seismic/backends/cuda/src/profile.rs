@@ -1,112 +1,13 @@
-//! CUDA opened-device acquisition. Device-wide legality and numerical specs
-//! form `DeviceDescription<Cuda>`; fixed service probes on the production
-//! context/stream form its separately identity-bound `ExecutionProfile`.
-//! Concrete function resources are reflected only during native reconciliation.
-//!
-//! Specs are exact device/driver reports except where a field's
-//! documentation names it a backend rule.
+//! CUDA device discovery and hardware capability queries.
 
-use crate::capability;
-use crate::driver::{Allocation, Context, Driver, DriverError, Event, Stream};
-use crate::nvrtc;
-use crate::{
-    Cuda, CudaPtxPrograms, SERVICE_ATOMIC, SERVICE_BARRIER, SERVICE_GLOBAL_READ, SERVICE_GLOBAL_WRITE,
-    SERVICE_INSTRUCTION, SERVICE_MATRIX, SERVICE_REPACK, SERVICE_SHARED_READ, SERVICE_SHARED_WRITE,
-    SERVICE_SUBGROUP,
-};
-use seismic_compiler::errors::TargetError;
-use seismic_compiler::target::{
-    assemble_device_description, DiscoveredTarget, ExecutionProfileParts,
-};
-use seismic_estimator::{
-    AnalyticalService, CoreService, CompositionQualificationCase, CompositionQualificationParts, DurationInterval, FactProvenance,
-    MeasurementBatch, MeasurementSeries, ProfileAcquisitionMetrics, ResourceTopology,
-    ServiceAccuracyClass, ServiceClassId, ServiceCorrelationId, ServiceCurve, ServiceCurveRegime,
-    ServiceDefinition, ServiceQualificationDomain,
-};
-const SERVICE_SUBMISSION: ServiceClassId = ServiceClassId::new("core.submission");
-const SERVICE_COPY: ServiceClassId = ServiceClassId::new("core.copy");
-const SERVICE_FILL: ServiceClassId = ServiceClassId::new("core.fill");
-const SERVICE_SCALAR_READ: ServiceClassId = ServiceClassId::new("core.scalar-read");
-const SERVICE_ALLOCATION_INSTANCE: ServiceClassId = ServiceClassId::new("core.allocation-instance");
-const SERVICE_TENSOR_PUBLICATION: ServiceClassId = ServiceClassId::new("core.tensor-publication");
-use seismic_ir::kernel::Kernel;
-use seismic_ir::physical_target::{
-    DataTypeSupport, KernelAbiAllocation, KernelAbiAllocationRole, KernelAbiFootprint,
-    KernelAbiLayout, KernelAbiModel, KernelWordLayout, LocalRealization, LocalRealizationPolicy,
-    NumericalEnvironment, TargetLimits, VectorSupport,
-};
-use seismic_lang::intrinsics::MathOp;
-use seismic_lang::registry::{self, BackendName};
-use seismic_lang::types::DType;
-use seismic_native_target::CompatibilityIdentity;
-use sha2::{Digest, Sha256};
-use std::collections::BTreeSet;
+use crate::driver::{Driver, DriverError};
+use seismic_native_target::errors::TargetError;
 use std::ffi::{c_int, CStr};
 use std::fmt;
-use std::sync::Arc;
-use std::time::Instant;
 
-/// Revision of the CUDA backend implementation: changes whenever emission,
-/// resource rules, or the implemented intrinsic set change (§15.1).
+/// Revision of the CUDA backend implementation.
 pub const BACKEND_REVISION: &str = "seismic-cuda-v12";
 
-/// CUDA kernels receive one pointer to the backend's canonical device-side
-/// launch frame; every interface table is reached through that pointer.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct CudaKernelAbi;
-
-impl KernelAbiModel<Cuda> for CudaKernelAbi {
-    fn layout(&self, kernel: &Kernel<Cuda>) -> KernelAbiLayout {
-        let interface = kernel.interface();
-        // Core owns the sole word-table schema. The CUDA ABI sizes the
-        // allocation from that schema instead of maintaining a second
-        // binding/local/geometry word-count formula.
-        let words = u64::from(KernelWordLayout::for_kernel(kernel).total);
-        let bytes = |words: u64| {
-            words
-                .checked_mul(8)
-                .expect("closed CUDA ABI allocation size overflows u64")
-        };
-        let allocations = vec![
-            KernelAbiAllocation {
-                role: KernelAbiAllocationRole::BufferTable,
-                bytes: bytes(
-                    u64::try_from(interface.bindings.len())
-                        .expect("closed CUDA binding inventory exceeds u64"),
-                )
-                .max(8),
-                alignment: 8,
-            },
-            KernelAbiAllocation {
-                role: KernelAbiAllocationRole::WordTable,
-                bytes: bytes(words),
-                alignment: 8,
-            },
-            KernelAbiAllocation {
-                role: KernelAbiAllocationRole::ScalarResults,
-                bytes: bytes(
-                    u64::try_from(interface.result_slots.len())
-                        .expect("closed CUDA result inventory exceeds u64"),
-                )
-                .max(8),
-                alignment: 8,
-            },
-            KernelAbiAllocation {
-                role: KernelAbiAllocationRole::LaunchFrame,
-                bytes: 5 * 8,
-                alignment: 8,
-            },
-        ];
-        KernelAbiLayout {
-            footprint: KernelAbiFootprint {
-                bytes: 8,
-                alignment: 8,
-            },
-            allocations,
-        }
-    }
-}
 
 /// The CUDA kernel parameter space in bytes, by driver generation: 32764
 /// bytes with driver API 12.1+ on Volta and later, 4096 bytes before.
@@ -172,7 +73,7 @@ const MAX_REGISTERS_PER_THREAD: u64 = 255;
 pub const CODEGEN_REGISTERS_PER_THREAD: u32 = 64;
 
 /// `cuMemAlloc` returns allocations aligned to at least 256 bytes.
-const ALLOCATION_ALIGNMENT: u64 = 256;
+pub const ALLOCATION_ALIGNMENT: u64 = 256;
 
 /// A CUDA compute capability.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -182,8 +83,12 @@ pub struct ComputeCapability {
 }
 
 impl ComputeCapability {
-    /// The emission floor: PTX for `sm_80` runs forward-compatibly on every
-    /// later device.
+    /// The locked CUDA semantic floor: Volta (`sm_70`, Independent Thread
+    /// Scheduling with `shfl.sync`/`vote.sync`/`bar.warp.sync`). GPUs below
+    /// `sm_70` decline in CUDA discovery and fall through to Vulkan.
+    pub const SM70: Self = Self { major: 7, minor: 0 };
+
+    /// Ampere (`sm_80`).
     pub const SM80: Self = Self { major: 8, minor: 0 };
 
     /// The first member of NVIDIA's Blackwell 10.x family. Family-specific
@@ -201,24 +106,6 @@ impl ComputeCapability {
     };
 }
 
-/// Whether a CUDA device prefers direct stream-ordered launches over CUDA
-/// graph replay for large compute-heavy prefill runs, while keeping small
-/// decode/verify and short-prompt runs graphed.
-///
-/// On unified-memory Blackwell (`sm_121`, GB10), `cuGraphLaunch` replay of
-/// large prefill graphs serializes/throttles execution compared to direct
-/// stream launches (+42% slowdown measured on Inkling 2 Mini 4K prefill),
-/// whereas discrete Blackwell (`sm_120`, RTX 5090) and earlier GPUs keep
-/// prefill graphed.
-pub const fn prefers_direct_prefill(
-    compute_capability: ComputeCapability,
-    memory_is_host: bool,
-) -> bool {
-    compute_capability.major == ComputeCapability::SM121.major
-        && compute_capability.minor == ComputeCapability::SM121.minor
-        && memory_is_host
-}
-
 impl fmt::Display for ComputeCapability {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}.{}", self.major, self.minor)
@@ -230,49 +117,59 @@ impl fmt::Display for ComputeCapability {
 pub struct DriverApiVersion(pub u32);
 
 impl DriverApiVersion {
-    /// The oldest driver guaranteed to load the bundled NVRTC's CUBIN: the
-    /// first driver of the bundled CUDA major (minor-version compatibility;
-    /// R525 for CUDA 12). It also covers the PTX 7.1 of generated kernels
-    /// (CUDA 11.1).
-    pub const MINIMUM: Self = Self(nvrtc::BUNDLED_MAJOR * 1000);
     /// The 32 KiB kernel parameter space arrived with CUDA 12.1.
     pub const LARGE_PARAMETERS_MINIMUM: Self = Self(12_010);
     /// CUDA 12.9 carries PTX ISA 8.8, the first PTX revision with the
     /// `sm_100f` family target and family-level tcgen05 contract.
     pub const PTX_88_MINIMUM: Self = Self(12_090);
 
-    pub fn major(self) -> u32 {
+    pub const fn major(self) -> u32 {
         self.0 / 1000
     }
-    pub fn minor(self) -> u32 {
+    pub const fn minor(self) -> u32 {
         (self.0 % 1000) / 10
+    }
+
+    /// Maximum PTX ISA `(major, minor)` supported by a CUDA driver reporting
+    /// this `cuDriverGetVersion()` value.
+    ///
+    /// Derived monotonically from NVIDIA's CUDA-to-PTX ISA release mapping so
+    /// codegen can intersect `(device_sm, driver_max_ptx)` with zero hardcoded
+    /// driver floor.
+    pub const fn max_ptx(self) -> (u8, u8) {
+        let major = self.major();
+        let minor = self.minor();
+        match (major, minor) {
+            (0..=8, _) => (0, 0),
+            (9, 0) => (6, 0),
+            (9, 1) => (6, 1),
+            (9, _) => (6, 2),
+            (10, 0) => (6, 3),
+            (10, 1) => (6, 4),
+            (10, _) => (6, 5),
+            (11, m) if m <= 8 => (7, m as u8),
+            (11, _) => (7, 8),
+            (12, m) if m <= 5 => (8, m as u8),
+            (12, 6) => (8, 5),
+            (12, 7) => (8, 6),
+            (12, 8) => (8, 7),
+            (12, _) => (8, 8),
+            (13, m) => (9, if m > 9 { 9 } else { m as u8 }),
+            _ => (9, 9),
+        }
     }
 }
 
-/// What the backend's kernels require of a device: the `sm_80` emission
-/// floor and the driver floor.
+/// What the backend's kernels require of a device: the locked `sm_70` (Volta)
+/// semantic floor. Above `sm_70`, instruction selection is bounded by
+/// `(compute_capability, driver_max_ptx)` with no hardcoded driver floor.
 fn admit_device(
     name: &str,
     compute_capability: ComputeCapability,
-    driver_api: DriverApiVersion,
 ) -> Result<(), TargetError> {
-    if compute_capability < ComputeCapability::SM80 {
+    if compute_capability < ComputeCapability::SM70 {
         return Err(TargetError::UnsupportedDevice(format!(
-            "{name}: compute capability {compute_capability} is below the sm_80 emission floor"
-        )));
-    }
-    admit_driver(driver_api)
-}
-
-/// The driver floor of the backend: below it, the bundled NVRTC's CUBIN is
-/// not guaranteed to load.
-fn admit_driver(driver_api: DriverApiVersion) -> Result<(), TargetError> {
-    if driver_api < DriverApiVersion::MINIMUM {
-        return Err(TargetError::UnsupportedDriver(format!(
-            "driver API {driver_api} is below {}: the bundled NVRTC {} requires a CUDA {} driver",
-            DriverApiVersion::MINIMUM,
-            nvrtc::BUNDLED_MAJOR,
-            nvrtc::BUNDLED_MAJOR,
+            "{name}: compute capability {compute_capability} is below the sm_70 floor (CUDA requires sm_70+; use Vulkan backend)"
         )));
     }
     Ok(())
@@ -312,12 +209,12 @@ pub enum PtxFeatureSet {
 }
 
 impl PtxTarget {
-    /// PTX 7.1 for `sm_80`: the scalar baseline plus `mma.sync` m16n8k16
-    /// and `cvt.bf16`.
+    /// PTX 6.0 for `sm_70` (Volta): locked CUDA semantic floor with
+    /// Independent Thread Scheduling (`shfl.sync`/`vote.sync`/`bar.warp.sync`).
     pub const BASELINE: Self = Self {
-        isa_major: 7,
-        isa_minor: 1,
-        architecture: 80,
+        isa_major: 6,
+        isa_minor: 0,
+        architecture: 70,
         feature_set: PtxFeatureSet::Baseline,
     };
 
@@ -367,6 +264,9 @@ pub struct CudaDeviceInfo {
     pub device_ordinal: u32,
     pub compute_capability: ComputeCapability,
     pub driver_api: DriverApiVersion,
+    /// Maximum PTX ISA `(major, minor)` supported by the loaded driver,
+    /// derived from `cuDriverGetVersion()`.
+    pub driver_max_ptx: (u8, u8),
     pub ptx: PtxTarget,
     pub tensor_memory: TensorMemory,
     /// The device's properties (`seismic_lang::device::cuda`): its
@@ -380,6 +280,9 @@ pub struct CudaDeviceInfo {
     pub global_memory_bytes: u64,
     /// The kernel parameter space, by driver generation.
     pub kernel_parameter_bytes: u64,
+    /// `CU_DEVICE_ATTRIBUTE_MAX_BLOCKS_PER_MULTIPROCESSOR`: maximum resident
+    /// thread blocks per SM when reported by the driver (CUDA 11.0+).
+    pub max_blocks_per_multiprocessor: Option<u32>,
 }
 
 pub use seismic_lang::device::cuda::Properties;
@@ -469,6 +372,8 @@ mod attr {
     pub const MAX_SHARED_MEMORY_PER_MULTIPROCESSOR: i32 = 81;
     pub const MAX_SHARED_MEMORY_PER_BLOCK_OPTIN: i32 = 97;
     pub const COOPERATIVE_LAUNCH: i32 = 99;
+    /// `CU_DEVICE_ATTRIBUTE_MAX_BLOCKS_PER_MULTIPROCESSOR` (CUDA 11.0+).
+    pub const MAX_BLOCKS_PER_MULTIPROCESSOR: i32 = 106;
     pub const INTEGRATED: i32 = 18;
     /// `CU_DEVICE_ATTRIBUTE_NUMA_CONFIG`: whether the device's memory is an
     /// OS NUMA node.
@@ -509,8 +414,14 @@ pub struct DeviceDescriptor {
     pub integrated: bool,
     /// `CU_DEVICE_ATTRIBUTE_L2_CACHE_SIZE`: zero for a device without one.
     pub l2_cache_bytes: u64,
+    /// `CU_DEVICE_ATTRIBUTE_MAX_BLOCKS_PER_MULTIPROCESSOR`: maximum resident
+    /// thread blocks per SM when reported by the driver (CUDA 11.0+).
+    pub max_blocks_per_multiprocessor: Option<u32>,
     /// `cuDriverGetVersion`.
     pub driver_api: DriverApiVersion,
+    /// Maximum PTX ISA `(major, minor)` supported by the loaded driver,
+    /// derived from `cuDriverGetVersion()`.
+    pub driver_max_ptx: (u8, u8),
     /// `CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR` / `_MINOR`.
     pub compute_capability: ComputeCapability,
     /// `CU_DEVICE_ATTRIBUTE_NUMA_CONFIG`: the device's memory is an OS NUMA
@@ -533,7 +444,7 @@ impl DeviceDescriptor {
     /// Whether the backend's kernels can run on the device: the reason when
     /// they cannot.
     pub fn admission(&self) -> Result<(), TargetError> {
-        admit_device(&self.name, self.compute_capability, self.driver_api)
+        admit_device(&self.name, self.compute_capability)
     }
 
     /// Whether the device's memory is the host's: an integrated device's,
@@ -542,10 +453,16 @@ impl DeviceDescriptor {
         self.integrated || self.numa_node
     }
 
-    /// Whether this device prefers direct stream launches over CUDA graph
-    /// replay for large prefill runs ([`prefers_direct_prefill`]).
-    pub fn prefers_direct_prefill(&self) -> bool {
-        prefers_direct_prefill(self.compute_capability, self.memory_is_host())
+    /// Policy for submitting large multi-kernel step graphs on this device,
+    /// derived from the backend-private errata table.
+    pub fn graph_replay_policy(&self) -> seismic_topology::GraphReplayPolicy {
+        crate::errata::detect(&crate::errata::DriverInfo {
+            is_windows_wddm: cfg!(target_os = "windows") && self.luid.is_some(),
+            driver_api: Some(self.driver_api),
+            compute_capability: self.compute_capability,
+            memory_is_host: self.memory_is_host(),
+        })
+        .graph_replay_policy()
     }
 }
 
@@ -638,6 +555,10 @@ pub fn describe(ordinal: u32) -> Result<DeviceDescriptor, TargetError> {
         let value = driver.attribute(key, handle).map_err(unavailable)?;
         u32::try_from(value).map_err(|_| TargetError::DeviceUnavailable(format!("PCI attribute {key} of {value}")))
     };
+    let driver_api = DriverApiVersion(u32::try_from(version).map_err(|_| {
+        TargetError::UnsupportedDriver(format!("driver API version {version}"))
+    })?);
+    let driver_max_ptx = driver_api.max_ptx();
     Ok(DeviceDescriptor {
         ordinal,
         uuid,
@@ -651,9 +572,16 @@ pub fn describe(ordinal: u32) -> Result<DeviceDescriptor, TargetError> {
                 .map_err(unavailable)?,
         )
         .map_err(|_| TargetError::DeviceUnavailable("negative L2 cache size".into()))?,
-        driver_api: DriverApiVersion(u32::try_from(version).map_err(|_| {
-            TargetError::UnsupportedDriver(format!("driver API version {version}"))
-        })?),
+        max_blocks_per_multiprocessor: match driver
+            .attribute(attr::MAX_BLOCKS_PER_MULTIPROCESSOR, handle)
+        {
+            Ok(v) if v > 0 => Some(v as u32),
+            Ok(_) => None,
+            Err(error) if error.code == INVALID_VALUE => None,
+            Err(error) => return Err(unavailable(error)),
+        },
+        driver_api,
+        driver_max_ptx,
         compute_capability: read_compute_capability(&driver, handle)?,
         numa_node: numa_node(&driver, handle)?,
         luid: luid(&driver, handle)?,
@@ -740,8 +668,8 @@ fn luid(driver: &Driver, device: c_int) -> Result<Option<[u8; 8]>, TargetError> 
     }
 }
 
-/// Gathers the complete profile parts of one device ordinal.
-pub(crate) fn discover(ordinal: u32) -> Result<DiscoveredTarget<Cuda>, TargetError> {
+
+pub(crate) fn device_for_opened(ordinal: u32) -> Result<CudaDeviceInfo, TargetError> {
     let driver = Driver::load().map_err(TargetError::DeviceUnavailable)?;
     let ordinal_c = c_int::try_from(ordinal).map_err(|_| {
         TargetError::DeviceUnavailable(format!("ordinal {ordinal} exceeds the driver ABI"))
@@ -752,12 +680,6 @@ pub(crate) fn discover(ordinal: u32) -> Result<DiscoveredTarget<Cuda>, TargetErr
             .check((driver.device_get)(&mut handle, ordinal_c), "device selection")
             .map_err(unavailable)?;
     }
-    let unsigned = |key: i32| -> Result<u32, TargetError> {
-        let value = driver.attribute(key, handle).map_err(unavailable)?;
-        u32::try_from(value).map_err(|_| {
-            TargetError::UnsupportedDevice(format!("device attribute {key} reports {value}"))
-        })
-    };
     let mut name = [0 as std::ffi::c_char; 256];
     let mut version = 0;
     let mut memory = 0usize;
@@ -784,7 +706,8 @@ pub(crate) fn discover(ordinal: u32) -> Result<DiscoveredTarget<Cuda>, TargetErr
         DriverApiVersion(u32::try_from(version).map_err(|_| {
             TargetError::UnsupportedDriver(format!("driver API version {version}"))
         })?);
-    admit_device(&hardware, compute_capability, driver_api)?;
+    let driver_max_ptx = driver_api.max_ptx();
+    admit_device(&hardware, compute_capability)?;
     let blackwell_100_family = in_blackwell_100_family(compute_capability, driver_api);
     let ptx = if blackwell_100_family {
         PtxTarget::BLACKWELL_100_FAMILY
@@ -807,1823 +730,27 @@ pub(crate) fn discover(ordinal: u32) -> Result<DiscoveredTarget<Cuda>, TargetErr
     let properties = read_properties(&driver, handle)?;
     let kernel_parameter_bytes = kernel_parameter_bytes(driver_api);
     let global_memory_bytes = memory as u64;
+    let max_blocks_per_multiprocessor =
+        match driver.attribute(attr::MAX_BLOCKS_PER_MULTIPROCESSOR, handle) {
+            Ok(v) if v > 0 => Some(v as u32),
+            Ok(_) => None,
+            Err(error) if error.code == INVALID_VALUE => None,
+            Err(error) => return Err(unavailable(error)),
+        };
     let specs = CudaDeviceInfo {
         device_ordinal: ordinal,
         compute_capability,
         driver_api,
+        driver_max_ptx,
         ptx,
         tensor_memory,
         properties,
         codegen_registers_per_thread: CODEGEN_REGISTERS_PER_THREAD,
         global_memory_bytes,
         kernel_parameter_bytes,
+        max_blocks_per_multiprocessor,
     };
-    let limits = TargetLimits {
-        max_workgroup_size: [
-            u64::from(unsigned(attr::MAX_BLOCK_DIM_X)?),
-            u64::from(unsigned(attr::MAX_BLOCK_DIM_Y)?),
-            u64::from(unsigned(attr::MAX_BLOCK_DIM_Z)?),
-        ],
-        max_workgroup_threads: properties.max_group_threads.get(),
-        max_grid: [
-            u64::from(unsigned(attr::MAX_GRID_DIM_X)?),
-            u64::from(unsigned(attr::MAX_GRID_DIM_Y)?),
-            u64::from(unsigned(attr::MAX_GRID_DIM_Z)?),
-        ],
-        max_workgroup_bytes: properties.shared_bytes_per_group.get(),
-        participant_local_bytes: Some(LOCAL_BYTES_PER_THREAD),
-        // Every binding is one 8-byte pointer word plus its extents and
-        // strides (`ptx::ParameterAbi`); the argument byte limit is the
-        // exact bound, this count is its pointer-only projection.
-        max_bindings: u32::try_from(kernel_parameter_bytes / 8).map_err(|_| {
-            TargetError::UnsupportedDriver(format!(
-                "kernel parameter space {kernel_parameter_bytes}"
-            ))
-        })?,
-        max_argument_bytes: kernel_parameter_bytes,
-        max_allocation_bytes: max_allocation_bytes(global_memory_bytes),
-        max_allocation_alignment: ALLOCATION_ALIGNMENT,
-        // Kernel index registers are 64-bit (`.address_size 64`).
-        max_index_bits: 64,
-        subgroup_width: Some(u32::try_from(properties.subgroup_width.get()).expect("a warp's width fits u32")),
-    };
-    let dtypes = DataTypeSupport {
-        scalars: [
-            DType::F32,
-            DType::F16,
-            DType::BF16,
-            DType::I32,
-            DType::U32,
-            DType::U64,
-            DType::Bool,
-        ]
-        .into_iter()
-        .collect(),
-        // Exact native/CAS implementations in the PTX emitter.
-        atomics: [DType::F32, DType::I32, DType::U32].into_iter().collect(),
-        // Row layouts are native-only (`ROW_LAYOUT_IS_NATIVE_ONLY`).
-        representations: registry::representations()
-            .iter()
-            .filter(|info| info.layout == registry::Layout::Packet)
-            .map(|info| info.id)
-            .collect(),
-    };
-    let numerics = NumericalEnvironment {
-        contraction_available: true,
-        flush_to_zero_available: true,
-        approximate_transcendentals: [
-            MathOp::Exp,
-            MathOp::Log,
-            MathOp::Sin,
-            MathOp::Cos,
-            MathOp::Sqrt,
-            MathOp::Rsqrt,
-        ]
-        .into_iter()
-        .map(MathOp::name)
-        .collect(),
-        denormals_preserved: true,
-    };
-    let identity = CompatibilityIdentity {
-        backend: BackendName::Cuda,
-        backend_revision: BACKEND_REVISION,
-        hardware,
-        driver: driver_api.to_string(),
-        toolchain: format!(
-            "driver-jit ptx{}.{} sm_{}{}",
-            specs.ptx.isa_major,
-            specs.ptx.isa_minor,
-            specs.ptx.architecture,
-            match specs.ptx.feature_set {
-                PtxFeatureSet::Baseline => "",
-                PtxFeatureSet::Family => "f",
-            }
-        ),
-        fingerprint: fingerprint(&specs, &limits, &dtypes, &numerics),
-    };
-    Ok(DiscoveredTarget {
-        identity,
-        limits,
-        dtypes,
-        vectors: VectorSupport::default(),
-        numerics,
-        device_info: specs,
-        kernel_abi: CudaKernelAbi,
-        local_realization: LocalRealizationPolicy {
-            workgroup: LocalRealization::NativeDynamic,
-            participant: LocalRealization::InvocationScratchPerParticipant,
-            register: LocalRealization::InvocationScratchPerParticipant,
-        },
-    })
-}
-
-/// Acquires and assembles the complete profile on the exact context and
-/// production stream retained by the opened device service, its probe
-/// kernels formed through `programs`, the device's.
-pub(crate) fn profile_for_opened(
-    service: &crate::Device,
-    device: Arc<seismic_native_target::DeviceDescription<Cuda>>,
-    programs: &CudaPtxPrograms,
-) -> Result<seismic_compiler::evaluation::AnalyticalEvaluationContext<Cuda>, TargetError> {
-    let total_started = Instant::now();
-    let (ordinal, context, stream) = (service.ordinal(), service.context(), service.stream());
-    if context.ordinal()
-        != c_int::try_from(ordinal).map_err(|_| {
-            TargetError::DeviceUnavailable(format!("ordinal {ordinal} exceeds the driver ABI"))
-        })?
-        || !Arc::ptr_eq(context, stream.context())
-    {
-        panic!("CUDA profile acquisition received a context/stream for another opened device")
-    }
-    let (services, composition_qualification, probe_build_ns, probe_execution_ns) =
-        acquire_services(service, device.device_info(), programs)?;
-    let execution_parts = ExecutionProfileParts::new(
-        device,
-        "seismic-cuda-probes-v5-classified-host-confidence95",
-        services,
-        ProfileAcquisitionMetrics {
-            identity_and_limits_ns: 0,
-            probe_build_ns,
-            probe_execution_ns,
-            total_ns: u64::try_from(total_started.elapsed().as_nanos()).unwrap_or(u64::MAX),
-        },
-        composition_qualification,
-    );
-    seismic_compiler::evaluation::AnalyticalEvaluationContext::assemble(
-        execution_parts,
-        crate::model::CudaAnalyticalModel,
-    )
-}
-
-pub(crate) fn device_for_opened(
-    ordinal: u32,
-) -> Result<Arc<seismic_native_target::DeviceDescription<Cuda>>, TargetError> {
-    let parts = discover(ordinal)?;
-    Ok(Arc::new(assemble_device_description(
-        parts,
-        capability::registry(),
-    )?))
-}
-
-/// Fixed retained sample count paired with the normal 95% coefficient below.
-/// Sixty-four observations make the estimated mean materially more stable than
-/// raw extrema without turning acquisition into an unbounded convergence loop.
-const GPU_PROBE_REPETITIONS: usize = 64;
-const HOST_DETERMINISTIC_REPETITIONS: usize = 9;
-const HOST_STOCHASTIC_REPETITIONS: usize = 64;
-const GPU_CONFIDENCE_Z_95: f64 = 1.96;
-/// NVIDIA's CUDA Driver API documents `cuEventElapsedTime` with approximately
-/// 0.5 microsecond resolution. This is clock quantization, not the latency of
-/// an empty kernel measured by that clock.
-const CUDA_EVENT_TIMER_RESOLUTION_NS: u64 = 500;
-const MAX_GPU_ACQUISITION_ROUNDS: usize = 3;
-const MAX_HOST_ACQUISITION_ROUNDS: usize = 8;
-
-fn acquire_services(
-    service: &crate::Device,
-    specs: &CudaDeviceInfo,
-    programs: &CudaPtxPrograms,
-) -> Result<
-    (
-        Vec<ServiceDefinition>,
-        CompositionQualificationParts,
-        u64,
-        u64,
-    ),
-    TargetError,
-> {
-    let (context, stream) = (service.context(), service.stream());
-    let build_started = Instant::now();
-    let source = seismic_native_target::ProgramSource {
-        text: probe_source(specs.ptx),
-        entries: PROBE_ENTRIES.into_iter().map(seismic_native_target::ProgramEntry::named).collect(),
-    };
-    let formed = programs.form(std::slice::from_ref(&source)).map_err(|error| {
-        TargetError::DeviceUnavailable(format!("CUDA probe formation: {error:?}"))
-    })?;
-    let probe = |entry: &str| {
-        let (module, position) = formed[0].program(&seismic_native_target::ProgramEntry::named(entry));
-        module.function(position)
-    };
-    let empty = probe("probe_empty");
-    let probe_build_ns = u64::try_from(build_started.elapsed().as_nanos()).unwrap_or(u64::MAX);
-    let execution_started = Instant::now();
-    let allocation = Allocation::new(context, 4096).map_err(unavailable)?;
-    let timer_resolution = event_timer_resolution();
-    let baseline = measure_kernel_sequence_difference(
-        context,
-        stream,
-        empty,
-        allocation.pointer,
-        32_768,
-        65_536,
-        timer_resolution,
-        2,
-        "probe_empty",
-    )?;
-    let mut definitions = Vec::new();
-    let mut add_kernel = |class,
-                          entry: &'static str,
-                          latency_block: [u32; 3],
-                          capacity_block: [u32; 3],
-                          operations_per_thread: u64,
-                          participants_per_unit: u64,
-                          topology: ResourceTopology|
-     -> Result<(), TargetError> {
-        let function = probe(entry);
-        let latency_units = u64::from(latency_block[0])
-            * u64::from(latency_block[1])
-            * u64::from(latency_block[2])
-            * operations_per_thread
-            / participants_per_unit;
-        let capacity_grid = [u32::try_from(specs.properties.units.get()).expect("a device's multiprocessors fit u32").max(1), 1, 1];
-        let capacity_units = u64::from(capacity_grid[0])
-            * u64::from(capacity_block[0])
-            * u64::from(capacity_block[1])
-            * u64::from(capacity_block[2])
-            * operations_per_thread
-            / participants_per_unit;
-        let percent = match service_accuracy(class) {
-            ServiceAccuracyClass::Compute => 1,
-            ServiceAccuracyClass::MemoryOrTransfer => 2,
-        };
-        let mut accepted = None;
-        let mut last = None;
-        for _ in 0..MAX_GPU_ACQUISITION_ROUNDS {
-            let latency = measure_kernel(
-                context,
-                stream,
-                function,
-                allocation.pointer,
-                [1, 1, 1],
-                latency_block,
-                latency_units,
-                None,
-            )?;
-            let saturated = measure_kernel(
-                context,
-                stream,
-                function,
-                allocation.pointer,
-                capacity_grid,
-                capacity_block,
-                capacity_units,
-                (entry == "probe_repack").then_some(64),
-            )?;
-            let dependency = widen_interval(
-                normalized_confidence_interval(&latency.observations),
-                timer_resolution,
-            );
-            let capacity = widen_interval(
-                differential_wave_confidence_interval(
-                    &saturated.observations,
-                    &baseline.observations,
-                    topology,
-                ),
-                timer_resolution,
-            );
-            last = Some((dependency, capacity));
-            if interval_qualified(dependency, percent) && interval_qualified(capacity, percent) {
-                accepted = Some((latency, saturated));
-                break;
-            }
-        }
-        let (latency, saturated) = accepted.ok_or_else(|| {
-            let unavailable = DurationInterval::new(0, u64::MAX, 1);
-            let (dependency, capacity) = last.unwrap_or((unavailable, unavailable));
-            TargetError::DeviceUnavailable(format!(
-                "CUDA service probe `{entry}` failed its {percent}% qualification after {MAX_GPU_ACQUISITION_ROUNDS} rounds (dependency {}/{}, {}/{}, capacity {}/{}, {}/{})",
-                dependency.lower_numerator, dependency.denominator,
-                dependency.upper_numerator, dependency.denominator,
-                capacity.lower_numerator, capacity.denominator,
-                capacity.upper_numerator, capacity.denominator,
-            ))
-        })?;
-        definitions.push(measured_definition(
-            class,
-            topology,
-            entry,
-            timer_resolution,
-            &baseline,
-            &latency,
-            &saturated,
-        ));
-        Ok(())
-    };
-    let sms = u32::try_from(specs.properties.units.get()).expect("a device's multiprocessors fit u32").max(1);
-    let lanes = u32::try_from(specs.properties.threads_per_unit.get()).expect("a multiprocessor's threads fit u32").max(1);
-    let compute_topology = ResourceTopology {
-        resources: sms,
-        max_concurrency: lanes,
-    };
-    add_kernel(
-        SERVICE_INSTRUCTION,
-        "probe_instruction",
-        [1, 1, 1],
-        [128, 1, 1],
-        16_777_216,
-        1,
-        compute_topology,
-    )?;
-    add_kernel(
-        SERVICE_GLOBAL_READ,
-        "probe_global_read",
-        [1, 1, 1],
-        [128, 1, 1],
-        65_536,
-        1,
-        compute_topology,
-    )?;
-    add_kernel(
-        SERVICE_GLOBAL_WRITE,
-        "probe_global_write",
-        [1, 1, 1],
-        [128, 1, 1],
-        65_536,
-        1,
-        compute_topology,
-    )?;
-    add_kernel(
-        SERVICE_SHARED_READ,
-        "probe_shared_read",
-        [1, 1, 1],
-        [128, 1, 1],
-        1_048_576,
-        1,
-        compute_topology,
-    )?;
-    add_kernel(
-        SERVICE_SHARED_WRITE,
-        "probe_shared_write",
-        [1, 1, 1],
-        [128, 1, 1],
-        1_048_576,
-        1,
-        compute_topology,
-    )?;
-    add_kernel(
-        SERVICE_ATOMIC,
-        "probe_atomic",
-        [1, 1, 1],
-        [128, 1, 1],
-        65_536,
-        1,
-        compute_topology,
-    )?;
-    add_kernel(
-        SERVICE_BARRIER,
-        "probe_barrier",
-        [32, 1, 1],
-        [128, 1, 1],
-        65_536,
-        1,
-        compute_topology,
-    )?;
-    add_kernel(
-        SERVICE_SUBGROUP,
-        "probe_subgroup",
-        [32, 1, 1],
-        [128, 1, 1],
-        268_435_456,
-        1,
-        compute_topology,
-    )?;
-    // One `mma.sync` is one collective warp operation, whereas ordinary
-    // probes count one operation per participant.
-    add_kernel(
-        SERVICE_MATRIX,
-        "probe_matrix",
-        [32, 1, 1],
-        [128, 1, 1],
-        32_768,
-        32,
-        ResourceTopology {
-            resources: sms,
-            max_concurrency: (lanes / 32).max(1),
-        },
-    )?;
-    add_kernel(
-        SERVICE_REPACK,
-        "probe_repack",
-        [1, 1, 1],
-        [128, 1, 1],
-        1_048_576,
-        1,
-        compute_topology,
-    )?;
-
-    definitions.extend(acquire_core_services(
-        service,
-        &allocation,
-        timer_resolution,
-        &baseline,
-    )?);
-    let required: BTreeSet<_> =
-        <seismic_estimator::CoreService as seismic_estimator::AnalyticalService>::ALL
-            .iter()
-            .map(|service| seismic_estimator::AnalyticalService::class(*service))
-            .collect();
-    debug_assert!(required
-        .iter()
-        .all(|class| definitions.iter().any(|item| item.class == *class)));
-    let composition_observations = measure_kernel_sequence_difference(
-        context,
-        stream,
-        empty,
-        allocation.pointer,
-        8_192,
-        16_384,
-        timer_resolution,
-        5,
-        "composition_empty",
-    )?;
-    let observed = widen_interval(
-        confidence_interval(&composition_observations.observations),
-        timer_resolution,
-    );
-    let mut qualification_digest = Sha256::new();
-    for observation in &composition_observations.observations {
-        qualification_digest.update((observation.nanoseconds.ceil() as u64).to_le_bytes());
-    }
-    let composition_qualification = CompositionQualificationParts {
-        suite_revision: "seismic-cuda-composition-v6-event-resolution-confidence95",
-        cases: vec![CompositionQualificationCase {
-            stable_name: "adjacent-8192-empty-launches",
-            demands: vec![seismic_estimator::ConcreteExecutionDemand {
-                class: SERVICE_SUBMISSION,
-                units: 8_192,
-                mode: seismic_estimator::DemandMode::DependencyLatency,
-            }],
-            observed_ns: observed,
-        }],
-        observations_digest: qualification_digest.finalize().into(),
-    };
-    let probe_execution_ns =
-        u64::try_from(execution_started.elapsed().as_nanos()).unwrap_or(u64::MAX);
-    Ok((
-        definitions,
-        composition_qualification,
-        probe_build_ns,
-        probe_execution_ns,
-    ))
-}
-
-/// The entries of [`probe_source`], in its order.
-const PROBE_ENTRIES: [&str; 11] = [
-    "probe_empty",
-    "probe_instruction",
-    "probe_global_read",
-    "probe_global_write",
-    "probe_shared_read",
-    "probe_shared_write",
-    "probe_atomic",
-    "probe_barrier",
-    "probe_subgroup",
-    "probe_matrix",
-    "probe_repack",
-];
-
-fn probe_source(target: PtxTarget) -> String {
-    format!(
-        "{}\
-.visible .entry probe_empty(.param .u64 output) {{ ret; }}\n\
-.visible .entry probe_instruction(.param .u64 output) {{\n\
-  .reg .u64 %p; .reg .u32 %i, %x; .reg .pred %p0;\n\
-  ld.param.u64 %p, [output]; mov.u32 %i, 0; mov.u32 %x, %tid.x;\n\
-L_instruction: add.u32 %x, %x, 1; add.u32 %i, %i, 1; setp.lt.u32 %p0, %i, 16777216; @%p0 bra L_instruction;\n\
-  st.global.u32 [%p], %x; ret; }}\n\
-.visible .entry probe_global_read(.param .u64 output) {{ .reg .u64 %p; .reg .u32 %i, %x; .reg .pred %q; ld.param.u64 %p, [output]; mov.u32 %i, 0; L_global_read: ld.volatile.global.u32 %x, [%p]; add.u32 %i, %i, 1; setp.lt.u32 %q, %i, 65536; @%q bra L_global_read; st.global.u32 [%p], %x; ret; }}\n\
-.visible .entry probe_global_write(.param .u64 output) {{ .reg .u64 %p; .reg .u32 %i; .reg .pred %q; ld.param.u64 %p, [output]; mov.u32 %i, 0; L_global_write: st.volatile.global.u32 [%p], %i; add.u32 %i, %i, 1; setp.lt.u32 %q, %i, 65536; @%q bra L_global_write; ret; }}\n\
-.visible .entry probe_shared_read(.param .u64 output) {{ .shared .align 4 .u32 s[128]; .reg .u32 %i, %x; .reg .pred %q; st.shared.u32 [s], 1; bar.sync 0; mov.u32 %i, 0; L_shared_read: ld.volatile.shared.u32 %x, [s]; add.u32 %i, %i, 1; setp.lt.u32 %q, %i, 1048576; @%q bra L_shared_read; ret; }}\n\
-.visible .entry probe_shared_write(.param .u64 output) {{ .shared .align 4 .u32 s[128]; .reg .u32 %i; .reg .pred %q; mov.u32 %i, 0; L_shared_write: st.volatile.shared.u32 [s], %i; add.u32 %i, %i, 1; setp.lt.u32 %q, %i, 1048576; @%q bra L_shared_write; ret; }}\n\
-.visible .entry probe_atomic(.param .u64 output) {{ .reg .u64 %p; .reg .u32 %i, %x; .reg .pred %q; ld.param.u64 %p, [output]; mov.u32 %i, 0; L_atomic: atom.global.add.u32 %x, [%p], 1; add.u32 %i, %i, 1; setp.lt.u32 %q, %i, 65536; @%q bra L_atomic; ret; }}\n\
-.visible .entry probe_barrier(.param .u64 output) {{ .reg .u32 %i; .reg .pred %q; mov.u32 %i, 0; L_barrier: bar.sync 0; add.u32 %i, %i, 1; setp.lt.u32 %q, %i, 65536; @%q bra L_barrier; ret; }}\n\
-.visible .entry probe_subgroup(.param .u64 output) {{ .reg .u64 %p; .reg .u32 %i, %x, %y; .reg .pred %q; ld.param.u64 %p, [output]; mov.u32 %x, %laneid; mov.u32 %i, 0; L_subgroup: shfl.sync.idx.b32 %y, %x, 0, 31, 0xffffffff; mov.b32 %x, %y; add.u32 %i, %i, 1; setp.lt.u32 %q, %i, 268435456; @%q bra L_subgroup; st.global.u32 [%p], %x; ret; }}\n\
-.visible .entry probe_matrix(.param .u64 output) {{ .reg .u64 %p; .reg .b32 %a<4>, %b<2>; .reg .f32 %d<4>; .reg .u32 %i; .reg .pred %q; ld.param.u64 %p, [output]; mov.b32 %a0, 0; mov.b32 %a1, 0; mov.b32 %a2, 0; mov.b32 %a3, 0; mov.b32 %b0, 0; mov.b32 %b1, 0; mov.f32 %d0, 0f00000000; mov.f32 %d1, 0f00000000; mov.f32 %d2, 0f00000000; mov.f32 %d3, 0f00000000; mov.u32 %i, 0; L_matrix: mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {{%d0,%d1,%d2,%d3}}, {{%a0,%a1,%a2,%a3}}, {{%b0,%b1}}, {{%d0,%d1,%d2,%d3}}; add.u32 %i, %i, 1; setp.lt.u32 %q, %i, 32768; @%q bra L_matrix; st.global.f32 [%p], %d0; ret; }}\n\
-.visible .entry probe_repack(.param .u64 output) {{ .reg .u64 %p, %o64; .reg .u32 %i, %x, %y, %bid, %lane, %off; .reg .pred %q; ld.param.u64 %p, [output]; mov.u32 %bid, %ctaid.x; mov.u32 %lane, %tid.x; mad.lo.u32 %off, %bid, 128, %lane; cvt.u64.u32 %o64, %off; add.u64 %p, %p, %o64; ld.global.u8 %x, [%p]; mov.u32 %i, 0; L_repack: shl.b32 %y, %x, 4; or.b32 %y, %y, %x; mov.b32 %x, %y; add.u32 %i, %i, 1; setp.lt.u32 %q, %i, 1048576; @%q bra L_repack; st.global.u8 [%p], %x; ret; }}\n",
-        target.header()
-    )
-}
-
-#[derive(Clone, Copy)]
-struct ProbeObservation {
-    nanoseconds: f64,
-    units: u64,
-}
-
-struct AcquiredBatch {
-    observations: Vec<ProbeObservation>,
-    acquisition_duration_ns: u64,
-    /// How its observations were timed, which decides how they bound an
-    /// interval.
-    timing: BatchTiming,
-}
-
-/// How a batch's observations were timed.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum BatchTiming {
-    /// By CUDA events on the device's stream: a confidence interval.
-    Device,
-    /// By the host's monotonic clock, its observations bounded by `spread`.
-    Host(HostSpread),
-}
-
-fn interval_qualified(interval: DurationInterval, percent: u128) -> bool {
-    if interval.upper_numerator == 0 {
-        return true;
-    }
-    let width = u128::from(interval.upper_numerator - interval.lower_numerator);
-    let midpoint_twice =
-        u128::from(interval.upper_numerator) + u128::from(interval.lower_numerator);
-    width * 100 <= midpoint_twice * percent
-}
-
-fn widen_interval(interval: DurationInterval, timer: DurationInterval) -> DurationInterval {
-    let uncertainty = timer.upper_numerator.saturating_mul(2);
-    DurationInterval::new(
-        interval.lower_numerator.saturating_sub(uncertainty),
-        interval.upper_numerator.saturating_add(uncertainty),
-        interval.denominator,
-    )
-}
-
-fn acquisition_failure(
-    probe: &str,
-    percent: u128,
-    interval: DurationInterval,
-    rounds: usize,
-) -> TargetError {
-    TargetError::DeviceUnavailable(format!(
-        "CUDA service probe `{probe}` interval {}/{}..{}/{} ns exceeded its {percent}% relative half-width qualification after {rounds} fixed acquisition rounds",
-        interval.lower_numerator,
-        interval.denominator,
-        interval.upper_numerator,
-        interval.denominator,
-    ))
-}
-
-fn event_timer_resolution() -> DurationInterval {
-    DurationInterval::new(
-        CUDA_EVENT_TIMER_RESOLUTION_NS,
-        CUDA_EVENT_TIMER_RESOLUTION_NS,
-        1,
-    )
-}
-
-fn measure_kernel(
-    context: &Arc<Context>,
-    stream: &Arc<Stream>,
-    function: crate::driver::Handle,
-    output: u64,
-    grid: [u32; 3],
-    block: [u32; 3],
-    units: u64,
-    warmup_override: Option<usize>,
-) -> Result<AcquiredBatch, TargetError> {
-    // Bring the isolated stream and GPU clocks to the same steady regime as
-    // the retained batch. A handful of microsecond launches is insufficient
-    // on power-managed devices such as GB10.
-    let warmups = warmup_override.unwrap_or_else(|| {
-        if units < 8_192 {
-            8_192
-        } else if grid == [1, 1, 1] {
-            1_024
-        } else {
-            8
-        }
-    });
-    let acquisition_started = Instant::now();
-    let _current = context.enter().map_err(unavailable)?;
-    let mut output = output;
-    let mut params = [(&mut output as *mut u64).cast::<std::ffi::c_void>()];
-    for _ in 0..warmups {
-        enqueue_kernel(context, stream, function, grid, block, &mut params)?;
-    }
-    stream.synchronize().map_err(unavailable)?;
-    let mut observations = Vec::with_capacity(GPU_PROBE_REPETITIONS);
-    let mut events = Vec::with_capacity(GPU_PROBE_REPETITIONS);
-    for _ in 0..GPU_PROBE_REPETITIONS {
-        let start = Event::new(context).map_err(unavailable)?;
-        let end = Event::new(context).map_err(unavailable)?;
-        start.record(stream).map_err(unavailable)?;
-        enqueue_kernel(context, stream, function, grid, block, &mut params)?;
-        end.record(stream).map_err(unavailable)?;
-        events.push((start, end));
-    }
-    stream.synchronize().map_err(unavailable)?;
-    for (start, end) in events {
-        observations.push(ProbeObservation {
-            nanoseconds: Event::elapsed_ns(&start, &end).map_err(unavailable)?,
-            units,
-        });
-    }
-    drop(_current);
-    Ok(AcquiredBatch {
-        observations,
-        acquisition_duration_ns: u64::try_from(acquisition_started.elapsed().as_nanos())
-            .unwrap_or(u64::MAX),
-        timing: BatchTiming::Device,
-    })
-}
-
-fn enqueue_kernel(
-    context: &Arc<Context>,
-    stream: &Arc<Stream>,
-    function: crate::driver::Handle,
-    grid: [u32; 3],
-    block: [u32; 3],
-    params: &mut [*mut std::ffi::c_void; 1],
-) -> Result<(), TargetError> {
-    let status = unsafe {
-        context.enqueue().launch(false, function, grid, block, 0, stream.raw(), params.as_mut_ptr(), std::ptr::null_mut())
-    };
-    context.driver.check(status, "profile probe launch").map_err(unavailable)?;
-    Ok(())
-}
-
-fn measure_kernel_sequence_difference(
-    context: &Arc<Context>,
-    stream: &Arc<Stream>,
-    function: crate::driver::Handle,
-    output: u64,
-    small: u64,
-    large: u64,
-    timer_resolution: DurationInterval,
-    percent: u128,
-    probe: &str,
-) -> Result<AcquiredBatch, TargetError> {
-    let units = large
-        .checked_sub(small)
-        .filter(|units| *units > 0)
-        .ok_or_else(|| {
-            TargetError::DeviceUnavailable(
-                "CUDA adjacent-launch probe requires ordered positive work counts".into(),
-            )
-        })?;
-    let mut last = None;
-    for _ in 0..MAX_GPU_ACQUISITION_ROUNDS {
-        let batch = measure_kernel_sequence_difference_round(
-            context, stream, function, output, small, large, units,
-        )?;
-        let interval = widen_interval(
-            normalized_confidence_interval(&batch.observations),
-            timer_resolution,
-        );
-        if interval_qualified(interval, percent) {
-            return Ok(batch);
-        }
-        last = Some(interval);
-    }
-    Err(acquisition_failure(
-        probe,
-        percent,
-        last.unwrap_or_else(|| DurationInterval::new(0, u64::MAX, 1)),
-        MAX_GPU_ACQUISITION_ROUNDS,
-    ))
-}
-
-fn measure_kernel_sequence_difference_round(
-    context: &Arc<Context>,
-    stream: &Arc<Stream>,
-    function: crate::driver::Handle,
-    output: u64,
-    small: u64,
-    large: u64,
-    units: u64,
-) -> Result<AcquiredBatch, TargetError> {
-    let acquisition_started = Instant::now();
-    let mut output = output;
-    let mut params = [(&mut output as *mut u64).cast::<std::ffi::c_void>()];
-    let _current = context.enter().map_err(unavailable)?;
-    for _ in 0..large {
-        enqueue_kernel(context, stream, function, [1, 1, 1], [1, 1, 1], &mut params)?;
-    }
-    stream.synchronize().map_err(unavailable)?;
-    let mut events = Vec::with_capacity(GPU_PROBE_REPETITIONS);
-    for _ in 0..GPU_PROBE_REPETITIONS {
-        let small_start = Event::new(context).map_err(unavailable)?;
-        let small_end = Event::new(context).map_err(unavailable)?;
-        let large_start = Event::new(context).map_err(unavailable)?;
-        let large_end = Event::new(context).map_err(unavailable)?;
-        small_start.record(stream).map_err(unavailable)?;
-        for _ in 0..small {
-            enqueue_kernel(context, stream, function, [1, 1, 1], [1, 1, 1], &mut params)?;
-        }
-        small_end.record(stream).map_err(unavailable)?;
-        large_start.record(stream).map_err(unavailable)?;
-        for _ in 0..large {
-            enqueue_kernel(context, stream, function, [1, 1, 1], [1, 1, 1], &mut params)?;
-        }
-        large_end.record(stream).map_err(unavailable)?;
-        events.push((small_start, small_end, large_start, large_end));
-    }
-    stream.synchronize().map_err(unavailable)?;
-    let mut observations = Vec::with_capacity(GPU_PROBE_REPETITIONS);
-    for (small_start, small_end, large_start, large_end) in events {
-        let small_ns = Event::elapsed_ns(&small_start, &small_end).map_err(unavailable)?;
-        let large_ns = Event::elapsed_ns(&large_start, &large_end).map_err(unavailable)?;
-        if large_ns <= small_ns {
-            return Err(TargetError::DeviceUnavailable(
-                "CUDA adjacent-launch timestamps were not monotone".into(),
-            ));
-        }
-        observations.push(ProbeObservation {
-            nanoseconds: large_ns - small_ns,
-            units,
-        });
-    }
-    drop(_current);
-    Ok(AcquiredBatch {
-        observations,
-        acquisition_duration_ns: u64::try_from(acquisition_started.elapsed().as_nanos())
-            .unwrap_or(u64::MAX),
-        timing: BatchTiming::Device,
-    })
-}
-
-fn measured_definition(
-    class: seismic_estimator::ServiceClassId,
-    topology: ResourceTopology,
-    probe: &'static str,
-    timer_resolution_ns: DurationInterval,
-    baseline: &AcquiredBatch,
-    latency: &AcquiredBatch,
-    saturated: &AcquiredBatch,
-) -> ServiceDefinition {
-    let extrema = latency.timing == BatchTiming::Host(HostSpread::Extrema);
-    let latency_interval = widen_interval(
-        if extrema {
-            normalized_observation_interval(&latency.observations)
-        } else {
-            normalized_confidence_interval(&latency.observations)
-        },
-        timer_resolution_ns,
-    );
-    let capacity_interval = if class == SERVICE_SUBMISSION {
-        widen_interval(
-            normalized_confidence_interval(&saturated.observations),
-            timer_resolution_ns,
-        )
-    } else if extrema {
-        widen_interval(
-            differential_wave_interval(&saturated.observations, &baseline.observations, topology),
-            timer_resolution_ns,
-        )
-    } else {
-        widen_interval(
-            differential_wave_confidence_interval(
-                &saturated.observations,
-                &baseline.observations,
-                topology,
-            ),
-            timer_resolution_ns,
-        )
-    };
-    let method = match latency.timing {
-        BatchTiming::Host(HostSpread::Confidence) => "calibrated-whole-batch-v6/host-monotonic-confidence95-differential",
-        BatchTiming::Host(HostSpread::Extrema) => "calibrated-whole-batch-v6/host-monotonic-extrema-differential",
-        BatchTiming::Device => "bounded-whole-batch-v5/cuda-event-500ns-confidence95-differential",
-    };
-    let saturated_units = saturated
-        .observations
-        .first()
-        .map(|item| item.units)
-        .unwrap_or(1)
-        .max(1);
-    let accuracy = service_accuracy(class);
-    ServiceDefinition {
-        class,
-        correlation: ServiceCorrelationId::new(class.stable_name()),
-        qualification: ServiceQualificationDomain {
-            minimum_units: 1,
-            maximum_units: saturated_units.max(2),
-            maximum_concurrent_uses: u64::from(topology.resources)
-                .checked_mul(u64::from(topology.max_concurrency))
-                .expect("validated CUDA service topology exceeds u64"),
-        },
-        accuracy,
-        topology,
-        dependency_latency: latency_interval,
-        saturated_capacity: ServiceCurve {
-            // Kernel launches already carry the separately measured
-            // `core.submission` demand. Keeping the empty-launch interval here
-            // would both double-count submission and subject a compute service
-            // to the wrong acquisition budget.
-            setup: DurationInterval::new(0, 0, 1),
-            regimes: vec![ServiceCurveRegime {
-                max_units: None,
-                per_unit: capacity_interval,
-            }],
-        },
-        provenance: FactProvenance::Measured {
-            batches: vec![
-                measurement_batch(
-                    probe,
-                    method,
-                    baseline
-                        .observations
-                        .first()
-                        .map(|item| item.units)
-                        .unwrap_or(1)
-                        .max(1),
-                    timer_resolution_ns,
-                    &baseline.observations,
-                    baseline.acquisition_duration_ns,
-                ),
-                measurement_batch(
-                    probe,
-                    method,
-                    latency
-                        .observations
-                        .first()
-                        .map(|item| item.units)
-                        .unwrap_or(1)
-                        .max(1),
-                    timer_resolution_ns,
-                    &latency.observations,
-                    latency.acquisition_duration_ns,
-                ),
-                measurement_batch(
-                    probe,
-                    method,
-                    saturated_units,
-                    timer_resolution_ns,
-                    &saturated.observations,
-                    saturated.acquisition_duration_ns,
-                ),
-            ]
-            .into_boxed_slice(),
-        },
-    }
-}
-
-fn service_accuracy(class: seismic_estimator::ServiceClassId) -> ServiceAccuracyClass {
-    if matches!(
-        class,
-        SERVICE_GLOBAL_READ
-            | SERVICE_GLOBAL_WRITE
-            | SERVICE_SHARED_READ
-            | SERVICE_SHARED_WRITE
-            | SERVICE_ATOMIC
-            | SERVICE_REPACK
-            | SERVICE_COPY
-            | SERVICE_FILL
-            | SERVICE_SCALAR_READ
-            | SERVICE_SUBMISSION
-            | SERVICE_ALLOCATION_INSTANCE
-            | SERVICE_TENSOR_PUBLICATION
-    ) {
-        ServiceAccuracyClass::MemoryOrTransfer
-    } else {
-        ServiceAccuracyClass::Compute
-    }
-}
-
-fn measurement_batch(
-    probe: &'static str,
-    method: &'static str,
-    workload_units: u64,
-    timer_resolution_ns: DurationInterval,
-    observations: &[ProbeObservation],
-    acquisition_duration_ns: u64,
-) -> MeasurementBatch {
-    let observations_ns = observations
-        .iter()
-        .map(|item| item.nanoseconds.ceil() as u64)
-        .collect::<Vec<_>>();
-    let mut digest = Sha256::new();
-    for observation in &observations_ns {
-        digest.update(observation.to_le_bytes());
-    }
-    MeasurementBatch {
-        probe,
-        method,
-        timer_resolution_ns,
-        series: MeasurementSeries::single(workload_units, observations_ns),
-        observations_digest: digest.finalize().into(),
-        acquisition_duration_ns,
-    }
-}
-
-fn observation_interval(observations: &[ProbeObservation]) -> DurationInterval {
-    let lower = observations
-        .iter()
-        .map(|observation| observation.nanoseconds)
-        .min_by(f64::total_cmp)
-        .unwrap_or(0.0);
-    let upper = observations
-        .iter()
-        .map(|observation| observation.nanoseconds)
-        .max_by(f64::total_cmp)
-        .unwrap_or(0.0);
-    DurationInterval::new(
-        lower.floor().max(0.0) as u64,
-        upper.ceil().max(0.0) as u64,
-        1,
-    )
-}
-
-fn mean_and_standard_error(values: &[f64]) -> (f64, f64) {
-    if values.is_empty() {
-        return (0.0, 0.0);
-    }
-    let mean = values.iter().sum::<f64>() / values.len() as f64;
-    if values.len() == 1 {
-        return (mean, 0.0);
-    }
-    let variance = values
-        .iter()
-        .map(|value| {
-            let residual = value - mean;
-            residual * residual
-        })
-        .sum::<f64>()
-        / (values.len() - 1) as f64;
-    (mean, (variance / values.len() as f64).sqrt())
-}
-
-fn confidence_interval(observations: &[ProbeObservation]) -> DurationInterval {
-    let values = observations
-        .iter()
-        .map(|observation| observation.nanoseconds)
-        .collect::<Vec<_>>();
-    let (mean, standard_error) = mean_and_standard_error(&values);
-    let radius = GPU_CONFIDENCE_Z_95 * standard_error;
-    DurationInterval::new(
-        (mean - radius).max(0.0).floor() as u64,
-        (mean + radius).max(0.0).ceil() as u64,
-        1,
-    )
-}
-
-fn normalized_confidence_interval(observations: &[ProbeObservation]) -> DurationInterval {
-    let units = observations
-        .first()
-        .map(|observation| observation.units)
-        .unwrap_or(1)
-        .max(1);
-    assert!(
-        observations
-            .iter()
-            .all(|observation| observation.units == units),
-        "one fixed CUDA confidence batch changed its demand units"
-    );
-    let total = confidence_interval(observations);
-    DurationInterval::new(total.lower_numerator, total.upper_numerator, units)
-}
-
-fn normalized_observation_interval(observations: &[ProbeObservation]) -> DurationInterval {
-    let units = observations
-        .first()
-        .map(|observation| observation.units)
-        .unwrap_or(1)
-        .max(1);
-    assert!(
-        observations
-            .iter()
-            .all(|observation| observation.units == units),
-        "one fixed CUDA probe batch changed its demand units"
-    );
-    let total = observation_interval(observations);
-    DurationInterval::new(total.lower_numerator, total.upper_numerator, units)
-}
-
-fn differential_interval(
-    observations: &[ProbeObservation],
-    baseline: &[ProbeObservation],
-) -> DurationInterval {
-    let units = observations
-        .first()
-        .map(|observation| observation.units)
-        .unwrap_or(1)
-        .max(1);
-    assert!(
-        observations
-            .iter()
-            .all(|observation| observation.units == units),
-        "one fixed CUDA differential probe batch changed its demand units"
-    );
-    let baseline_units = baseline
-        .first()
-        .map(|observation| observation.units)
-        .unwrap_or(1)
-        .max(1);
-    assert!(
-        baseline
-            .iter()
-            .all(|observation| observation.units == baseline_units),
-        "one fixed CUDA baseline batch changed its demand units"
-    );
-    let baseline_min = baseline
-        .iter()
-        .map(|observation| observation.nanoseconds / baseline_units as f64)
-        .min_by(f64::total_cmp)
-        .unwrap_or(0.0);
-    let baseline_max = baseline
-        .iter()
-        .map(|observation| observation.nanoseconds / baseline_units as f64)
-        .max_by(f64::total_cmp)
-        .unwrap_or(0.0);
-    let lower = observations
-        .iter()
-        .map(|observation| (observation.nanoseconds - baseline_max).max(0.0))
-        .min_by(f64::total_cmp)
-        .unwrap_or(0.0);
-    let upper = observations
-        .iter()
-        .map(|observation| (observation.nanoseconds - baseline_min).max(0.0))
-        .max_by(f64::total_cmp)
-        .unwrap_or(0.0);
-    DurationInterval::new(lower.floor() as u64, upper.ceil() as u64, units)
-}
-
-fn differential_wave_interval(
-    observations: &[ProbeObservation],
-    baseline: &[ProbeObservation],
-    topology: ResourceTopology,
-) -> DurationInterval {
-    let units = observations
-        .first()
-        .map(|observation| observation.units)
-        .unwrap_or(1)
-        .max(1);
-    assert!(
-        observations
-            .iter()
-            .all(|observation| observation.units == units),
-        "one fixed CUDA saturated probe batch changed its demand units"
-    );
-    let concurrency = u64::from(topology.resources)
-        .checked_mul(u64::from(topology.max_concurrency))
-        .expect("validated CUDA service topology exceeds u64");
-    assert!(
-        concurrency != 0,
-        "CUDA service topology has zero concurrency"
-    );
-    let waves = units.div_ceil(concurrency).max(1);
-    let residual = differential_interval(observations, baseline);
-    DurationInterval::new(residual.lower_numerator, residual.upper_numerator, waves)
-}
-
-fn differential_wave_confidence_interval(
-    observations: &[ProbeObservation],
-    baseline: &[ProbeObservation],
-    topology: ResourceTopology,
-) -> DurationInterval {
-    let units = observations
-        .first()
-        .map(|observation| observation.units)
-        .unwrap_or(1)
-        .max(1);
-    assert!(
-        observations
-            .iter()
-            .all(|observation| observation.units == units),
-        "one fixed CUDA saturated confidence batch changed its demand units"
-    );
-    let baseline_units = baseline
-        .first()
-        .map(|observation| observation.units)
-        .unwrap_or(1)
-        .max(1);
-    assert!(
-        baseline
-            .iter()
-            .all(|observation| observation.units == baseline_units),
-        "one fixed CUDA baseline confidence batch changed its demand units"
-    );
-    let observed_values = observations
-        .iter()
-        .map(|observation| observation.nanoseconds)
-        .collect::<Vec<_>>();
-    let baseline_values = baseline
-        .iter()
-        .map(|observation| observation.nanoseconds / baseline_units as f64)
-        .collect::<Vec<_>>();
-    let (observed_mean, observed_error) = mean_and_standard_error(&observed_values);
-    let (baseline_mean, baseline_error) = mean_and_standard_error(&baseline_values);
-    let mean = (observed_mean - baseline_mean).max(0.0);
-    let radius = GPU_CONFIDENCE_Z_95
-        * (observed_error * observed_error + baseline_error * baseline_error).sqrt();
-    let concurrency = u64::from(topology.resources)
-        .checked_mul(u64::from(topology.max_concurrency))
-        .expect("validated CUDA service topology exceeds u64");
-    assert!(
-        concurrency != 0,
-        "CUDA service topology has zero concurrency"
-    );
-    let waves = units.div_ceil(concurrency).max(1);
-    DurationInterval::new(
-        (mean - radius).max(0.0).floor() as u64,
-        (mean + radius).max(0.0).ceil() as u64,
-        waves,
-    )
-}
-
-/// Every core service's definition, each measured on what this backend does
-/// for it.
-fn acquire_core_services(
-    service: &crate::Device,
-    allocation: &Allocation,
-    event_resolution: DurationInterval,
-    launch_baseline: &AcquiredBatch,
-) -> Result<Vec<ServiceDefinition>, TargetError> {
-    let (context, stream) = (service.context(), service.stream());
-    let topology = ResourceTopology {
-        resources: 1,
-        max_concurrency: 1,
-    };
-    let bytes = 64 * 1024 * 1024;
-    let transfer_source = Allocation::new(context, bytes).map_err(unavailable)?;
-    let transfer_destination = Allocation::new(context, bytes).map_err(unavailable)?;
-    let host_resolution = host_timer_resolution()?;
-    let host_baseline = measure_host(
-        host_resolution,
-        1,
-        HostSpread::Extrema,
-        "probe_host_baseline",
-        || {
-            std::hint::black_box(());
-            Ok(())
-        },
-    )?;
-    let host = |class, probe, observations: AcquiredBatch| {
-        measured_definition(
-            class,
-            topology,
-            probe,
-            host_resolution,
-            &host_baseline,
-            &observations,
-            &observations,
-        )
-    };
-    <CoreService as AnalyticalService>::ALL
-        .iter()
-        .map(|core| -> Result<ServiceDefinition, TargetError> {
-            let class = core.class();
-            Ok(match core {
-                CoreService::Submission => measured_definition(
-                    class,
-                    topology,
-                    "probe_empty",
-                    event_resolution,
-                    launch_baseline,
-                    launch_baseline,
-                    launch_baseline,
-                ),
-                CoreService::Copy => {
-                    let copy = measure_stream_operation(
-                        context,
-                        stream,
-                        bytes as u64,
-                        event_resolution,
-                        2,
-                        "probe_device_copy",
-                        || unsafe {
-                            context.driver.check(
-                                context.enqueue().memcpy_device_async(
-                                    transfer_destination.pointer,
-                                    transfer_source.pointer,
-                                    bytes,
-                                    stream.raw(),
-                                ),
-                                "profile device copy",
-                            )
-                        },
-                    )?;
-                    measured_definition(
-                        class,
-                        topology,
-                        "probe_device_copy",
-                        event_resolution,
-                        launch_baseline,
-                        &copy,
-                        &copy,
-                    )
-                }
-                CoreService::Fill => {
-                    let fill = measure_stream_operation(
-                        context,
-                        stream,
-                        bytes as u64,
-                        event_resolution,
-                        2,
-                        "probe_device_fill",
-                        || unsafe {
-                            context.driver.check(
-                                context.enqueue().memset_d8_async(
-                                    transfer_source.pointer,
-                                    0,
-                                    bytes,
-                                    stream.raw(),
-                                ),
-                                "profile device fill",
-                            )
-                        },
-                    )?;
-                    measured_definition(
-                        class,
-                        topology,
-                        "probe_device_fill",
-                        event_resolution,
-                        launch_baseline,
-                        &fill,
-                        &fill,
-                    )
-                }
-                CoreService::ScalarRead => host(
-                    class,
-                    "probe_scalar_read",
-                    measure_host(
-                        host_resolution,
-                        2,
-                        HostSpread::Confidence,
-                        "probe_scalar_read",
-                        || {
-                            let mut bytes = [0u8; 4];
-                            allocation.download_at(0, &mut bytes).map_err(unavailable)
-                        },
-                    )?,
-                ),
-                CoreService::ScalarMove => host(
-                    class,
-                    "probe_scalar_move",
-                    measure_host(
-                        host_resolution,
-                        1,
-                        HostSpread::Extrema,
-                        "probe_scalar_move",
-                        || {
-                            let source = std::hint::black_box(0x1234_5678_u64);
-                            std::hint::black_box(source);
-                            Ok(())
-                        },
-                    )?,
-                ),
-                // A reached instance's backing, as the executor acquires one:
-                // the device's allocation of a block range, charged to the
-                // device store's own entry, released after.
-                CoreService::AllocationInstance => {
-                    let entry = service.stores().device.own();
-                    host(
-                        class,
-                        "probe_allocation_instance",
-                        measure_host(
-                            host_resolution,
-                            2,
-                            HostSpread::Confidence,
-                            "probe_allocation_instance",
-                            || {
-                                let instance =
-                                    <crate::Device as seismic_compiler::executable::DeviceService<Cuda>>::allocate(
-                                        service,
-                                        crate::topology::DEVICE_KIND,
-                                        seismic_estimator::ALLOCATION_INSTANCE_BYTES,
-                                        256,
-                                        &entry,
-                                    )
-                                    .map_err(|error| TargetError::DeviceUnavailable(error.to_string()))?;
-                                drop(std::hint::black_box(instance));
-                                Ok(())
-                            },
-                        )?,
-                    )
-                }
-                // A publication as the schedule's execution records it.
-                CoreService::TensorPublication => {
-                    let mut probe = seismic_compiler::executable::TensorPublicationProbe::new();
-                    host(
-                        class,
-                        "probe_tensor_publication",
-                        measure_host(
-                            host_resolution,
-                            2,
-                            HostSpread::Confidence,
-                            "probe_tensor_publication",
-                            || {
-                                probe.publish();
-                                Ok(())
-                            },
-                        )?,
-                    )
-                }
-                CoreService::DataCheck => host(
-                    class,
-                    "probe_data_check",
-                    measure_host(
-                        host_resolution,
-                        1,
-                        HostSpread::Extrema,
-                        "probe_data_check",
-                        || {
-                            let left = std::hint::black_box(0x1234_5678_u64);
-                            let right = std::hint::black_box(0x1234_5678_u64);
-                            std::hint::black_box(left == right);
-                            Ok(())
-                        },
-                    )?,
-                ),
-            })
-        })
-        .collect()
-}
-
-fn measure_stream_operation(
-    context: &Arc<Context>,
-    stream: &Arc<Stream>,
-    units: u64,
-    timer_resolution: DurationInterval,
-    percent: u128,
-    probe: &str,
-    enqueue: impl Fn() -> Result<(), DriverError>,
-) -> Result<AcquiredBatch, TargetError> {
-    let mut last = None;
-    for _ in 0..MAX_GPU_ACQUISITION_ROUNDS {
-        let acquisition_started = Instant::now();
-        for _ in 0..GPU_PROBE_REPETITIONS {
-            enqueue().map_err(unavailable)?;
-        }
-        stream.synchronize().map_err(unavailable)?;
-        let mut events = Vec::with_capacity(GPU_PROBE_REPETITIONS);
-        for _ in 0..GPU_PROBE_REPETITIONS {
-            let start = Event::new(context).map_err(unavailable)?;
-            let end = Event::new(context).map_err(unavailable)?;
-            start.record(stream).map_err(unavailable)?;
-            enqueue().map_err(unavailable)?;
-            end.record(stream).map_err(unavailable)?;
-            events.push((start, end));
-        }
-        stream.synchronize().map_err(unavailable)?;
-        let mut observations = Vec::with_capacity(GPU_PROBE_REPETITIONS);
-        for (start, end) in events {
-            observations.push(ProbeObservation {
-                nanoseconds: Event::elapsed_ns(&start, &end).map_err(unavailable)?,
-                units,
-            });
-        }
-        let interval = widen_interval(
-            normalized_confidence_interval(&observations),
-            timer_resolution,
-        );
-        if interval_qualified(interval, percent) {
-            return Ok(AcquiredBatch {
-                observations,
-                acquisition_duration_ns: u64::try_from(acquisition_started.elapsed().as_nanos())
-                    .unwrap_or(u64::MAX),
-                timing: BatchTiming::Device,
-            });
-        }
-        last = Some(interval);
-    }
-    Err(acquisition_failure(
-        probe,
-        percent,
-        last.unwrap_or_else(|| DurationInterval::new(0, u64::MAX, 1)),
-        MAX_GPU_ACQUISITION_ROUNDS,
-    ))
-}
-
-/// How a host probe's observations bound its interval.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum HostSpread {
-    /// A deterministic operation: the extrema of a few observations.
-    Extrema,
-    /// A stochastic operation: the 95% confidence interval of the mean.
-    Confidence,
-}
-
-impl HostSpread {
-    fn repetitions(self) -> usize {
-        match self {
-            Self::Extrema => HOST_DETERMINISTIC_REPETITIONS,
-            Self::Confidence => HOST_STOCHASTIC_REPETITIONS,
-        }
-    }
-
-    fn interval(self, observations: &[ProbeObservation]) -> DurationInterval {
-        match self {
-            Self::Extrema => normalized_observation_interval(observations),
-            Self::Confidence => normalized_confidence_interval(observations),
-        }
-    }
-}
-
-/// Measures a host operation in observations of a unit count calibrated to
-/// the duration the band needs at the host timer's resolution; a round that
-/// does not qualify grows the count for the next by how far it missed,
-/// within the round budget (`seismic_estimator::escalate_observation_units`).
-fn measure_host(
-    timer_resolution: DurationInterval,
-    percent: u64,
-    spread: HostSpread,
-    probe: &str,
-    mut operation: impl FnMut() -> Result<(), TargetError>,
-) -> Result<AcquiredBatch, TargetError> {
-    let mut observe = |units: u64| -> Result<u64, TargetError> {
-        let start = Instant::now();
-        for _ in 0..units {
-            operation()?;
-        }
-        Ok(u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX))
-    };
-    let mut units = seismic_estimator::calibrate_observation_units(
-        seismic_estimator::required_observation_ns(timer_resolution.upper_numerator, percent),
-        &mut observe,
-    )?;
-    let mut last = None;
-    let mut rounds = 0;
-    while rounds < MAX_HOST_ACQUISITION_ROUNDS {
-        rounds += 1;
-        let acquisition_started = Instant::now();
-        observe(units)?;
-        let mut observations = Vec::with_capacity(spread.repetitions());
-        for _ in 0..spread.repetitions() {
-            observations.push(ProbeObservation {
-                nanoseconds: observe(units)? as f64,
-                units,
-            });
-        }
-        let interval = widen_interval(spread.interval(&observations), timer_resolution);
-        if interval_qualified(interval, u128::from(percent)) {
-            return Ok(AcquiredBatch {
-                observations,
-                acquisition_duration_ns: u64::try_from(acquisition_started.elapsed().as_nanos())
-                    .unwrap_or(u64::MAX),
-                timing: BatchTiming::Host(spread),
-            });
-        }
-        last = Some(interval);
-        match seismic_estimator::escalate_observation_units(units, acquisition_started.elapsed(), Some(interval), percent) {
-            Some(next) => units = next,
-            None => break,
-        }
-    }
-    Err(acquisition_failure(
-        probe,
-        u128::from(percent),
-        last.unwrap_or_else(|| DurationInterval::new(0, u64::MAX, 1)),
-        rounds,
-    ))
-}
-
-fn host_timer_resolution() -> Result<DurationInterval, TargetError> {
-    let mut smallest = None;
-    for _ in 0..256 {
-        let start = Instant::now();
-        let elapsed = start.elapsed().as_nanos() as u64;
-        if elapsed > 0 {
-            smallest = Some(smallest.map_or(elapsed, |current: u64| current.min(elapsed)));
-        }
-    }
-    let resolution = smallest.ok_or_else(|| {
-        TargetError::DeviceUnavailable(
-            "host monotonic timer did not resolve the fixed CUDA host-service probes".into(),
-        )
-    })?;
-    Ok(DurationInterval::new(resolution, resolution, 1))
-}
-
-fn fingerprint(
-    specs: &CudaDeviceInfo,
-    limits: &TargetLimits,
-    dtypes: &DataTypeSupport,
-    numerics: &NumericalEnvironment,
-) -> [u8; 32] {
-    let mut digest = Sha256::new();
-    put_str(&mut digest, registry::REGISTRY_REVISION);
-    put_str(&mut digest, BACKEND_REVISION);
-    digest.update(specs.device_ordinal.to_le_bytes());
-    digest.update(specs.compute_capability.major.to_le_bytes());
-    digest.update(specs.compute_capability.minor.to_le_bytes());
-    digest.update(specs.driver_api.0.to_le_bytes());
-    digest.update(specs.ptx.isa_major.to_le_bytes());
-    digest.update(specs.ptx.isa_minor.to_le_bytes());
-    digest.update(specs.ptx.architecture.to_le_bytes());
-    digest.update([match specs.ptx.feature_set {
-        PtxFeatureSet::Baseline => 0,
-        PtxFeatureSet::Family => 1,
-    }]);
-    match specs.tensor_memory {
-        TensorMemory::Unavailable => digest.update([0]),
-        TensorMemory::Tcgen05 {
-            columns,
-            lanes,
-            cell_bits,
-            allocation_granularity_columns,
-        } => {
-            digest.update([1]);
-            digest.update(columns.to_le_bytes());
-            digest.update(lanes.to_le_bytes());
-            digest.update(cell_bits.to_le_bytes());
-            digest.update(allocation_granularity_columns.to_le_bytes());
-        }
-    }
-    digest.update(specs.properties.identity().as_bytes());
-    digest.update(specs.codegen_registers_per_thread.to_le_bytes());
-    for value in [specs.global_memory_bytes, specs.kernel_parameter_bytes] {
-        digest.update(value.to_le_bytes());
-    }
-    for value in limits.max_workgroup_size {
-        digest.update(value.to_le_bytes());
-    }
-    digest.update(limits.max_workgroup_threads.to_le_bytes());
-    for value in limits.max_grid {
-        digest.update(value.to_le_bytes());
-    }
-    digest.update(limits.max_workgroup_bytes.to_le_bytes());
-    put_option_u64(&mut digest, limits.participant_local_bytes);
-    digest.update(limits.max_bindings.to_le_bytes());
-    digest.update(limits.max_argument_bytes.to_le_bytes());
-    digest.update(limits.max_allocation_bytes.to_le_bytes());
-    digest.update(limits.max_allocation_alignment.to_le_bytes());
-    digest.update(limits.max_index_bits.to_le_bytes());
-    put_option_u32(&mut digest, limits.subgroup_width);
-    for dtype in &dtypes.scalars {
-        put_str(&mut digest, dtype.name());
-    }
-    digest.update([0xff]);
-    for dtype in &dtypes.atomics {
-        put_str(&mut digest, dtype.name());
-    }
-    digest.update([0xfe]);
-    for representation in &dtypes.representations {
-        put_str(
-            &mut digest,
-            registry::representation_info(*representation).name,
-        );
-    }
-    digest.update([
-        u8::from(numerics.contraction_available),
-        u8::from(numerics.flush_to_zero_available),
-        u8::from(numerics.denormals_preserved),
-    ]);
-    for operation in &numerics.approximate_transcendentals {
-        put_str(&mut digest, operation);
-    }
-    digest.finalize().into()
-}
-
-fn put_str(digest: &mut Sha256, value: &str) {
-    digest.update((value.len() as u64).to_le_bytes());
-    digest.update(value.as_bytes());
-}
-fn put_option_u64(digest: &mut Sha256, value: Option<u64>) {
-    digest.update([u8::from(value.is_some())]);
-    if let Some(value) = value {
-        digest.update(value.to_le_bytes());
-    }
-}
-fn put_option_u32(digest: &mut Sha256, value: Option<u32>) {
-    digest.update([u8::from(value.is_some())]);
-    if let Some(value) = value {
-        digest.update(value.to_le_bytes());
-    }
-}
-
-#[allow(dead_code)]
-fn _specs_are_send_sync() {
-    fn assert<T: Send + Sync>() {}
-    assert::<CudaDeviceInfo>();
-    let _: BTreeSet<DType> = BTreeSet::new();
-}
-
-#[cfg(test)]
-mod acquisition_tests {
-    use super::*;
-
-    fn observation(nanoseconds: f64, units: u64) -> ProbeObservation {
-        ProbeObservation { nanoseconds, units }
-    }
-
-    #[test]
-    fn qualification_is_relative_half_width() {
-        assert!(interval_qualified(DurationInterval::new(99, 101, 1), 1));
-        assert!(!interval_qualified(DurationInterval::new(98, 102, 1), 1));
-        assert!(interval_qualified(DurationInterval::new(98, 102, 1), 2));
-        assert!(!interval_qualified(DurationInterval::new(97, 103, 1), 2));
-        assert!(interval_qualified(DurationInterval::new(0, 0, 1), 1));
-    }
-
-    #[test]
-    fn timer_uncertainty_widens_both_bounds() {
-        assert_eq!(
-            widen_interval(
-                DurationInterval::new(100, 110, 7),
-                DurationInterval::new(2, 3, 1),
-            ),
-            DurationInterval::new(94, 116, 7),
-        );
-        assert_eq!(
-            widen_interval(
-                DurationInterval::new(3, 5, 1),
-                DurationInterval::new(2, 2, 1),
-            ),
-            DurationInterval::new(0, 9, 1),
-        );
-    }
-
-    #[test]
-    fn empty_kernel_duration_is_not_event_timer_resolution() {
-        let resolution = event_timer_resolution();
-        assert_eq!(resolution, DurationInterval::new(500, 500, 1));
-        // A representative 2.4 us empty-kernel observation remains a measured
-        // service duration. Widening uses ±2 event ticks (±1 us), not ±4.8 us.
-        assert_eq!(
-            widen_interval(DurationInterval::new(2_400, 2_400, 1), resolution),
-            DurationInterval::new(1_400, 3_400, 1),
-        );
-    }
-
-    #[test]
-    fn gpu_confidence_interval_is_fixed_95_percent_mean_interval() {
-        let observations = (0..GPU_PROBE_REPETITIONS)
-            .map(|index| observation(if index % 2 == 0 { 90.0 } else { 110.0 }, 8))
-            .collect::<Vec<_>>();
-        assert_eq!(
-            confidence_interval(&observations),
-            DurationInterval::new(97, 103, 1),
-        );
-        assert_eq!(
-            normalized_confidence_interval(&observations),
-            DurationInterval::new(97, 103, 8),
-        );
-    }
-
-    #[test]
-    fn differential_normalizes_amplified_submission_baseline() {
-        let observed = [observation(210.0, 10), observation(220.0, 10)];
-        let baseline = [observation(1_000.0, 100), observation(1_200.0, 100)];
-        assert_eq!(
-            differential_interval(&observed, &baseline),
-            DurationInterval::new(198, 210, 10),
-        );
-    }
-
-    #[test]
-    fn host_noop_baseline_is_normalized_by_its_own_units() {
-        let observed = [observation(65_536.0, 32_768)];
-        let baseline = [observation(268_435_456.0, 268_435_456)];
-        assert_eq!(
-            differential_interval(&observed, &baseline),
-            DurationInterval::new(65_535, 65_535, 32_768),
-        );
-    }
-
-    #[test]
-    fn host_probe_classification_separates_stochastic_downloads_from_compute() {
-        let batch = |values: Vec<f64>, units, spread| AcquiredBatch {
-            observations: values
-                .into_iter()
-                .map(|nanoseconds| observation(nanoseconds, units))
-                .collect(),
-            acquisition_duration_ns: 1,
-            timing: BatchTiming::Host(spread),
-        };
-        let baseline = batch(
-            vec![268_435_456.0; HOST_DETERMINISTIC_REPETITIONS],
-            268_435_456,
-            HostSpread::Extrema,
-        );
-        let stochastic_values = (0..HOST_STOCHASTIC_REPETITIONS)
-            .map(|index| if index % 2 == 0 { 90.0 } else { 110.0 })
-            .collect::<Vec<_>>();
-        let stochastic = batch(stochastic_values.clone(), 1, HostSpread::Confidence);
-        let scalar_read = measured_definition(
-            SERVICE_SCALAR_READ,
-            ResourceTopology {
-                resources: 1,
-                max_concurrency: 1,
-            },
-            "probe_scalar_read",
-            DurationInterval::new(0, 0, 1),
-            &baseline,
-            &stochastic,
-            &stochastic,
-        );
-        assert_eq!(
-            scalar_read.dependency_latency,
-            DurationInterval::new(97, 103, 1),
-        );
-        let FactProvenance::Measured { batches } = scalar_read.provenance else {
-            panic!("scalar read must retain measured provenance")
-        };
-        assert!(batches[1].method.contains("host-monotonic-confidence95"));
-
-        let deterministic = batch(stochastic_values, 1, HostSpread::Extrema);
-        let scalar_move = measured_definition(
-            CoreService::ScalarMove.class(),
-            ResourceTopology {
-                resources: 1,
-                max_concurrency: 1,
-            },
-            "probe_scalar_move",
-            DurationInterval::new(0, 0, 1),
-            &baseline,
-            &deterministic,
-            &deterministic,
-        );
-        assert_eq!(
-            scalar_move.dependency_latency,
-            DurationInterval::new(90, 110, 1),
-        );
-        let FactProvenance::Measured { batches } = scalar_move.provenance else {
-            panic!("scalar move must retain measured provenance")
-        };
-        assert!(batches[1].method.contains("host-monotonic-extrema"));
-    }
-
-    #[test]
-    fn differential_wave_uses_topology_wave_denominator() {
-        let observed = [observation(120.0, 101), observation(130.0, 101)];
-        let baseline = [observation(1_000.0, 100)];
-        assert_eq!(
-            differential_wave_interval(
-                &observed,
-                &baseline,
-                ResourceTopology {
-                    resources: 2,
-                    max_concurrency: 5,
-                },
-            ),
-            DurationInterval::new(110, 120, 11),
-        );
-    }
-
-    #[test]
-    fn differential_confidence_normalizes_baseline_and_uses_wave_denominator() {
-        let observed = (0..GPU_PROBE_REPETITIONS)
-            .map(|_| observation(120.0, 101))
-            .collect::<Vec<_>>();
-        let baseline = (0..GPU_PROBE_REPETITIONS)
-            .map(|_| observation(1_000.0, 100))
-            .collect::<Vec<_>>();
-        assert_eq!(
-            differential_wave_confidence_interval(
-                &observed,
-                &baseline,
-                ResourceTopology {
-                    resources: 2,
-                    max_concurrency: 5,
-                },
-            ),
-            DurationInterval::new(110, 110, 11),
-        );
-    }
-
-    #[test]
-    fn bounded_failure_is_typed_and_describes_the_last_interval() {
-        let error = acquisition_failure("probe_copy", 2, DurationInterval::new(90, 110, 4), 3);
-        let TargetError::DeviceUnavailable(message) = error else {
-            panic!("acquisition failure must remain a typed availability failure")
-        };
-        assert!(message.contains("`probe_copy`"));
-        assert!(message.contains("90/4..110/4"));
-        assert!(message.contains("2%"));
-        assert!(message.contains("3 fixed acquisition rounds"));
-    }
-
-    #[test]
-    fn provenance_contains_only_supplied_accepted_batches() {
-        let batch = |nanoseconds, acquisition_duration_ns| AcquiredBatch {
-            observations: (0..GPU_PROBE_REPETITIONS)
-                .map(|_| observation(nanoseconds, 1))
-                .collect(),
-            acquisition_duration_ns,
-            timing: BatchTiming::Device,
-        };
-        let baseline = batch(10.0, 11);
-        let latency = batch(100.0, 22);
-        let saturated = batch(200.0, 33);
-        let definition = measured_definition(
-            SERVICE_SUBMISSION,
-            ResourceTopology {
-                resources: 1,
-                max_concurrency: 1,
-            },
-            "probe_empty",
-            DurationInterval::new(1, 1, 1),
-            &baseline,
-            &latency,
-            &saturated,
-        );
-        let FactProvenance::Measured { batches } = definition.provenance else {
-            panic!("measured CUDA service must retain measured provenance")
-        };
-        assert_eq!(batches.len(), 3);
-        assert_eq!(batches[0].acquisition_duration_ns, 11);
-        assert_eq!(batches[1].acquisition_duration_ns, 22);
-        assert_eq!(batches[2].acquisition_duration_ns, 33);
-        let (_, latency) = batches[0].series.single_parts().unwrap();
-        assert_eq!(latency.len(), GPU_PROBE_REPETITIONS);
-        assert!(latency.iter().all(|value| *value == 10));
-        let (_, capacity) = batches[1].series.single_parts().unwrap();
-        assert_eq!(capacity.len(), GPU_PROBE_REPETITIONS);
-        assert!(capacity.iter().all(|value| *value == 100));
-        let (_, setup) = batches[2].series.single_parts().unwrap();
-        assert_eq!(setup.len(), GPU_PROBE_REPETITIONS);
-        assert!(setup.iter().all(|value| *value == 200));
-    }
+    Ok(specs)
 }
 
 #[cfg(test)]
@@ -2631,18 +758,49 @@ mod floor_tests {
     use super::*;
 
     #[test]
-    fn the_driver_floor_is_the_bundled_nvrtc_major() {
-        assert_eq!(DriverApiVersion::MINIMUM, DriverApiVersion(12_000));
-        for rejected in [11_010, 11_080, 11_090] {
-            let error = admit_driver(DriverApiVersion(rejected)).unwrap_err();
+    fn cuda_semantic_floor_is_sm70_with_vulkan_fallback_diagnostic() {
+        for rejected in [
+            ComputeCapability { major: 5, minor: 2 },
+            ComputeCapability { major: 6, minor: 0 },
+            ComputeCapability { major: 6, minor: 1 },
+        ] {
+            let error = admit_device("Pascal GPU", rejected).unwrap_err();
             assert!(
-                matches!(&error, TargetError::UnsupportedDriver(reason) if reason.contains("12.0")),
+                matches!(
+                    &error,
+                    TargetError::UnsupportedDevice(reason)
+                        if reason.contains("CUDA requires sm_70+; use Vulkan backend")
+                ),
                 "{error:?}"
             );
         }
-        for admitted in [12_000, 12_020, 12_090, 13_000] {
-            admit_driver(DriverApiVersion(admitted)).unwrap();
+        for admitted in [
+            ComputeCapability::SM70,
+            ComputeCapability { major: 7, minor: 5 },
+            ComputeCapability::SM80,
+            ComputeCapability { major: 8, minor: 6 },
+            ComputeCapability { major: 9, minor: 0 },
+            ComputeCapability::SM100,
+            ComputeCapability { major: 12, minor: 0 },
+            ComputeCapability::SM121,
+        ] {
+            admit_device("Supported GPU", admitted).unwrap();
         }
+    }
+
+    #[test]
+    fn driver_max_ptx_derived_monotonically_from_driver_version() {
+        assert_eq!(DriverApiVersion(8_000).max_ptx(), (0, 0));
+        assert_eq!(DriverApiVersion(9_000).max_ptx(), (6, 0));
+        assert_eq!(DriverApiVersion(10_020).max_ptx(), (6, 5));
+        assert_eq!(DriverApiVersion(11_000).max_ptx(), (7, 0));
+        assert_eq!(DriverApiVersion(11_080).max_ptx(), (7, 8));
+        assert_eq!(DriverApiVersion(12_000).max_ptx(), (8, 0));
+        assert_eq!(DriverApiVersion(12_030).max_ptx(), (8, 3));
+        assert_eq!(DriverApiVersion(12_060).max_ptx(), (8, 5));
+        assert_eq!(DriverApiVersion(12_080).max_ptx(), (8, 7));
+        assert_eq!(DriverApiVersion(12_090).max_ptx(), (8, 8));
+        assert_eq!(DriverApiVersion(13_000).max_ptx(), (9, 0));
     }
 
     #[test]
@@ -2681,16 +839,5 @@ mod floor_tests {
 
         let mut empty: [std::ffi::c_char; 0] = [];
         assert_eq!(decode_device_name(&mut empty), "");
-    }
-
-    #[test]
-    fn prefers_direct_prefill_matches_unified_sm121_only() {
-        let sm120 = ComputeCapability { major: 12, minor: 0 };
-        assert!(prefers_direct_prefill(ComputeCapability::SM121, true));
-        assert!(!prefers_direct_prefill(ComputeCapability::SM121, false));
-        assert!(!prefers_direct_prefill(sm120, false));
-        assert!(!prefers_direct_prefill(sm120, true));
-        assert!(!prefers_direct_prefill(ComputeCapability::SM100, true));
-        assert!(!prefers_direct_prefill(ComputeCapability::SM80, false));
     }
 }

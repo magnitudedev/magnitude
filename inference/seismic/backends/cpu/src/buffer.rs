@@ -22,7 +22,7 @@
 //! its allocation names, and freed from it as the buffer's last handle
 //! drops.
 
-use seismic_compiler::errors::ExecutionError;
+use seismic_native_target::errors::ExecutionError;
 use seismic_memory::entry::{Backed, Entry, Wiring};
 use seismic_memory::{AllocationFailure, HostBlock, PageSize};
 use std::collections::HashMap;
@@ -329,6 +329,11 @@ impl WritableBuffer {
         Ok(Self(Buffer { inner: Arc::new(Allocation::Whole { block, bytes }) }))
     }
 
+    /// The host address of byte 0 for writing. Valid while any handle is alive.
+    pub fn data_pointer_mut(&self) -> *mut u8 {
+        self.0.data_pointer().cast_mut()
+    }
+
     /// Copies `bytes` into the buffer at `offset`. The range lies inside the
     /// allocation: the runtime sizes every transfer from the schema, so an
     /// out-of-range transfer is a violated precondition of this wrapper
@@ -337,7 +342,7 @@ impl WritableBuffer {
         let range = self.range(offset, bytes.len());
         // In-range by `range`; the source is a separate host slice.
         unsafe {
-            std::ptr::copy_nonoverlapping(bytes.as_ptr(), self.data_pointer().add(range), bytes.len())
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), self.data_pointer_mut().add(range), bytes.len())
         };
     }
 }
@@ -382,13 +387,14 @@ impl Buffer {
         self.len() == 0
     }
 
-    /// The host address of byte 0. Valid while any handle is alive.
-    pub fn data_pointer(&self) -> *mut u8 {
+    /// The host address of byte 0 (read-only). Valid while any handle is alive.
+    /// Mutable host pointers are exposed exclusively via [`WritableBuffer::data_pointer_mut`].
+    pub fn data_pointer(&self) -> *const u8 {
         match &*self.inner {
-            Allocation::Whole { block, .. } => block.base().as_ptr(),
+            Allocation::Whole { block, .. } => block.base().as_ptr().cast_const(),
             // In the block by construction.
-            Allocation::Carved(range) => unsafe { range.block().base().as_ptr().add(range.offset as usize) },
-            Allocation::Borrowed(region) => region.pointer.as_ptr(),
+            Allocation::Carved(range) => unsafe { range.block().base().as_ptr().add(range.offset as usize).cast_const() },
+            Allocation::Borrowed(region) => region.pointer.as_ptr().cast_const(),
         }
     }
 
@@ -647,7 +653,7 @@ mod tests {
         let pointer = std::ptr::NonNull::new(owner.as_ptr().cast_mut()).unwrap();
         let buffer = unsafe { Buffer::borrowed(pointer, 16, owner.clone()) };
         assert_eq!(buffer.len(), 16);
-        assert_eq!(buffer.data_pointer().cast_const(), owner.as_ptr());
+        assert_eq!(buffer.data_pointer(), owner.as_ptr());
         let mut bytes = [0; 4];
         buffer.read(12, &mut bytes);
         assert_eq!(bytes, [12, 13, 14, 15]);
@@ -730,6 +736,24 @@ mod tests {
         });
         let buffer = WritableBuffer::new(64, 64, &reentrant).expect("buffer");
         drop(buffer);
+    }
+
+    #[test]
+    fn data_pointer_is_const_and_writable_buffer_exposes_mut() {
+        let writable = WritableBuffer::new(64, 64, &entry()).expect("buffer");
+        let const_ptr: *const u8 = writable.data_pointer();
+        let mut_ptr: *mut u8 = writable.data_pointer_mut();
+        assert_eq!(const_ptr, mut_ptr.cast_const());
+        let owner = std::sync::Arc::new(vec![1u8, 2, 3, 4]);
+        let borrowed = unsafe {
+            Buffer::borrowed(
+                std::ptr::NonNull::new(owner.as_ptr().cast_mut()).unwrap(),
+                4,
+                owner.clone(),
+            )
+        };
+        let borrowed_ptr: *const u8 = borrowed.data_pointer();
+        assert_eq!(borrowed_ptr, owner.as_ptr());
     }
 }
 

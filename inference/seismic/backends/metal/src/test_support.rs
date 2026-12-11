@@ -1,12 +1,8 @@
-//! The Metal device every backend test runs on, the store its probe
-//! answers are kept in, and the programs its kernels form through.
-use crate::toolchain::MetalToolchain;
-use crate::{DeviceHandle, Metal, MetalDevice, MetalPrograms};
-use seismic_native_target::{
-    ArtifactKey, Compile, DeviceDescription, Formed, MemoryStore, NativeCompilationError,
-    ProgramSource, Programs, Toolchain,
-};
-use std::sync::{Arc, Once};
+//! The Metal device every backend unit test runs on, the store its probe
+//! answers are kept in, and unbounded host-RAM memory ledgers.
+use crate::{DeviceHandle, MetalDevice};
+use seismic_native_target::MemoryStore;
+use std::sync::Once;
 
 /// The process's probe-answer store: each device's probes run once a test process.
 pub(crate) fn probes() -> &'static MemoryStore {
@@ -28,39 +24,15 @@ pub(crate) fn metal_device() -> MetalDevice {
 /// The store a backend test's device opens with: a tally of host RAM, the
 /// store Metal's shared storage lies in, admitting everything.
 pub(crate) fn store() -> std::sync::Arc<dyn seismic_memory::entry::Store> {
-    std::sync::Arc::new(seismic_memory::entry::Tally::unbounded(seismic_topology::StoreIdentity::HostRam))
+    std::sync::Arc::new(seismic_memory::entry::Tally::unbounded(
+        seismic_topology::StoreIdentity::HostRam,
+    ))
 }
 
 /// The ledger entry a backend test's allocations are charged to: a tally
 /// of its own, as [`store`]'s.
 pub(crate) fn entry() -> std::sync::Arc<dyn seismic_memory::entry::Entry> {
-    std::sync::Arc::new(seismic_memory::entry::Tally::unbounded(seismic_topology::StoreIdentity::HostRam))
-}
-
-/// The programs of `device` in this crate's tests, which sit below the
-/// runtime's program former: each source compiled by the device's
-/// toolchain, so a test of a kernel's rendering and execution runs the
-/// compile the former would.
-pub(crate) fn programs(device: &MetalDevice, description: &DeviceDescription<Metal>) -> MetalPrograms {
-    Arc::new(Compiled(MetalToolchain::new(device.clone(), description.device_info())))
-}
-
-struct Compiled(MetalToolchain);
-
-impl Programs<MetalToolchain> for Compiled {
-    fn form(
-        &self,
-        sources: &[ProgramSource],
-    ) -> Result<Vec<Formed<<MetalToolchain as Toolchain>::Program>>, NativeCompilationError> {
-        sources
-            .iter()
-            .map(|source| {
-                let (_, program) = self.0.compile(source)?;
-                Ok(Formed::new(
-                    ArtifactKey::of(&[source.text.as_bytes()]),
-                    vec![Arc::new(Compile::new(source.entries.clone(), program))],
-                ))
-            })
-            .collect()
-    }
+    std::sync::Arc::new(seismic_memory::entry::Tally::unbounded(
+        seismic_topology::StoreIdentity::HostRam,
+    ))
 }

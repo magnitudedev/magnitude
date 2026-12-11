@@ -1691,8 +1691,8 @@ impl ManagedBlock {
         context: &Arc<Context>,
         entry: &Arc<dyn Entry>,
         bytes: u64,
-    ) -> Result<Self, seismic_compiler::errors::ExecutionError> {
-        use seismic_compiler::errors::{ExecutionError, RefusalReading};
+    ) -> Result<Self, seismic_native_target::errors::ExecutionError> {
+        use seismic_native_target::errors::{ExecutionError, RefusalReading};
         let failed = |error: DriverError| crate::executor::allocation_error(bytes, || RefusalReading::Host)(error);
         let whole = bytes
             .max(1)
@@ -1821,8 +1821,8 @@ impl HostNodeBlock {
         context: &Arc<Context>,
         entry: &Arc<dyn Entry>,
         bytes: u64,
-    ) -> Result<Self, seismic_compiler::errors::ExecutionError> {
-        use seismic_compiler::errors::{ExecutionError, RefusalReading};
+    ) -> Result<Self, seismic_native_target::errors::ExecutionError> {
+        use seismic_native_target::errors::{ExecutionError, RefusalReading};
         let failed = |error: DriverError| crate::executor::allocation_error(bytes, || RefusalReading::Host)(error);
         let location = MemoryLocation::host_for_device(&context.driver, context.ordinal()).map_err(failed)?;
         let granule = granularity(&context.driver, location).map_err(failed)?;
@@ -2407,11 +2407,27 @@ impl GraphFrontier {
 
     /// Compute `(programmatic, predecessors)` for a kernel node without
     /// mutating state so driver failures leave the DAG unchanged.
+    #[cfg_attr(not(test), allow(dead_code))]
     fn kernel_plan(&self, edge: Edge, after: &[Handle]) -> (bool, Vec<Handle>) {
+        self.kernel_plan_with_pred_check(edge, after, |_| true)
+    }
+
+    /// Compute `(programmatic, predecessors)` for a kernel node, requiring the
+    /// single predecessor to ALSO be PDL-eligible (`pred_is_programmatic`) before
+    /// admitting `CU_GRAPH_DEPENDENCY_TYPE_PROGRAMMATIC` (`md6q9t #6`).
+    fn kernel_plan_with_pred_check(
+        &self,
+        edge: Edge,
+        after: &[Handle],
+        pred_is_programmatic: impl Fn(Handle) -> bool,
+    ) -> (bool, Vec<Handle>) {
         if self.seen_wait {
             let predecessors = self.frontier.clone();
-            let programmatic =
-                edge == Edge::Programmatic && predecessors.len() == 1 && !self.gated && self.since.is_none();
+            let programmatic = edge == Edge::Programmatic
+                && predecessors.len() == 1
+                && !self.gated
+                && self.since.is_none()
+                && pred_is_programmatic(predecessors[0]);
             return (programmatic, predecessors);
         }
         let mut predecessors = Vec::with_capacity(
@@ -2427,10 +2443,13 @@ impl GraphFrontier {
                 predecessors.push(root);
             }
         }
-        // Programmatic dependent launch is only safe on a single direct kernel
-        // predecessor; multi-predecessor fan-in joins wait to completion so
-        // every incoming branch finishes before the join starts.
-        let programmatic = edge == Edge::Programmatic && predecessors.len() == 1 && !self.gated;
+        // Programmatic dependent launch is only safe on a single direct
+        // PDL-eligible (single-wave) kernel predecessor; multi-predecessor
+        // fan-in joins or multi-wave producers wait to completion.
+        let programmatic = edge == Edge::Programmatic
+            && predecessors.len() == 1
+            && !self.gated
+            && pred_is_programmatic(predecessors[0]);
         if !programmatic {
             if let Some(since) = self.since {
                 if !predecessors.contains(&since) {
@@ -2462,6 +2481,15 @@ impl GraphFrontier {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct DagNodeId(pub(crate) u32);
 
+#[derive(Clone, Copy)]
+struct DagNodeEntry {
+    raw: Handle,
+    is_kernel: bool,
+    /// True only for kernel nodes whose module declared PDL eligibility
+    /// (`Edge::Programmatic`, single-wave safe).
+    is_programmatic_kernel: bool,
+}
+
 /// A kernel graph under construction: kernel nodes, each depending on the
 /// earlier nodes it names, and event-record and word-operation nodes among
 /// them, each after every current sink of the DAG (or explicit DAG edges via
@@ -2472,6 +2500,9 @@ pub(crate) struct Graph {
     uploads: Vec<Handle>,
     /// Every kernel node, in order of addition.
     nodes: Vec<Handle>,
+    /// Parallel to `nodes`: whether each kernel node is PDL-eligible
+    /// (`Edge::Programmatic`, single-wave safe).
+    node_programmatic: Vec<bool>,
     /// Every event-record node of a mark ([`Self::push_mark`]), in order of
     /// addition.
     marks: Vec<Handle>,
@@ -2481,7 +2512,7 @@ pub(crate) struct Graph {
     /// order of addition.
     external_ops: Vec<Handle>,
     /// All nodes recorded in this graph, indexed by [`DagNodeId`].
-    dag_nodes: Vec<Handle>,
+    dag_nodes: Vec<DagNodeEntry>,
     dag: GraphFrontier,
     context: Arc<Context>,
 }
@@ -2500,6 +2531,7 @@ impl Graph {
             raw,
             uploads: Vec::new(),
             nodes: Vec::new(),
+            node_programmatic: Vec::new(),
             marks: Vec::new(),
             operations: Vec::new(),
             external_ops: Vec::new(),
@@ -2518,25 +2550,43 @@ impl Graph {
         Ok(DagNodeId(idx))
     }
 
-    fn push_dag_node(&mut self, raw: Handle) -> Result<DagNodeId, DriverError> {
+    fn push_dag_node(&mut self, raw: Handle, is_kernel: bool) -> Result<DagNodeId, DriverError> {
         let id = self.next_dag_node_id()?;
-        self.dag_nodes.push(raw);
+        self.dag_nodes.push(DagNodeEntry {
+            raw,
+            is_kernel,
+            is_programmatic_kernel: false,
+        });
         Ok(id)
     }
 
-    fn resolve_dag_deps(&self, deps: &[DagNodeId]) -> Result<Vec<Handle>, DriverError> {
-        let mut handles = Vec::with_capacity(deps.len());
+    fn is_programmatic_handle(&self, handle: Handle) -> bool {
+        self.dag_nodes
+            .iter()
+            .any(|entry| entry.raw == handle && entry.is_programmatic_kernel)
+    }
+
+    fn resolve_dag_entries(&self, deps: &[DagNodeId]) -> Result<Vec<DagNodeEntry>, DriverError> {
+        let mut entries: Vec<DagNodeEntry> = Vec::with_capacity(deps.len());
         for &DagNodeId(idx) in deps {
-            let &raw = self.dag_nodes.get(idx as usize).ok_or(DriverError {
+            let &entry = self.dag_nodes.get(idx as usize).ok_or(DriverError {
                 operation: "kernel graph dag dependency",
                 code: 0,
                 description: "DAG dependency node id out of range".into(),
             })?;
-            if !handles.contains(&raw) {
-                handles.push(raw);
+            if !entries.iter().any(|e| e.raw == entry.raw) {
+                entries.push(entry);
             }
         }
-        Ok(handles)
+        Ok(entries)
+    }
+
+    fn resolve_dag_deps(&self, deps: &[DagNodeId]) -> Result<Vec<Handle>, DriverError> {
+        Ok(self
+            .resolve_dag_entries(deps)?
+            .into_iter()
+            .map(|e| e.raw)
+            .collect())
     }
 
     fn add_memcpy_node_raw(
@@ -2568,7 +2618,11 @@ impl Graph {
                 "kernel graph memcpy node",
             )?;
         }
-        self.dag_nodes.push(raw);
+        self.dag_nodes.push(DagNodeEntry {
+            raw,
+            is_kernel: false,
+            is_programmatic_kernel: false,
+        });
         Ok((raw, id))
     }
 
@@ -2606,7 +2660,11 @@ impl Graph {
                 "kernel graph batch mem op node",
             )?;
         }
-        self.dag_nodes.push(raw);
+        self.dag_nodes.push(DagNodeEntry {
+            raw,
+            is_kernel: false,
+            is_programmatic_kernel: false,
+        });
         Ok((raw, id))
     }
 
@@ -2615,6 +2673,7 @@ impl Graph {
         node: &KernelNodeParams,
         dependencies: &[Handle],
         programmatic_from: Option<&[Handle]>,
+        is_programmatic_kernel: bool,
     ) -> Result<(Handle, DagNodeId), DriverError> {
         let add = graph_symbol(self.context.driver.graph_add_kernel_node)?;
         let connect = if programmatic_from.is_some() {
@@ -2658,7 +2717,11 @@ impl Graph {
                 }
             }
         }
-        self.dag_nodes.push(raw);
+        self.dag_nodes.push(DagNodeEntry {
+            raw,
+            is_kernel: true,
+            is_programmatic_kernel,
+        });
         Ok((raw, id))
     }
 
@@ -2734,7 +2797,7 @@ impl Graph {
         deps: &[DagNodeId],
     ) -> Result<DagNodeId, DriverError> {
         let dependencies = self.resolve_dag_deps(deps)?;
-        let (_raw, id) = self.add_kernel_node_raw(node, &dependencies, None)?;
+        let (_raw, id) = self.add_kernel_node_raw(node, &dependencies, None, false)?;
         Ok(id)
     }
 
@@ -2750,30 +2813,35 @@ impl Graph {
         external_deps: &[DagNodeId],
         allow_programmatic: bool,
     ) -> Result<DagNodeId, DriverError> {
-        let ext_handles = self.resolve_dag_deps(external_deps)?;
-        let mut predecessors = Vec::with_capacity(after.len() + ext_handles.len());
+        let ext_entries = self.resolve_dag_entries(external_deps)?;
+        let mut predecessors = Vec::with_capacity(after.len() + ext_entries.len());
+        let mut all_pdl_preds = true;
         for &node_idx in after {
             let handle = self.nodes[node_idx];
             if !predecessors.contains(&handle) {
                 predecessors.push(handle);
+                all_pdl_preds &= self.node_programmatic[node_idx];
             }
         }
+        for entry in ext_entries {
+            if !predecessors.contains(&entry.raw) {
+                predecessors.push(entry.raw);
+                all_pdl_preds &= entry.is_kernel && entry.is_programmatic_kernel;
+            }
+        }
+        let is_pdl_node = edge == Edge::Programmatic;
         let programmatic = allow_programmatic
-            && ext_handles.is_empty()
-            && edge == Edge::Programmatic
+            && all_pdl_preds
+            && is_pdl_node
             && predecessors.len() == 1
             && !self.dag.gated;
-        for handle in ext_handles {
-            if !predecessors.contains(&handle) {
-                predecessors.push(handle);
-            }
-        }
         let (raw, id) = if programmatic {
-            self.add_kernel_node_raw(node, &[], Some(&predecessors))?
+            self.add_kernel_node_raw(node, &[], Some(&predecessors), is_pdl_node)?
         } else {
-            self.add_kernel_node_raw(node, &predecessors, None)?
+            self.add_kernel_node_raw(node, &predecessors, None, is_pdl_node)?
         };
         self.nodes.push(raw);
+        self.node_programmatic.push(is_pdl_node);
         Ok(id)
     }
 
@@ -2794,14 +2862,15 @@ impl Graph {
             description: "the CUDA driver predates driver API 12.3 typed graph edges".into(),
         })?;
         let from_handles = self.resolve_dag_deps(from)?;
-        let to_handle = *self
+        let to_handle = self
             .dag_nodes
             .get(to.0 as usize)
             .ok_or(DriverError {
                 operation: "kernel graph dag dependency",
                 code: 0,
                 description: "DAG target node id out of range".into(),
-            })?;
+            })?
+            .raw;
         let to_handles = vec![to_handle; from_handles.len()];
         let edge_data = vec![
             EdgeData {
@@ -2868,7 +2937,7 @@ impl Graph {
                 )?;
             }
         }
-        let _ = self.push_dag_node(raw)?;
+        let _ = self.push_dag_node(raw, false)?;
         self.dag.commit_barrier(raw, false);
         Ok(raw)
     }
@@ -2902,13 +2971,17 @@ impl Graph {
     /// parameter values the node's `parameters` point to.
     pub fn push_kernel(&mut self, node: &KernelNodeParams, edge: Edge, after: &[usize]) -> Result<(), DriverError> {
         let after = after.iter().map(|&node| self.nodes[node]).collect::<Vec<_>>();
-        let (programmatic, predecessors) = self.dag.kernel_plan(edge, &after);
+        let (programmatic, predecessors) =
+            self.dag
+                .kernel_plan_with_pred_check(edge, &after, |h| self.is_programmatic_handle(h));
+        let is_pdl_node = edge == Edge::Programmatic;
         let (raw, _id) = if programmatic {
-            self.add_kernel_node_raw(node, &[], Some(&predecessors))?
+            self.add_kernel_node_raw(node, &[], Some(&predecessors), is_pdl_node)?
         } else {
-            self.add_kernel_node_raw(node, &predecessors, None)?
+            self.add_kernel_node_raw(node, &predecessors, None, is_pdl_node)?
         };
         self.nodes.push(raw);
+        self.node_programmatic.push(is_pdl_node);
         self.dag.commit_kernel(raw, &predecessors);
         Ok(())
     }
@@ -2931,7 +3004,7 @@ impl Graph {
     /// after every current sink.
     pub fn push_raw_kernel(&mut self, node: &KernelNodeParams, host_gated: bool) -> Result<Handle, DriverError> {
         let dependencies = self.dag.barrier_dependencies().to_vec();
-        let (raw, _id) = self.add_kernel_node_raw(node, &dependencies, None)?;
+        let (raw, _id) = self.add_kernel_node_raw(node, &dependencies, None, false)?;
         self.external_ops.push(raw);
         self.dag.commit_barrier(raw, host_gated);
         Ok(raw)
@@ -3178,7 +3251,7 @@ impl HostMapped {
         context: &Arc<Context>,
         entry: &Arc<dyn Entry>,
         bytes: usize,
-    ) -> Result<Self, seismic_compiler::errors::ExecutionError> {
+    ) -> Result<Self, seismic_native_target::errors::ExecutionError> {
         Backed::take(entry, host_pages_of(bytes)?, Wiring::Wired, |_| Mapped::allocate(context, bytes)).map(Self)
     }
 }
@@ -3203,10 +3276,10 @@ impl Mapped {
     fn allocate(
         context: &Arc<Context>,
         bytes: usize,
-    ) -> Result<Self, seismic_compiler::errors::ExecutionError> {
+    ) -> Result<Self, seismic_native_target::errors::ExecutionError> {
         // CU_MEMHOSTALLOC_DEVICEMAP
         const DEVICE_MAP: c_uint = 2;
-        let failed = || crate::executor::allocation_error(bytes as u64, || seismic_compiler::errors::RefusalReading::Host);
+        let failed = || crate::executor::allocation_error(bytes as u64, || seismic_native_target::errors::RefusalReading::Host);
         let _current = context.enter().map_err(failed())?;
         let mut host = std::ptr::null_mut();
         let changing = context.changing_memory();
@@ -3286,12 +3359,12 @@ impl Drop for Mapped {
 
 /// The bytes a pinned host allocation of `bytes` takes: whole host pages,
 /// which the driver pins.
-fn host_pages_of(bytes: usize) -> Result<u64, seismic_compiler::errors::ExecutionError> {
+fn host_pages_of(bytes: usize) -> Result<u64, seismic_native_target::errors::ExecutionError> {
     let page = seismic_memory::host_page()
-        .map_err(|error| seismic_compiler::errors::ExecutionError::AllocationFailed(format!("the host page: {error}")))?;
+        .map_err(|error| seismic_native_target::errors::ExecutionError::AllocationFailed(format!("the host page: {error}")))?;
     (bytes.max(1) as u64)
         .checked_next_multiple_of(page)
-        .ok_or_else(|| seismic_compiler::errors::ExecutionError::AllocationFailed("a pinned host allocation overflows".into()))
+        .ok_or_else(|| seismic_native_target::errors::ExecutionError::AllocationFailed("a pinned host allocation overflows".into()))
 }
 
 /// Pinned host staging retained until every asynchronous upload that reads
@@ -3320,7 +3393,7 @@ impl PinnedUpload {
         context: &Arc<Context>,
         entry: &Arc<dyn Entry>,
         bytes: usize,
-    ) -> Result<Self, seismic_compiler::errors::ExecutionError> {
+    ) -> Result<Self, seismic_native_target::errors::ExecutionError> {
         Backed::take(entry, host_pages_of(bytes)?, Wiring::Wired, |_| Pinned::allocate(context, bytes)).map(Self)
     }
 }
@@ -3340,8 +3413,8 @@ impl Pinned {
     fn allocate(
         context: &Arc<Context>,
         bytes: usize,
-    ) -> Result<Self, seismic_compiler::errors::ExecutionError> {
-        let failed = || crate::executor::allocation_error(bytes as u64, || seismic_compiler::errors::RefusalReading::Host);
+    ) -> Result<Self, seismic_native_target::errors::ExecutionError> {
+        let failed = || crate::executor::allocation_error(bytes as u64, || seismic_native_target::errors::RefusalReading::Host);
         let _current = context.enter().map_err(failed())?;
         let mut pointer = std::ptr::null_mut();
         unsafe {
@@ -3498,13 +3571,31 @@ fn log_text(buffer: &[u8]) -> String {
 }
 
 /// PTX -> cubin through the driver JIT.
+///
+/// Omits `CU_JIT_LOG_VERBOSE` on the normal production link path to avoid
+/// driver info-log formatting overhead, retrying once with `LOG_VERBOSE = 1`
+/// on link or image error so failure diagnostics remain identical.
 pub(crate) fn compile_image(context: &Arc<Context>, source: &str) -> Result<Vec<u8>, JitError> {
+    match compile_image_with_verbosity(context, source, false) {
+        Ok(image) => Ok(image),
+        Err(JitError::Toolchain { .. } | JitError::MalformedImage(_)) => {
+            compile_image_with_verbosity(context, source, true)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn compile_image_with_verbosity(
+    context: &Arc<Context>,
+    source: &str,
+    verbose: bool,
+) -> Result<Vec<u8>, JitError> {
     let _current = context.enter().map_err(JitError::Driver)?;
     let driver = &context.driver;
     let mut info = vec![0u8; 16384];
     let mut error = vec![0u8; 16384];
     // CUDA driver JIT options: INFO_LOG_BUFFER(3)/SIZE(4), ERROR_LOG_BUFFER(5)/SIZE(6),
-    // TARGET_FROM_CUCONTEXT(8), LOG_VERBOSE(12).
+    // TARGET_FROM_CUCONTEXT(8), and optionally LOG_VERBOSE(12) on diagnostic retry.
     let mut options = [3, 4, 5, 6, 8, 12];
     let mut values = [
         info.as_mut_ptr().cast(),
@@ -3514,12 +3605,13 @@ pub(crate) fn compile_image(context: &Arc<Context>, source: &str) -> Result<Vec<
         std::ptr::null_mut(),
         std::ptr::without_provenance_mut::<c_void>(1),
     ];
+    let option_count = if verbose { options.len() } else { options.len() - 1 };
     let mut raw = std::ptr::null_mut();
     unsafe {
         driver
             .check(
                 (driver.link_create)(
-                    options.len() as u32,
+                    option_count as u32,
                     options.as_mut_ptr(),
                     values.as_mut_ptr(),
                     &mut raw,
@@ -4055,6 +4147,37 @@ mod tests {
         assert!(!prog && preds == vec![k_post1]);
         single.commit_kernel(k_post2, &preds);
         assert_eq!(single.barrier_dependencies(), &[k_post2]);
+    }
+
+    #[test]
+    fn pdl_requires_programmatic_predecessor_kernel() {
+        let handle = |n: usize| n as Handle;
+        let (k_multiwave, k_pdl_producer, k_pdl_consumer) = (handle(1), handle(2), handle(3));
+        let mut dag = GraphFrontier::new();
+        let (_, preds) = dag.kernel_plan_with_pred_check(Edge::Complete, &[], |_| false);
+        dag.commit_kernel(k_multiwave, &preds);
+
+        // A multi-wave (non-PDL) producer feeding a single-wave PDL consumer
+        // MUST NOT receive a programmatic dependency edge (`md6q9t #6`).
+        let (prog, preds) = dag.kernel_plan_with_pred_check(
+            Edge::Programmatic,
+            &[k_multiwave],
+            |h| h == k_pdl_producer,
+        );
+        assert!(!prog, "non-PDL predecessor must not emit programmatic edge");
+        assert_eq!(preds, vec![k_multiwave]);
+        dag.commit_kernel(k_pdl_producer, &preds);
+
+        // Once the predecessor itself is PDL-eligible, the single-predecessor
+        // consumer may use a programmatic dependency edge.
+        let (prog, preds) = dag.kernel_plan_with_pred_check(
+            Edge::Programmatic,
+            &[k_pdl_producer],
+            |h| h == k_pdl_producer,
+        );
+        assert!(prog, "PDL-eligible predecessor should admit programmatic edge");
+        assert_eq!(preds, vec![k_pdl_producer]);
+        dag.commit_kernel(k_pdl_consumer, &preds);
     }
 
     #[test]

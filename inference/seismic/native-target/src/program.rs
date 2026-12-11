@@ -131,7 +131,6 @@ pub trait Artifact: Sized + Send + Sync {
 /// Offline tooling that serves nothing:
 /// - The runtime's coverage of whether a program forms
 ///   (`native/coverage/forming.rs`); its caller keeps the verdicts.
-/// - `seismic/hardware/vulkan-facts`: a standalone fact-collection binary.
 ///
 /// [`compile`]: Toolchain::compile
 /// [`load`]: Toolchain::load

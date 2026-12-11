@@ -15,12 +15,12 @@ use crate::device::{
 use crate::formation::DirectModule;
 use crate::memory::{Buffer, Range};
 use ash::vk::{self, Handle};
-use seismic_compiler::direct_launch::{
+use seismic_native_target::direct_launch::{
     DirectLaunchContract, DirectLaunchRequest, LaunchGrid, ValidatedLaunch, WorkgroupContract,
 };
-use seismic_compiler::errors::ExecutionError;
+use seismic_native_target::errors::ExecutionError;
 use seismic_native_target::{GateOpening, ParkAnswer};
-use seismic_compiler::graph_cost::GraphCensus;
+use seismic_native_target::graph_cost::GraphCensus;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// One launch as issued. Its workgroup size and group memory are the
@@ -180,9 +180,9 @@ fn write_block_into(
 }
 
 /// The bytes `launch`'s argument block takes in its chunk, as Vulkan's
-/// layout counts them ([`seismic_compiler::graph_cost::argument_bytes`]).
+/// layout counts them ([`seismic_native_target::graph_cost::argument_bytes`]).
 pub(crate) const fn argument_block_bytes(buffers: u64, words: u64) -> u64 {
-    seismic_compiler::graph_cost::argument_bytes(seismic_lang::registry::BackendName::Vulkan, buffers, words)
+    seismic_native_target::graph_cost::argument_bytes(seismic_lang::registry::BackendName::Vulkan, buffers, words)
 }
 
 /// A launch's push constants: its argument block's address, then the
@@ -200,6 +200,12 @@ enum Dispatch<'a> {
     Indirect(&'a Buffer, u64),
 }
 
+impl Dispatch<'_> {
+    fn is_indirect(&self) -> bool {
+        matches!(self, Self::Indirect(_, _))
+    }
+}
+
 /// Record one launch: an optional barrier after prior launches' writes, the
 /// pipeline, the argument block and tables addresses, the dispatch.
 unsafe fn record_launch(
@@ -212,7 +218,10 @@ unsafe fn record_launch(
 ) {
     let raw = &device.inner.device;
     if barrier_before {
-        compute_barrier(raw, command);
+        match dispatch {
+            Dispatch::Direct(_) => compute_to_compute_barrier(raw, command),
+            Dispatch::Indirect(_, _) => compute_to_indirect_barrier(raw, command),
+        }
     }
     raw.cmd_bind_pipeline(
         command,
@@ -235,17 +244,61 @@ unsafe fn record_launch(
     }
 }
 
-/// Each launch follows the previous launch's writes, as on a CUDA stream,
-/// its indirect dispatch's read of a grid among them.
-unsafe fn compute_barrier(raw: &ash::Device, command: vk::CommandBuffer) {
+/// Stage and access masks for a global memory barrier.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct BarrierScope {
+    src_stage: vk::PipelineStageFlags2,
+    src_access: vk::AccessFlags2,
+    dst_stage: vk::PipelineStageFlags2,
+    dst_access: vk::AccessFlags2,
+}
+
+fn compute_to_compute_barrier_scope() -> BarrierScope {
+    BarrierScope {
+        src_stage: vk::PipelineStageFlags2::COMPUTE_SHADER,
+        src_access: vk::AccessFlags2::SHADER_WRITE,
+        dst_stage: vk::PipelineStageFlags2::COMPUTE_SHADER,
+        dst_access: vk::AccessFlags2::SHADER_READ | vk::AccessFlags2::SHADER_WRITE,
+    }
+}
+
+fn compute_to_indirect_barrier_scope() -> BarrierScope {
+    BarrierScope {
+        src_stage: vk::PipelineStageFlags2::COMPUTE_SHADER,
+        src_access: vk::AccessFlags2::SHADER_WRITE,
+        dst_stage: vk::PipelineStageFlags2::COMPUTE_SHADER | vk::PipelineStageFlags2::DRAW_INDIRECT,
+        dst_access: vk::AccessFlags2::SHADER_READ
+            | vk::AccessFlags2::SHADER_WRITE
+            | vk::AccessFlags2::INDIRECT_COMMAND_READ,
+    }
+}
+
+unsafe fn emit_barrier_scope(
+    raw: &ash::Device,
+    command: vk::CommandBuffer,
+    scope: BarrierScope,
+) {
     barrier(
         raw,
         command,
-        vk::PipelineStageFlags2::COMPUTE_SHADER,
-        vk::AccessFlags2::SHADER_WRITE,
-        vk::PipelineStageFlags2::COMPUTE_SHADER | vk::PipelineStageFlags2::DRAW_INDIRECT,
-        vk::AccessFlags2::SHADER_READ | vk::AccessFlags2::SHADER_WRITE | vk::AccessFlags2::INDIRECT_COMMAND_READ,
+        scope.src_stage,
+        scope.src_access,
+        scope.dst_stage,
+        scope.dst_access,
     );
+}
+
+/// Each direct launch follows the previous launch's writes, as on a CUDA
+/// stream, without `DRAW_INDIRECT` / `INDIRECT_COMMAND_READ` so drivers such
+/// as RADV do not emit an unnecessary `PFP_SYNC_ME` stall.
+unsafe fn compute_to_compute_barrier(raw: &ash::Device, command: vk::CommandBuffer) {
+    emit_barrier_scope(raw, command, compute_to_compute_barrier_scope());
+}
+
+/// Each indirect launch follows the previous launch's writes, including its
+/// `DRAW_INDIRECT` read of the indirect dispatch grid.
+unsafe fn compute_to_indirect_barrier(raw: &ash::Device, command: vk::CommandBuffer) {
+    emit_barrier_scope(raw, command, compute_to_indirect_barrier_scope());
 }
 
 /// Validate a launch against the device's limits and return its dispatch mode
@@ -361,6 +414,7 @@ impl DirectGraphBuilder {
                 device: device.clone(),
                 commands: vec![None],
                 arguments: Vec::new(),
+                pipelines: Vec::new(),
                 last_use: AtomicU64::new(0),
             },
             current: None,
@@ -414,6 +468,7 @@ impl DirectGraphBuilder {
         let Some(dispatch) = validate_launch(&self.device, launch)? else {
             return Ok(());
         };
+        let is_indirect = dispatch.is_indirect();
         let current = match self.current {
             Some(command) => command,
             None => {
@@ -422,11 +477,23 @@ impl DirectGraphBuilder {
                     .graph
                     .commands
                     .last_mut()
-                    .expect("a graph builder always has a current segment") = Some(command);
+                    .expect("a graph builder always has a current segment") = Some(Segment {
+                    command,
+                    has_indirect: false,
+                });
                 self.current = Some(command);
                 command
             }
         };
+        if is_indirect {
+            self.graph
+                .commands
+                .last_mut()
+                .expect("a graph builder always has a current segment")
+                .as_mut()
+                .expect("current segment is open")
+                .has_indirect = true;
+        }
         let mut recording = self.device.recording()?;
         let (address, block) = write_block_into(
             &mut self.graph.arguments,
@@ -439,6 +506,15 @@ impl DirectGraphBuilder {
         let emit_barrier = self.launched && barrier_before;
         if emit_barrier {
             self.barriers += 1;
+        }
+        let owner = launch.module.owner();
+        if !self
+            .graph
+            .pipelines
+            .iter()
+            .any(|existing| std::sync::Arc::ptr_eq(existing, &owner))
+        {
+            self.graph.pipelines.push(owner);
         }
         unsafe {
             record_launch(
@@ -538,12 +614,23 @@ impl DirectGraph {
 }
 
 
-/// Shared by the graph and the submissions replaying it, so its buffers and
-/// argument blocks outlive every replay.
+/// One recorded graph segment: its secondary command buffer and whether any
+/// launch in it dispatches indirectly (so a barrier before replaying it must
+/// cover `DRAW_INDIRECT` / `INDIRECT_COMMAND_READ`).
+struct Segment {
+    command: vk::CommandBuffer,
+    has_indirect: bool,
+}
+
+/// Shared by the graph and the submissions replaying it, so its buffers,
+/// argument blocks, and referenced pipelines outlive every replay.
 struct GraphInner {
     device: Device,
-    commands: Vec<Option<vk::CommandBuffer>>,
+    commands: Vec<Option<Segment>>,
     arguments: Vec<Range>,
+    /// Pipeline owners referenced by recorded secondary command buffers,
+    /// retired with the graph's last submission on drop.
+    pipelines: Vec<std::sync::Arc<crate::formation::PipelineOwner>>,
     /// Timeline value of the latest submission that replays it.
     last_use: AtomicU64,
 }
@@ -552,22 +639,27 @@ impl Drop for GraphInner {
     fn drop(&mut self) {
         let value = self.last_use.load(Ordering::Acquire);
         let mut arguments = std::mem::take(&mut self.arguments);
-        for command in self.commands.drain(..).flatten() {
+        let mut owners: Vec<std::sync::Arc<dyn std::any::Any + Send + Sync>> = self
+            .pipelines
+            .drain(..)
+            .map(|owner| owner as std::sync::Arc<dyn std::any::Any + Send + Sync>)
+            .collect();
+        for segment in self.commands.drain(..).flatten() {
             self.device.retire(Retired {
                 value,
-                command: Some(RetiredCommand::Secondary(command)),
+                command: Some(RetiredCommand::Secondary(segment.command)),
                 queries: None,
                 arguments: std::mem::take(&mut arguments),
-                _wait_owners: Vec::new(),
+                _wait_owners: std::mem::take(&mut owners),
             });
         }
-        if !arguments.is_empty() {
+        if !arguments.is_empty() || !owners.is_empty() {
             self.device.retire(Retired {
                 value,
                 command: None,
                 queries: None,
                 arguments,
-                _wait_owners: Vec::new(),
+                _wait_owners: owners,
             });
         }
     }
@@ -589,6 +681,11 @@ pub struct DirectBatch<T: Timing = Measured> {
     /// Whether a dispatch or replay has been recorded (the next one needs a
     /// barrier).
     launched: bool,
+    /// Whether earlier submissions' writes have been made visible to
+    /// `DRAW_INDIRECT` (`INDIRECT_COMMAND_READ`) in this batch. Deferred out of
+    /// `DirectBatch::create`'s leading barrier so direct-only batches avoid
+    /// RADV `PFP_SYNC_ME` stalls at batch start.
+    indirect_synced: bool,
     /// Graphs replayed by this batch; the submission keeps them alive and
     /// records itself as their last use.
     replayed: Vec<std::sync::Arc<GraphInner>>,
@@ -638,7 +735,13 @@ pub trait Timing: sealed::Sealed + Sized {
     /// launch's writes where one was recorded, and keep its mark: whether
     /// it did (the launch then needs no barrier of its own).
     #[doc(hidden)]
-    fn mark(&mut self, raw: &ash::Device, command: vk::CommandBuffer, launched: bool) -> bool;
+    fn mark(
+        &mut self,
+        raw: &ash::Device,
+        command: vk::CommandBuffer,
+        launched: bool,
+        indirect: bool,
+    ) -> bool;
 
     /// For a timed batch, keep an empty launch's place.
     #[doc(hidden)]
@@ -865,7 +968,7 @@ impl Timing for Measured {
         }
     }
 
-    fn mark(&mut self, _: &ash::Device, _: vk::CommandBuffer, _: bool) -> bool {
+    fn mark(&mut self, _: &ash::Device, _: vk::CommandBuffer, _: bool, _: bool) -> bool {
         false
     }
 
@@ -899,9 +1002,21 @@ impl Timing for Timed {
         }
     }
 
-    fn mark(&mut self, raw: &ash::Device, command: vk::CommandBuffer, launched: bool) -> bool {
+    fn mark(
+        &mut self,
+        raw: &ash::Device,
+        command: vk::CommandBuffer,
+        launched: bool,
+        indirect: bool,
+    ) -> bool {
         if launched {
-            unsafe { compute_barrier(raw, command) };
+            unsafe {
+                if indirect {
+                    compute_to_indirect_barrier(raw, command);
+                } else {
+                    compute_to_compute_barrier(raw, command);
+                }
+            }
         }
         let mark = self.queries.stamp(raw, command);
         self.marks.push(Some(mark));
@@ -930,7 +1045,7 @@ impl Timing for Unmeasured {
 
     fn end(&mut self, _: &ash::Device, _: vk::CommandBuffer) {}
 
-    fn mark(&mut self, _: &ash::Device, _: vk::CommandBuffer, _: bool) -> bool {
+    fn mark(&mut self, _: &ash::Device, _: vk::CommandBuffer, _: bool, _: bool) -> bool {
         false
     }
 
@@ -1112,6 +1227,7 @@ impl<T: Timing> DirectBatch<T> {
             timing,
             arguments: Arguments::new(),
             launched: false,
+            indirect_synced: false,
             replayed: Vec::new(),
             waits: Vec::new(),
             device_waits: Vec::new(),
@@ -1129,17 +1245,17 @@ impl<T: Timing> DirectBatch<T> {
             let raw = &device.inner.device;
             batch.timing.reset(raw, command);
             // After every earlier submission's writes (whose trailing
-            // barrier reaches only the host), for every read and write of
-            // this one, an indirect grid's included.
+            // barrier reaches only the host), for compute and transfer reads
+            // and writes of this one. `DRAW_INDIRECT` visibility is deferred
+            // until the first indirect dispatch or replay (`indirect_synced`)
+            // so direct-only batches avoid RADV `PFP_SYNC_ME` stalls.
             unsafe {
                 barrier(
                     raw,
                     command,
                     vk::PipelineStageFlags2::ALL_COMMANDS,
                     vk::AccessFlags2::MEMORY_WRITE,
-                    vk::PipelineStageFlags2::COMPUTE_SHADER
-                        | vk::PipelineStageFlags2::TRANSFER
-                        | vk::PipelineStageFlags2::DRAW_INDIRECT,
+                    vk::PipelineStageFlags2::COMPUTE_SHADER | vk::PipelineStageFlags2::TRANSFER,
                     vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE,
                 );
             }
@@ -1234,7 +1350,31 @@ impl<T: Timing> DirectBatch<T> {
         let device = self.device.clone();
         let mut recording = device.recording()?;
         let address = self.arguments.write(&device, &mut recording, launch)?;
-        if self.timing.mark(&device.inner.device, self.command, self.launched) {
+        let owner: std::sync::Arc<dyn std::any::Any + Send + Sync> = launch.module.owner();
+        if !self
+            .device_wait_owners
+            .iter()
+            .any(|existing| std::sync::Arc::ptr_eq(existing, &owner))
+        {
+            self.device_wait_owners.push(owner);
+        }
+        if dispatch.is_indirect() && !self.indirect_synced {
+            unsafe {
+                barrier(
+                    &device.inner.device,
+                    self.command,
+                    vk::PipelineStageFlags2::ALL_COMMANDS,
+                    vk::AccessFlags2::MEMORY_WRITE,
+                    vk::PipelineStageFlags2::DRAW_INDIRECT,
+                    vk::AccessFlags2::INDIRECT_COMMAND_READ,
+                );
+            }
+            self.indirect_synced = true;
+        }
+        if self
+            .timing
+            .mark(&device.inner.device, self.command, self.launched, dispatch.is_indirect())
+        {
             unsafe { record_launch(&device, self.command, launch, address, dispatch, false) };
         } else {
             unsafe {
@@ -1491,17 +1631,37 @@ impl<T: Replayable> DirectBatch<T> {
     fn execute(
         &mut self,
         graph: &DirectGraph,
-        commands: &[Option<vk::CommandBuffer>],
+        commands: &[Option<Segment>],
     ) -> Result<(), ExecutionError> {
-        let active: Vec<vk::CommandBuffer> = commands.iter().flatten().copied().collect();
+        let mut active = Vec::new();
+        let mut has_indirect = false;
+        for segment in commands.iter().flatten() {
+            active.push(segment.command);
+            has_indirect |= segment.has_indirect;
+        }
         if active.is_empty() {
             return Ok(());
         }
         let _recording = self.device.locked();
         let raw = &self.device.inner.device;
         unsafe {
+            if has_indirect && !self.indirect_synced {
+                barrier(
+                    raw,
+                    self.command,
+                    vk::PipelineStageFlags2::ALL_COMMANDS,
+                    vk::AccessFlags2::MEMORY_WRITE,
+                    vk::PipelineStageFlags2::DRAW_INDIRECT,
+                    vk::AccessFlags2::INDIRECT_COMMAND_READ,
+                );
+                self.indirect_synced = true;
+            }
             if self.launched {
-                compute_barrier(raw, self.command);
+                if has_indirect {
+                    compute_to_indirect_barrier(raw, self.command);
+                } else {
+                    compute_to_compute_barrier(raw, self.command);
+                }
             }
             raw.cmd_execute_commands(self.command, &active);
         }
@@ -2139,5 +2299,33 @@ mod argument_block_tests {
             assert!(!batch.launched, "replaying empty segments must not execute commands");
             batch.commit().unwrap().finish().unwrap();
         }
+    }
+}
+
+#[cfg(test)]
+mod barrier_tests {
+    use super::*;
+
+    #[test]
+    fn compute_to_compute_barrier_omits_draw_indirect_flags() {
+        let direct = compute_to_compute_barrier_scope();
+        assert_eq!(direct.src_stage, vk::PipelineStageFlags2::COMPUTE_SHADER);
+        assert_eq!(direct.src_access, vk::AccessFlags2::SHADER_WRITE);
+        assert_eq!(direct.dst_stage, vk::PipelineStageFlags2::COMPUTE_SHADER);
+        assert_eq!(
+            direct.dst_access,
+            vk::AccessFlags2::SHADER_READ | vk::AccessFlags2::SHADER_WRITE
+        );
+        assert!(!direct.dst_stage.contains(vk::PipelineStageFlags2::DRAW_INDIRECT));
+        assert!(!direct.dst_access.contains(vk::AccessFlags2::INDIRECT_COMMAND_READ));
+
+        let indirect = compute_to_indirect_barrier_scope();
+        assert_eq!(indirect.src_stage, vk::PipelineStageFlags2::COMPUTE_SHADER);
+        assert_eq!(indirect.src_access, vk::AccessFlags2::SHADER_WRITE);
+        assert!(indirect.dst_stage.contains(vk::PipelineStageFlags2::COMPUTE_SHADER));
+        assert!(indirect.dst_stage.contains(vk::PipelineStageFlags2::DRAW_INDIRECT));
+        assert!(indirect.dst_access.contains(vk::AccessFlags2::SHADER_READ));
+        assert!(indirect.dst_access.contains(vk::AccessFlags2::SHADER_WRITE));
+        assert!(indirect.dst_access.contains(vk::AccessFlags2::INDIRECT_COMMAND_READ));
     }
 }

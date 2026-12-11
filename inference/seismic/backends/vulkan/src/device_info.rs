@@ -103,7 +103,7 @@ impl FormationTarget {
 
     /// The target a device with `properties` forms in. The cooperative-
     /// matrix path needs fp16 arithmetic and 32-lane hardware subgroups, and
-    /// is formed only where `matrix_path` ([`DeviceInfo::matrix_path`]).
+    /// is formed only where `matrix_path` is not suppressed by driver errata.
     pub fn of(
         properties: &Properties,
         matrix_path: bool,
@@ -169,19 +169,6 @@ impl FormationTarget {
              subgroup_uniform_control_flow={subgroup_uniform_control_flow};maximal_reconvergence={maximal_reconvergence};\
              merge_maximal_reconvergence_returns={merge_maximal_reconvergence_returns};inline_calls={inline_calls}"
         )
-    }
-
-    /// The environment the seal pass declares.
-    pub fn environment(&self) -> crate::seal::Environment {
-        crate::seal::Environment {
-            float16: self.float16,
-            rounding_rte_32: self.rounding_rte_32,
-            denorm_preserve_32: self.denorm_preserve_32,
-            subgroup_uniform_control_flow: self.subgroup_uniform_control_flow,
-            maximal_reconvergence: self.maximal_reconvergence,
-            merge_maximal_reconvergence_returns: self.merge_maximal_reconvergence_returns,
-            inline_calls: self.inline_calls,
-        }
     }
 
     /// The consistent targets that differ from this one in exactly one field,
@@ -302,12 +289,12 @@ impl SubgroupWidth {
     }
 }
 
-/// PCI vendor of AMD, whose Windows driver misreports cooperative matrix on
-/// RDNA2.
-const AMD_VENDOR: u32 = 0x1002;
-
 /// `VK_KHR_shader_fma` (newer than ash 0.38).
 pub(crate) const SHADER_FMA_EXTENSION: &CStr = c"VK_KHR_shader_fma";
+/// `VK_KHR_shader_bfloat16` (newer than ash 0.38).
+pub(crate) const SHADER_BFLOAT16_EXTENSION: &CStr = c"VK_KHR_shader_bfloat16";
+/// `VK_COMPONENT_TYPE_BFLOAT16_KHR` (newer than ash 0.38).
+const COMPONENT_TYPE_BFLOAT16_KHR: vk::ComponentTypeKHR = vk::ComponentTypeKHR::from_raw(1_000_141_000);
 /// `VK_AMD_shader_core_properties` (compute unit count on AMD GPUs).
 const AMD_SHADER_CORE_PROPERTIES_EXTENSION: &CStr = c"VK_AMD_shader_core_properties";
 /// `VK_NV_shader_sm_builtins` (streaming multiprocessor count on NVIDIA GPUs).
@@ -339,6 +326,33 @@ impl Default for ShaderFmaFeatures {
 // both chains per the extension's registry entry.
 unsafe impl vk::ExtendsPhysicalDeviceFeatures2 for ShaderFmaFeatures {}
 unsafe impl vk::ExtendsDeviceCreateInfo for ShaderFmaFeatures {}
+
+/// `VkPhysicalDeviceShaderBfloat16FeaturesKHR` (newer than ash 0.38).
+#[repr(C)]
+pub(crate) struct ShaderBfloat16Features {
+    s_type: vk::StructureType,
+    p_next: *mut std::ffi::c_void,
+    pub(crate) shader_bfloat16_type: vk::Bool32,
+    pub(crate) shader_bfloat16_dot_product: vk::Bool32,
+    pub(crate) shader_bfloat16_cooperative_matrix: vk::Bool32,
+}
+
+impl Default for ShaderBfloat16Features {
+    fn default() -> Self {
+        Self {
+            s_type: vk::StructureType::from_raw(1_000_141_000),
+            p_next: std::ptr::null_mut(),
+            shader_bfloat16_type: vk::FALSE,
+            shader_bfloat16_dot_product: vk::FALSE,
+            shader_bfloat16_cooperative_matrix: vk::FALSE,
+        }
+    }
+}
+
+// SAFETY: a Vulkan structure with `sType` and `pNext` leading, extending
+// both chains per the `VK_KHR_shader_bfloat16` registry entry.
+unsafe impl vk::ExtendsPhysicalDeviceFeatures2 for ShaderBfloat16Features {}
+unsafe impl vk::ExtendsDeviceCreateInfo for ShaderBfloat16Features {}
 
 /// `VkPhysicalDeviceType`, as the backend reads it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -387,14 +401,103 @@ pub(crate) struct ShaderFma {
     pub(crate) float64: bool,
 }
 
-/// TEMPORARY: whether the cooperative-matrix path is formed. It is a
-/// performance choice, not a hardware property (`matrix` reports the device's
-/// support), and moves to a `form MATRIX` default the kernels declare, when
-/// this function is deleted. Not formed on RDNA2 (no WMMA units whatever its
-/// driver reports; accelerated mixed-signedness packed dot identifies
-/// RDNA3+).
-fn matrix_path(vendor_id: u32, mixed_dot: bool) -> bool {
-    vendor_id != AMD_VENDOR || mixed_dot
+/// The `VK_KHR_shader_bfloat16` feature bits reported by the physical device
+/// (and enabled on the logical device when opened); all false without the
+/// extension.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct ShaderBfloat16 {
+    pub bfloat16_type: bool,
+    pub dot_product: bool,
+    pub cooperative_matrix: bool,
+}
+
+/// Scalar component type of a subgroup-scope cooperative matrix operand or
+/// accumulator reported by `vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CoopMatComponent {
+    F16,
+    BF16,
+    F32,
+    S8,
+    S32,
+}
+
+/// One queried subgroup-scope `VkCooperativeMatrixPropertiesKHR` tuple
+/// `(m, n, k, a, b, acc)` where `c_type == result_type == acc`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct CoopMatTuple {
+    pub m: u32,
+    pub n: u32,
+    pub k: u32,
+    pub a: CoopMatComponent,
+    pub b: CoopMatComponent,
+    pub acc: CoopMatComponent,
+    /// Whether `VkCooperativeMatrixPropertiesKHR::saturatingAccumulation` is
+    /// `VK_TRUE` for this tuple. Only admitted for `S8 × S8 -> S32` (used
+    /// exclusively by bounded quantized group folds where
+    /// `group_elems * 128 * 128 < i32::MAX` makes saturation mathematically
+    /// impossible); saturating floating-point tuples are still rejected.
+    pub saturating_accumulation: bool,
+}
+
+/// Optional Vulkan 1.3 core features queried above the locked Vulkan 1.2
+/// semantic floor.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Vulkan13Capabilities {
+    pub synchronization2: bool,
+    pub maintenance4: bool,
+    pub pipeline_creation_cache_control: bool,
+    pub subgroup_size_control: bool,
+    pub compute_full_subgroups: bool,
+    pub shader_integer_dot_product: bool,
+}
+
+/// The locked Vulkan semantic floor inputs: Vulkan 1.2 + `bufferDeviceAddress`
+/// + `vulkanMemoryModel` (`DeviceScope`) + Subgroup Shuffle (`BASIC | VOTE |
+/// ARITHMETIC | SHUFFLE`).
+#[derive(Clone, Copy, Debug)]
+struct SemanticFloorInputs {
+    api_version: u32,
+    buffer_device_address: bool,
+    vulkan_memory_model: bool,
+    vulkan_memory_model_device_scope: bool,
+    subgroup_in_compute: bool,
+    subgroup_operations: vk::SubgroupFeatureFlags,
+}
+
+/// Required subgroup operations for the locked Vulkan 1.2 semantic floor.
+const REQUIRED_SUBGROUP_OPERATIONS: vk::SubgroupFeatureFlags = vk::SubgroupFeatureFlags::from_raw(
+    vk::SubgroupFeatureFlags::BASIC.as_raw()
+        | vk::SubgroupFeatureFlags::VOTE.as_raw()
+        | vk::SubgroupFeatureFlags::ARITHMETIC.as_raw()
+        | vk::SubgroupFeatureFlags::SHUFFLE.as_raw(),
+);
+
+fn check_semantic_floor(inputs: SemanticFloorInputs) -> Result<(), &'static str> {
+    let has_v12 = vk::api_version_major(inputs.api_version) > 1
+        || vk::api_version_minor(inputs.api_version) >= 2;
+    if !has_v12 {
+        return Err("Vulkan 1.2");
+    }
+    if !inputs.buffer_device_address {
+        return Err("bufferDeviceAddress");
+    }
+    if !inputs.vulkan_memory_model {
+        return Err("vulkanMemoryModel");
+    }
+    if !inputs.vulkan_memory_model_device_scope {
+        return Err("vulkanMemoryModelDeviceScope");
+    }
+    if !inputs.subgroup_in_compute {
+        return Err("subgroup operations in compute");
+    }
+    if !inputs
+        .subgroup_operations
+        .contains(REQUIRED_SUBGROUP_OPERATIONS)
+    {
+        return Err("basic, vote, arithmetic and shuffle subgroup operations");
+    }
+    Ok(())
 }
 
 /// Everything Seismic uses about one physical device.
@@ -432,9 +535,6 @@ pub struct DeviceInfo {
     /// accepts `VkMemoryPriorityAllocateInfoEXT` to order VRAM residency
     /// under pressure (hot state > committed weights > elastic caches).
     pub memory_priority: bool,
-    /// Whether the cooperative-matrix path is formed ([`matrix_path`], the
-    /// temporary performance rule).
-    pub matrix_path: bool,
     /// `VkPhysicalDeviceIDProperties::deviceLUID`, when `deviceLUIDValid`:
     /// the OS adapter's identity, in `LUID` memory layout.
     pub luid: Option<[u8; 8]>,
@@ -445,6 +545,8 @@ pub struct DeviceInfo {
     pub memory: MemoryLayout,
     /// The memory types the backend allocates each storage kind from.
     pub allocation: Allocation,
+    /// Optional Vulkan 1.3 core features queried above the Vulkan 1.2 semantic floor.
+    pub vulkan13: Vulkan13Capabilities,
     /// The API's answers to the property queries, which establish the
     /// device's properties ([`Description::properties`]) and hold what the
     /// properties take of them: how the subgroup is run and the FMA widths.
@@ -535,6 +637,11 @@ impl Allocation {
 }
 
 impl DeviceInfo {
+    /// Whether the device reports Vulkan 1.3 or newer.
+    pub fn is_vulkan_1_3(&self) -> bool {
+        vk::api_version_major(self.api_version) > 1
+            || vk::api_version_minor(self.api_version) >= 3
+    }
     pub fn is_gpu(&self) -> bool {
         matches!(
             self.device_type,
@@ -562,7 +669,7 @@ impl DeviceInfo {
     /// subgroup has the fixed width the `subgroup_width` property holds, and
     /// pipelines request none. Only a device meeting the floor, which
     /// requires a known width, is asked.
-    pub(crate) fn requires_subgroup_size(&self) -> bool {
+    pub fn requires_subgroup_size(&self) -> bool {
         let width = self.queried.subgroup_width.expect("a device meeting the floor has a known subgroup width");
         width == SubgroupWidth::Required32
     }
@@ -574,6 +681,19 @@ impl DeviceInfo {
         self.queried.cooperative_matrix && self.queried.cooperative_matrix_f16_16x16x16
     }
 
+    /// The `VK_KHR_shader_bfloat16` feature bits reported by the device (and
+    /// enabled when opened).
+    pub fn shader_bfloat16(&self) -> ShaderBfloat16 {
+        self.queried.shader_bfloat16
+    }
+
+    /// The subgroup-scope `VkCooperativeMatrixPropertiesKHR` tuples reported by
+    /// the physical device (with BF16 tuples included only when both
+    /// `shaderBFloat16Type` and `shaderBFloat16CooperativeMatrix` are supported).
+    pub fn cooperative_matrix_tuples(&self) -> &[CoopMatTuple] {
+        &self.queried.cooperative_matrix_tuples
+    }
+
     /// The `VK_KHR_shader_fma` widths the device reports, which opening it
     /// enables where fp32 is among them (the `fma_32` property): then
     /// `seismic_fma_rn` is bound to `OpFmaKHR`, so it is fused; otherwise it
@@ -582,11 +702,30 @@ impl DeviceInfo {
         self.queried.shader_fma
     }
 
+    /// Active driver errata workarounds for this device.
+    pub(crate) fn errata(&self) -> crate::errata::VulkanWorkarounds {
+        crate::errata::detect(&crate::errata::DriverInfo {
+            driver_id: vk::DriverId::from_raw(self.driver_id),
+            driver_version: self.driver_version,
+            vendor_id: self.vendor_id,
+            mixed_dot: self.queried.integer_dot_product_4x8_mixed_signedness_accelerated,
+        })
+    }
+
     /// The target this device, of `properties`, forms in.
     pub fn formation(&self, properties: &Properties) -> FormationTarget {
-        let merge_returns = self.driver_id == vk::DriverId::AMD_PROPRIETARY.as_raw();
-        let inline_calls = self.driver_id == vk::DriverId::MESA_RADV.as_raw();
-        let target = FormationTarget::of(properties, self.matrix_path, merge_returns, inline_calls);
+        let workarounds = crate::errata::detect(&crate::errata::DriverInfo {
+            driver_id: vk::DriverId::from_raw(self.driver_id),
+            driver_version: self.driver_version,
+            vendor_id: self.vendor_id,
+            mixed_dot: properties.mixed_dot.holds(),
+        });
+        let target = FormationTarget::of(
+            properties,
+            !workarounds.disable_cooperative_matrix_path(),
+            workarounds.merge_maximal_reconvergence_returns(),
+            workarounds.inline_calls(),
+        );
         assert!(
             target.consistent(),
             "device properties produced an inconsistent formation target: {target:?}"
@@ -654,8 +793,11 @@ struct Queried {
     shader_rounding_mode_rte_float32: bool,
     cooperative_matrix: bool,
     /// Whether the device offers the f16 x f16 -> f32 16x16x16 subgroup
-    /// shape (`matrix_shapes`).
+    /// shape (`cooperative_matrix_tuples`).
     cooperative_matrix_f16_16x16x16: bool,
+    /// Queried subgroup-scope `VkCooperativeMatrixPropertiesKHR` tuples.
+    cooperative_matrix_tuples: Vec<CoopMatTuple>,
+    shader_bfloat16: ShaderBfloat16,
     integer_dot_product_4x8_mixed_signedness_accelerated: bool,
     shader_buffer_float32_atomic_add: bool,
     shader_shared_int64_atomics: bool,
@@ -781,6 +923,11 @@ pub(crate) fn describe(
             .any(|extension| extension.as_bytes() == name.to_bytes())
     };
 
+    let mut base_props = vk::PhysicalDeviceProperties2::default();
+    unsafe { raw.get_physical_device_properties2(physical, &mut base_props) };
+    let is_vulkan_1_3 = vk::api_version_major(base_props.properties.api_version) > 1
+        || vk::api_version_minor(base_props.properties.api_version) >= 3;
+
     let mut v11 = vk::PhysicalDeviceVulkan11Properties::default();
     let mut v12 = vk::PhysicalDeviceVulkan12Properties::default();
     let mut v13 = vk::PhysicalDeviceVulkan13Properties::default();
@@ -792,8 +939,10 @@ pub(crate) fn describe(
     let has_nv_sm = has(NV_SHADER_SM_BUILTINS_EXTENSION);
     let mut properties = vk::PhysicalDeviceProperties2::default()
         .push_next(&mut v11)
-        .push_next(&mut v12)
-        .push_next(&mut v13);
+        .push_next(&mut v12);
+    if is_vulkan_1_3 {
+        properties = properties.push_next(&mut v13);
+    }
     if has_pci_bus_info {
         properties = properties.push_next(&mut pci_bus_info);
     }
@@ -810,6 +959,7 @@ pub(crate) fn describe(
     let mut atomic_float = vk::PhysicalDeviceShaderAtomicFloatFeaturesEXT::default();
     let mut cooperative = vk::PhysicalDeviceCooperativeMatrixFeaturesKHR::default();
     let mut shader_fma = ShaderFmaFeatures::default();
+    let mut shader_bfloat16 = ShaderBfloat16Features::default();
     let mut uniform_control_flow = vk::PhysicalDeviceShaderSubgroupUniformControlFlowFeaturesKHR::default();
     let mut maximal_reconvergence = vk::PhysicalDeviceShaderMaximalReconvergenceFeaturesKHR::default();
     let mut executables = vk::PhysicalDevicePipelineExecutablePropertiesFeaturesKHR::default();
@@ -819,8 +969,10 @@ pub(crate) fn describe(
     let mut f13 = vk::PhysicalDeviceVulkan13Features::default();
     let mut features = vk::PhysicalDeviceFeatures2::default()
         .push_next(&mut f11)
-        .push_next(&mut f12)
-        .push_next(&mut f13);
+        .push_next(&mut f12);
+    if is_vulkan_1_3 {
+        features = features.push_next(&mut f13);
+    }
     if has(ash::khr::workgroup_memory_explicit_layout::NAME) {
         features = features.push_next(&mut explicit);
     }
@@ -832,6 +984,9 @@ pub(crate) fn describe(
     }
     if has(SHADER_FMA_EXTENSION) {
         features = features.push_next(&mut shader_fma);
+    }
+    if has(SHADER_BFLOAT16_EXTENSION) {
+        features = features.push_next(&mut shader_bfloat16);
     }
     if has(ash::khr::shader_subgroup_uniform_control_flow::NAME) {
         features = features.push_next(&mut uniform_control_flow);
@@ -847,10 +1002,18 @@ pub(crate) fn describe(
     }
     unsafe { raw.get_physical_device_features2(physical, &mut features) };
     let core = features.features;
+    let on = |value: vk::Bool32| value == vk::TRUE;
+    let mixed_dot = on(v13.integer_dot_product4x8_bit_packed_mixed_signedness_accelerated);
+    let errata = crate::errata::detect(&crate::errata::DriverInfo {
+        driver_id: v12.driver_id,
+        driver_version: base.driver_version,
+        vendor_id: base.vendor_id,
+        mixed_dot,
+    });
     let families = unsafe { raw.get_physical_device_queue_family_properties(physical) };
     let (queue_family, dedicated_compute_queue, side_family) = select_queue_families(
         &families,
-        v12.driver_id == vk::DriverId::MESA_RADV,
+        errata.prefer_universal_compute_queue(),
     );
 
     let memory = memory_layout(&unsafe { raw.get_physical_device_memory_properties(physical) });
@@ -861,14 +1024,32 @@ pub(crate) fn describe(
         _ => DeviceType::Other,
     };
     let allocation = Allocation::of(&memory, device_type.memory_is_host());
-    let subgroup_width = SubgroupWidth::of(
-        v13.min_subgroup_size,
-        v13.max_subgroup_size,
-        v13.required_subgroup_size_stages
-            .contains(vk::ShaderStageFlags::COMPUTE),
-    );
-    let on = |value: vk::Bool32| value == vk::TRUE;
-    let mixed_dot = on(v13.integer_dot_product4x8_bit_packed_mixed_signedness_accelerated);
+    let vulkan13 = Vulkan13Capabilities {
+        synchronization2: is_vulkan_1_3 && on(f13.synchronization2),
+        maintenance4: is_vulkan_1_3 && on(f13.maintenance4),
+        pipeline_creation_cache_control: is_vulkan_1_3 && on(f13.pipeline_creation_cache_control),
+        subgroup_size_control: is_vulkan_1_3 && on(f13.subgroup_size_control),
+        compute_full_subgroups: is_vulkan_1_3 && on(f13.compute_full_subgroups),
+        shader_integer_dot_product: is_vulkan_1_3 && on(f13.shader_integer_dot_product),
+    };
+    let (subgroup_width, min_subgroup_size) = if vulkan13.subgroup_size_control
+        && v13.min_subgroup_size > 0
+    {
+        (
+            SubgroupWidth::of(
+                v13.min_subgroup_size,
+                v13.max_subgroup_size,
+                v13.required_subgroup_size_stages
+                    .contains(vk::ShaderStageFlags::COMPUTE),
+            ),
+            v13.min_subgroup_size,
+        )
+    } else {
+        (
+            SubgroupWidth::of(v11.subgroup_size, v11.subgroup_size, false),
+            v11.subgroup_size,
+        )
+    };
     let amd_compute_units = has_amd_cores
         .then(|| {
             u64::from(amd_cores.shader_engine_count)
@@ -879,12 +1060,32 @@ pub(crate) fn describe(
     let nv_shader_sm_count = has_nv_sm
         .then(|| u64::from(nv_sm.shader_sm_count))
         .filter(|&units| units > 0);
+    let queried_bfloat16 = ShaderBfloat16 {
+        bfloat16_type: on(shader_bfloat16.shader_bfloat16_type),
+        dot_product: on(shader_bfloat16.shader_bfloat16_dot_product),
+        cooperative_matrix: on(shader_bfloat16.shader_bfloat16_cooperative_matrix),
+    };
+    let cooperative_matrix_tuples = if on(cooperative.cooperative_matrix) {
+        query_coop_mat_tuples(
+            instance,
+            physical,
+            queried_bfloat16.bfloat16_type && queried_bfloat16.cooperative_matrix,
+        )
+    } else {
+        Vec::new()
+    };
+    let cooperative_matrix_f16_16x16x16 = cooperative_matrix_tuples.iter().any(|t| {
+        (t.m, t.n, t.k) == (16, 16, 16)
+            && t.a == CoopMatComponent::F16
+            && t.b == CoopMatComponent::F16
+            && t.acc == CoopMatComponent::F32
+    });
     let queried = Queried {
         device_type,
         amd_compute_units,
         nv_shader_sm_count,
         subgroup_width,
-        min_subgroup_size: v13.min_subgroup_size,
+        min_subgroup_size,
         max_compute_work_group_invocations: base.limits.max_compute_work_group_invocations,
         max_compute_shared_memory_size: base.limits.max_compute_shared_memory_size,
         max_compute_work_group_count: base.limits.max_compute_work_group_count,
@@ -893,7 +1094,9 @@ pub(crate) fn describe(
         shader_signed_zero_inf_nan_preserve_float16: on(v12.shader_signed_zero_inf_nan_preserve_float16),
         shader_rounding_mode_rte_float32: on(v12.shader_rounding_mode_rte_float32),
         cooperative_matrix: on(cooperative.cooperative_matrix),
-        cooperative_matrix_f16_16x16x16: on(cooperative.cooperative_matrix) && matrix_shapes(instance, physical),
+        cooperative_matrix_f16_16x16x16,
+        cooperative_matrix_tuples,
+        shader_bfloat16: queried_bfloat16,
         integer_dot_product_4x8_mixed_signedness_accelerated: mixed_dot,
         shader_buffer_float32_atomic_add: on(atomic_float.shader_buffer_float32_atomic_add),
         shader_shared_int64_atomics: on(f12.shader_shared_int64_atomics),
@@ -925,7 +1128,11 @@ pub(crate) fn describe(
         limits: Limits {
             max_group_count: limits.max_compute_work_group_count.map(u64::from),
             max_group_size: limits.max_compute_work_group_size.map(u64::from),
-            max_allocation_bytes: v11.max_memory_allocation_size.min(v13.max_buffer_size),
+            max_allocation_bytes: if is_vulkan_1_3 && v13.max_buffer_size > 0 {
+                v11.max_memory_allocation_size.min(v13.max_buffer_size)
+            } else {
+                v11.max_memory_allocation_size
+            },
             max_memory_allocations: limits.max_memory_allocation_count.into(),
             timestamp_period: f64::from(limits.timestamp_period),
             timestamp_valid_bits: queue_family
@@ -937,7 +1144,6 @@ pub(crate) fn describe(
         side_family,
         pipeline_statistics: executables.pipeline_executable_info == vk::TRUE,
         memory_priority: memory_priority.memory_priority == vk::TRUE,
-        matrix_path: matrix_path(base.vendor_id, mixed_dot),
         luid: (v11.device_luid_valid == vk::TRUE).then_some(v11.device_luid),
         pci: has_pci_bus_info.then_some(PciLocation {
             domain: pci_bus_info.pci_domain,
@@ -946,21 +1152,22 @@ pub(crate) fn describe(
         }),
         memory,
         allocation,
+        vulkan13,
         queried,
     };
 
-    let subgroup_operations = vk::SubgroupFeatureFlags::BASIC
-        | vk::SubgroupFeatureFlags::VOTE
-        | vk::SubgroupFeatureFlags::ARITHMETIC
-        | vk::SubgroupFeatureFlags::BALLOT
-        | vk::SubgroupFeatureFlags::SHUFFLE
-        | vk::SubgroupFeatureFlags::SHUFFLE_RELATIVE
-        | vk::SubgroupFeatureFlags::CLUSTERED
-        | vk::SubgroupFeatureFlags::QUAD;
+    let semantic_floor = check_semantic_floor(SemanticFloorInputs {
+        api_version: base.api_version,
+        buffer_device_address: on(f12.buffer_device_address),
+        vulkan_memory_model: on(f12.vulkan_memory_model),
+        vulkan_memory_model_device_scope: on(f12.vulkan_memory_model_device_scope),
+        subgroup_in_compute: v11
+            .subgroup_supported_stages
+            .contains(vk::ShaderStageFlags::COMPUTE),
+        subgroup_operations: v11.subgroup_supported_operations,
+    });
     let requirements = [
-        ("Vulkan 1.3", vk::api_version_major(base.api_version) > 1 || vk::api_version_minor(base.api_version) >= 3),
         ("a compute queue with timestamps", queue_family.is_some()),
-        ("bufferDeviceAddress", on(f12.buffer_device_address)),
         ("shaderInt64", on(core.shader_int64)),
         ("shaderInt16", on(core.shader_int16)),
         ("shaderInt8", on(f12.shader_int8)),
@@ -968,19 +1175,9 @@ pub(crate) fn describe(
         ("storageBuffer8BitAccess", on(f12.storage_buffer8_bit_access)),
         ("scalarBlockLayout", on(f12.scalar_block_layout)),
         ("timelineSemaphore", on(f12.timeline_semaphore)),
-        ("synchronization2", on(f13.synchronization2)),
-        ("maintenance4", on(f13.maintenance4)),
-        ("pipelineCreationCacheControl", on(f13.pipeline_creation_cache_control)),
-        ("vulkanMemoryModel", on(f12.vulkan_memory_model)),
-        ("vulkanMemoryModelDeviceScope", on(f12.vulkan_memory_model_device_scope)),
         ("shaderBufferInt64Atomics", on(f12.shader_buffer_int64_atomics)),
         ("shaderSubgroupExtendedTypes", on(f12.shader_subgroup_extended_types)),
-        ("shaderIntegerDotProduct", on(f13.shader_integer_dot_product)),
-        ("subgroupSizeControl", on(f13.subgroup_size_control)),
-        ("computeFullSubgroups", on(f13.compute_full_subgroups)),
         ("a requirable subgroup size of 32, or a fixed subgroup size of 32 or 64", subgroup_width.is_some()),
-        ("subgroup operations in compute", v11.subgroup_supported_stages.contains(vk::ShaderStageFlags::COMPUTE)),
-        ("basic, vote, arithmetic, ballot, shuffle, shuffle-relative, clustered and quad subgroup operations", v11.subgroup_supported_operations.contains(subgroup_operations)),
         ("VK_KHR_workgroup_memory_explicit_layout", has(FLOOR_EXTENSIONS[0])),
         ("workgroupMemoryExplicitLayout (base, 8-bit, 16-bit, scalar)", on(explicit.workgroup_memory_explicit_layout) && on(explicit.workgroup_memory_explicit_layout8_bit_access) && on(explicit.workgroup_memory_explicit_layout16_bit_access) && on(explicit.workgroup_memory_explicit_layout_scalar_block_layout)),
         ("VK_EXT_memory_budget", has(FLOOR_EXTENSIONS[1])),
@@ -1001,9 +1198,12 @@ pub(crate) fn describe(
         ("host staging memory", info.allocation.staging.is_some()),
         ("a nonzero allocation limit", info.limits.max_allocation_bytes > 0),
     ];
-    let floor = match requirements.iter().find(|(_, met)| !met) {
-        Some((missing, _)) => Err(format!("missing {missing}")),
-        None => queries_answer.map(|_| ()).map_err(|unanswered| unanswered.to_string()),
+    let floor = match semantic_floor {
+        Err(missing) => Err(format!("missing {missing}")),
+        Ok(()) => match requirements.iter().find(|(_, met)| !met) {
+            Some((missing, _)) => Err(format!("missing {missing}")),
+            None => queries_answer.map(|_| ()).map_err(|unanswered| unanswered.to_string()),
+        },
     };
     Ok(Description {
         handle: DeviceHandle { instance: instance.clone(), physical },
@@ -1081,21 +1281,110 @@ pub(crate) fn memory_layout(properties: &vk::PhysicalDeviceMemoryProperties) -> 
     }
 }
 
-/// Whether the device offers subgroup-scope 16x16x16 cooperative matrix
-/// with f16 x f16 -> f32, the one shape the kernels multiply with. (Integer
-/// shapes are not required: no kernel uses them, and NVIDIA offers s8 only
-/// as 16x16x32.)
-fn matrix_shapes(instance: &Instance, physical: vk::PhysicalDevice) -> bool {
+fn map_coop_mat_component(ty: vk::ComponentTypeKHR) -> Option<CoopMatComponent> {
+    if ty == vk::ComponentTypeKHR::FLOAT16 {
+        Some(CoopMatComponent::F16)
+    } else if ty == COMPONENT_TYPE_BFLOAT16_KHR {
+        Some(CoopMatComponent::BF16)
+    } else if ty == vk::ComponentTypeKHR::FLOAT32 {
+        Some(CoopMatComponent::F32)
+    } else if ty == vk::ComponentTypeKHR::SINT8 {
+        Some(CoopMatComponent::S8)
+    } else if ty == vk::ComponentTypeKHR::SINT32 {
+        Some(CoopMatComponent::S32)
+    } else {
+        None
+    }
+}
+
+fn filter_coop_mat_tuples(
+    shapes: &[vk::CooperativeMatrixPropertiesKHR<'_>],
+    bf16_coop_mat_supported: bool,
+) -> Vec<CoopMatTuple> {
+    // Prefer non-saturating S8×S8->S32 tuples when available on the device so
+    // a device never mixes saturating and non-saturating S8 cooperative matrix
+    // operands; if the device only exposes saturating S8×S8->S32 (e.g. Mesa
+    // RADV GFX11 16×16×16), admit it because quantized group folds satisfy
+    // `group_elems * 128 * 128 < i32::MAX` (saturation is impossible).
+    let has_nonsaturating_s8 = shapes.iter().any(|shape| {
+        shape.scope == vk::ScopeKHR::SUBGROUP
+            && shape.c_type == shape.result_type
+            && shape.saturating_accumulation == vk::FALSE
+            && map_coop_mat_component(shape.a_type) == Some(CoopMatComponent::S8)
+            && map_coop_mat_component(shape.b_type) == Some(CoopMatComponent::S8)
+            && map_coop_mat_component(shape.c_type) == Some(CoopMatComponent::S32)
+    });
+
+    let mut out = Vec::new();
+    for shape in shapes {
+        if shape.scope != vk::ScopeKHR::SUBGROUP || shape.c_type != shape.result_type {
+            continue;
+        }
+        let (Some(a), Some(b), Some(acc)) = (
+            map_coop_mat_component(shape.a_type),
+            map_coop_mat_component(shape.b_type),
+            map_coop_mat_component(shape.c_type),
+        ) else {
+            continue;
+        };
+        let is_s8_s32 = a == CoopMatComponent::S8
+            && b == CoopMatComponent::S8
+            && acc == CoopMatComponent::S32;
+        let saturating_accumulation = shape.saturating_accumulation != vk::FALSE;
+        if saturating_accumulation {
+            // Never admit saturating floating-point tuples, and never mix
+            // saturating S8 with non-saturating S8 on the same device.
+            if !is_s8_s32 || has_nonsaturating_s8 {
+                continue;
+            }
+        }
+        // Keep only wide-accumulator tuples: `acc == F32` for floating-point
+        // inputs and `acc == S32` for integer inputs. Narrow `F16`/`BF16`
+        // accumulators are neither emitted by Vulkan recipes nor numerically
+        // admissible for FP32-accumulating contractions (and Mesa RADV GFX11
+        // enumerates `F16×F16->F16` before `F16×F16->F32`).
+        let wide_acc_matches = match (a, b) {
+            (
+                CoopMatComponent::F16 | CoopMatComponent::BF16 | CoopMatComponent::F32,
+                CoopMatComponent::F16 | CoopMatComponent::BF16 | CoopMatComponent::F32,
+            ) => acc == CoopMatComponent::F32,
+            (CoopMatComponent::S8, CoopMatComponent::S8) => acc == CoopMatComponent::S32,
+            _ => false,
+        };
+        if !wide_acc_matches {
+            continue;
+        }
+        if (a == CoopMatComponent::BF16 || b == CoopMatComponent::BF16)
+            && !bf16_coop_mat_supported
+        {
+            continue;
+        }
+        let tuple = CoopMatTuple {
+            m: shape.m_size,
+            n: shape.n_size,
+            k: shape.k_size,
+            a,
+            b,
+            acc,
+            saturating_accumulation,
+        };
+        if !out.contains(&tuple) {
+            out.push(tuple);
+        }
+    }
+    out
+}
+
+/// Query all supported subgroup-scope `VkCooperativeMatrixPropertiesKHR` tuples
+/// on `physical`, gating BF16 tuples on `bf16_coop_mat_supported`.
+fn query_coop_mat_tuples(
+    instance: &Instance,
+    physical: vk::PhysicalDevice,
+    bf16_coop_mat_supported: bool,
+) -> Vec<CoopMatTuple> {
     let loader = ash::khr::cooperative_matrix::Instance::new(instance.entry(), instance.raw());
-    let supported = match unsafe { loader.get_physical_device_cooperative_matrix_properties(physical) } {
-        Ok(shapes) => Some(shapes.iter().any(|shape| {
-            shape.scope == vk::ScopeKHR::SUBGROUP
-                && (shape.m_size, shape.n_size, shape.k_size) == (16, 16, 16)
-                && shape.a_type == vk::ComponentTypeKHR::FLOAT16
-                && shape.b_type == vk::ComponentTypeKHR::FLOAT16
-                && shape.c_type == vk::ComponentTypeKHR::FLOAT32
-                && shape.result_type == vk::ComponentTypeKHR::FLOAT32
-        })),
+    let queried = match unsafe { loader.get_physical_device_cooperative_matrix_properties(physical) } {
+        Ok(shapes) => Some(filter_coop_mat_tuples(&shapes, bf16_coop_mat_supported)),
         Err(error) => {
             tracing::warn!(
                 %error,
@@ -1104,7 +1393,7 @@ fn matrix_shapes(instance: &Instance, physical: vk::PhysicalDevice) -> bool {
             None
         }
     };
-    seismic_topology::resolve(&[("VK_KHR_cooperative_matrix", &|| supported)], "default", || false).0
+    seismic_topology::resolve(&[("VK_KHR_cooperative_matrix", &|| queried.clone())], "default", Vec::new).0
 }
 
 #[cfg(test)]
@@ -1182,6 +1471,311 @@ mod tests {
             select_queue_families(&families, false),
             (Some(1), true, Some(1)),
             "non-RADV drivers should keep preferring compute-only family 1"
+        );
+    }
+
+    #[test]
+    fn filter_coop_mat_tuples_gates_bf16_and_preserves_distinct_shapes() {
+        let shapes = [
+            vk::CooperativeMatrixPropertiesKHR::default()
+                .m_size(16)
+                .n_size(16)
+                .k_size(16)
+                .a_type(vk::ComponentTypeKHR::FLOAT16)
+                .b_type(vk::ComponentTypeKHR::FLOAT16)
+                .c_type(vk::ComponentTypeKHR::FLOAT32)
+                .result_type(vk::ComponentTypeKHR::FLOAT32)
+                .scope(vk::ScopeKHR::SUBGROUP),
+            vk::CooperativeMatrixPropertiesKHR::default()
+                .m_size(16)
+                .n_size(16)
+                .k_size(16)
+                .a_type(COMPONENT_TYPE_BFLOAT16_KHR)
+                .b_type(COMPONENT_TYPE_BFLOAT16_KHR)
+                .c_type(vk::ComponentTypeKHR::FLOAT32)
+                .result_type(vk::ComponentTypeKHR::FLOAT32)
+                .scope(vk::ScopeKHR::SUBGROUP),
+            vk::CooperativeMatrixPropertiesKHR::default()
+                .m_size(16)
+                .n_size(16)
+                .k_size(32)
+                .a_type(vk::ComponentTypeKHR::SINT8)
+                .b_type(vk::ComponentTypeKHR::SINT8)
+                .c_type(vk::ComponentTypeKHR::SINT32)
+                .result_type(vk::ComponentTypeKHR::SINT32)
+                .scope(vk::ScopeKHR::SUBGROUP),
+            // Non-subgroup scope must be ignored.
+            vk::CooperativeMatrixPropertiesKHR::default()
+                .m_size(16)
+                .n_size(16)
+                .k_size(16)
+                .a_type(vk::ComponentTypeKHR::FLOAT16)
+                .b_type(vk::ComponentTypeKHR::FLOAT16)
+                .c_type(vk::ComponentTypeKHR::FLOAT32)
+                .result_type(vk::ComponentTypeKHR::FLOAT32)
+                .scope(vk::ScopeKHR::WORKGROUP),
+        ];
+
+        let without_bf16 = filter_coop_mat_tuples(&shapes, false);
+        assert_eq!(
+            without_bf16,
+            vec![
+                CoopMatTuple {
+                    m: 16,
+                    n: 16,
+                    k: 16,
+                    a: CoopMatComponent::F16,
+                    b: CoopMatComponent::F16,
+                    acc: CoopMatComponent::F32,
+                    saturating_accumulation: false,
+                },
+                CoopMatTuple {
+                    m: 16,
+                    n: 16,
+                    k: 32,
+                    a: CoopMatComponent::S8,
+                    b: CoopMatComponent::S8,
+                    acc: CoopMatComponent::S32,
+                    saturating_accumulation: false,
+                },
+            ]
+        );
+
+        let with_bf16 = filter_coop_mat_tuples(&shapes, true);
+        assert!(with_bf16.contains(&CoopMatTuple {
+            m: 16,
+            n: 16,
+            k: 16,
+            a: CoopMatComponent::BF16,
+            b: CoopMatComponent::BF16,
+            acc: CoopMatComponent::F32,
+            saturating_accumulation: false,
+        }));
+    }
+
+    #[test]
+    fn filter_coop_mat_tuples_excludes_narrow_accumulators_in_radv_order() {
+        // Exact Mesa RADV GFX11 enumeration order: narrow F16/BF16 accumulators
+        // appear before their wide F32 counterparts.
+        let radv_shapes = [
+            vk::CooperativeMatrixPropertiesKHR::default()
+                .m_size(16)
+                .n_size(16)
+                .k_size(16)
+                .a_type(vk::ComponentTypeKHR::FLOAT16)
+                .b_type(vk::ComponentTypeKHR::FLOAT16)
+                .c_type(vk::ComponentTypeKHR::FLOAT16)
+                .result_type(vk::ComponentTypeKHR::FLOAT16)
+                .scope(vk::ScopeKHR::SUBGROUP),
+            vk::CooperativeMatrixPropertiesKHR::default()
+                .m_size(16)
+                .n_size(16)
+                .k_size(16)
+                .a_type(vk::ComponentTypeKHR::FLOAT16)
+                .b_type(vk::ComponentTypeKHR::FLOAT16)
+                .c_type(vk::ComponentTypeKHR::FLOAT32)
+                .result_type(vk::ComponentTypeKHR::FLOAT32)
+                .scope(vk::ScopeKHR::SUBGROUP),
+            vk::CooperativeMatrixPropertiesKHR::default()
+                .m_size(16)
+                .n_size(16)
+                .k_size(16)
+                .a_type(COMPONENT_TYPE_BFLOAT16_KHR)
+                .b_type(COMPONENT_TYPE_BFLOAT16_KHR)
+                .c_type(COMPONENT_TYPE_BFLOAT16_KHR)
+                .result_type(COMPONENT_TYPE_BFLOAT16_KHR)
+                .scope(vk::ScopeKHR::SUBGROUP),
+            vk::CooperativeMatrixPropertiesKHR::default()
+                .m_size(16)
+                .n_size(16)
+                .k_size(16)
+                .a_type(COMPONENT_TYPE_BFLOAT16_KHR)
+                .b_type(COMPONENT_TYPE_BFLOAT16_KHR)
+                .c_type(vk::ComponentTypeKHR::FLOAT32)
+                .result_type(vk::ComponentTypeKHR::FLOAT32)
+                .scope(vk::ScopeKHR::SUBGROUP),
+            vk::CooperativeMatrixPropertiesKHR::default()
+                .m_size(16)
+                .n_size(16)
+                .k_size(16)
+                .a_type(vk::ComponentTypeKHR::SINT8)
+                .b_type(vk::ComponentTypeKHR::SINT8)
+                .c_type(vk::ComponentTypeKHR::SINT32)
+                .result_type(vk::ComponentTypeKHR::SINT32)
+                .scope(vk::ScopeKHR::SUBGROUP),
+        ];
+
+        assert_eq!(
+            filter_coop_mat_tuples(&radv_shapes, true),
+            vec![
+                CoopMatTuple {
+                    m: 16,
+                    n: 16,
+                    k: 16,
+                    a: CoopMatComponent::F16,
+                    b: CoopMatComponent::F16,
+                    acc: CoopMatComponent::F32,
+                    saturating_accumulation: false,
+                },
+                CoopMatTuple {
+                    m: 16,
+                    n: 16,
+                    k: 16,
+                    a: CoopMatComponent::BF16,
+                    b: CoopMatComponent::BF16,
+                    acc: CoopMatComponent::F32,
+                    saturating_accumulation: false,
+                },
+                CoopMatTuple {
+                    m: 16,
+                    n: 16,
+                    k: 16,
+                    a: CoopMatComponent::S8,
+                    b: CoopMatComponent::S8,
+                    acc: CoopMatComponent::S32,
+                    saturating_accumulation: false,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn filter_coop_mat_tuples_handles_saturating_accumulation_soundly() {
+        // 1. When both saturating and non-saturating S8 tuples exist, keep only
+        //    the non-saturating S8 tuple, and always reject saturating F16.
+        let mixed_shapes = [
+            vk::CooperativeMatrixPropertiesKHR::default()
+                .m_size(16)
+                .n_size(16)
+                .k_size(16)
+                .a_type(vk::ComponentTypeKHR::FLOAT16)
+                .b_type(vk::ComponentTypeKHR::FLOAT16)
+                .c_type(vk::ComponentTypeKHR::FLOAT32)
+                .result_type(vk::ComponentTypeKHR::FLOAT32)
+                .saturating_accumulation(true)
+                .scope(vk::ScopeKHR::SUBGROUP),
+            vk::CooperativeMatrixPropertiesKHR::default()
+                .m_size(16)
+                .n_size(16)
+                .k_size(32)
+                .a_type(vk::ComponentTypeKHR::SINT8)
+                .b_type(vk::ComponentTypeKHR::SINT8)
+                .c_type(vk::ComponentTypeKHR::SINT32)
+                .result_type(vk::ComponentTypeKHR::SINT32)
+                .saturating_accumulation(true)
+                .scope(vk::ScopeKHR::SUBGROUP),
+            vk::CooperativeMatrixPropertiesKHR::default()
+                .m_size(16)
+                .n_size(16)
+                .k_size(16)
+                .a_type(vk::ComponentTypeKHR::SINT8)
+                .b_type(vk::ComponentTypeKHR::SINT8)
+                .c_type(vk::ComponentTypeKHR::SINT32)
+                .result_type(vk::ComponentTypeKHR::SINT32)
+                .saturating_accumulation(false)
+                .scope(vk::ScopeKHR::SUBGROUP),
+        ];
+        assert_eq!(
+            filter_coop_mat_tuples(&mixed_shapes, true),
+            vec![CoopMatTuple {
+                m: 16,
+                n: 16,
+                k: 16,
+                a: CoopMatComponent::S8,
+                b: CoopMatComponent::S8,
+                acc: CoopMatComponent::S32,
+                saturating_accumulation: false,
+            }]
+        );
+
+        // 2. RADV GFX11 saturating-only S8×S8->S32 (16×16×16) is admitted with
+        //    `saturating_accumulation = true`, while saturating F16 is rejected.
+        let radv_sat_shapes = [
+            vk::CooperativeMatrixPropertiesKHR::default()
+                .m_size(16)
+                .n_size(16)
+                .k_size(16)
+                .a_type(vk::ComponentTypeKHR::FLOAT16)
+                .b_type(vk::ComponentTypeKHR::FLOAT16)
+                .c_type(vk::ComponentTypeKHR::FLOAT32)
+                .result_type(vk::ComponentTypeKHR::FLOAT32)
+                .saturating_accumulation(true)
+                .scope(vk::ScopeKHR::SUBGROUP),
+            vk::CooperativeMatrixPropertiesKHR::default()
+                .m_size(16)
+                .n_size(16)
+                .k_size(16)
+                .a_type(vk::ComponentTypeKHR::SINT8)
+                .b_type(vk::ComponentTypeKHR::SINT8)
+                .c_type(vk::ComponentTypeKHR::SINT32)
+                .result_type(vk::ComponentTypeKHR::SINT32)
+                .saturating_accumulation(true)
+                .scope(vk::ScopeKHR::SUBGROUP),
+        ];
+        assert_eq!(
+            filter_coop_mat_tuples(&radv_sat_shapes, true),
+            vec![CoopMatTuple {
+                m: 16,
+                n: 16,
+                k: 16,
+                a: CoopMatComponent::S8,
+                b: CoopMatComponent::S8,
+                acc: CoopMatComponent::S32,
+                saturating_accumulation: true,
+            }]
+        );
+    }
+
+    #[test]
+    fn vulkan_semantic_floor_enforces_v12_bda_vmm_and_subgroup_shuffle() {
+        let baseline = SemanticFloorInputs {
+            api_version: vk::API_VERSION_1_2,
+            buffer_device_address: true,
+            vulkan_memory_model: true,
+            vulkan_memory_model_device_scope: true,
+            subgroup_in_compute: true,
+            subgroup_operations: vk::SubgroupFeatureFlags::BASIC
+                | vk::SubgroupFeatureFlags::VOTE
+                | vk::SubgroupFeatureFlags::ARITHMETIC
+                | vk::SubgroupFeatureFlags::SHUFFLE,
+        };
+        assert_eq!(check_semantic_floor(baseline), Ok(()));
+        assert_eq!(
+            check_semantic_floor(SemanticFloorInputs {
+                api_version: vk::API_VERSION_1_1,
+                ..baseline
+            }),
+            Err("Vulkan 1.2")
+        );
+        assert_eq!(
+            check_semantic_floor(SemanticFloorInputs {
+                buffer_device_address: false,
+                ..baseline
+            }),
+            Err("bufferDeviceAddress")
+        );
+        assert_eq!(
+            check_semantic_floor(SemanticFloorInputs {
+                vulkan_memory_model: false,
+                ..baseline
+            }),
+            Err("vulkanMemoryModel")
+        );
+        assert_eq!(
+            check_semantic_floor(SemanticFloorInputs {
+                vulkan_memory_model_device_scope: false,
+                ..baseline
+            }),
+            Err("vulkanMemoryModelDeviceScope")
+        );
+        assert_eq!(
+            check_semantic_floor(SemanticFloorInputs {
+                subgroup_operations: vk::SubgroupFeatureFlags::BASIC
+                    | vk::SubgroupFeatureFlags::VOTE
+                    | vk::SubgroupFeatureFlags::ARITHMETIC,
+                ..baseline
+            }),
+            Err("basic, vote, arithmetic and shuffle subgroup operations")
         );
     }
 }

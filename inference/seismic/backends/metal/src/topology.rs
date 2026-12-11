@@ -2,6 +2,7 @@
 //! (`seismic_topology::MetalReport`).
 
 use crate::DeviceHandle;
+use objc2_metal::{MTLDevice, MTLGPUFamily};
 use seismic_lang::registry::BackendName;
 use seismic_native_target::ArtifactStore;
 use seismic_topology::{Diagnostic, HostReads, KindMemory, KindReport, MetalReport, Reach};
@@ -75,7 +76,11 @@ pub fn describe(
                 .map(seismic_lang::device::DeviceProperties::Metal);
             let admission = answers
                 .language()
-                .map(|_| ())
+                .and_then(|language| {
+                    let supports_apple7 =
+                        crate::pooled(|| handle.raw().supportsFamily(MTLGPUFamily::Apple7));
+                    crate::profile::admit_device_floor(&handle.name(), supports_apple7, language)
+                })
                 .map_err(|error| error.to_string())
                 .and_then(|()| {
                     handle

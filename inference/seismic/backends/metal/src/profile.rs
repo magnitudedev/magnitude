@@ -8,84 +8,57 @@
 
 use crate::device::MetalDevice;
 use crate::device_info::{
-    LanguageVersion, MatrixCombination, MetalFamily, MetalDeviceInfo, Properties,
+    LanguageVersion, MatrixCombination, MetalDeviceInfo, MetalFamily, Properties,
     ARGUMENT_TABLE_ENTRIES, MSL_GRID_INDEX_MAX, RESERVED_ARGUMENT_ENTRIES,
 };
-use crate::{Metal, BACKEND_REVISION};
+use crate::BACKEND_REVISION;
 use objc2::runtime::ProtocolObject;
 use objc2_foundation::{NSError, NSProcessInfo, NSString};
 use objc2_metal::{
     MTLCompileOptions, MTLComputePipelineState, MTLDevice, MTLGPUFamily, MTLLanguageVersion,
     MTLLibrary, MTLLibraryError, MTLLibraryErrorDomain, MTLMathFloatingPointFunctions, MTLMathMode,
 };
-use seismic_compiler::errors::TargetError;
-use seismic_compiler::target::{
-    assemble_device_description, CompilerRegistry, CompilerRegistryParts, DiscoveredTarget,
-    ExecutionProfileParts,
-};
-use seismic_estimator::ProfileAcquisitionMetrics;
-use seismic_ir::physical_target::{
-    DataTypeSupport, KernelAbiAllocation, KernelAbiAllocationRole, KernelAbiFootprint,
-    KernelAbiLayout, KernelAbiModel, LocalRealization, LocalRealizationPolicy,
-    NumericalEnvironment, TargetLimits, VectorSupport,
-};
-use seismic_lang::registry::{self, BackendName, RepresentationKind, REGISTRY_REVISION};
 use seismic_lang::types::DType;
-use seismic_native_target::{
-    ArtifactKey, ArtifactStore, CompatibilityIdentity, DeviceDescription, PROBES,
-};
-use sha2::{Digest, Sha256};
+use seismic_native_target::errors::TargetError;
+use seismic_native_target::{ArtifactKey, ArtifactStore, PROBES};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Instant;
-
-pub const PROBE_SUITE_REVISION: &str = "seismic-metal-probes-v2";
-
-fn addressable_resources(
-    _: &MetalDeviceInfo,
-) -> Vec<seismic_ir::physical_target::AddressableResourceClass> {
-    Vec::new()
-}
-
-/// The sealed static Metal capability registry, assembled once (§4.2).
-pub fn registry() -> &'static CompilerRegistry<Metal> {
-    static REGISTRY: OnceLock<CompilerRegistry<Metal>> = OnceLock::new();
-    REGISTRY.get_or_init(|| {
-        CompilerRegistry::assemble(CompilerRegistryParts {
-            capabilities: crate::intrinsic::registrations(),
-
-            native_launch_constraints: crate::native_launch_constraints,
-            addressable_resources,
-            emitted_intrinsics: crate::intrinsic::emitted_intrinsics(),
-        })
-    })
-}
-
-/// Acquires one coherent analytical context from the already-open production
-/// device service. Authoritative device truth is assembled before the model's
-/// required probe vocabulary is derived from it.
-pub fn open_analytical(
-    device: &MetalDevice,
-    description: std::sync::Arc<DeviceDescription<Metal>>,
-    programs: &crate::MetalPrograms,
-) -> Result<seismic_compiler::evaluation::AnalyticalEvaluationContext<Metal>, TargetError> {
-    let execution_parts =
-        crate::pooled(|| acquire_execution_parts(device, description, programs))?;
-    seismic_compiler::evaluation::AnalyticalEvaluationContext::assemble(
-        execution_parts,
-        crate::model::MetalAnalyticalModel,
-    )
-}
 
 /// The description of `device`, its capability probes' answers read from
 /// `store` and the probes run only where it lacks them ([`probe_answers`]).
 pub fn open_device(
     device: &MetalDevice,
     store: &dyn ArtifactStore,
-) -> Result<std::sync::Arc<DeviceDescription<Metal>>, TargetError> {
+) -> Result<MetalDeviceInfo, TargetError> {
     let answers = probe_answers(device.handle(), store);
-    crate::pooled(|| discover_device(device, &answers)).map(std::sync::Arc::new)
+    crate::pooled(|| discover_device(device, &answers))
+}
+
+/// Locked Metal semantic floor: `MTLGPUFamilyApple7` (Apple Silicon M1+) and
+/// Metal Shading Language 3.1.
+pub const MINIMUM_LANGUAGE_VERSION: LanguageVersion = LanguageVersion::V3_1;
+
+/// Enforce the locked Metal semantic floor (`MTLGPUFamilyApple7` + `Metal 3.1`).
+/// Capabilities above this floor (`Metal 3.2` `coherent(system)`, `Metal 4.0`
+/// NAX) are queried at runtime.
+pub(crate) fn admit_device_floor(
+    name: &str,
+    supports_apple7: bool,
+    language: LanguageVersion,
+) -> Result<(), TargetError> {
+    if !supports_apple7 {
+        return Err(TargetError::UnsupportedDevice(format!(
+            "{name}: Metal requires MTLGPUFamilyApple7 (Apple Silicon M1+)"
+        )));
+    }
+    if language < MINIMUM_LANGUAGE_VERSION {
+        return Err(TargetError::UnsupportedToolchain(format!(
+            "{name}: Metal Shading Language {} is below the Metal 3.1 baseline",
+            language.label()
+        )));
+    }
+    Ok(())
 }
 
 /// Gathers every Metal target capability and limit of one device, its probes
@@ -93,7 +66,7 @@ pub fn open_device(
 fn discover_device(
     device: &MetalDevice,
     answers: &MetalProbeAnswers,
-) -> Result<DeviceDescription<Metal>, TargetError> {
+) -> Result<MetalDeviceInfo, TargetError> {
     let handle = device.handle();
     let raw = handle.raw();
     let MetalProbeAnswers::Accepted {
@@ -105,13 +78,19 @@ fn discover_device(
         matrix_dtypes,
         matrix_combinations,
         tensor_matmul_forms,
+        tensor_int8_matmul_forms,
         tensor_headers_form: _,
     } = answers.clone()
     else {
         return Err(unsupported_language());
     };
+    admit_device_floor(
+        &handle.name(),
+        raw.supportsFamily(MTLGPUFamily::Apple7),
+        language,
+    )?;
     let size = raw.maxThreadsPerThreadgroup();
-    let specs = MetalDeviceInfo {
+    Ok(MetalDeviceInfo {
         device_name: handle.name(),
         architecture: architecture_name(raw),
         operating_system: operating_system(),
@@ -133,6 +112,7 @@ fn discover_device(
         bfloat_arithmetic,
         matrix_dtypes,
         matrix_combinations,
+        tensor_int8_matmul_forms,
         properties: properties_at(
             raw,
             thread_execution_width,
@@ -142,321 +122,7 @@ fn discover_device(
         argument_table_entries: ARGUMENT_TABLE_ENTRIES,
         reserved_argument_entries: RESERVED_ARGUMENT_ENTRIES,
         backend_revision: BACKEND_REVISION,
-    };
-    assemble_device_description(parts_from_device_info(specs), registry())
-}
-
-fn acquire_execution_parts(
-    device: &MetalDevice,
-    description: std::sync::Arc<DeviceDescription<Metal>>,
-    programs: &crate::MetalPrograms,
-) -> Result<ExecutionProfileParts<Metal>, TargetError> {
-    let total_started = Instant::now();
-    // The GPU services the device's model admits; the core services are
-    // the backend's own host and queue measurements (`services::acquire`).
-    let gpu_services = <seismic_estimator_metal::MetalService as seismic_estimator::AnalyticalService>::ALL
-        .iter()
-        .copied()
-        .filter(|service| {
-            seismic_estimator_metal::service_available(
-                description.device_info().bfloat_arithmetic,
-                description.intrinsics(),
-                *service,
-            )
-        })
-        .collect::<Vec<_>>();
-    let identity_and_limits_ns = total_started.elapsed().as_nanos() as u64;
-    let service_acquisition =
-        crate::services::acquire(device, programs, &gpu_services)?;
-    let acquisition = ProfileAcquisitionMetrics {
-        identity_and_limits_ns,
-        probe_build_ns: service_acquisition.metrics.probe_build_ns,
-        probe_execution_ns: service_acquisition.metrics.probe_execution_ns,
-        total_ns: total_started.elapsed().as_nanos() as u64,
-    };
-    Ok(ExecutionProfileParts::new(
-        description,
-        PROBE_SUITE_REVISION,
-        service_acquisition.services,
-        acquisition,
-        service_acquisition.composition,
-    ))
-}
-
-/// Metal's direct kernel argument ABI. Each typed buffer binding and each
-/// compiler-owned auxiliary table is one 64-bit resource address. Dynamic
-/// shape/layout words live in the parameter buffer and therefore do not
-/// consume additional kernel-argument bytes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct MetalKernelAbi;
-
-impl KernelAbiModel<Metal> for MetalKernelAbi {
-    fn layout(&self, kernel: &seismic_ir::kernel::Kernel<Metal>) -> KernelAbiLayout {
-        let interface = kernel.interface();
-        let entries = interface.bindings.len() as u64 + u64::from(RESERVED_ARGUMENT_ENTRIES);
-        let word_bytes =
-            u64::from(seismic_ir::physical_target::KernelWordLayout::for_kernel(kernel).total) * 8;
-        let result_bytes = interface.result_slots.len() as u64 * 8;
-        KernelAbiLayout {
-            footprint: KernelAbiFootprint {
-                bytes: entries * 8,
-                alignment: 8,
-            },
-            allocations: vec![
-                KernelAbiAllocation {
-                    role: KernelAbiAllocationRole::WordTable,
-                    bytes: word_bytes,
-                    alignment: 8,
-                },
-                KernelAbiAllocation {
-                    role: KernelAbiAllocationRole::ScalarResults,
-                    bytes: result_bytes,
-                    alignment: 8,
-                },
-            ],
-        }
-    }
-}
-
-fn limits_of(specs: &MetalDeviceInfo) -> TargetLimits {
-    TargetLimits {
-        max_workgroup_size: specs.max_threads_per_threadgroup,
-        // Device-wide ceiling on total threads per threadgroup (<= 1024),
-        // observed from a trivial compute pipeline's
-        // `maxTotalThreadsPerThreadgroup`. Concrete kernels may reflect a
-        // tighter per-pipeline bound.
-        max_workgroup_threads: specs.max_total_threads_per_threadgroup,
-        max_grid: [MSL_GRID_INDEX_MAX; 3],
-        max_workgroup_bytes: specs.properties.shared_bytes_per_group.get(),
-        // Metal exposes no authoritative private-stack capacity. Participant
-        // locals are realized as explicit invocation scratch and constrained
-        // by their global allocation topology, not by a fabricated stack
-        // limit.
-        participant_local_bytes: None,
-        max_bindings: specs.argument_table_entries - specs.reserved_argument_entries,
-        // Every Metal buffer argument is one 64-bit resource address.
-        max_argument_bytes: u64::from(ARGUMENT_TABLE_ENTRIES) * 8,
-        max_allocation_bytes: specs.max_buffer_bytes,
-        max_allocation_alignment: specs.buffer_alignment,
-        max_index_bits: 64,
-        // SIMD width is reflected from each concrete pipeline.
-        subgroup_width: None,
-    }
-}
-
-fn dtype_support_of(specs: &MetalDeviceInfo) -> DataTypeSupport {
-    let mut scalars: BTreeSet<DType> =
-        [DType::F32, DType::F16, DType::I32, DType::U32, DType::U64, DType::Bool]
-            .into_iter()
-            .collect();
-    if specs.bfloat_arithmetic {
-        scalars.insert(DType::BF16);
-    }
-    // Atomics: native 32-bit fetch operations for i32/u32 and a 32-bit
-    // compare-exchange loop for f32. Narrow elements are not advertised:
-    // updating a containing 32-bit word would require an allocation-topology
-    // padding/alignment guarantee that dense f16/bf16 storage does not own.
-    let atomics: BTreeSet<DType> = [DType::I32, DType::U32, DType::F32].into_iter().collect();
-    // Representation geometry and packed decode recipes are canonical
-    // registry definitions consumed by the shared emission layout.
-    let representations = registry::representations()
-        .iter()
-        .filter(|info| match &info.kind {
-            RepresentationKind::Dense(dtype) => scalars.contains(dtype),
-            RepresentationKind::Packed(layout) => {
-                scalars.contains(&info.decoded)
-                    && layout
-                        .planes
-                        .iter()
-                        .all(|plane| scalars.contains(&plane.storage_dtype))
-            }
-            RepresentationKind::External(_) => scalars.contains(&info.decoded),
-            // Row layouts are native-only (`ROW_LAYOUT_IS_NATIVE_ONLY`).
-            RepresentationKind::PackedRows(_) => false,
-        })
-        .map(|info| info.id)
-        .collect();
-    DataTypeSupport {
-        scalars,
-        atomics,
-        representations,
-    }
-}
-
-fn numerical_environment() -> NumericalEnvironment {
-    NumericalEnvironment {
-        // `fma` exists as an explicit single-rounded operation; implicit
-        // contraction is disabled (`#pragma clang fp contract(off)`).
-        contraction_available: true,
-        // MSL permits native FP32 arithmetic to flush denormal operands and
-        // results even in safe/no-fast-math mode. Relaxed implementations may
-        // use that native path explicitly; exact implementations are emitted
-        // through the backend's software IEEE primitive layer.
-        flush_to_zero_available: true,
-        // The `fast::` namespace sequences, admitted only through an
-        // `Approximate` math op the transfer records.
-        approximate_transcendentals: ["exp", "log", "sin", "cos", "sqrt", "rsqrt"]
-            .into_iter()
-            .collect(),
-        denormals_preserved: false,
-    }
-}
-
-fn identity_of(
-    specs: &MetalDeviceInfo,
-    limits: &TargetLimits,
-    dtypes: &DataTypeSupport,
-    numerics: &NumericalEnvironment,
-) -> CompatibilityIdentity {
-    let mut hash = Sha256::new();
-    let mut field = |tag: &'static [u8], bytes: &[u8]| {
-        hash.update((tag.len() as u32).to_le_bytes());
-        hash.update(tag);
-        hash.update((bytes.len() as u64).to_le_bytes());
-        hash.update(bytes);
-    };
-    field(b"format", b"seismic-metal-target-v1");
-    field(b"registry", REGISTRY_REVISION.as_bytes());
-    field(b"backend", specs.backend_revision.as_bytes());
-    field(b"architecture", specs.architecture.as_bytes());
-    field(b"operating-system", specs.operating_system.as_bytes());
-    field(b"unified", &[u8::from(specs.unified_memory)]);
-    field(b"language", specs.language.label().as_bytes());
-    for family in &specs.families {
-        let tag = match family {
-            MetalFamily::Metal3 => vec![0],
-            MetalFamily::Metal4 => vec![1],
-            MetalFamily::Apple(generation) => vec![2, *generation],
-            MetalFamily::Mac2 => vec![3],
-        };
-        field(b"family", &tag);
-    }
-    for value in limits.max_workgroup_size {
-        field(b"max-workgroup-axis", &value.to_le_bytes());
-    }
-    field(
-        b"max-workgroup-threads",
-        &limits.max_workgroup_threads.to_le_bytes(),
-    );
-    for value in limits.max_grid {
-        field(b"max-grid-axis", &value.to_le_bytes());
-    }
-    field(
-        b"max-workgroup-bytes",
-        &limits.max_workgroup_bytes.to_le_bytes(),
-    );
-    encode_optional_u64(
-        &mut field,
-        b"participant-local-bytes",
-        limits.participant_local_bytes,
-    );
-    field(b"max-bindings", &limits.max_bindings.to_le_bytes());
-    field(
-        b"max-argument-bytes",
-        &limits.max_argument_bytes.to_le_bytes(),
-    );
-    field(
-        b"max-allocation-bytes",
-        &limits.max_allocation_bytes.to_le_bytes(),
-    );
-    field(
-        b"max-allocation-alignment",
-        &limits.max_allocation_alignment.to_le_bytes(),
-    );
-    field(b"max-index-bits", &limits.max_index_bits.to_le_bytes());
-    encode_optional_u32(&mut field, b"subgroup-width", limits.subgroup_width);
-    for dtype in &dtypes.scalars {
-        field(b"scalar", &[dtype_tag(*dtype)]);
-    }
-    for dtype in &dtypes.atomics {
-        field(b"atomic", &[dtype_tag(*dtype)]);
-    }
-    for representation in &dtypes.representations {
-        field(
-            b"representation",
-            registry::representation_info(*representation)
-                .name
-                .as_bytes(),
-        );
-    }
-    field(b"contraction", &[u8::from(numerics.contraction_available)]);
-    field(b"ftz", &[u8::from(numerics.flush_to_zero_available)]);
-    field(b"denormals", &[u8::from(numerics.denormals_preserved)]);
-    for name in &numerics.approximate_transcendentals {
-        field(b"approximate", name.as_bytes());
-    }
-    for dtype in &specs.scalar_collective_dtypes {
-        field(b"collective-dtype", &[dtype_tag(*dtype)]);
-    }
-    field(b"bfloat", &[u8::from(specs.bfloat_arithmetic)]);
-    for dtype in &specs.matrix_dtypes {
-        field(b"matrix-dtype", &[dtype_tag(*dtype)]);
-    }
-    for combination in &specs.matrix_combinations {
-        field(
-            b"matrix-combination",
-            &[
-                dtype_tag(combination.accumulator),
-                dtype_tag(combination.left),
-                dtype_tag(combination.right),
-            ],
-        );
-    }
-    CompatibilityIdentity {
-        backend: BackendName::Metal,
-        backend_revision: BACKEND_REVISION,
-        hardware: format!("{} ({})", specs.device_name, specs.architecture),
-        driver: format!(
-            "{};registry-id={}",
-            specs.operating_system, specs.registry_id
-        ),
-        toolchain: format!(
-            "metal-compiler/{};msl-{}",
-            specs.operating_system,
-            specs.language.label()
-        ),
-        fingerprint: hash.finalize().into(),
-    }
-}
-
-fn dtype_tag(dtype: DType) -> u8 {
-    match dtype {
-        DType::F32 => 0,
-        DType::F16 => 1,
-        DType::BF16 => 2,
-        DType::I32 => 3,
-        DType::U32 => 4,
-        DType::Bool => 5,
-        DType::U64 => 6,
-    }
-}
-
-fn encode_optional_u64(
-    field: &mut impl FnMut(&'static [u8], &[u8]),
-    tag: &'static [u8],
-    value: Option<u64>,
-) {
-    match value {
-        Some(value) => {
-            field(tag, &[1]);
-            field(tag, &value.to_le_bytes());
-        }
-        None => field(tag, &[0]),
-    }
-}
-
-fn encode_optional_u32(
-    field: &mut impl FnMut(&'static [u8], &[u8]),
-    tag: &'static [u8],
-    value: Option<u32>,
-) {
-    match value {
-        Some(value) => {
-            field(tag, &[1]);
-            field(tag, &value.to_le_bytes());
-        }
-        None => field(tag, &[0]),
-    }
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -555,6 +221,9 @@ pub enum MetalProbeAnswers {
         /// Whether a tensor-operation `matmul2d` forms a pipeline
         /// (`seismic_lang::device::metal`'s `tensor_matmul_forms`).
         tensor_matmul_forms: bool,
+        /// Whether a Metal 4 NAX `S8 x S8 -> S32` (`32x32x32`) `matmul2d`
+        /// forms a compute pipeline on this GPU.
+        tensor_int8_matmul_forms: bool,
         /// Whether the compiler forms the tensor-operation types and
         /// cooperative destinations (Metal 4), whatever the GPU executes.
         tensor_headers_form: bool,
@@ -664,6 +333,8 @@ impl MetalProbeAnswers {
         }
         let metal4 = language >= LanguageVersion::V4_0;
         let tensor_matmul_forms = metal4 && forms(language, "seismic_tensor_probe", TENSOR_PROBE, true);
+        let tensor_int8_matmul_forms = tensor_matmul_forms
+            && forms(language, "seismic_tensor_int8_probe", TENSOR_INT8_PROBE, true);
         let tensor_headers_form =
             metal4 && forms(language, "seismic_tensor_headers", TENSOR_HEADERS_PROBE, false);
         let axis_max = {
@@ -697,6 +368,7 @@ impl MetalProbeAnswers {
             matrix_dtypes,
             matrix_combinations,
             tensor_matmul_forms,
+            tensor_int8_matmul_forms,
             tensor_headers_form,
         };
         (answers, not_run)
@@ -797,19 +469,17 @@ static PROBE_MISSES: AtomicU64 = AtomicU64::new(0);
 
 fn unsupported_language() -> TargetError {
     TargetError::UnsupportedToolchain(
-        "the Metal compiler accepts none of the language versions this backend emits".into(),
+        "the Metal compiler does not support the Metal 3.1 baseline".into(),
     )
 }
 
-/// The language versions the backend emits, highest first.
-const LANGUAGE_VERSIONS: [LanguageVersion; 7] = [
+/// The language versions the backend emits (Metal 3.1 baseline and newer),
+/// highest first.
+const LANGUAGE_VERSIONS: [LanguageVersion; 4] = [
     LanguageVersion::V4_1,
     LanguageVersion::V4_0,
     LanguageVersion::V3_2,
     LanguageVersion::V3_1,
-    LanguageVersion::V3_0,
-    LanguageVersion::V2_4,
-    LanguageVersion::V2_3,
 ];
 
 /// How one probe came out.
@@ -1042,6 +712,21 @@ const TENSOR_PROBE: &str = "#include <metal_tensor>\n#include <MetalPerformanceP
      for (uint16_t i = 0; i < acc.get_capacity(); ++i) if (acc.is_valid_element(i)) acc[i] = 0.0f; \
      op.run(ta, tb, acc); acc.store(tc); }\n";
 
+/// A Metal 4 NAX `32x32x32` `int8_t x int8_t -> int32_t` `matmul2d` probe:
+/// forms a compute pipeline only on Apple10+ NAX GPUs supporting native INT8
+/// matrix acceleration.
+const TENSOR_INT8_PROBE: &str = "#include <metal_tensor>\n#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\n\
+     kernel void seismic_tensor_int8_probe(device int8_t* a [[buffer(0)]], device int32_t* c [[buffer(1)]], uint t [[thread_index_in_threadgroup]]) { \
+     threadgroup int8_t b[1024]; b[t % 1024] = int8_t(t); threadgroup_barrier(mem_flags::mem_threadgroup); \
+     auto ta = tensor<device int8_t, dextents<int32_t, 2>, tensor_inline>(a, dextents<int32_t, 2>(32, 32)); \
+     auto tb = tensor<threadgroup int8_t, dextents<int32_t, 2>, tensor_inline>(b, dextents<int32_t, 2>(32, 32)); \
+     auto tc = tensor<device int32_t, dextents<int32_t, 2>, tensor_inline>(c, dextents<int32_t, 2>(32, 32)); \
+     constexpr auto d = mpp::tensor_ops::matmul2d_descriptor(32, 32, 32, false, true, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate); \
+     mpp::tensor_ops::matmul2d<d, execution_simdgroups<1>> op; \
+     auto acc = op.get_destination_cooperative_tensor<decltype(ta), decltype(tb), int32_t>(); \
+     for (uint16_t i = 0; i < acc.get_capacity(); ++i) if (acc.is_valid_element(i)) acc[i] = 0; \
+     op.run(ta, tb, acc); acc.store(tc); }\n";
+
 /// Tensor-operation types and a cooperative destination, compiled only:
 /// whether the compiler forms them, whatever the GPU executes.
 const TENSOR_HEADERS_PROBE: &str = "#include <metal_tensor>\n\
@@ -1054,30 +739,70 @@ const TENSOR_HEADERS_PROBE: &str = "#include <metal_tensor>\n\
      auto acc = op.get_destination_cooperative_tensor<tile, tile, float>(); \
      out[0] = float(acc.get_capacity()); }\n";
 
-/// Pure target assembly from a complete immutable description. No device
-/// opening, native compilation, or timing acquisition occurs here.
-pub fn device_description_from_device_info(
-    specs: MetalDeviceInfo,
-) -> Result<DeviceDescription<Metal>, TargetError> {
-    assemble_device_description(parts_from_device_info(specs), registry())
-}
-fn parts_from_device_info(specs: MetalDeviceInfo) -> DiscoveredTarget<Metal> {
-    let limits = limits_of(&specs);
-    let dtypes = dtype_support_of(&specs);
-    let numerics = numerical_environment();
-    let identity = identity_of(&specs, &limits, &dtypes, &numerics);
-    DiscoveredTarget {
-        identity,
-        limits,
-        dtypes,
-        vectors: VectorSupport::default(),
-        numerics,
-        device_info: specs,
-        kernel_abi: MetalKernelAbi,
-        local_realization: LocalRealizationPolicy {
-            workgroup: LocalRealization::NativeDynamic,
-            participant: LocalRealization::InvocationScratchPerParticipant,
-            register: LocalRealization::InvocationScratchPerParticipant,
-        },
+#[cfg(test)]
+mod probe_tests {
+    use super::*;
+
+    #[test]
+    fn tensor_int8_probe_targets_32x32x32_s8_s8_s32_nax_matmul2d() {
+        assert!(TENSOR_INT8_PROBE.contains("seismic_tensor_int8_probe"));
+        assert!(TENSOR_INT8_PROBE.contains("device int8_t*"));
+        assert!(TENSOR_INT8_PROBE.contains("threadgroup int8_t b[1024]"));
+        assert!(TENSOR_INT8_PROBE.contains("matmul2d_descriptor(32, 32, 32,"));
+        assert!(TENSOR_INT8_PROBE.contains("int32_t>()"));
+    }
+
+    #[test]
+    fn metal_probe_answers_roundtrip_tensor_int8_matmul_forms() {
+        let answers = MetalProbeAnswers::Accepted {
+            language: LanguageVersion::V4_0,
+            max_total_threads_per_threadgroup: 1024,
+            thread_execution_width: 32,
+            scalar_collective_dtypes: BTreeSet::new(),
+            bfloat_arithmetic: true,
+            matrix_dtypes: BTreeSet::new(),
+            matrix_combinations: BTreeSet::new(),
+            tensor_matmul_forms: true,
+            tensor_int8_matmul_forms: true,
+            tensor_headers_form: true,
+        };
+        let bytes = serde_json::to_vec(&answers).expect("serialize probe answers");
+        let decoded: MetalProbeAnswers =
+            serde_json::from_slice(&bytes).expect("deserialize probe answers");
+        assert_eq!(decoded, answers);
+    }
+
+    #[test]
+    fn metal_semantic_floor_enforces_apple7_and_metal3_1() {
+        // Non-Apple7 GPUs (e.g. Intel/AMD Mac) are rejected.
+        let err = admit_device_floor("AMD Radeon Pro", false, LanguageVersion::V3_2).unwrap_err();
+        assert!(
+            matches!(&err, TargetError::UnsupportedDevice(msg) if msg.contains("MTLGPUFamilyApple7")),
+            "{err:?}"
+        );
+        // Language versions below Metal 3.1 are rejected.
+        for old in [
+            LanguageVersion::V2_3,
+            LanguageVersion::V2_4,
+            LanguageVersion::V3_0,
+        ] {
+            let err = admit_device_floor("Apple M1", true, old).unwrap_err();
+            assert!(
+                matches!(&err, TargetError::UnsupportedToolchain(msg) if msg.contains("Metal 3.1")),
+                "{err:?}"
+            );
+        }
+        // Apple7 + Metal 3.1/3.2/4.0/4.1 are admitted.
+        for ok in [
+            LanguageVersion::V3_1,
+            LanguageVersion::V3_2,
+            LanguageVersion::V4_0,
+            LanguageVersion::V4_1,
+        ] {
+            admit_device_floor("Apple M1", true, ok).unwrap();
+        }
+        assert_eq!(LANGUAGE_VERSIONS.last(), Some(&LanguageVersion::V3_1));
     }
 }
+
+

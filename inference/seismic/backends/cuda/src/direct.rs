@@ -7,9 +7,9 @@ use crate::driver::{self, DriverError, Event, Handle, JitError, Module};
 use crate::executor::Device;
 use crate::nvrtc::NvrtcError;
 use crate::peer::{BatchOpKind, PeerFunction};
-use seismic_compiler::direct_launch::{DirectLaunchRequest, LaunchGrid, ValidatedLaunch};
-use seismic_compiler::errors::ExecutionError;
-use seismic_compiler::graph_cost::GraphCensus;
+use seismic_native_target::direct_launch::{DirectLaunchRequest, LaunchGrid, ValidatedLaunch};
+use seismic_native_target::errors::ExecutionError;
+use seismic_native_target::graph_cost::GraphCensus;
 use seismic_native_target::{NativeCompilationError, ProgramStatistic, StatisticValue};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -287,19 +287,32 @@ pub struct DagToken {
     id: driver::DagNodeId,
 }
 
-/// Quarantine for CUDA `GraphExec` executables whose submission ended without
-/// a completion fence or synchronization, ensuring `cuGraphExecDestroy` never
-/// tears down an executable still in flight on the GPU.
-static QUARANTINED_EXECS: Mutex<Vec<Arc<GraphExecOwner>>> = Mutex::new(Vec::new());
+/// Quarantine for CUDA `GraphExec` executables and loaded module owners whose
+/// submission ended without a completion fence or synchronization, ensuring
+/// `cuGraphExecDestroy` and `cuModuleUnload` never tear down resources still
+/// in flight on the GPU.
+static QUARANTINED_OWNERS: Mutex<Vec<Arc<dyn std::any::Any + Send + Sync>>> =
+    Mutex::new(Vec::new());
 
-fn quarantine_execs(execs: Vec<Arc<GraphExecOwner>>) {
-    if execs.is_empty() {
+pub(crate) fn quarantine_owners(
+    owners: impl IntoIterator<Item = Arc<dyn std::any::Any + Send + Sync>>,
+) {
+    let mut iter = owners.into_iter().peekable();
+    if iter.peek().is_none() {
         return;
     }
-    let mut q = QUARANTINED_EXECS
+    let mut q = QUARANTINED_OWNERS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    q.extend(execs);
+    q.extend(iter);
+}
+
+fn quarantine_execs(execs: Vec<Arc<GraphExecOwner>>) {
+    quarantine_owners(
+        execs
+            .into_iter()
+            .map(|exec| exec as Arc<dyn std::any::Any + Send + Sync>),
+    );
 }
 
 /// A non-empty launch checked against its function and in driver form.
@@ -449,7 +462,9 @@ impl FormedLaunch {
 /// retired dynamic allocation never remains referenced inside `CUgraphExec`.
 struct GraphNode {
     placeholder: FormedLaunch,
+    placeholder_module: Arc<Module>,
     launch: FormedLaunch,
+    module: Arc<Module>,
     enabled: bool,
 }
 
@@ -882,12 +897,22 @@ impl DirectExternalOp {
 
     /// Structural tag `(kind_tag, subcount)` included in a graph's layout key
     /// so graphs with different external-op structures never collide.
-    pub fn structure_key(&self) -> (u64, u64) {
+    /// Structural key for `Replays` graph-caching: `(kind_tag, subcount, fn_identity)`.
+    ///
+    /// For `Kernel` nodes, `fn_identity` carries the exact `CUfunction` handle so
+    /// two submissions with different kernels (even with the same parameter count)
+    /// NEVER share a `CUgraphExec` or mutate `CUfunction` in place via
+    /// `cuGraphExecKernelNodeSetParams`.
+    pub fn structure_key(&self) -> (u64, u64, u64) {
         match &self.inner {
-            DirectExternalOpInner::BatchMemOp(ops) => (1, ops.len() as u64),
-            DirectExternalOpInner::Kernel { param_offsets, .. } => (2, param_offsets.len() as u64),
-            DirectExternalOpInner::MemcpyDtoH { .. } => (3, 1),
-            DirectExternalOpInner::MemcpyHtoD { .. } => (4, 1),
+            DirectExternalOpInner::BatchMemOp(ops) => (1, ops.len() as u64, 0),
+            DirectExternalOpInner::Kernel {
+                function,
+                param_offsets,
+                ..
+            } => (2, param_offsets.len() as u64, function.raw() as usize as u64),
+            DirectExternalOpInner::MemcpyDtoH { .. } => (3, 1, 0),
+            DirectExternalOpInner::MemcpyHtoD { .. } => (4, 1, 0),
         }
     }
 
@@ -1394,13 +1419,36 @@ impl DirectGraphBuilder {
     /// device work ([`DirectLaunch::is_empty`]). The argument values are
     /// copied into the graph.
     pub fn launch(&mut self, launch: &DirectLaunch<'_>, after: &[usize], enabled: bool) -> Result<(), ExecutionError> {
+        self.launch_with_pdl(launch, after, true, enabled)
+    }
+
+    pub fn launch_with_pdl(
+        &mut self,
+        launch: &DirectLaunch<'_>,
+        after: &[usize],
+        allow_programmatic: bool,
+        enabled: bool,
+    ) -> Result<(), ExecutionError> {
         let mut formed = FormedLaunch::form(&self.device, launch, enabled)?;
         let mut parameters = formed.parameters();
         let node = formed.node(&mut parameters);
-        self.graph.push_kernel(&node, formed.edge, after).map_err(|error| self.driver_error(0, error))?;
-        self.nodes.push(GraphNode { placeholder: formed.clone(), launch: formed, enabled });
+        let edge = if allow_programmatic {
+            formed.edge
+        } else {
+            driver::Edge::Complete
+        };
+        self.graph.push_kernel(&node, edge, after).map_err(|error| self.driver_error(0, error))?;
+        let module_owner = Arc::clone(&launch.module.module) as Arc<dyn std::any::Any + Send + Sync>;
+        self.retain_owner(&module_owner);
+        self.nodes.push(GraphNode {
+            placeholder: formed.clone(),
+            placeholder_module: Arc::clone(&launch.module.module),
+            launch: formed,
+            module: Arc::clone(&launch.module.module),
+            enabled,
+        });
         // Its memory follows no parameter byte
-        // (`seismic_compiler::graph_cost::argument_bytes`).
+        // (`seismic_native_target::graph_cost::argument_bytes`).
         self.count_launch()
     }
 
@@ -1422,10 +1470,14 @@ impl DirectGraphBuilder {
             .graph
             .push_kernel_deps(&node, formed.edge, after, &dep_ids, allow_programmatic)
             .map_err(|error| self.driver_error(0, error))?;
+        let module_owner = Arc::clone(&launch.module.module) as Arc<dyn std::any::Any + Send + Sync>;
+        self.retain_owner(&module_owner);
         let index = self.nodes.len();
         self.nodes.push(GraphNode {
             placeholder: formed.clone(),
+            placeholder_module: Arc::clone(&launch.module.module),
             launch: formed,
+            module: Arc::clone(&launch.module.module),
             enabled,
         });
         self.count_launch()?;
@@ -1478,6 +1530,7 @@ impl DirectGraphBuilder {
             nodes: self.nodes,
             words: self.words,
             external_ops: self.external_ops,
+            rebound_owners: std::sync::OnceLock::from(None),
             host_gated: self.host_gated,
             census,
         })
@@ -1534,6 +1587,13 @@ pub struct DirectGraph {
     words: Vec<WordNode>,
     /// Each external op node as the executable binds it now.
     external_ops: Vec<DirectExternalOp>,
+    /// Lazily materialized snapshot of currently bound module / external-kernel
+    /// owners whenever `bind`, `bind_external_op`, or `set_enabled` changes a
+    /// node's owner after instantiation. Invalidated in O(1) on owner change
+    /// and computed at most once in O(N) on the next replay, then cloned (O(1)
+    /// Arc bump) onto replaying submissions so newly bound modules outlive
+    /// every replay even if `DirectGraph` is later rebound or dropped.
+    rebound_owners: std::sync::OnceLock<Option<Arc<Vec<Arc<dyn std::any::Any + Send + Sync>>>>>,
     /// Whether this graph waits on a host signal (via `WordKind::Wait` or an
     /// in-kernel spinning `TimelineNode::Park`).
     host_gated: bool,
@@ -1645,10 +1705,45 @@ impl DirectGraph {
                 let mut parameters = formed.parameters();
                 let params = formed.node(&mut parameters);
                 self.exec.raw().set_kernel(self.graph.node(node), &params).map_err(submission)?;
+                let module_changed = !Arc::ptr_eq(&current.module, &launch.module.module);
                 current.launch = formed;
+                if module_changed {
+                    current.module = Arc::clone(&launch.module.module);
+                    self.rebound_owners.take();
+                }
             }
         }
         self.set_enabled(node, enabled)
+    }
+
+    fn rebound_owners(&self) -> Option<&Arc<Vec<Arc<dyn std::any::Any + Send + Sync>>>> {
+        self.rebound_owners
+            .get_or_init(|| {
+                let mut seen = std::collections::HashSet::with_capacity(
+                    self.nodes.len().min(64) + self.external_ops.len(),
+                );
+                let mut owners: Vec<Arc<dyn std::any::Any + Send + Sync>> = Vec::new();
+                let mut push_unique = |owner: Arc<dyn std::any::Any + Send + Sync>| {
+                    let ptr = Arc::as_ptr(&owner) as *const () as usize;
+                    if seen.insert(ptr) {
+                        owners.push(owner);
+                    }
+                };
+                for node in &self.nodes {
+                    push_unique(Arc::clone(&node.module) as Arc<dyn std::any::Any + Send + Sync>);
+                }
+                for op in &self.external_ops {
+                    if let DirectExternalOpInner::Kernel { _owner, .. } = &op.inner {
+                        push_unique(Arc::clone(_owner));
+                    }
+                }
+                if owners.is_empty() {
+                    None
+                } else {
+                    Some(Arc::new(owners))
+                }
+            })
+            .as_ref()
     }
 
     /// The graph's external-op nodes ([`DirectGraphBuilder::external_op`]).
@@ -1685,6 +1780,13 @@ impl DirectGraph {
                 param_offsets,
                 ..
             } => {
+                assert!(
+                    matches!(
+                        &current.inner,
+                        DirectExternalOpInner::Kernel { function: prev, .. } if prev == function
+                    ),
+                    "external CUDA Kernel node rebinding must never mutate CUfunction in place on an instantiated CUgraphExec"
+                );
                 DirectExternalOp::with_kernel_params(
                     *function,
                     *grid,
@@ -1719,7 +1821,18 @@ impl DirectGraph {
                     .map_err(submission)?;
             }
         }
+        let owner_changed = match (&current.inner, &op.inner) {
+            (
+                DirectExternalOpInner::Kernel { _owner: prev, .. },
+                DirectExternalOpInner::Kernel { _owner: next, .. },
+            ) => !Arc::ptr_eq(prev, next),
+            (_, DirectExternalOpInner::Kernel { .. }) => true,
+            _ => false,
+        };
         *current = op.clone();
+        if owner_changed {
+            self.rebound_owners.take();
+        }
         Ok(())
     }
 
@@ -1840,8 +1953,14 @@ impl DirectGraph {
                 .raw()
                 .set_kernel(self.graph.node(node), &params)
                 .map_err(submission)?;
+            let module_changed = !Arc::ptr_eq(&current.module, &current.placeholder_module);
             current.launch = restored;
+            if module_changed {
+                current.module = Arc::clone(&current.placeholder_module);
+                self.rebound_owners.take();
+            }
         }
+        let current = &mut self.nodes[node];
         if enabled != current.enabled {
             self.exec.raw().set_enabled(self.graph.node(node), enabled).map_err(submission)?;
             current.enabled = enabled;
@@ -2023,42 +2142,12 @@ impl Stamps {
     }
 }
 
-/// Synchronizes its stream on drop when device work was enqueued on it and
-/// not handed off to a [`DirectSubmission`].
-struct BatchFence {
-    stream: Option<Arc<driver::Stream>>,
-}
-
-impl BatchFence {
-    fn idle() -> Self {
-        Self { stream: None }
-    }
-
-    fn arm(&mut self, stream: &Arc<driver::Stream>) {
-        if self.stream.is_none() {
-            self.stream = Some(Arc::clone(stream));
-        }
-    }
-
-    fn disarm(mut self) {
-        self.stream = None;
-    }
-}
-
-impl Drop for BatchFence {
-    fn drop(&mut self) {
-        if let Some(stream) = &self.stream {
-            let _ = stream.synchronize();
-        }
-    }
-}
-
 /// Launches issued in order on one of the device's native streams. The
 /// stream orders each launch after the previous one's writes.
 pub struct DirectBatch {
-    /// Declared first so an uncommitted drop synchronizes `stream` before
-    /// `start`, `marks`, `stream`, or `device` drop.
-    fence: BatchFence,
+    /// True once device work has been enqueued on `stream` and not yet handed
+    /// off to a [`DirectSubmission`] or disarmed via [`Self::disarm`].
+    fence_armed: bool,
     device: Device,
     stream: Arc<driver::Stream>,
     /// Start event recorded before the batch's work when timing is observed;
@@ -2076,6 +2165,10 @@ pub struct DirectBatch {
     /// [`DirectSubmission`] so every `CUgraphExec` outlives its in-flight
     /// execution (or is quarantined on an unfenced failure).
     replayed: Vec<Arc<GraphExecOwner>>,
+    /// Loaded module and external-kernel owners referenced by direct launches,
+    /// external ops, or rebound graph replays in this batch, transferred to
+    /// [`DirectSubmission`] (or quarantined on an unfenced failure).
+    retained_owners: Vec<Arc<dyn std::any::Any + Send + Sync>>,
     /// Active host-gated flight permit acquired for direct (non-graphed)
     /// launches that park on a host signal in this batch; deferred onto the
     /// batch's end event on [`Self::end`].
@@ -2083,9 +2176,25 @@ pub struct DirectBatch {
     /// True once this batch has issued or been marked for any host-gated work
     /// (direct `wait_word`, `mark_host_gated`, or replayed `graph.is_host_gated()`),
     /// persisting even after per-op/per-replay `self.host_gated` guards are
-    /// deferred onto stream events so commit/abandon never calls
+    /// deferred onto stream events so commit/abandon/drop never calls
     /// `stream.synchronize()` behind a parked graph.
     has_host_gated_work: bool,
+}
+
+impl Drop for DirectBatch {
+    fn drop(&mut self) {
+        if !self.fence_armed {
+            return;
+        }
+        // Never synchronize a stream that has host-gated work (the gate may
+        // never open on early `?` or unwind), and never drop in-flight graph
+        // executables or module owners if synchronization is skipped or fails.
+        if self.has_host_gated_work || self.stream.synchronize().is_err() {
+            quarantine_execs(std::mem::take(&mut self.replayed));
+            quarantine_owners(std::mem::take(&mut self.retained_owners));
+            std::mem::forget(self.host_gated.take());
+        }
+    }
 }
 
 impl DirectBatch {
@@ -2098,13 +2207,14 @@ impl DirectBatch {
             .acquire_timed(device.context())
             .map_err(submission)?;
         Ok(Self {
-            fence: BatchFence::idle(),
+            fence_armed: false,
             device: device.clone(),
             stream,
             start: Some(start),
             started: false,
             marks: None,
             replayed: Vec::new(),
+            retained_owners: Vec::new(),
             host_gated: None,
             has_host_gated_work: false,
         })
@@ -2115,13 +2225,14 @@ impl DirectBatch {
     pub fn unobserved(device: &Device, stream: crate::NativeStream) -> Result<Self, ExecutionError> {
         let stream = device.native_stream(stream).clone();
         Ok(Self {
-            fence: BatchFence::idle(),
+            fence_armed: false,
             device: device.clone(),
             stream,
             start: None,
             started: true,
             marks: None,
             replayed: Vec::new(),
+            retained_owners: Vec::new(),
             host_gated: None,
             has_host_gated_work: false,
         })
@@ -2132,13 +2243,14 @@ impl DirectBatch {
     /// tracked by the caller's own stream fence/signal.
     pub(crate) fn on_stream(device: &Device, stream: Arc<driver::Stream>) -> Self {
         Self {
-            fence: BatchFence::idle(),
+            fence_armed: false,
             device: device.clone(),
             stream,
             start: None,
             started: true,
             marks: None,
             replayed: Vec::new(),
+            retained_owners: Vec::new(),
             host_gated: None,
             has_host_gated_work: false,
         }
@@ -2146,9 +2258,31 @@ impl DirectBatch {
 
     /// Disarm the drop fence once all launches have been enqueued onto a
     /// caller-owned stream whose lifetime and completion fence are managed
-    /// externally (e.g. `TransferQueue`).
-    pub fn disarm(self) {
-        self.fence.disarm();
+    /// externally (e.g. `TransferQueue`), returning all retained graph and
+    /// module owners for the caller to hold until stream completion.
+    pub fn disarm(mut self) -> Vec<Arc<dyn std::any::Any + Send + Sync>> {
+        assert!(
+            !self.has_host_gated_work && self.host_gated.is_none(),
+            "DirectBatch::disarm precondition: stream-owned batches cannot contain host-gated work"
+        );
+        self.fence_armed = false;
+        let mut owners = std::mem::take(&mut self.retained_owners);
+        owners.extend(
+            std::mem::take(&mut self.replayed)
+                .into_iter()
+                .map(|exec| exec as Arc<dyn std::any::Any + Send + Sync>),
+        );
+        owners
+    }
+
+    fn retain_owner(&mut self, owner: Arc<dyn std::any::Any + Send + Sync>) {
+        if !self
+            .retained_owners
+            .iter()
+            .any(|existing| Arc::ptr_eq(existing, &owner))
+        {
+            self.retained_owners.push(owner);
+        }
     }
 
     /// Acquire a host-gated flight permit for this batch before issuing direct
@@ -2175,7 +2309,7 @@ impl DirectBatch {
         if !self.started {
             if let Some(ref start) = self.start {
                 start.record(&self.stream).map_err(submission)?;
-                self.fence.arm(&self.stream);
+                self.fence_armed = true;
             }
             self.started = true;
         }
@@ -2208,7 +2342,7 @@ impl DirectBatch {
         // was recorded on its producing stream before this call.
         let status = unsafe { context.enqueue().stream_wait_event(self.stream.raw(), event.raw()) };
         context.driver.check(status, "cross-stream wait").map_err(submission)?;
-        self.fence.arm(&self.stream);
+        self.fence_armed = true;
         Ok(())
     }
 
@@ -2257,7 +2391,9 @@ impl DirectBatch {
         driver
             .check(status, "native kernel launch")
             .map_err(submission)?;
-        self.fence.arm(&self.stream);
+        drop(_current);
+        self.retain_owner(Arc::clone(&launch.module.module) as Arc<dyn std::any::Any + Send + Sync>);
+        self.fence_armed = true;
         Ok(())
     }
 
@@ -2278,7 +2414,7 @@ impl DirectBatch {
         // context, which the caller keeps until the batch completes.
         let status = unsafe { context.enqueue().memcpy_device_async(destination, source, count, self.stream.raw()) };
         context.driver.check(status, "device copy").map_err(submission)?;
-        self.fence.arm(&self.stream);
+        self.fence_armed = true;
         Ok(())
     }
 
@@ -2305,7 +2441,7 @@ impl DirectBatch {
         // `destination` for `count` bytes until the batch completes.
         let status = unsafe { context.enqueue().upload_async(destination, source.cast(), count, self.stream.raw()) };
         context.driver.check(status, "host-to-device copy").map_err(submission)?;
-        self.fence.arm(&self.stream);
+        self.fence_armed = true;
         Ok(())
     }
 
@@ -2325,7 +2461,7 @@ impl DirectBatch {
             // SAFETY: a word of a live device allocation of this context.
             let status = unsafe { context.enqueue().memset_d32_async(destination + offset, half, 1, self.stream.raw()) };
             context.driver.check(status, "device word write").map_err(submission)?;
-            self.fence.arm(&self.stream);
+            self.fence_armed = true;
         }
         Ok(())
     }
@@ -2335,7 +2471,7 @@ impl DirectBatch {
     pub fn stamp(&mut self, stamps: &Stamps, mark: usize) -> Result<(), ExecutionError> {
         self.ensure_started()?;
         stamps.events[mark].record(&self.stream).map_err(submission)?;
-        self.fence.arm(&self.stream);
+        self.fence_armed = true;
         Ok(())
     }
 
@@ -2422,7 +2558,7 @@ impl DirectBatch {
             .driver
             .check(status, "stream memory operation")
             .map_err(submission)?;
-        self.fence.arm(&self.stream);
+        self.fence_armed = true;
         Ok(())
     }
 
@@ -2435,6 +2571,7 @@ impl DirectBatch {
         self.ensure_started()?;
         let context = self.device.context();
         let _current = context.enter().map_err(submission)?;
+        let mut kernel_owner: Option<Arc<dyn std::any::Any + Send + Sync>> = None;
         match &op.inner {
             DirectExternalOpInner::BatchMemOp(ops) => {
                 if ops.is_empty() {
@@ -2480,6 +2617,7 @@ impl DirectBatch {
             }
             DirectExternalOpInner::Kernel {
                 function,
+                _owner,
                 grid,
                 block,
                 shared_bytes,
@@ -2504,6 +2642,7 @@ impl DirectBatch {
                     .driver
                     .check(status, "external kernel launch")
                     .map_err(submission)?;
+                kernel_owner = Some(Arc::clone(_owner));
             }
             DirectExternalOpInner::MemcpyDtoH {
                 dst_host,
@@ -2543,7 +2682,11 @@ impl DirectBatch {
                 }
             }
         }
-        self.fence.arm(&self.stream);
+        drop(_current);
+        if let Some(owner) = kernel_owner {
+            self.retain_owner(owner);
+        }
+        self.fence_armed = true;
         Ok(())
     }
 
@@ -2585,7 +2728,10 @@ impl DirectBatch {
         {
             self.replayed.push(graph.exec.clone());
         }
-        self.fence.arm(&self.stream);
+        if let Some(owners) = graph.rebound_owners() {
+            self.retain_owner(Arc::clone(owners) as Arc<dyn std::any::Any + Send + Sync>);
+        }
+        self.fence_armed = true;
         graph.launched.record(&self.stream).map_err(submission)?;
         if acquired_host_gated {
             // Track flight completion with a pooled `CU_EVENT_DISABLE_TIMING`
@@ -2631,7 +2777,7 @@ impl DirectBatch {
     /// instead of hiding it behind a deferred completion.
     pub fn abandon(mut self) -> Result<Option<DirectSubmission>, ExecutionError> {
         if !self.started {
-            self.fence.disarm();
+            self.fence_armed = false;
             return Ok(None);
         }
         self.marks = None;
@@ -2643,7 +2789,7 @@ impl DirectBatch {
     /// sequence never deadlocks waiting on a parked `start_gate`).
     pub fn abandon_no_sync(mut self) -> Result<Option<DirectSubmission>, ExecutionError> {
         if !self.started {
-            self.fence.disarm();
+            self.fence_armed = false;
             return Ok(None);
         }
         self.marks = None;
@@ -2708,6 +2854,10 @@ impl DirectBatch {
         // --- GPU graph is now in flight (may be parked at start_gate). ---
         // NEVER synchronize the stream from this point on.
         let replayed = vec![Arc::clone(&graph.exec)];
+        let retained_owners: Vec<Arc<dyn std::any::Any + Send + Sync>> = graph
+            .rebound_owners()
+            .map(|owners| vec![Arc::clone(owners) as Arc<dyn std::any::Any + Send + Sync>])
+            .unwrap_or_default();
         let post_launch: Result<(), ExecutionError> = (|| {
             if inject_post_launch_event_fail {
                 return Err(ExecutionError::SubmissionFailed(
@@ -2723,6 +2873,7 @@ impl DirectBatch {
         })();
         if let Err(e) = post_launch {
             quarantine_execs(replayed);
+            quarantine_owners(retained_owners);
             std::mem::forget(host_gated);
             return Err(WholeStepLaunchError::IssuedUnfenced(e));
         }
@@ -2737,6 +2888,7 @@ impl DirectBatch {
             marks: None,
             complete: std::sync::atomic::AtomicBool::new(false),
             replayed,
+            retained_owners,
         })
     }
 
@@ -2745,51 +2897,47 @@ impl DirectBatch {
     /// recorded, the stream is waited for first; when `false`, the error is
     /// returned immediately without synchronizing (for host-gated multi-GPU
     /// sequences where synchronizing would deadlock on a parked `start_gate`).
-    fn end(self, sync_on_error: bool) -> Result<DirectSubmission, ExecutionError> {
-        let Self {
-            fence,
-            device,
-            stream,
-            start,
-            started,
-            marks,
-            replayed,
-            host_gated,
-            has_host_gated_work: _,
-        } = self;
+    fn end(mut self, sync_on_error: bool) -> Result<DirectSubmission, ExecutionError> {
+        self.fence_armed = false;
+        let start = self.start.take();
+        let started = self.started;
+        let marks = self.marks.take();
+        let replayed = std::mem::take(&mut self.replayed);
+        let retained_owners = std::mem::take(&mut self.retained_owners);
+        let host_gated = self.host_gated.take();
+        let has_host_gated_work = self.has_host_gated_work;
         let end_timed = start.is_some();
-        let pool = device.event_pool().clone();
+        let pool = self.device.event_pool().clone();
         let host_done = if host_gated.is_some() {
-            Some(pool.acquire_stream_sync(device.context()))
+            Some(pool.acquire_stream_sync(self.device.context()))
         } else {
             None
         };
         let end = if end_timed {
-            pool.acquire_timed(device.context())
+            pool.acquire_timed(self.device.context())
         } else {
-            pool.acquire_sync(device.context())
+            pool.acquire_sync(self.device.context())
         }
         .and_then(|end| {
             if !started {
                 if let Some(ref start) = start {
-                    start.record(&stream)?;
+                    start.record(&self.stream)?;
                 }
             }
             let done = match host_done {
                 Some(Ok(done)) => {
-                    done.record(&stream)?;
+                    done.record(&self.stream)?;
                     Some(done)
                 }
                 Some(Err(error)) => return Err(error),
                 None => None,
             };
-            end.record(&stream)?;
-            stream.flush_submission()?;
+            end.record(&self.stream)?;
+            self.stream.flush_submission()?;
             Ok((end, done))
         });
         match end {
             Ok((end, done)) => {
-                fence.disarm();
                 if let (Some(guard), Some(done)) = (host_gated, done) {
                     guard.release_when(move || done.query().unwrap_or(true));
                 }
@@ -2801,16 +2949,17 @@ impl DirectBatch {
                     marks,
                     complete: std::sync::atomic::AtomicBool::new(false),
                     replayed,
+                    retained_owners,
                 })
             }
             Err(error) => {
-                fence.disarm();
-                if !sync_on_error {
+                if !sync_on_error || has_host_gated_work {
                     std::mem::forget(host_gated);
                     quarantine_execs(replayed);
+                    quarantine_owners(retained_owners);
                     return Err(submission(error));
                 }
-                let sync = stream.synchronize();
+                let sync = self.stream.synchronize();
                 Err(match sync {
                     Ok(()) => {
                         drop(host_gated);
@@ -2818,11 +2967,12 @@ impl DirectBatch {
                     }
                     Err(waited) => {
                         // Stream could not be fenced or synchronized: quarantine
-                        // replayed graph executables and retain host-gated flight
-                        // permit so neither is released while unfenced work may
-                        // still execute.
+                        // replayed graph executables, module owners, and retain
+                        // host-gated flight permit so none are released while
+                        // unfenced work may still execute.
                         std::mem::forget(host_gated);
                         quarantine_execs(replayed);
+                        quarantine_owners(retained_owners);
                         ExecutionError::IssueAndCompletionFailed {
                             issue: Box::new(submission(error)),
                             completion: Box::new(submission(waited)),
@@ -2893,6 +3043,9 @@ pub struct DirectSubmission {
     /// Replayed CUDA graph executables retained until `end` completes (or
     /// quarantined if `end.synchronize()` fails on drop).
     replayed: Vec<Arc<GraphExecOwner>>,
+    /// Loaded module and external-kernel owners retained until `end` completes
+    /// (declared after `replayed` so `GraphExecOwner` drops before its modules).
+    retained_owners: Vec<Arc<dyn std::any::Any + Send + Sync>>,
 }
 
 // Events are driver objects usable from any thread with their context made
@@ -2991,6 +3144,7 @@ impl Drop for DirectSubmission {
         };
         if !completed {
             quarantine_execs(std::mem::take(&mut self.replayed));
+            quarantine_owners(std::mem::take(&mut self.retained_owners));
         }
         if completed {
             if let Some(end) = self.end.take() {
@@ -3014,7 +3168,7 @@ impl Drop for DirectSubmission {
 
 fn graph_driver_error(
     required: u64,
-    reading: impl FnOnce() -> seismic_compiler::errors::RefusalReading,
+    reading: impl FnOnce() -> seismic_native_target::errors::RefusalReading,
     error: driver::DriverError,
 ) -> ExecutionError {
     if error.is_device_loss() {
@@ -3051,13 +3205,13 @@ extern "C" __global__ void mark(unsigned int* out, Words words, unsigned int* sc
             _exclusive,
             crate::OpenedCuda {
                 service: device,
-                device: description,
+                info: description,
             },
         )) = crate::test_device()
         else {
             return;
         };
-        let capability = description.device_info().compute_capability;
+        let capability = description.compute_capability;
         let architecture = u32::from(capability.major) * 10 + u32::from(capability.minor);
         let cubin =
             crate::nvrtc::compile_cubin_named(SOURCE, "abandon.cu", architecture, &["mark"])
@@ -3158,7 +3312,7 @@ extern "C" __global__ void mark(unsigned int* out, Words words, unsigned int* sc
 
     #[test]
     fn graph_driver_error_classifies_oom_device_loss_and_other() {
-        use seismic_compiler::errors::{ExecutionError, RefusalReading};
+        use seismic_native_target::errors::{ExecutionError, RefusalReading};
 
         let oom = super::graph_driver_error(
             128,
@@ -3401,8 +3555,23 @@ extern "C" __global__ void mark(unsigned int* out, Words words, unsigned int* sc
         assert!(!dtoh.is_host_gated());
         assert!(!htod.is_host_gated());
         assert_ne!(dtoh, htod);
-        assert_eq!(dtoh.structure_key(), (3, 1));
-        assert_eq!(htod.structure_key(), (4, 1));
+        assert_eq!(dtoh.structure_key(), (3, 1, 0));
+        assert_eq!(htod.structure_key(), (4, 1, 0));
+
+        // External CUDA Kernel ops with identical param counts but distinct CUfunction
+        // handles MUST produce distinct structure_key() tuples.
+        let owner: Arc<dyn std::any::Any + Send + Sync> = Arc::new(());
+        let fn_a: PeerFunction = unsafe { std::mem::transmute(0x1000usize as *mut std::ffi::c_void) };
+        let fn_b: PeerFunction = unsafe { std::mem::transmute(0x2000usize as *mut std::ffi::c_void) };
+        let k_a = unsafe {
+            DirectExternalOp::kernel(fn_a, owner.clone(), [1, 1, 1], [32, 1, 1], 0, vec![0u8; 8], vec![0])
+        };
+        let k_b = unsafe {
+            DirectExternalOp::kernel(fn_b, owner, [1, 1, 1], [32, 1, 1], 0, vec![0u8; 8], vec![0])
+        };
+        assert_eq!(k_a.structure_key(), (2, 1, 0x1000));
+        assert_eq!(k_b.structure_key(), (2, 1, 0x2000));
+        assert_ne!(k_a.structure_key(), k_b.structure_key());
         let mut words = Vec::new();
         dtoh.encode_binding_words(&mut words);
         htod.encode_binding_words(&mut words);
@@ -3595,7 +3764,7 @@ extern "C" __global__ void mark(unsigned int* out, Words words, unsigned int* sc
             _exclusive,
             crate::OpenedCuda {
                 service: device,
-                device: description,
+                info: description,
             },
         )) = crate::test_device()
         else {
@@ -3607,7 +3776,7 @@ extern "C" __global__ void touch(unsigned int* out, Words words, unsigned int* s
     out[words.tag] = (unsigned int)(words.tag + 1);
 }
 "#;
-        let capability = description.device_info().compute_capability;
+        let capability = description.compute_capability;
         let architecture = u32::from(capability.major) * 10 + u32::from(capability.minor);
         let cubin =
             crate::nvrtc::compile_cubin_named(NOOP_SOURCE, "post_wait_dag.cu", architecture, &["touch"])
@@ -3712,13 +3881,13 @@ extern "C" __global__ void touch(unsigned int* out, Words words, unsigned int* s
     /// (BUG-062 regression).
     #[test]
     fn small_upload_record_table_is_immediately_visible_to_non_blocking_compute_stream() {
-        use seismic_compiler::executable::DeviceService;
+        // DeviceService trait removed; Device has inherent allocate/write/read methods.
 
         let Some((
             _exclusive,
             crate::OpenedCuda {
                 service: device,
-                device: description,
+                info: description,
             },
         )) = crate::test_device()
         else {
@@ -3736,7 +3905,7 @@ extern "C" __global__ void write_through_table(
     dst[0] = (unsigned int)words.tag;
 }
 "#;
-        let capability = description.device_info().compute_capability;
+        let capability = description.compute_capability;
         let architecture = u32::from(capability.major) * 10 + u32::from(capability.minor);
         let cubin = crate::nvrtc::compile_cubin_named(
             DEREF_SOURCE,
@@ -3823,7 +3992,7 @@ extern "C" __global__ void write_through_table(
             _exclusive,
             crate::OpenedCuda {
                 service: device,
-                device: description,
+                info: description,
             },
         )) = crate::test_device()
         else {
@@ -3835,7 +4004,7 @@ extern "C" __global__ void touch(unsigned int* out, Words words, unsigned int* s
     out[words.tag] = (unsigned int)(words.tag + 1);
 }
 "#;
-        let capability = description.device_info().compute_capability;
+        let capability = description.compute_capability;
         let architecture = u32::from(capability.major) * 10 + u32::from(capability.minor);
         let cubin =
             crate::nvrtc::compile_cubin_named(NOOP_SOURCE, "stress_64_dag.cu", architecture, &["touch"])
