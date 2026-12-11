@@ -397,6 +397,7 @@ impl Parser {
             ));
         }
         let requires = self.requires_clause(&mut continued)?;
+        let records = self.records_clause(&mut continued)?;
         signature.predicates = self.where_clause(&mut continued, true)?;
         self.expect_op(Op::Colon)?;
         let body = self.body(continued)?;
@@ -404,6 +405,7 @@ impl Parser {
             signature,
             name,
             requires,
+            records,
             body,
             span: start.to(self.prev_span()),
         })
@@ -1441,6 +1443,7 @@ impl Parser {
         };
         let continues = match self.peek_at(skip) {
             Tok::Op(Op::Arrow) | Tok::Kw(Kw::Requires) | Tok::Kw(Kw::Where) => true,
+            Tok::Name(word) if word == "records" => true,
             Tok::Kw(Kw::For) => lower,
             _ => false,
         };
@@ -1510,6 +1513,18 @@ impl Parser {
         })
     }
 
+    fn records_clause(&mut self, continued: &mut bool) -> PResult<Vec<NativeRecordDecl>> {
+        self.continue_header(continued, true);
+        if !self.at_word("records") {
+            return Ok(Vec::new());
+        }
+        self.bump();
+        self.expect_op(Op::LParen)?;
+        let records = self.comma_list(Self::native_record)?;
+        self.expect_op(Op::RParen)?;
+        Ok(records)
+    }
+
     fn param(&mut self) -> PResult<Param> {
         let name = self.binding_name()?;
         self.expect_op(Op::Colon)?;
@@ -1527,8 +1542,13 @@ impl Parser {
                 let qualifier = ["host", "await", "slab"]
                     .into_iter()
                     .find(|word| self.at_word(word));
+                let mut slab_rows = None;
                 if qualifier.is_some() {
                     self.bump();
+                    if qualifier == Some("slab") && self.eat_op(Op::LParen) {
+                        slab_rows = Some(self.expect_name()?);
+                        self.expect_op(Op::RParen)?;
+                    }
                 }
                 let mutable = self.eat_kw(Kw::Mut);
                 let tensor = self.expect_name()?;
@@ -1542,7 +1562,10 @@ impl Parser {
                 self.shaped(match (qualifier, mutable) {
                     (Some("host"), write) => ShapedHead::HostTensor { write },
                     (Some("await"), write) => ShapedHead::AwaitTensor { write },
-                    (Some("slab"), write) => ShapedHead::SlabTensor { write },
+                    (Some("slab"), write) => ShapedHead::SlabTensor {
+                        write,
+                        rows_per_slab: slab_rows,
+                    },
                     (Some(_), _) => unreachable!("a borrow qualifier is one of its words"),
                     (None, true) => ShapedHead::MutTensor,
                     (None, false) => ShapedHead::SharedTensor,

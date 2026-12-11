@@ -1294,7 +1294,7 @@ pub(crate) fn build_entry(
         shape_values.push(arena.int_from_nat(value));
     }
 
-    let mut builder = Builder::new(program_id, arena);
+    let mut builder = Builder::new(program_id, schema_id, arena);
     let root_candidates = family_definitions(source_family)
         .into_iter()
         .map(|definition| CandidateSpec {
@@ -1349,6 +1349,7 @@ pub(crate) fn build_entry(
         parameters,
         results,
         aliases,
+        info.records.clone(),
     );
     let mut terms = domain_terms;
     for (dimension, value) in contract.dimensions.iter().zip(&shape_values) {
@@ -1515,15 +1516,17 @@ struct CandidateSpec {
 
 struct Builder {
     program: ProgramId,
+    schema: SchemaId,
     arena: ExprArena,
     families: Vec<Option<Family>>,
     functions: Vec<Option<SemanticFunction>>,
 }
 
 impl Builder {
-    fn new(program: ProgramId, arena: ExprArena) -> Self {
+    fn new(program: ProgramId, schema: SchemaId, arena: ExprArena) -> Self {
         Self {
             program,
+            schema,
             arena,
             families: Vec::new(),
             functions: Vec::new(),
@@ -2099,8 +2102,21 @@ impl<'a, 'm> FunctionLowering<'a, 'm> {
                 }
             }
         }
+        let mut pending_slab_rows: Vec<(usize, u32)> = Vec::new();
         for (source, parameter) in self.definition.params.clone().into_iter().enumerate() {
             let ty = self.semantic_type(&parameter.ty);
+            let port_binding = match parameter.binding {
+                ir::ParamBinding::Ordinary => crate::entry::PortBinding::Ordinary,
+                ir::ParamBinding::Awaited => crate::entry::PortBinding::Awaited,
+                ir::ParamBinding::Slab { rows_per_slab } => {
+                    if let Some(rows_source) = rows_per_slab {
+                        pending_slab_rows.push((self.parameters.len(), rows_source));
+                    }
+                    crate::entry::PortBinding::Slab {
+                        rows_per_slab: None,
+                    }
+                }
+            };
             let value = self.lower_parameter(
                 root,
                 u32::try_from(source).expect("function has more than u32::MAX parameters"),
@@ -2108,7 +2124,7 @@ impl<'a, 'm> FunctionLowering<'a, 'm> {
                 &[],
                 ty,
                 &parameter.ownership,
-                parameter.binding,
+                port_binding,
                 parameter.span,
             )?;
             self.locals[parameter.local.index()] = Some(value);
@@ -2116,6 +2132,23 @@ impl<'a, 'm> FunctionLowering<'a, 'm> {
                 .value
                 .clone();
             self.bind_source_product(root, &source_value, value, parameter.span);
+        }
+        for (param_idx, rows_source) in pending_slab_rows {
+            let rows_leaf_ordinal = self
+                .parameters
+                .iter()
+                .position(|p| {
+                    matches!(
+                        &p.origin,
+                        FunctionParameterOrigin::Source { ordinal, path }
+                            if *ordinal == rows_source && path.is_empty()
+                    )
+                })
+                .expect("checked slab rows parameter must lower to a top-level leaf parameter");
+            let rows_param_id = CallSchema::parameter_id(self.builder.schema, rows_leaf_ordinal);
+            self.parameters[param_idx].binding = crate::entry::PortBinding::Slab {
+                rows_per_slab: Some(rows_param_id),
+            };
         }
         self.formals = self
             .parameters
@@ -2450,7 +2483,10 @@ impl<'a, 'm> FunctionLowering<'a, 'm> {
                     }
                     crate::intrinsics::AtomicOp::Add
                     | crate::intrinsics::AtomicOp::Max
-                    | crate::intrinsics::AtomicOp::Min => AssociationOutcome::Exact,
+                    | crate::intrinsics::AtomicOp::Min
+                    | crate::intrinsics::AtomicOp::LoadAcquireU64
+                    | crate::intrinsics::AtomicOp::StoreReleaseU64
+                    | crate::intrinsics::AtomicOp::AwaitSlot => AssociationOutcome::Exact,
                 };
                 assert_eq!(capability.place(), place);
                 assert_eq!(capability.outcome(), outcome);
@@ -2476,7 +2512,28 @@ impl<'a, 'm> FunctionLowering<'a, 'm> {
                     },
                 );
                 self.last_event.insert(node.region(), vec![id]);
-                return vec![event];
+                let mut events = vec![event];
+                if matches!(
+                    op,
+                    crate::intrinsics::AtomicOp::LoadAcquireU64
+                        | crate::intrinsics::AtomicOp::StoreReleaseU64
+                        | crate::intrinsics::AtomicOp::AwaitSlot
+                ) {
+                    let fail_id = SemanticEventId::new(node, 1);
+                    events.push(SemanticEvent::checked(
+                        fail_id,
+                        None,
+                        Vec::new(),
+                        SemanticEventKind::MayFail,
+                        None,
+                        capability.participants().clone(),
+                        vec![id],
+                        VisibilityScope::Participant,
+                        NumericalOutcome::Deterministic,
+                    ));
+                    self.last_event.insert(node.region(), vec![fail_id]);
+                }
+                return events;
             }
             NodeKind::If { then, otherwise } => {
                 // Child operations own their events. Control nodes never
@@ -4088,7 +4145,7 @@ impl<'a, 'm> FunctionLowering<'a, 'm> {
                 indices,
                 value,
                 authority,
-            } => self.lower_atomic(region, op, place, indices, value, authority, expression),
+            } => self.lower_atomic(region, op, place, indices, value.as_deref(), authority, expression),
             ir::ExprKind::Intrinsic { overload, args } => {
                 self.lower_intrinsic(region, overload, args, expression)
             }
@@ -4113,7 +4170,7 @@ impl<'a, 'm> FunctionLowering<'a, 'm> {
         op: &crate::intrinsics::AtomicOp,
         place: &super::ownership::LocalPlace,
         indices: &[ir::Index],
-        value: &ir::Expr,
+        value: Option<&ir::Expr>,
         authority: &ir::AtomicCapability,
         expression: &ir::Expr,
     ) -> Result<SemanticValueId, SourceDiagnostic> {
@@ -4153,7 +4210,23 @@ impl<'a, 'm> FunctionLowering<'a, 'm> {
                 .iter()
                 .all(|participant| self.parallel_participants.contains(participant))
         );
-        assert!(matches!(authority.order(), ir::CheckedAtomicOrder::Relaxed));
+        let semantic_order = match (op, authority.order()) {
+            (
+                crate::intrinsics::AtomicOp::LoadAcquireU64
+                | crate::intrinsics::AtomicOp::AwaitSlot,
+                ir::CheckedAtomicOrder::Acquire,
+            ) => AtomicMemoryOrder::Acquire,
+            (crate::intrinsics::AtomicOp::StoreReleaseU64, ir::CheckedAtomicOrder::Release) => {
+                AtomicMemoryOrder::Release
+            }
+            (
+                crate::intrinsics::AtomicOp::Add
+                | crate::intrinsics::AtomicOp::Max
+                | crate::intrinsics::AtomicOp::Min,
+                ir::CheckedAtomicOrder::Relaxed,
+            ) => AtomicMemoryOrder::Relaxed,
+            _ => panic!("checked atomic memory order does not match operation"),
+        };
         match authority.scope() {
             ir::CheckedAtomicScope::Participant => {
                 assert!(checked_participants.is_empty())
@@ -4195,7 +4268,10 @@ impl<'a, 'm> FunctionLowering<'a, 'm> {
             }
             crate::intrinsics::AtomicOp::Add
             | crate::intrinsics::AtomicOp::Max
-            | crate::intrinsics::AtomicOp::Min => AssociationOutcome::Exact,
+            | crate::intrinsics::AtomicOp::Min
+            | crate::intrinsics::AtomicOp::LoadAcquireU64
+            | crate::intrinsics::AtomicOp::StoreReleaseU64
+            | crate::intrinsics::AtomicOp::AwaitSlot => AssociationOutcome::Exact,
         };
         assert_eq!(semantic_outcome, expected_outcome);
         let participants = if checked_participants.is_empty() {
@@ -4220,13 +4296,16 @@ impl<'a, 'm> FunctionLowering<'a, 'm> {
             semantic_indices.push(point);
             inputs.push(point);
         }
-        let capability = AtomicCapability::checked(
+        let capability = AtomicCapability::checked_with_order(
             actual,
             semantic_indices,
             participants,
+            semantic_order,
             semantic_outcome,
         );
-        inputs.push(self.lower_expr(region, value)?);
+        if let Some(value) = value {
+            inputs.push(self.lower_expr(region, value)?);
+        }
         let ty = self.semantic_type(&expression.ty);
         Ok(self.emit(
             region,
@@ -4263,7 +4342,7 @@ impl<'a, 'm> FunctionLowering<'a, 'm> {
         inputs: Vec<SemanticValueId>,
         expression: &ir::Expr,
     ) -> Result<SemanticValueId, SourceDiagnostic> {
-        let id = self.resolve_intrinsic(overload, &inputs);
+        let id = self.resolve_intrinsic(overload, &inputs, expression.span)?;
         let signature = crate::registry::intrinsic_signature(id);
         match signature.execution {
             crate::registry::IntrinsicExecution::WithinEnclosingParallel
@@ -4311,7 +4390,8 @@ impl<'a, 'm> FunctionLowering<'a, 'm> {
         &self,
         overload: &ir::IntrinsicOverload,
         inputs: &[SemanticValueId],
-    ) -> IntrinsicId {
+        span: crate::span::Span,
+    ) -> Result<IntrinsicId, SourceDiagnostic> {
         use crate::registry::OperandCategory;
         let admits = |category: &OperandCategory, ty: &SemanticType| match (category, ty) {
             (
@@ -4352,18 +4432,23 @@ impl<'a, 'm> FunctionLowering<'a, 'm> {
                         admits(&argument.category, &self.values[input.index()].ty)
                     })
         });
-        let row = rows.next().unwrap_or_else(|| {
-            panic!(
-                "no row of checked intrinsic `{}` admits its specialized operands",
-                overload.name
-            )
-        });
+        let Some(row) = rows.next() else {
+            return Err(SourceDiagnostic::new(
+                &self.module.sources.files()[self.definition.file],
+                span,
+                crate::checked::DiagnosticRule::Type,
+                format!(
+                    "no row of checked intrinsic `{}` admits its specialized operands",
+                    overload.name
+                ),
+            ));
+        };
         assert!(
             rows.next().is_none(),
             "more than one row of checked intrinsic `{}` admits its specialized operands",
             overload.name
         );
-        row
+        Ok(row)
     }
 
     /// A primitive: its operands are lowered, then its node is built.
@@ -4582,8 +4667,10 @@ impl<'a, 'm> FunctionLowering<'a, 'm> {
             ));
         }
         if matches!(primitive, PrimitiveId::RepresentationConvert(_)) {
-            let [input] = inputs.as_slice() else {
-                panic!("checked representation conversion has wrong arity")
+            let (input, lead) = match inputs.as_slice() {
+                [input] => (*input, None),
+                [input, lead] => (*input, Some(*lead)),
+                _ => panic!("checked representation conversion has wrong arity"),
             };
             let SemanticType::Tensor(source) = &self.values[input.index()].ty else {
                 panic!("checked representation conversion source is not a tensor")
@@ -4599,7 +4686,7 @@ impl<'a, 'm> FunctionLowering<'a, 'm> {
                 return Ok(self.emit(
                     region,
                     NodeKind::Elementwise(PrimitiveId::Cast(dtype)),
-                    vec![*input],
+                    vec![input],
                     vec![ty],
                     expression.span,
                 )[0]);
@@ -4620,12 +4707,16 @@ impl<'a, 'm> FunctionLowering<'a, 'm> {
                 ));
             };
             destination.storage = TensorStorage::Owned;
+            let mut node_inputs = vec![input];
+            if let Some(lead) = lead {
+                node_inputs.push(lead);
+            }
             return Ok(self.emit(
                 region,
                 NodeKind::RepresentationConvert {
                     conversion: conversion.id,
                 },
-                vec![*input],
+                node_inputs,
                 vec![ty],
                 expression.span,
             )[0]);

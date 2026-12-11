@@ -43,7 +43,7 @@ fn ngram_rows[M, B, N, C, P, T, V, NB](tokens: &tensor[M, 2] i32,
     map: &tensor[V] u32, boundary: &tensor[NB] i32,
     segments: &tensor[B + 1, 2] i32, stop: &tensor[B] i32,
     previous_bank: &tensor[B] i32, previous_tape: &tensor[B] i32, following_bank: &tensor[B] i32,
-    window: &slab mut tensor[N, C + T, 1] u32,
+    window: &slab(slab_banks) mut tensor[N, C + T, 1] u32,
     fill: i32, slab_banks: u32) -> tensor[M * C * P, 2] i32 where C >= 1 and P >= 1 and T >= 0 and V >= 0 and NB >= 0 and NB <= 1:
     let mut rows = tensor[M * C * P, 2] i32
     for row in 0..M:
@@ -61,9 +61,10 @@ fn ngram_rows[M, B, N, C, P, T, V, NB](tokens: &tensor[M, 2] i32,
         for row in 0..M:
             if row >= lo and row < hi:
                 let local = row - lo
-                let mut hashed = u64(tokens[row, 0])
-                if V > 0:
-                    hashed = u64(map[tokens[row, 0]])
+                let tok = tokens[row, 0]
+                let mut hashed = u64(tok)
+                if V > 0 and tok >= 0 and tok < i32(V):
+                    hashed = u64(map[tok])
                 let mut mixed = hashed * multipliers[0]
                 let mut cut = false
                 for distance in 1..C + 1:
@@ -81,9 +82,10 @@ fn ngram_rows[M, B, N, C, P, T, V, NB](tokens: &tensor[M, 2] i32,
                             cut = true
                     let mut token = u64(fill)
                     if not cut:
-                        token = u64(stored - u32(1))
-                        if V > 0:
-                            token = u64(map[i32(stored - u32(1))])
+                        let prev = i32(stored - u32(1))
+                        token = u64(prev)
+                        if V > 0 and prev >= 0 and prev < i32(V):
+                            token = u64(map[prev])
                     mixed = mixed ^ (token * multipliers[distance])
                     for p in 0..P:
                         let head = (distance - 1) * P + p
@@ -164,7 +166,7 @@ fn ngram_inject[M, B, N, R, S, H, K](hidden: &tensor[M, S * H] f32,
     convolution: &tensor[S * H, K] f32,
     segments: &tensor[B + 1, 2] i32, stop: &tensor[B] i32,
     previous_bank: &tensor[B] i32, previous_tape: &tensor[B] i32, following_bank: &tensor[B] i32,
-    window: &slab mut tensor[N, R, S * H] f32,
+    window: &slab(slab_banks) mut tensor[N, R, S * H] f32,
     dilation: i32, slab_banks: u32) -> tensor[M, S * H] f32 where S >= 1 and K >= 2:
     let reach = dilation * (K - 1)
     let mut u = tensor[M, S * H] f32

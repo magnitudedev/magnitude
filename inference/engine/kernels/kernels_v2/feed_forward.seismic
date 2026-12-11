@@ -1,0 +1,132 @@
+// Packed feed-forward stages: paired gated expansion (`dense_expand`),
+// down projection with residual scatter (`dense_output`), and up-only expansion (`dense_up`).
+
+enum GluActivation { Silu, Gelu, Relu }
+enum UnaryActivation { Silu, Gelu, ReluSq }
+
+fn dense_expand<
+    dim M, dim O, dim H, dim F,
+    const ACT: GluActivation, const GLU_LIMIT: Option<f32>,
+    A: Float, NW: Float, GW: Numeric, UW: Numeric,
+>(
+    residual:    &[M, H] f32,
+    norm:        Option<&[H] NW>,
+    gate_weight: &[F, H] GW,
+    up_weight:   &[F, H] UW,
+    out_rows:    &[O] Index<M>,
+    gate_scale:  Option<&[1] f32>,
+    up_scale:    Option<&[1] f32>,
+    gate_bound:  witness Option<&[H / 32] f32>,
+    up_bound:    witness Option<&[H / 32] f32>,
+    eps:         f32,
+    out:         &mut [O, F] A,
+) where H % 32 == 0 {
+    let x: [O, H] A = par for (row, col) in (0..O, 0..H) {
+        let r = residual[out_rows[row], col];
+        if let Some(n) = norm {
+            let sq: f32 = reduce(Sum) for k in 0..H {
+                let v = residual[out_rows[row], k];
+                v * v
+            };
+            A(r * rsqrt(sq / f32(H) + eps) * f32(n[col]))
+        } else {
+            A(r)
+        }
+    };
+
+    par for (row, col) in (0..O, 0..F) {
+        let g_raw: f32 = contract for k in 0..H { (x[row, k], gate_weight[col, k]) };
+        let u_raw: f32 = contract for k in 0..H { (x[row, k], up_weight[col, k]) };
+
+        let g_s = if let Some(s) = gate_scale { g_raw * s[0] } else { g_raw };
+        let u_s = if let Some(s) = up_scale   { u_raw * s[0] } else { u_raw };
+
+        let g = f32(A(g_s));
+        let u = f32(A(u_s));
+
+        let g_c = if let Some(lim) = GLU_LIMIT { min(g, lim) } else { g };
+        let u_c = if let Some(lim) = GLU_LIMIT { clamp(u, -lim, lim) } else { u };
+
+        let act = match ACT {
+            GluActivation::Silu => g_c / (1.0 + exp(-g_c)),
+            GluActivation::Gelu => gelu(g_c),
+            GluActivation::Relu => max(g_c, 0.0),
+        };
+        out[row, col] = A(act * u_c);
+    }
+}
+
+fn dense_output<
+    dim M, dim O, dim H, dim SN, dim IN, dim F,
+    A: Float, DW: Numeric,
+>(
+    residual:    &[M, SN, H] f32,
+    inject:      Option<&[O, IN] f32>,
+    product:     &[O, F] A,
+    down_weight: &[H, F] DW,
+    out_rows:    &[O] Index<M>,
+    down_scale:  Option<&[1] f32>,
+    down_bound:  witness Option<&[F / 32] f32>,
+    out:         &mut [O, SN, H] f32,
+) where SN >= 1,
+        F % 32 == 0,
+        (inject.is_none() && SN == 1) || (inject.is_some() && (IN == SN || IN == SN + SN * SN)) {
+    let projected: [O, H] A = par for (row, col) in (0..O, 0..H) {
+        let raw: f32 = contract for k in 0..F { (product[row, k], down_weight[col, k]) };
+        let scaled = if let Some(s) = down_scale { raw * s[0] } else { raw };
+        A(scaled)
+    };
+
+    par for (row, lane, col) in (0..O, 0..SN, 0..H) {
+        let p = f32(projected[row, col]);
+        if let Some(inj) = inject {
+            let base = if IN == SN {
+                residual[out_rows[row], lane, col]
+            } else {
+                reduce(Sum) for src in 0..SN {
+                    inj[row, SN + lane * SN + src] * residual[out_rows[row], src, col]
+                }
+            };
+            out[row, lane, col] = base + inj[row, lane] * p;
+        } else {
+            out[row, lane, col] = residual[out_rows[row], lane, col] + p;
+        }
+    }
+}
+
+fn dense_up<
+    dim M, dim O, dim H, dim F,
+    const ACT: UnaryActivation,
+    A: Float, NW: Float, UW: Numeric,
+>(
+    residual:  &[M, H] f32,
+    norm:      &[H] NW,
+    up_weight: &[F, H] UW,
+    out_rows:  &[O] Index<M>,
+    up_scale:  Option<&[1] f32>,
+    eps:       f32,
+    out:       &mut [O, F] A,
+) {
+    let x: [O, H] A = par for (row, col) in (0..O, 0..H) {
+        let sq: f32 = reduce(Sum) for k in 0..H {
+            let v = residual[out_rows[row], k];
+            v * v
+        };
+        A(residual[out_rows[row], col] * rsqrt(sq / f32(H) + eps) * f32(norm[col]))
+    };
+
+    par for (row, col) in (0..O, 0..F) {
+        let raw: f32 = contract for k in 0..H { (x[row, k], up_weight[col, k]) };
+        let scaled = if let Some(s) = up_scale { raw * s[0] } else { raw };
+        let u = f32(A(scaled));
+        let act = match ACT {
+            UnaryActivation::Silu   => u / (1.0 + exp(-u)),
+            UnaryActivation::Gelu   => gelu(u),
+            UnaryActivation::ReluSq => {
+                let r = max(u, 0.0);
+                r * r
+            }
+        };
+        out[row, col] = A(act);
+    }
+}

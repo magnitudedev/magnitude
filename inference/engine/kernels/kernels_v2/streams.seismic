@@ -1,0 +1,294 @@
+// Seismic v2: Hyper-connection residual streams.
+//
+// Migrated from v1 `kernels/streams.seismic` (509 LOC, 8 fns + 24 native blocks).
+// Replaces `0..1` feature flags (`C`, `P`) and integer mode codes (`IN`) with
+// `Option<&[...]>` ports and typed `enum StreamJoinMode`, replaces raw `linear`
+// + manual accumulation loops with `contract for` and `reduce(Sum)`, and
+// eliminates all 24 backend-specific `native` blocks.
+
+enum StreamJoinMode {
+    Single,
+    Diagonal,
+    Sinkhorn,
+}
+
+// Per-stream RMS normalization of `[M, S, H] f32` streams into `[M, S * H] U`,
+// also emitting each stream's inverse RMS `[M, S] f32`.
+fn group_rms<
+    dim M, dim H, dim S,
+    T: Float, U: Float,
+>(
+    x:       &[M, S, H] f32,
+    norm:    &[S, H] T,
+    eps:     f32,
+    y:       &mut [M, S * H] U,
+    inverse: &mut [M, S] f32,
+) where S >= 1 {
+    par for (row, s) in (0..M, 0..S) {
+        let sq: f32 = reduce(Sum) for col in 0..H {
+            let v = x[row, s, col];
+            v * v
+        };
+        let scale = rsqrt(sq / f32(H) + eps);
+        inverse[row, s] = scale;
+        par for col in 0..H {
+            y[row, s * H + col] = U(x[row, s, col] * scale * f32(norm[s, col]));
+        }
+    }
+}
+
+// Mix site stage 1: per-stream RMS norm followed by low-rank `down` projection
+// (`silu(v / S)`) and optional `inject` projection (`2 * sigmoid(v / S)`).
+fn stream_mix_down<
+    dim M, dim H, dim S, dim LR,
+    A: Float, NW: Float, DW: Numeric, IW: Numeric,
+>(
+    hidden:        &[M, S, H] f32,
+    norm:          &[S, H] NW,
+    down_weight:   &[LR, S * H] DW,
+    inject_weight: Option<&[S, S * H] IW>,
+    eps:           f32,
+    low:           &mut [M, LR] A,
+    inject:        Option<&mut [M, S] f32>,
+    inverse:       &mut [M, S] f32,
+) where S >= 1, LR >= 1 {
+    par for (row, s) in (0..M, 0..S) {
+        let sq: f32 = reduce(Sum) for k in 0..H {
+            let v = hidden[row, s, k];
+            v * v
+        };
+        inverse[row, s] = rsqrt(sq / f32(H) + eps);
+    }
+
+    let normalized: [M, S * H] A = par for (row, col) in (0..M, 0..(S * H)) {
+        let s = col / H;
+        let c = col % H;
+        let scale = inverse[row, s];
+        A(hidden[row, s, c] * scale * f32(norm[s, c]))
+    };
+
+    par for (row, col) in (0..M, 0..LR) {
+        let raw: f32 = contract for k in 0..(S * H) {
+            (normalized[row, k], down_weight[col, k])
+        };
+        let v = raw / f32(S);
+        low[row, col] = A(v / (1.0 + exp(-v)));
+    }
+
+    if let (Some(iw), Some(inj_out)) = (inject_weight, inject) {
+        par for (row, col) in (0..M, 0..S) {
+            let raw: f32 = contract for k in 0..(S * H) {
+                (normalized[row, k], iw[col, k])
+            };
+            inj_out[row, col] = 2.0 / (1.0 + exp(-raw / f32(S)));
+        }
+    }
+}
+
+// Mix site stage 2: projects low-rank rows through `up_weight` into per-stream
+// sigmoid gates and collapses normalized streams into `[M, H] f32`.
+fn stream_mix_up<
+    dim M, dim H, dim S, dim LR,
+    A: Float, NW: Float, UW: Numeric,
+>(
+    low:       &[M, LR] A,
+    up_weight: &[S * H, LR] UW,
+    hidden:    &[M, S, H] f32,
+    inverse:   &[M, S] f32,
+    norm:      &[S, H] NW,
+    collapsed: &mut [M, H] f32,
+) where S >= 1, LR >= 1 {
+    par for (row, col) in (0..M, 0..H) {
+        let total: f32 = reduce(Sum) for s in 0..S {
+            let at = s * H + col;
+            let raw: f32 = contract for k in 0..LR {
+                (low[row, k], up_weight[at, k])
+            };
+            let gate = 1.0 / (1.0 + exp(-raw));
+            let normed = hidden[row, s, col] * inverse[row, s] * f32(norm[s, col]);
+            gate * normed / f32(S)
+        };
+        collapsed[row, col] = total;
+    }
+}
+
+// Sinkhorn mix site (DeepSeek V4.1 single pass): projects flattened `[S * H]`
+// streams under one RMS statistic, runs `iterations` Sinkhorn-Knopp sweeps on
+// the `[S, S]` combination matrix, and collapses streams using `previous` (if
+// present) or this site's `pre`.
+fn stream_mix_sinkhorn<
+    dim M, dim H, dim S,
+>(
+    hidden:       &[M, S, H] f32,
+    previous:     Option<&[M, S] f32>,
+    function:     &[(2 + S) * S, S * H] f32,
+    base:         &[(2 + S) * S] f32,
+    scale:        &[3] f32,
+    eps:          f32,
+    norm_eps:     f32,
+    iterations:   u32,
+    input:        &mut [M, H] f32,
+    carried:      Option<&mut [M, S] f32>,
+    join_post:    &mut [M, S] f32,
+    join_comb:    &mut [M, S, S] f32,
+) where S >= 1 {
+    let flat: [M, S * H] f32 = par for (row, idx) in (0..M, 0..(S * H)) {
+        hidden[row, idx / H, idx % H]
+    };
+
+    let mixes: [M, (2 + S) * S] f32 = par for (row, col) in (0..M, 0..((2 + S) * S)) {
+        contract for k in 0..(S * H) {
+            (flat[row, k], function[col, k])
+        }
+    };
+
+    par for row in 0..M {
+        let sq: f32 = reduce(Sum) for k in 0..(S * H) {
+            let v = flat[row, k];
+            v * v
+        };
+        let inv = rsqrt(sq / f32(S * H) + norm_eps);
+
+        let pre: [S] f32 = par for s in 0..S {
+            let p = 1.0 / (1.0 + exp(-(mixes[row, s] * inv * scale[0] + base[s]))) + eps;
+            join_post[row, s] = 2.0 / (1.0 + exp(-(mixes[row, S + s] * inv * scale[1] + base[S + s])));
+            p
+        };
+
+        // Row-wise softmax initialization of `[S, S]` Sinkhorn matrix.
+        par for src in 0..S {
+            let row_max: f32 = reduce(Max) for dst in 0..S {
+                let at = 2 * S + src * S + dst;
+                mixes[row, at] * inv * scale[2] + base[at]
+            };
+            let row_sum: f32 = reduce(Sum) for dst in 0..S {
+                let at = 2 * S + src * S + dst;
+                exp((mixes[row, at] * inv * scale[2] + base[at]) - row_max)
+            };
+            par for dst in 0..S {
+                let at = 2 * S + src * S + dst;
+                let e = exp((mixes[row, at] * inv * scale[2] + base[at]) - row_max);
+                join_comb[row, src, dst] = e / row_sum + eps;
+            }
+        }
+
+        // Ordered Sinkhorn-Knopp normalization sweeps.
+        for sweep in 0..iterations {
+            if sweep > 0u32 {
+                par for src in 0..S {
+                    let s_row: f32 = reduce(Sum) for dst in 0..S {
+                        join_comb[row, src, dst]
+                    };
+                    par for dst in 0..S {
+                        join_comb[row, src, dst] = join_comb[row, src, dst] / (s_row + eps);
+                    }
+                }
+            }
+            par for dst in 0..S {
+                let s_col: f32 = reduce(Sum) for src in 0..S {
+                    join_comb[row, src, dst]
+                };
+                par for src in 0..S {
+                    join_comb[row, src, dst] = join_comb[row, src, dst] / (s_col + eps);
+                }
+            }
+        }
+
+        if let Some(c_out) = carried {
+            par for s in 0..S {
+                c_out[row, s] = pre[s];
+            }
+        }
+
+        par for col in 0..H {
+            let collapsed: f32 = reduce(Sum) for s in 0..S {
+                let w = if let Some(prev) = previous { prev[row, s] } else { pre[s] };
+                w * hidden[row, s, col]
+            };
+            input[row, col] = collapsed;
+        }
+    }
+}
+
+// Collapses `[M, S, H]` streams using explicit per-stream weights `[M, S]`.
+fn collapse<dim M, dim H, dim S>(
+    hidden:  &[M, S, H] f32,
+    carried: &[M, S] f32,
+    result:  &mut [M, H] f32,
+) where S >= 1 {
+    par for (row, col) in (0..M, 0..H) {
+        let sum: f32 = reduce(Sum) for s in 0..S {
+            carried[row, s] * hidden[row, s, col]
+        };
+        result[row, col] = sum;
+    }
+}
+
+// Decoder exit over Sinkhorn streams: collapses by the last site's `pre` when
+// present, or takes the exact stream mean `sum_s hidden[s] / S` when absent.
+fn stream_collapse<dim M, dim H, dim S>(
+    hidden: &[M, S, H] f32,
+    pre:    Option<&[M, S] f32>,
+    result: &mut [M, H] f32,
+) where S >= 1 {
+    par for (row, col) in (0..M, 0..H) {
+        if let Some(p) = pre {
+            let sum: f32 = reduce(Sum) for s in 0..S {
+                p[row, s] * hidden[row, s, col]
+            };
+            result[row, col] = sum;
+        } else {
+            let sum: f32 = reduce(Sum) for s in 0..S {
+                hidden[row, s, col]
+            };
+            result[row, col] = sum / f32(S);
+        }
+    }
+}
+
+// Joins a sublayer's F32 output `y` back into `SN` residual streams according
+// to `MODE` (`Single`, `Diagonal`, or `Sinkhorn`).
+fn stream_join<
+    dim M, dim H, dim SN,
+    const MODE: StreamJoinMode,
+>(
+    residual: &[M, SN, H] f32,
+    y:        &[M, H] f32,
+    post:     Option<&[M, SN] f32>,
+    comb:     Option<&[M, SN, SN] f32>,
+    result:   &mut [M, SN, H] f32,
+) where SN >= 1 {
+    par for (row, dst_s, col) in (0..M, 0..SN, 0..H) {
+        match MODE {
+            StreamJoinMode::Single => {
+                result[row, dst_s, col] = residual[row, dst_s, col] + y[row, col];
+            }
+            StreamJoinMode::Diagonal => {
+                let inj = if let Some(p) = post { p[row, dst_s] } else { 1.0 };
+                result[row, dst_s, col] = residual[row, dst_s, col] + y[row, col] * inj;
+            }
+            StreamJoinMode::Sinkhorn => {
+                let inj = if let Some(p) = post { p[row, dst_s] } else { 1.0 };
+                let mixed: f32 = if let Some(c) = comb {
+                    reduce(Sum) for src_s in 0..SN {
+                        c[row, src_s, dst_s] * residual[row, src_s, col]
+                    }
+                } else {
+                    residual[row, dst_s, col]
+                };
+                result[row, dst_s, col] = mixed + y[row, col] * inj;
+            }
+        }
+    }
+}
+
+// Replicates each row across `S` streams scaled by `scales[s]`.
+exact fn repeat_rows<dim M, dim H, dim S>(
+    rows:   &[M, H] f32,
+    scales: &[S] f32,
+    result: &mut [M, S * H] f32,
+) where S >= 1 {
+    par for (row, s, col) in (0..M, 0..S, 0..H) {
+        result[row, s * H + col] = rows[row, col] * scales[s];
+    }
+}

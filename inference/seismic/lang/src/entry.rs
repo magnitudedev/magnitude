@@ -74,6 +74,7 @@ pub struct CallSchema {
     parameters: Vec<Parameter>,
     results: Vec<ResultLeaf>,
     aliases: Vec<AliasRule>,
+    records: Vec<crate::checked::RecordPort>,
 }
 
 impl CallSchema {
@@ -81,6 +82,7 @@ impl CallSchema {
         SchemaId::fresh()
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         arena: &ExprArena,
         id: SchemaId,
@@ -89,6 +91,7 @@ impl CallSchema {
         parameters: Vec<Parameter>,
         results: Vec<ResultLeaf>,
         aliases: Vec<AliasRule>,
+        records: Vec<crate::checked::RecordPort>,
     ) -> Self {
         assert!(dimensions
             .iter()
@@ -102,6 +105,25 @@ impl CallSchema {
                 a.schema() == id && b.schema() == id
             }
         }));
+        for parameter in &parameters {
+            if let PortBinding::Slab {
+                rows_per_slab: Some(rows),
+            } = parameter.binding
+            {
+                assert_eq!(
+                    rows.schema(),
+                    id,
+                    "PortBinding::Slab rows_per_slab ParameterId owned by another schema"
+                );
+                let target = parameters.get(rows.index()).unwrap_or_else(|| {
+                    panic!("PortBinding::Slab rows_per_slab ParameterId outside parameter arena")
+                });
+                assert!(
+                    matches!(target.kind, ParameterKind::Scalar { dtype: DType::U32, .. }),
+                    "PortBinding::Slab rows_per_slab ParameterId must reference a u32 scalar parameter"
+                );
+            }
+        }
         Self {
             id,
             dimensions,
@@ -109,7 +131,13 @@ impl CallSchema {
             parameters,
             results,
             aliases,
+            records,
         }
+    }
+
+    /// Record-addressed tensor ports declared on the entry's `fn` header.
+    pub fn records(&self) -> &[crate::checked::RecordPort] {
+        &self.records
     }
 
     pub(crate) fn dimension_id(id: SchemaId, ordinal: usize) -> DimensionId {
@@ -532,10 +560,28 @@ pub enum PortBinding {
     /// An awaited port (`&await`): its elements, which the host writes while
     /// the entry's launches wait for them ([`CallSchema::parks`]).
     Awaited,
-    /// A slab port (`&slab`): a slab view, whose binding is the address
-    /// table of the slabs holding its rows. A tensor of no elements has no
-    /// row to address, and binds as any tensor does.
-    Slab,
+    /// A slab port (`&slab` or `&slab(rows_param)`): a slab view, whose
+    /// binding is the address table of the slabs holding its rows. When
+    /// `rows_per_slab` is `Some(param_id)`, that `u32` scalar parameter of the
+    /// same entry supplies the runtime `rows_per_slab` divisor. A tensor of no
+    /// elements has no row to address, and binds as any tensor does.
+    Slab { rows_per_slab: Option<ParameterId> },
+}
+
+impl PortBinding {
+    /// Whether this parameter is a slab port (`&slab` or `&slab(rows_param)`).
+    pub const fn is_slab(self) -> bool {
+        matches!(self, Self::Slab { .. })
+    }
+
+    /// The explicit `u32` scalar parameter supplying `rows_per_slab` for a slab
+    /// port, if declared (`&slab(rows_param)`).
+    pub const fn slab_rows_per_slab(self) -> Option<ParameterId> {
+        match self {
+            Self::Slab { rows_per_slab } => rows_per_slab,
+            Self::Ordinary | Self::Awaited => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1428,6 +1474,10 @@ impl LogicalEntry {
     }
     pub fn program(&self) -> &SemanticProgram {
         &self.program
+    }
+    /// Record-addressed tensor ports declared on the entry's `fn` header.
+    pub fn records(&self) -> &[crate::checked::RecordPort] {
+        self.schema.records()
     }
 
     /// Public storage projection of the reference program's authoritative
@@ -2514,12 +2564,15 @@ impl SemanticNode {
                 }
             }
             NodeKind::RepresentationConvert { conversion } => {
-                let [input] = inputs.as_slice() else {
-                    panic!("checked representation conversion must have exactly one input")
+                let (input, lead) = match inputs.as_slice() {
+                    [input] => (*input, None),
+                    [input, lead] => (*input, Some(*lead)),
+                    _ => panic!("checked representation conversion must have one or two inputs"),
                 };
                 NodeData::RepresentationConvert {
                     conversion,
-                    input: *input,
+                    input,
+                    lead,
                     output: one_output(outputs, "representation conversion"),
                 }
             }
@@ -2744,6 +2797,7 @@ enum NodeData {
     RepresentationConvert {
         conversion: RepresentationConversionId,
         input: SemanticValueId,
+        lead: Option<SemanticValueId>,
         output: SemanticValueId,
     },
     View {
@@ -2855,6 +2909,7 @@ pub enum SemanticNodeView<'a> {
     RepresentationConvert {
         conversion: RepresentationConversionId,
         input: SemanticValueId,
+        lead: Option<SemanticValueId>,
         output: SemanticValueId,
     },
     View {
@@ -2993,10 +3048,12 @@ impl NodeData {
             Self::RepresentationConvert {
                 conversion,
                 input,
+                lead,
                 output,
             } => SemanticNodeView::RepresentationConvert {
                 conversion: *conversion,
                 input: *input,
+                lead: *lead,
                 output: *output,
             },
             Self::View {
@@ -3119,8 +3176,13 @@ fn node_dependencies(node: SemanticNodeView<'_>) -> Vec<SemanticValueId> {
         | SemanticNodeView::Call { inputs, .. }
         | SemanticNodeView::TuplePack { inputs, .. } => values.extend_from_slice(inputs),
         SemanticNodeView::Reduce { input, .. }
-        | SemanticNodeView::Copy { input, .. }
-        | SemanticNodeView::RepresentationConvert { input, .. } => values.push(input),
+        | SemanticNodeView::Copy { input, .. } => values.push(input),
+        SemanticNodeView::RepresentationConvert { input, lead, .. } => {
+            values.push(input);
+            if let Some(lead) = lead {
+                values.push(lead);
+            }
+        }
         SemanticNodeView::View {
             base,
             extents,
@@ -3332,10 +3394,11 @@ pub struct AtomicCapability {
 }
 
 impl AtomicCapability {
-    pub(crate) fn checked(
+    pub(crate) fn checked_with_order(
         place: SemanticValueId,
         indices: Vec<SemanticValueId>,
         participants: ParticipantDomain,
+        order: AtomicMemoryOrder,
         outcome: AssociationOutcome,
     ) -> Self {
         let scope = match &participants {
@@ -3346,7 +3409,7 @@ impl AtomicCapability {
             place,
             indices: indices.into_boxed_slice(),
             participants,
-            order: AtomicMemoryOrder::Relaxed,
+            order,
             scope,
             publication: PublicationEdge::CommandCompletion,
             outcome,
@@ -4148,5 +4211,100 @@ mod tensor_shape_tests {
             entry.tensor_result_shapes(&[]),
             Err(CheckedTensorShapeError::MissingDimension(name)) if name == "N"
         ));
+    }
+
+    #[test]
+    fn port_binding_slab_encodes_explicit_rows_per_slab_parameter_id() {
+        let module = check_source(SourceSet::new(vec![SourceFile {
+            path: "slab_binding.seismic".into(),
+            text: r#"
+fn multi_slab[M, T, W](
+    pair: (&tensor[M] i32, &tensor[M] i32),
+    src: &slab(src_rows) tensor[T, W] f32,
+    dst: &slab(dst_rows) mut tensor[T, W] f32,
+    unlinked: &slab tensor[T, W] f32,
+    unrelated_u32: u32,
+    src_rows: u32,
+    dst_rows: u32,
+):
+    let (src_idx, dst_idx) = pair
+    for i in 0..M:
+        let s = src_idx[i]
+        let d = dst_idx[i]
+        for c in 0..W:
+            dst[d, c] = src[s, c] + unlinked[s, c]
+"#
+            .into(),
+        }]))
+        .expect("check multi_slab");
+        let entry = module
+            .entry(
+                module.entry_named("multi_slab").unwrap(),
+                &ElementBindings::new(),
+            )
+            .expect("instantiate multi_slab");
+        let schema = entry.schema();
+        let param_by_name = |name: &str| {
+            schema
+                .parameters()
+                .iter()
+                .find(|p| p.name == name)
+                .unwrap_or_else(|| panic!("missing parameter `{name}`"))
+        };
+        let src_rows = param_by_name("src_rows");
+        let dst_rows = param_by_name("dst_rows");
+        let src = param_by_name("src");
+        let dst = param_by_name("dst");
+        let unlinked = param_by_name("unlinked");
+
+        assert_eq!(
+            src.binding,
+            PortBinding::Slab {
+                rows_per_slab: Some(src_rows.id),
+            }
+        );
+        assert_eq!(
+            dst.binding,
+            PortBinding::Slab {
+                rows_per_slab: Some(dst_rows.id),
+            }
+        );
+        assert_eq!(
+            unlinked.binding,
+            PortBinding::Slab {
+                rows_per_slab: None,
+            }
+        );
+        // Tuple flattening shifts leaf ordinals past source ordinals: verify
+        // ParameterId resolves back to the exact scalar parameter in schema.
+        assert_eq!(schema.parameter(src.binding.slab_rows_per_slab().unwrap()).name, "src_rows");
+        assert_eq!(schema.parameter(dst.binding.slab_rows_per_slab().unwrap()).name, "dst_rows");
+    }
+
+    #[test]
+    fn port_binding_slab_rejects_unknown_or_non_u32_rows_parameter() {
+        let unknown = check_source(SourceSet::new(vec![SourceFile {
+            path: "bad_slab_unknown.seismic".into(),
+            text: r#"
+fn bad[T, W](src: &slab(missing_rows) tensor[T, W] f32, dst: &mut tensor[T, W] f32):
+    for r in 0..T:
+        parallel for c in 0..W:
+            dst[r, c] = src[r, c]
+"#
+            .into(),
+        }]));
+        assert!(unknown.is_err(), "unknown slab rows parameter must fail check");
+
+        let wrong_type = check_source(SourceSet::new(vec![SourceFile {
+            path: "bad_slab_type.seismic".into(),
+            text: r#"
+fn bad[T, W](src: &slab(rows_f32) tensor[T, W] f32, dst: &mut tensor[T, W] f32, rows_f32: f32):
+    for r in 0..T:
+        parallel for c in 0..W:
+            dst[r, c] = src[r, c] * rows_f32
+"#
+            .into(),
+        }]));
+        assert!(wrong_type.is_err(), "non-u32 slab rows parameter must fail check");
     }
 }

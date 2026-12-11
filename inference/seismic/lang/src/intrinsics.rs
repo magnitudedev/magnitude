@@ -194,14 +194,23 @@ pub fn unary_operand_domain(op: UnaryOp) -> OperandDomain {
     }
 }
 
-/// The combining operation of an `atomic` update. `add` is the registry
-/// load/add/round/store; `max` and `min` are exact and order-independent
-/// (NaN operands are ignored, as in the reference reductions).
+/// The combining or memory-ordering operation of an `atomic` access. `add` is
+/// the registry load/add/round/store; `max` and `min` are exact and
+/// order-independent (NaN operands are ignored, as in the reference
+/// reductions). `LoadAcquireU64` and `StoreReleaseU64` perform aligned 64-bit
+/// acquire loads and release stores over an even-aligned pair of adjacent `i32`
+/// words (low word first, little-endian). `AwaitSlot` awaits a host-device
+/// exchange slot (`SLOT_REQUEST` at `+0`, `SLOT_ANSWER` at `+2`, with optional
+/// `SLOT_PULSE`/`SLOT_EXPIRED` watchdog at `+4`/`+6`) for step `q` on an
+/// `&await` / `&await mut` `i32` tensor, returning `bool` (`req == q && ans == q`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum AtomicOp {
     Add,
     Max,
     Min,
+    LoadAcquireU64,
+    StoreReleaseU64,
+    AwaitSlot,
 }
 
 impl AtomicOp {
@@ -212,11 +221,21 @@ impl AtomicOp {
             AtomicOp::Add => "add",
             AtomicOp::Max => "max",
             AtomicOp::Min => "min",
+            AtomicOp::LoadAcquireU64 => "load_acquire_u64",
+            AtomicOp::StoreReleaseU64 => "store_release_u64",
+            AtomicOp::AwaitSlot => "await_slot",
         }
     }
 
     pub fn parse(name: &str) -> Option<AtomicOp> {
         AtomicOp::ALL.into_iter().find(|op| op.name() == name)
+    }
+
+    /// Whether this operation is a commuting read-modify-write update
+    /// (`add`/`max`/`min`) that may execute concurrently across `parallel for`
+    /// iterations without visit separation.
+    pub fn is_commuting_rmw(self) -> bool {
+        matches!(self, AtomicOp::Add | AtomicOp::Max | AtomicOp::Min)
     }
 }
 

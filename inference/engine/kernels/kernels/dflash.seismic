@@ -162,12 +162,14 @@ native draft_confidence for cpu from "cpu/draft_confidence.rs":
 fn token_confidence[M, N, V](logits: &tensor[N, V] f32, rows: &tensor[M] i32,
     selection: &tensor[M, 2] i32, confidence: &mut tensor[M] f32):
     parallel for row in 0..M:
-        let line = rows[row]
-        let maximum = reduce(logits[line], 0, max)
-        let total = reduce(exp(logits[line] - maximum), 0, sum)
         confidence[row] = 0.0
-        if selection[row, 1] == 0:
-            confidence[row] = exp(logits[line, selection[row, 0]] - maximum) / total
+        let line = rows[row]
+        let tok = selection[row, 0]
+        if line >= 0 and line < i32(N):
+            let maximum = reduce(logits[line], 0, max)
+            let total = reduce(exp(logits[line] - maximum), 0, sum)
+            if selection[row, 1] == 0 and tok >= 0 and tok < i32(V):
+                confidence[row] = exp(logits[line, tok] - maximum) / total
 
 # Every backend: two launches. The partition reduces each of 64 contiguous
 # vocabulary slices of a selection's row to its maximum and its sum of
@@ -302,24 +304,113 @@ fn draft_gated_rows[M, F](gate: &tensor[M, F] A, up: &tensor[M, F] A) -> tensor[
 # DFlash2's candidates: each row's K highest logits in descending order (a tie
 # keeps the lower token first), as (token, 0) rows `[M · K, 2]` an embedding
 # gather reads directly, and their logits.
+# Two-stage partitioned selection across P = 64 contiguous partitions of 0..V
+# (optimal P* = sqrt(V / K) ≈ 62 for V = 248,320, K = 64):
+# - Stage 1 selects each partition's exact top-K in descending (val, -token)
+#   order using a `(prev_best, prev_tok)` cursor (zero full-V scratch copy).
+# - Stage 2 merges the P * K partition winners per row; because partitions are
+#   contiguous and intra-partition ranks break ties by ascending token, flat
+#   index order `part * K + rank` preserves exact lowest-token tie-breaking.
 fn draft_top_k[M, V, K](logits: &tensor[M, V] f32, candidates: &mut tensor[M * K, 2] i32,
     unary: &mut tensor[M, K] f32):
-    for row in 0..M:
-        let mut remaining = tensor[V] f32
-        for token in 0..V:
-            remaining[token] = logits[row, token]
+    let mut part_vals = tensor[M, 64 * K] f32
+    let mut part_toks = tensor[M, 64 * K] i32
+    let chunk = (V + 63) / 64
+    parallel for row in 0..M:
+        parallel for part in 0..64:
+            let lo = min(part * chunk, V)
+            let hi = min(lo + chunk, V)
+            let mut prev_best = f32(inf)
+            let mut prev_tok = i32(-1)
+            for rank in 0..K:
+                let mut best = f32(-inf)
+                let mut chosen = i32(-1)
+                if lo < hi:
+                    for token in lo..hi:
+                        let val = logits[row, token]
+                        if val < prev_best or (val == prev_best and i32(token) > prev_tok):
+                            if val > best:
+                                best = val
+                                chosen = i32(token)
+                    if chosen >= 0:
+                        if best == 0.0 and 1.0 / best < 0.0:
+                            let mut has_pos_zero = i32(0)
+                            for token in lo..hi:
+                                let val = logits[row, token]
+                                if val < prev_best or (val == prev_best and i32(token) > prev_tok):
+                                    if val == 0.0 and 1.0 / val > 0.0:
+                                        has_pos_zero = 1
+                            if has_pos_zero != 0:
+                                best = f32(0.0)
+                    else:
+                        let mut first_neg_inf = i32(-1)
+                        let mut any_non_nan = i32(0)
+                        for token in lo..hi:
+                            let val = logits[row, token]
+                            if val == val:
+                                any_non_nan = 1
+                                if val < prev_best or (val == prev_best and i32(token) > prev_tok):
+                                    if first_neg_inf < 0:
+                                        first_neg_inf = i32(token)
+                        if first_neg_inf >= 0:
+                            best = f32(-inf)
+                            chosen = first_neg_inf
+                        else:
+                            if rank == 0 and any_non_nan == 0:
+                                let mut nan_best = logits[row, lo]
+                                if lo + 1 < hi:
+                                    nan_best = max(nan_best, logits[row, lo + 1])
+                                best = nan_best
+                                chosen = i32(-2)
+                part_vals[row, part * K + rank] = best
+                part_toks[row, part * K + rank] = chosen
+                prev_best = best
+                prev_tok = chosen
+    parallel for row in 0..M:
         for rank in 0..K:
-            let best = reduce(remaining, 0, max)
-            let mut chosen = i32(0)
-            let mut found = i32(0)
-            for token in 0..V:
-                if found == 0 and remaining[token] == best:
-                    chosen = i32(token)
-                    found = 1
-            candidates[row * K + rank, 0] = chosen
-            candidates[row * K + rank, 1] = 0
-            unary[row, rank] = best
-            remaining[chosen] = -inf
+            let mut best = f32(-inf)
+            let mut chosen_slot = i32(-1)
+            for idx in 0..64 * K:
+                let val = part_vals[row, idx]
+                if val > best:
+                    best = val
+                    chosen_slot = i32(idx)
+            if chosen_slot >= 0:
+                if best == 0.0 and 1.0 / best < 0.0:
+                    for idx in 0..64 * K:
+                        let val = part_vals[row, idx]
+                        if val == 0.0 and 1.0 / val > 0.0:
+                            best = f32(0.0)
+                candidates[row * K + rank, 0] = part_toks[row, chosen_slot]
+                candidates[row * K + rank, 1] = 0
+                unary[row, rank] = best
+                part_vals[row, chosen_slot] = -inf
+            else:
+                let mut fallback_tok = i32(-1)
+                let mut any_nan = i32(0)
+                let mut nan_val = f32(-inf)
+                for idx in 0..64 * K:
+                    let tok = part_toks[row, idx]
+                    if tok >= 0:
+                        if fallback_tok < 0 or tok < fallback_tok:
+                            fallback_tok = tok
+                    if tok == -2:
+                        if any_nan == 0:
+                            nan_val = part_vals[row, idx]
+                        else:
+                            nan_val = max(nan_val, part_vals[row, idx])
+                        any_nan = 1
+                if fallback_tok >= 0:
+                    candidates[row * K + rank, 0] = fallback_tok
+                    candidates[row * K + rank, 1] = 0
+                    unary[row, rank] = -inf
+                else:
+                    candidates[row * K + rank, 0] = 0
+                    candidates[row * K + rank, 1] = 0
+                    if rank == 0 and any_nan != 0:
+                        unary[row, rank] = nan_val
+                    else:
+                        unary[row, rank] = -inf
 
 # One ordered step of DFlash2's candidate path over S rows: each row selects
 # the candidate k maximizing

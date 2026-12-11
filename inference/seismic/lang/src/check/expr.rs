@@ -40,7 +40,9 @@ fn walk(e: &CheckedExpr, visit: &mut dyn FnMut(&CheckedExpr)) {
         CheckedExprKind::Primitive { operands, .. } => operands.iter().for_each(|o| walk(o, visit)),
         CheckedExprKind::Atomic { indices, value, .. } => {
             indices.iter().for_each(|index| walk_index(index, visit));
-            walk(value, visit);
+            if let Some(value) = value {
+                walk(value, visit);
+            }
         }
         CheckedExprKind::PlaneView { base, .. } | CheckedExprKind::IndexPosition(base) => {
             walk(base, visit)

@@ -20,9 +20,10 @@ fn ordered_key(value: f32) -> u32:
         key = u32(4290772992)
     return key
 
-# The least key with fewer than `count` keys strictly above it (a binary
-# search over the 32-bit key space). A key of zero is above no key.
-fn count_boundary[V](keys: &tensor[V] u32, count: i32) -> u32:
+# The least key with fewer than `count` non-NaN keys strictly above it (a binary
+# search over the 32-bit key space). A key of zero is above no key; NaNs take key
+# zero and are counted by none.
+fn count_boundary[V](values: &tensor[V] f32, count: i32) -> u32:
     let mut low = u32(0)
     let mut high = u32(4294967295)
     for step in 0..32:
@@ -30,7 +31,8 @@ fn count_boundary[V](keys: &tensor[V] u32, count: i32) -> u32:
             let middle = low + (high - low) / u32(2)
             let mut greater = i32(0)
             for other in 0..V:
-                if keys[other] > middle:
+                let v = values[other]
+                if v == v and ordered_key(v) > middle:
                     greater = greater + 1
             if greater < count:
                 high = middle
@@ -40,7 +42,7 @@ fn count_boundary[V](keys: &tensor[V] u32, count: i32) -> u32:
 
 # The least key whose strictly greater mass, summed in index order, is below
 # `limit` (the largest key when none is).
-fn mass_boundary[V](keys: &tensor[V] u32, masses: &tensor[V] f32, limit: f32) -> u32:
+fn mass_boundary[V](values: &tensor[V] f32, row_max: f32, denominator: f32, limit: f32) -> u32:
     let mut low = u32(0)
     let mut high = u32(4294967295)
     for step in 0..32:
@@ -48,8 +50,9 @@ fn mass_boundary[V](keys: &tensor[V] u32, masses: &tensor[V] f32, limit: f32) ->
             let middle = low + (high - low) / u32(2)
             let mut above = f32(0.0)
             for other in 0..V:
-                if keys[other] > middle:
-                    above = above + masses[other]
+                let v = values[other]
+                if ordered_key(v) > middle:
+                    above = above + exp(v - row_max) / denominator
             if above < limit:
                 high = middle
             else:
@@ -58,7 +61,7 @@ fn mass_boundary[V](keys: &tensor[V] u32, masses: &tensor[V] f32, limit: f32) ->
 
 # The least index i whose mass before it (greater key, or key `boundary` and
 # index below i), summed in index order, reaches `limit`; V + 1 when none.
-fn tie_cutoff[V](keys: &tensor[V] u32, masses: &tensor[V] f32, boundary: u32, limit: f32) -> i32:
+fn tie_cutoff[V](values: &tensor[V] f32, row_max: f32, denominator: f32, boundary: u32, limit: f32) -> i32:
     let mut begin = i32(0)
     let mut end = i32(V) + 1
     for step in 0..33:
@@ -66,9 +69,10 @@ fn tie_cutoff[V](keys: &tensor[V] u32, masses: &tensor[V] f32, boundary: u32, li
             let middle = begin + (end - begin) / 2
             let mut before = f32(0.0)
             for other in 0..V:
-                let key = keys[other]
+                let v = values[other]
+                let key = ordered_key(v)
                 if key > boundary or (key == boundary and i32(other) < middle):
-                    before = before + masses[other]
+                    before = before + exp(v - row_max) / denominator
             if before >= limit:
                 end = middle
             else:
@@ -78,10 +82,7 @@ fn tie_cutoff[V](keys: &tensor[V] u32, masses: &tensor[V] f32, boundary: u32, li
 fn shape_rows[Sx, V, Hn](logits: &mut tensor[Sx, V] f32,
     mask: &tensor[Sx, (V + 31) / 32] u32, constrained: &tensor[Sx] i32,
     params: &tensor[Sx, 8] f32, history: &tensor[Sx, Hn] i32):
-    # Sequential staging keeps the reference program executable while each row
-    # owns scratch tensors. The attached native implementation dispatches rows
-    # independently on Metal.
-    for row in 0..Sx:
+    parallel for row in 0..Sx:
         let temperature = params[row, 0]
         let top_k = i32(params[row, 1])
         let top_p = params[row, 2]
@@ -89,10 +90,6 @@ fn shape_rows[Sx, V, Hn](logits: &mut tensor[Sx, V] f32,
         let repetition = params[row, 4]
         let presence = params[row, 5]
         let frequency = params[row, 6]
-        let mut penalized = tensor[V] f32
-        let mut tempered = tensor[V] f32
-        let mut topk = tensor[V] f32
-        let mut minp = tensor[V] f32
         for token in 0..V:
             let mut count = i32(0)
             for h in 0..Hn:
@@ -108,79 +105,74 @@ fn shape_rows[Sx, V, Hn](logits: &mut tensor[Sx, V] f32,
             let rejected = constrained[row] != 0 and ((mask[row, token / 32] >> u32(token % 32)) & 1) == 0
             if rejected and value < inf:
                 value = -inf
-            penalized[token] = value
-            tempered[token] = value
-        if temperature == 0.0:
-            for token in 0..V:
-                logits[row, token] = penalized[token]
-        else:
+            if temperature != 0.0:
+                value = value / temperature
+            logits[row, token] = value
+        if temperature != 0.0:
             # Top-k removes a token when at least top_k values are strictly
             # greater (NaN is greater than nothing and nothing is greater
             # than NaN). That count falls as the value rises, so the kept
             # NaN-free tokens are those whose order key reaches the least key
-            # with fewer than top_k greater values. Every NaN-free order key
-            # is above zero, so a NaN takes key zero and is counted by none.
-            let mut tempered_keys = tensor[V] u32
-            for token in 0..V:
-                let value = tempered[token] / temperature
-                tempered[token] = value
-                tempered_keys[token] = u32(0)
-                if value == value:
-                    tempered_keys[token] = ordered_key(value)
-            let mut kept_from = u32(0)
+            # with fewer than top_k greater values.
             if top_k > 0:
-                kept_from = count_boundary(tempered_keys, top_k)
-            for token in 0..V:
-                let value = tempered[token]
-                topk[token] = value
-                if top_k > 0 and value == value and tempered_keys[token] < kept_from:
-                    topk[token] = -inf
-            let maximum = reduce(topk, 0, max)
-            for token in 0..V:
-                minp[token] = topk[token]
-                if min_p > 0.0 and exp(topk[token] - maximum) < min_p:
-                    minp[token] = -inf
-            let shifted = exp(minp - reduce(minp, 0, max))
-            let denominator = reduce(shifted, 0, sum)
-            let mut masses = tensor[V] f32
-            let mut keys = tensor[V] u32
-            let mut degenerate = i32(0)
-            for token in 0..V:
-                let mass = shifted[token] / denominator
-                masses[token] = mass
-                keys[token] = ordered_key(minp[token])
-                if mass != mass:
-                    degenerate = 1
-            # Top-p removes a token when the mass ordered before it (greater
-            # value, or equal value and lower index), summed in index order,
-            # reaches top_p. When every mass is a number at least zero, that
-            # sum only grows along the order, so the removed tokens are a
-            # suffix of it: find the least key whose strictly greater mass is
-            # below top_p (`boundary`), then the first index among that key's
-            # ties whose preceding mass reaches top_p (`first`).
-            let mut boundary = u32(0)
-            let mut first = i32(0)
-            if top_p < 1.0 and degenerate == 0:
-                boundary = mass_boundary(keys, masses, top_p)
-                first = tie_cutoff(keys, masses, boundary, top_p)
-            for token in 0..V:
-                logits[row, token] = minp[token]
-                if top_p < 1.0:
-                    if degenerate == 0:
+                let kept_from = count_boundary(logits[row], top_k)
+                for token in 0..V:
+                    let value = logits[row, token]
+                    if value == value and ordered_key(value) < kept_from:
+                        logits[row, token] = -inf
+            if min_p > 0.0:
+                let mut maximum = logits[row, 0]
+                for token in 1..V:
+                    maximum = max(maximum, logits[row, token])
+                for token in 0..V:
+                    if exp(logits[row, token] - maximum) < min_p:
+                        logits[row, token] = -inf
+            if top_p < 1.0:
+                let mut row_max = logits[row, 0]
+                for token in 1..V:
+                    row_max = max(row_max, logits[row, token])
+                let mut denominator = f32(0.0)
+                for token in 0..V:
+                    denominator = denominator + exp(logits[row, token] - row_max)
+                let mut degenerate = i32(0)
+                for token in 0..V:
+                    let mass = exp(logits[row, token] - row_max) / denominator
+                    if mass != mass:
+                        degenerate = 1
+                # Top-p removes a token when the mass ordered before it (greater
+                # value, or equal value and lower index), summed in index order,
+                # reaches top_p. When every mass is a number at least zero, that
+                # sum only grows along the order, so the removed tokens are a
+                # suffix of it: find the least key whose strictly greater mass is
+                # below top_p (`boundary`), then the first index among that key's
+                # ties whose preceding mass reaches top_p (`first`).
+                if degenerate == 0:
+                    let boundary = mass_boundary(logits[row], row_max, denominator, top_p)
+                    let first = tie_cutoff(logits[row], row_max, denominator, boundary, top_p)
+                    for token in 0..V:
                         # Nothing precedes the first token, so a cutoff of
                         # zero or less removes every token.
-                        let key = keys[token]
+                        let key = ordered_key(logits[row, token])
                         if f32(0.0) >= top_p or key < boundary or (key == boundary and i32(token) >= first):
                             logits[row, token] = -inf
-                    else:
-                        # A non-number mass: the ordered sum is formed as
-                        # stated.
-                        let mut preceding = f32(0.0)
-                        for other in 0..V:
-                            if minp[other] > minp[token] or (minp[other] == minp[token] and other < token):
-                                preceding = preceding + masses[other]
-                        if preceding >= top_p:
-                            logits[row, token] = -inf
+                else:
+                    # A non-number mass means `denominator` is NaN, so every mass is
+                    # NaN: any token with a strictly greater or earlier-tied peer sums
+                    # to NaN (not >= top_p) and stays; only tokens with zero preceding
+                    # peers (NaNs and the first maximum non-NaN) are removed when
+                    # top_p <= 0.0.
+                    if f32(0.0) >= top_p:
+                        let mut best_token = i32(-1)
+                        let mut best_value = f32(-inf)
+                        for token in 0..V:
+                            let v = logits[row, token]
+                            if v == v and (best_token < 0 or v > best_value):
+                                best_value = v
+                                best_token = i32(token)
+                        for token in 0..V:
+                            let v = logits[row, token]
+                            if v != v or i32(token) == best_token:
+                                logits[row, token] = -inf
 
 # Native Metal: each row's vocabulary is split into PARTS contiguous slices.
 # prepare applies the constraint mask, penalties (via a partition-local count

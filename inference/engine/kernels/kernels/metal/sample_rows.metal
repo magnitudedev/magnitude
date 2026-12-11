@@ -33,6 +33,11 @@ inline void sample_consider(
         return;
     if (masked && ((words[ulong(token >> 5u) * mask_stride] >> (token & 31u)) & 1u) == 0u)
         return;
+    // Bit-exact Gumbel upper-bound prune (DD 105): 23-bit uniform u <= 1 - 2^-24
+    // has -ln(-ln(u)) <= 16.635533 < 16.75f, so any finite logit with
+    // value + 16.75f < best provably cannot beat or tie best.
+    if (NOISY && best_token != no_token && value + 16.75f < best)
+        return;
     const float score = NOISY ? (value + gumbel::noise(token, draw, draws_stride)) : value;
     if (sample_better(score, token, best, best_token)) {
         best = score;

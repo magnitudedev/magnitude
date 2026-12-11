@@ -1,0 +1,96 @@
+// Two-row decode's guess chain: derives the next pass's speculative guesses
+// and queued pass token rows on the device from the pass's selections alone.
+
+enum GuessKind { None, Chained, Head }
+
+exact fn guess_chain<dim S, dim M, dim N, dim V>(
+    tokens:           &[M] Option<Index<V>>,
+    chaining_row:     &[S] Option<Index<M>>,
+    chaining_front:   &[S] u32,
+    selected:         &[S] Option<Index<V>>,
+    drafted:          &[S] Option<Index<V>>,
+    continuing_slot:  &[N] Option<Index<S>>,
+    continuing_depth: &[N] u32,
+    guesses:          &mut [S] Option<Index<V>>,
+    guess_kinds:      &mut [S] GuessKind,
+    next_selected:    &mut [N] Option<Index<V>>,
+    next_guesses:     &mut [N] Option<Index<V>>,
+    next_guess_kinds: &mut [N] GuessKind,
+) {
+    par for s in 0..S {
+        guesses[s] = None;
+        guess_kinds[s] = GuessKind::None;
+    }
+    par for r in 0..N {
+        next_selected[r] = None;
+        next_guesses[r] = None;
+        next_guess_kinds[r] = GuessKind::None;
+    }
+
+    publish(guesses, guess_kinds);
+
+    for s in 0..S {
+        if let (Some(t), Some(sel_tok)) = (chaining_row[s], selected[s]) {
+            if let Some(_) = tokens[t] {
+                let front = chaining_front[s];
+                let last = sel_tok;
+                let going = true;
+                for d in 0..S {
+                    if going && s + d < S {
+                        let depth = d + 1;
+                        let stands = false;
+                        if depth <= front && s + d + 1 < S && t + depth < M {
+                            if let (Some(next_sel), Some(front_tok)) = (selected[s + d + 1], tokens[t + depth]) {
+                                if front_tok == last {
+                                    stands = true;
+                                    last = next_sel;
+                                    guesses[s + d] = Some(last);
+                                    guess_kinds[s + d] = GuessKind::Chained;
+                                }
+                            }
+                        }
+                        if !stands {
+                            going = false;
+                            if let Some(dt) = drafted[s + d] {
+                                guesses[s + d] = Some(dt);
+                                guess_kinds[s + d] = GuessKind::Head;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    publish(guesses, guess_kinds);
+
+    for r in 0..N {
+        if let Some(s) = continuing_slot[r] {
+            let depth = continuing_depth[r];
+            if depth == 0u32 {
+                next_selected[r] = selected[s];
+            } else {
+                let row = s + depth - 1;
+                let held = chaining_row[s].is_some()
+                    && depth >= 1u32
+                    && depth <= chaining_front[s] + 1u32
+                    && row < S;
+                let token = if held {
+                    if let Some(g) = guesses[row] { Some(g) } else { selected[s] }
+                } else {
+                    selected[s]
+                };
+                let (guess, kind) = if held {
+                    (guesses[row], guess_kinds[row])
+                } else {
+                    (None, GuessKind::None)
+                };
+                next_selected[r] = token;
+                if r >= 1 {
+                    next_guesses[r - 1] = guess;
+                    next_guess_kinds[r - 1] = kind;
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,344 @@
+// Shared logical functions used across Seismic v2 entries.
+
+enum Activation { Silu, GeluTanh, ReluSquared }
+enum GluActivation { Silu, GeluTanh, ReluSquared, Situ }
+enum OutputGate { Silu, Sigmoid }
+enum ExpertScore { Softmax, Sigmoid, SqrtSoftplus }
+
+// Feed-forward activation; output dtype U owns the publication rounding.
+fn activate<dim M, dim N, const ACT: Activation, T: Float, U: Float>(
+    x:      &[M, N] T,
+    result: &mut [M, N] U,
+) {
+    par for (row, col) in (0..M, 0..N) {
+        let a = f32(x[row, col]);
+        let value = match ACT {
+            Activation::Silu => a / (1.0 + exp(-a)),
+            Activation::GeluTanh => {
+                let u = 0.7978845608028654 * (a + 0.044715 * (a * a * a));
+                a / (1.0 + exp(-2.0 * u))
+            }
+            Activation::ReluSquared => {
+                let r = max(a, 0.0);
+                r * r
+            }
+        };
+        result[row, col] = U(value);
+    }
+}
+
+// The gated expansion for dense, routed, and shared experts:
+// - Silu / GeluTanh / ReluSquared: A(A(act(min(gate, limit))) * clamp(up, -limit, limit))
+// - Situ: limit's f32 bits pack (gate_cap_bf16 << 16) | up_cap_bf16.
+fn glu<dim M, dim N, const ACT: GluActivation, A: Float>(
+    gate:   &[M, N] A,
+    up:     &[M, N] A,
+    limit:  f32,
+    result: &mut [M, N] A,
+) {
+    par for (row, col) in (0..M, 0..N) {
+        let g = f32(gate[row, col]);
+        let u = f32(up[row, col]);
+        let out_val = match ACT {
+            GluActivation::Situ => {
+                let bits = bitcast_u32(limit);
+                let gate_cap = bitcast_f32(bits & 0xffff_0000u32);
+                let up_cap = bitcast_f32((bits & 0x0000_ffffu32) << 16u32);
+                let g_cap = cap_logit(g, gate_cap);
+                let u_cap = cap_logit(u, up_cap);
+                g_cap * (1.0 / (1.0 + exp(-g))) * u_cap
+            }
+            GluActivation::Silu => {
+                let g_c = if g > limit { limit } else { g };
+                let u_c = if u > limit { limit } else if u < -limit { -limit } else { u };
+                let act = f32(A(g_c / (1.0 + exp(-g_c))));
+                act * u_c
+            }
+            GluActivation::GeluTanh => {
+                let g_c = if g > limit { limit } else { g };
+                let u_c = if u > limit { limit } else if u < -limit { -limit } else { u };
+                let t = 0.7978845608028654 * (g_c + 0.044715 * (g_c * g_c * g_c));
+                let act = f32(A(g_c / (1.0 + exp(-2.0 * t))));
+                act * u_c
+            }
+            GluActivation::ReluSquared => {
+                let g_c = if g > limit { limit } else { g };
+                let u_c = if u > limit { limit } else if u < -limit { -limit } else { u };
+                let r = max(g_c, 0.0);
+                let act = f32(A(r * r));
+                act * u_c
+            }
+        };
+        result[row, col] = A(out_val);
+    }
+}
+
+// Sum P hyper-connection stream partials per row, rounded to U.
+fn sum_parts<dim M, dim H, dim P, U: Float>(
+    parts:  &[M, P, H] f32,
+    result: &mut [M, H] U,
+) where P >= 1 {
+    par for (row, col) in (0..M, 0..H) {
+        let total: f32 = reduce(Sum) for part in 0..P {
+            parts[row, part, col]
+        };
+        result[row, col] = U(total);
+    }
+}
+
+// Projection input rows: RMS-normalized residual when `norm` is present (P == 1),
+// or sum of P hyper-connection partials when `norm` is absent.
+fn form_input<dim M, dim H, dim P, T: Float, U: Float>(
+    hidden: &[M, P, H] f32,
+    norm:   Option<&[H] T>,
+    eps:    f32,
+    result: &mut [M, H] U,
+) where P >= 1 {
+    if let Some(n) = norm {
+        par for row in 0..M {
+            let sq: f32 = reduce(Sum) for k in 0..H {
+                let v = hidden[row, 0, k];
+                v * v
+            };
+            let inv = rsqrt(sq / f32(H) + eps);
+            par for col in 0..H {
+                result[row, col] = U(hidden[row, 0, col] * inv * f32(n[col]));
+            }
+        }
+    } else {
+        par for (row, col) in (0..M, 0..H) {
+            let total: f32 = reduce(Sum) for part in 0..P {
+                hidden[row, part, col]
+            };
+            result[row, col] = U(total);
+        }
+    }
+}
+
+// Sublayer output `y` joining the residual across SN hyper-connection streams:
+// - `inject` absent: residual + y (single stream)
+// - `inject` present, `comb` absent: residual[s] + y * inject[s]
+// - `inject` and `comb` present: sum_src comb[src, s] * residual[src] + y * inject[s]
+fn scatter<dim M, dim D, dim SN, T: Float>(
+    residual: &[M, SN, D] f32,
+    y:        &[M, D] T,
+    inject:   Option<&[M, SN] f32>,
+    comb:     Option<&[M, SN, SN] f32>,
+    result:   &mut [M, SN, D] f32,
+) where SN >= 1 {
+    par for (row, st, col) in (0..M, 0..SN, 0..D) {
+        let base_y = f32(y[row, col]);
+        let joined = if let Some(inj) = inject {
+            base_y * inj[row, st]
+        } else {
+            base_y
+        };
+        let mixed = if let Some(c) = comb {
+            reduce(Sum) for src in 0..SN {
+                c[row, src, st] * residual[row, src, col]
+            }
+        } else {
+            residual[row, st, col]
+        };
+        result[row, st, col] = mixed + joined;
+    }
+}
+
+// Gated delta net output gate on z.
+fn output_gate<const GATE: OutputGate>(z: f32) -> f32 {
+    match GATE {
+        OutputGate::Silu => z / (1.0 + exp(-z)),
+        OutputGate::Sigmoid => 1.0 / (1.0 + exp(-z)),
+    }
+}
+
+// Second-level weight scale on F32 projections, published in U.
+fn scale_rows<dim M, dim N, U: Float>(
+    x:      &[M, N] f32,
+    scale:  Option<&[1] f32>,
+    result: &mut [M, N] U,
+) {
+    par for (row, col) in (0..M, 0..N) {
+        let v = if let Some(s) = scale {
+            x[row, col] * s[0]
+        } else {
+            x[row, col]
+        };
+        result[row, col] = U(v);
+    }
+}
+
+// Output-head monotone softcap transform.
+fn cap_logit(z: f32, softcap: f32) -> f32 {
+    if softcap > 0.0 {
+        softcap * (2.0 / (1.0 + exp(-2.0 * z / softcap)) - 1.0)
+    } else {
+        z
+    }
+}
+
+// Rank each row's K experts from values (NaNs mapped to -inf in place),
+// storing rank r at slot K - 1 - r.
+fn rank_experts<dim M, dim E, const K: u32>(
+    values: &mut [M, E] f32,
+    routes: &mut [M, K] Option<Index<E>>,
+) where K >= 1, K <= E {
+    par for row in 0..M {
+        for e in 0..E {
+            let v = values[row, e];
+            if v != v {
+                values[row, e] = -inf;
+            }
+        }
+        let top = reduce(TopK<K, LowestIndex, CanonicalPosZero, ExcludeNaN>)
+            for e in 0..E
+        {
+            (values[row, e], e)
+        };
+        for rank in 0..K {
+            routes[row, K - 1 - rank] = top[rank].index;
+        }
+    }
+}
+
+// Softmax probabilities over experts, then top-K expert selection.
+fn rank_choices<dim M, dim E, const K: u32>(
+    logits: &[M, E] f32,
+    routes: &mut [M, K] Option<Index<E>>,
+    scores: &mut [M, K] f32,
+    keys:   &mut [M, E] f32,
+) where K >= 1, K <= E {
+    par for row in 0..M {
+        let m: f32 = reduce(Max) for e in 0..E { logits[row, e] };
+        let total: f32 = reduce(Sum) for e in 0..E { exp(logits[row, e] - m) };
+        for e in 0..E {
+            keys[row, e] = exp(logits[row, e] - m) / total;
+        }
+        let top = reduce(TopK<K, LowestIndex, CanonicalPosZero, ExcludeNaN>)
+            for e in 0..E
+        {
+            (keys[row, e], e)
+        };
+        for rank in 0..K {
+            routes[row, K - 1 - rank] = top[rank].index;
+            scores[row, K - 1 - rank] = top[rank].value;
+        }
+    }
+}
+
+// General routed expert selection with optional selection-only bias.
+fn select_experts<dim M, dim E, const K: u32, const SCORE: ExpertScore>(
+    logits: &[M, E] f32,
+    bias:   Option<&[E] f32>,
+    routes: &mut [M, K] Option<Index<E>>,
+    scores: &mut [M, E] f32,
+    keys:   &mut [M, E] f32,
+) where K >= 1, K <= E {
+    par for row in 0..M {
+        let m: f32 = reduce(Max) for e in 0..E { logits[row, e] };
+        let total: f32 = reduce(Sum) for e in 0..E { exp(logits[row, e] - m) };
+        for e in 0..E {
+            let logit = logits[row, e];
+            let s = match SCORE {
+                ExpertScore::Softmax => exp(logit - m) / total,
+                ExpertScore::Sigmoid => 1.0 / (1.0 + exp(-logit)),
+                ExpertScore::SqrtSoftplus => sqrt(max(logit, 0.0) + log(1.0 + exp(-abs(logit)))),
+            };
+            let b = if let Some(bv) = bias { bv[e] } else { 0.0 };
+            scores[row, e] = s;
+            keys[row, e] = s + b;
+        }
+        let top = reduce(TopK<K, LowestIndex, CanonicalPosZero, ExcludeNaN>)
+            for e in 0..E
+        {
+            (keys[row, e], e)
+        };
+        for rank in 0..K {
+            routes[row, K - 1 - rank] = top[rank].index;
+        }
+    }
+}
+
+// Decode routing with shared expert: form normalized input, route top-K experts,
+// compute shared gate coefficient, and run paired shared gate/up SiLU GLU.
+fn route_shared<
+    dim M, dim H, dim PT, dim E, const K: u32, dim S, const NORMALIZE: bool,
+    A: Float, NW: Float, RW: Numeric, SRW: Numeric, SGW: Numeric, SUW: Numeric,
+>(
+    residual:       &[M, PT, H] f32,
+    norm:           Option<&[H] NW>,
+    router:         &[E, H] RW,
+    shared_router:  &[H] SRW,
+    shared_gate:    &[S, H] SGW,
+    shared_up:      &[S, H] SUW,
+    expert_scale:   Option<&[E] f32>,
+    eps:            f32,
+    routes:         &mut [M, K] Option<Index<E>>,
+    scores:         &mut [M, K] f32,
+    normalized:     &mut [M, H] A,
+    coefficient:    &mut [M] f32,
+    shared_product: &mut [M, S] A,
+    keys:           &mut [M, E] f32,
+) where PT >= 1, K >= 1, K <= E {
+    par for row in 0..M {
+        if let Some(n) = norm {
+            let sq: f32 = reduce(Sum) for k in 0..H {
+                let v = residual[row, 0, k];
+                v * v
+            };
+            let inv = rsqrt(sq / f32(H) + eps);
+            par for col in 0..H {
+                normalized[row, col] = A(residual[row, 0, col] * inv * f32(n[col]));
+            }
+        } else {
+            par for col in 0..H {
+                let total: f32 = reduce(Sum) for p in 0..PT {
+                    residual[row, p, col]
+                };
+                normalized[row, col] = A(total);
+            }
+        }
+    }
+
+    publish(normalized);
+
+    par for row in 0..M {
+        let logits: [E] f32 = par for e in 0..E {
+            contract for k in 0..H { (normalized[row, k], router[e, k]) }
+        };
+        let m: f32 = reduce(Max) for e in 0..E { logits[e] };
+        let total: f32 = reduce(Sum) for e in 0..E { exp(logits[e] - m) };
+        for e in 0..E {
+            keys[row, e] = exp(logits[e] - m) / total;
+        }
+        let top = reduce(TopK<K, LowestIndex, CanonicalPosZero, ExcludeNaN>)
+            for e in 0..E
+        {
+            (keys[row, e], e)
+        };
+        let raw_sum: f32 = reduce(Sum) for rank in 0..K { top[rank].value };
+        for rank in 0..K {
+            let slot = K - 1 - rank;
+            let idx = top[rank].index;
+            let base = if NORMALIZE { top[rank].value / raw_sum } else { top[rank].value };
+            let scaled = if let Some(es) = expert_scale {
+                if let Some(e) = idx { base * es[e] } else { base }
+            } else {
+                base
+            };
+            routes[row, slot] = idx;
+            scores[row, slot] = scaled;
+        }
+        let shared_logit: f32 = contract for k in 0..H { (normalized[row, k], shared_router[k]) };
+        coefficient[row] = 1.0 / (1.0 + exp(-shared_logit));
+    }
+
+    par for (row, feat) in (0..M, 0..S) {
+        let g_raw: f32 = contract for k in 0..H { (normalized[row, k], shared_gate[feat, k]) };
+        let u_raw: f32 = contract for k in 0..H { (normalized[row, k], shared_up[feat, k]) };
+        let g = f32(A(g_raw));
+        let u = f32(A(u_raw));
+        let act = f32(A(g / (1.0 + exp(-g))));
+        shared_product[row, feat] = A(act * u);
+    }
+}

@@ -443,8 +443,8 @@ fn readout_planes_rows[M, O, V, D, PT, NM, P](hidden: &tensor[M, PT, D] f32, nor
 # row, a threadgroup of the GEMV's SIMDGROUPS (a length sums one part a
 # simdgroup, so its bits follow the threadgroup's simdgroups); the `dense` projection (`dense.seismic`), single, projects `features`
 # over the 4-bit view's packets with the bound epilogue, each threadgroup
-# raising the rows' keys in `bounds` (sync scratch: VERIFY_ROWS keys);
-# `publish` turns the keys into the thresholds and clears them. A threadgroup
+# writing its per-row maximum key to its disjoint slot in `bounds` (no device
+# atomics); `publish` reduces each row's per-tile keys into its threshold. A threadgroup
 # of the vocabulary-wide grid thus only streams its weight rows: no norm, no
 # length and no arrival of its own. Its forms are a plane set's (the
 # projection's rule): the GEMV below VERIFY_ROWS rows and the batched rows
@@ -454,14 +454,16 @@ native readout_top_rows for metal from "metal/readout_top_rows.metal":
     static (V, D, PT, NM, P)
     project dense single (planes (top, bit3, rest, scales) over (V, D))
     restate SIMDGROUPS in [16, 8, 4, 2, 32] default greatest where SIMDGROUPS <= 16 and (SIMDGROUPS == 2 or ceil_div(V, SIMDGROUPS * 32 / LANES) >= 2 * device.units)
-    scratch bounds bytes (4 * VERIFY_ROWS) sync
+    restate ROWS in [4, 2, 1] default greatest where ROWS == 1 or ceil_div(V, SIMDGROUPS * ROWS * 32 / LANES) >= 8 * device.units
+    scratch bounds bytes (O * ceil_div(V, SIMDGROUPS * ROWS * 32 / LANES) * 4)
     launch readout_top_rows_stage before gemv:
         staging
         threadgroups (O, 1, 1)
         threads_per_threadgroup (SIMDGROUPS * 32, 1, 1)
     launch readout_top_rows_publish:
-        threadgroups (1, 1, 1)
-        threads_per_threadgroup (32, 1, 1)
+        reads (LANES, SIMDGROUPS, ROWS)
+        threadgroups (O, 1, 1)
+        threads_per_threadgroup (256, 1, 1)
 
 # Metal, O <= VERIFY_ROWS: one simdgroup per 32 vocabulary rows; only the survivors'
 # bit-3 words are read.

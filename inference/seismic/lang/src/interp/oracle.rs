@@ -473,10 +473,30 @@ impl Interpreter<'_> {
                     SemanticNodeView::RepresentationConvert {
                         conversion,
                         input,
+                        lead,
                         output,
                     } => {
                         let source = frame.value(input).as_tensor().clone();
-                        let result = self.convert_representation(conversion, &source)?;
+                        let lead_bytes = match lead {
+                            Some(id) => match frame.value(id).as_scalar() {
+                                ReferenceScalar::I32(v) => usize::try_from(v).map_err(|_| {
+                                    EvalError::from(OracleError::InterpreterDefect(format!(
+                                        "negative repack lead byte offset: {v}"
+                                    )))
+                                })?,
+                                ReferenceScalar::U32(v) => v as usize,
+                                ReferenceScalar::U64(v) => usize::try_from(v).map_err(|_| {
+                                    EvalError::from(OracleError::InterpreterDefect(format!(
+                                        "repack lead byte offset exceeds address width: {v}"
+                                    )))
+                                })?,
+                                other => {
+                                    unreachable!("checked repack lead is not an integer: {other:?}")
+                                }
+                            },
+                            None => 0,
+                        };
+                        let result = self.convert_representation(conversion, &source, lead_bytes)?;
                         frame.bind(output, Value::Tensor(result));
                     }
                     SemanticNodeView::View {
@@ -542,29 +562,87 @@ impl Interpreter<'_> {
                         output,
                     } => {
                         let tensor = frame.value(place).as_tensor().clone();
-                        let (value, indices) = arguments
-                            .split_last()
-                            .unwrap_or_else(|| unreachable!("checked atomic has no value"));
-                        let index = self.element_index(&tensor, indices, frame)?;
-                        let current = self.read_tensor(&tensor, index)?;
-                        let value = frame.value(*value).as_scalar();
-                        let dtype = registry::representation_info(tensor.representation).decoded;
-                        let next = match op {
-                            AtomicOp::Add => scalar::binary(
-                                crate::syntax::ast::BinaryOp::Add,
-                                current,
-                                value,
-                                Some(dtype),
-                            )?,
-                            AtomicOp::Max => {
-                                scalar::math(crate::intrinsics::MathOp::Max, &[current, value])?
+                        match op {
+                            AtomicOp::LoadAcquireU64 => {
+                                let (lo_idx, hi_idx) =
+                                    self.word_pair_u64_indices(function, node_id, &tensor, arguments, frame)?;
+                                let lo = self.read_tensor(&tensor, lo_idx)?.bits() as u64;
+                                let hi = self.read_tensor(&tensor, hi_idx)?.bits() as u64;
+                                let combined = (hi << 32) | (lo & 0xffff_ffff);
+                                frame.bind(output, Value::Scalar(ReferenceScalar::U64(combined)));
                             }
-                            AtomicOp::Min => {
-                                scalar::math(crate::intrinsics::MathOp::Min, &[current, value])?
+                            AtomicOp::AwaitSlot => {
+                                let (q_val, indices) = arguments
+                                    .split_last()
+                                    .unwrap_or_else(|| unreachable!("checked await_slot has no step sequence"));
+                                let q = frame.value(*q_val).as_scalar().bits();
+                                let (req_lo_idx, req_hi_idx) =
+                                    self.word_pair_u64_indices(function, node_id, &tensor, indices, frame)?;
+                                let last_index = *indices
+                                    .last()
+                                    .unwrap_or_else(|| unreachable!("checked await_slot has no last axis"));
+                                let last = frame.value(last_index).as_nat_usize();
+                                let last_extent = *tensor
+                                    .shape
+                                    .last()
+                                    .unwrap_or_else(|| unreachable!("checked await_slot tensor has no last axis"));
+                                if last + 3 >= last_extent {
+                                    return Err(EvalError::Source(SourceFailure::at(
+                                        function,
+                                        node_id,
+                                        SourceFailureCause::Check(crate::entry::CheckReason::IndexBound),
+                                    )));
+                                }
+                                let req_lo = self.read_tensor(&tensor, req_lo_idx)?.bits() as u64;
+                                let req_hi = self.read_tensor(&tensor, req_hi_idx)?.bits() as u64;
+                                let req = (req_hi << 32) | (req_lo & 0xffff_ffff);
+                                let ans_lo = self.read_tensor(&tensor, req_lo_idx + 2)?.bits() as u64;
+                                let ans_hi = self.read_tensor(&tensor, req_lo_idx + 3)?.bits() as u64;
+                                let ans = (ans_hi << 32) | (ans_lo & 0xffff_ffff);
+                                frame.bind(output, Value::Scalar(ReferenceScalar::Bool(req == q && ans == q)));
                             }
-                        };
-                        self.write_tensor(&tensor, index, next)?;
-                        frame.bind(output, Value::Tensor(tensor));
+                            AtomicOp::StoreReleaseU64 => {
+                                let (value, indices) = arguments
+                                    .split_last()
+                                    .unwrap_or_else(|| unreachable!("checked store_release_u64 has no value"));
+                                let (lo_idx, hi_idx) =
+                                    self.word_pair_u64_indices(function, node_id, &tensor, indices, frame)?;
+                                let word = frame.value(*value).as_scalar().bits();
+                                let lo = ReferenceScalar::I32((word & 0xffff_ffff) as u32 as i32);
+                                let hi = ReferenceScalar::I32((word >> 32) as u32 as i32);
+                                self.write_tensor(&tensor, lo_idx, lo)?;
+                                self.write_tensor(&tensor, hi_idx, hi)?;
+                                frame.bind(output, Value::Tensor(tensor));
+                            }
+                            AtomicOp::Add | AtomicOp::Max | AtomicOp::Min => {
+                                let (value, indices) = arguments
+                                    .split_last()
+                                    .unwrap_or_else(|| unreachable!("checked atomic has no value"));
+                                let index = self.element_index(&tensor, indices, frame)?;
+                                let current = self.read_tensor(&tensor, index)?;
+                                let value = frame.value(*value).as_scalar();
+                                let dtype = registry::representation_info(tensor.representation).decoded;
+                                let next = match op {
+                                    AtomicOp::Add => scalar::binary(
+                                        crate::syntax::ast::BinaryOp::Add,
+                                        current,
+                                        value,
+                                        Some(dtype),
+                                    )?,
+                                    AtomicOp::Max => {
+                                        scalar::math(crate::intrinsics::MathOp::Max, &[current, value])?
+                                    }
+                                    AtomicOp::Min => {
+                                        scalar::math(crate::intrinsics::MathOp::Min, &[current, value])?
+                                    }
+                                    AtomicOp::LoadAcquireU64
+                                    | AtomicOp::StoreReleaseU64
+                                    | AtomicOp::AwaitSlot => unreachable!(),
+                                };
+                                self.write_tensor(&tensor, index, next)?;
+                                frame.bind(output, Value::Tensor(tensor));
+                            }
+                        }
                     }
                     SemanticNodeView::If {
                         condition,
@@ -1233,6 +1311,38 @@ impl Interpreter<'_> {
 
     /// Every index was either proved in bounds by the checker or checked by
     /// the entry graph before this access.
+    fn word_pair_u64_indices(
+        &self,
+        function: &SemanticFunction,
+        node_id: crate::ids::NodeId,
+        tensor: &TensorValue,
+        indices: &[SemanticValueId],
+        frame: &Frame,
+    ) -> Result<(usize, usize), EvalError> {
+        let Some((&last_index, &last_extent)) = indices.last().zip(tensor.shape.last()) else {
+            unreachable!("checked aligned u64 word-pair access has no last axis")
+        };
+        let last = frame.value(last_index).as_nat_usize();
+        if last % 2 != 0 {
+            return Err(EvalError::Source(SourceFailure::at(
+                function,
+                node_id,
+                SourceFailureCause::Check(crate::entry::CheckReason::Custom(
+                    "aligned 64-bit word access requires an even last-axis index".into(),
+                )),
+            )));
+        }
+        if last + 1 >= last_extent {
+            return Err(EvalError::Source(SourceFailure::at(
+                function,
+                node_id,
+                SourceFailureCause::Check(crate::entry::CheckReason::IndexBound),
+            )));
+        }
+        let lo = self.element_index(tensor, indices, frame)?;
+        Ok((lo, lo + 1))
+    }
+
     fn element_index(
         &self,
         tensor: &TensorValue,
@@ -1474,6 +1584,7 @@ impl Interpreter<'_> {
         &self,
         conversion: RepresentationConversionId,
         source: &TensorValue,
+        lead_bytes: usize,
     ) -> Result<TensorValue, EvalError> {
         let conversion = registry::representation_conversion_info(conversion);
         if source.representation != conversion.source {
@@ -1488,17 +1599,22 @@ impl Interpreter<'_> {
             unreachable!("representation conversion source is not a complete tensor")
         }
         let memory = self.reserve_tensor_value(conversion.destination, &source.shape, true)?;
-        Ok(match &source.backing {
+        match &source.backing {
             Backing::Argument(index) => convert_owned_encoded(
                 conversion.id,
                 source.shape.to_vec(),
                 &self.tensors[*index],
+                lead_bytes,
                 memory,
             ),
-            Backing::Owned(data) => {
-                convert_owned_encoded(conversion.id, source.shape.to_vec(), &data.borrow(), memory)
-            }
-        })
+            Backing::Owned(data) => convert_owned_encoded(
+                conversion.id,
+                source.shape.to_vec(),
+                &data.borrow(),
+                lead_bytes,
+                memory,
+            ),
+        }
     }
 }
 
@@ -1527,8 +1643,9 @@ fn convert_owned_encoded(
     conversion: RepresentationConversionId,
     shape: Vec<usize>,
     source: &TensorData,
+    lead_bytes: usize,
     memory: super::value::TensorMemory,
-) -> TensorValue {
+) -> Result<TensorValue, EvalError> {
     let (representation, _, source_bytes) = source
         .encoded_parts()
         .unwrap_or_else(|| unreachable!("representation conversion source is not encoded"));
@@ -1536,12 +1653,28 @@ fn convert_owned_encoded(
     if representation != conversion.source {
         unreachable!("checked representation conversion source mismatch")
     }
-    let destination = repack_bytes(conversion.id, &shape, source_bytes);
-    TensorValue::owned(
+    let expected = TensorData::encoded_byte_len(conversion.source, &shape).map_err(|detail| {
+        EvalError::from(OracleError::InterpreterDefect(format!(
+            "repack source byte length: {detail}"
+        )))
+    })?;
+    let end = lead_bytes.checked_add(expected).ok_or_else(|| {
+        EvalError::from(OracleError::InterpreterDefect(format!(
+            "repack lead byte offset overflow: lead={lead_bytes}, expected={expected}"
+        )))
+    })?;
+    let payload = source_bytes.get(lead_bytes..end).ok_or_else(|| {
+        EvalError::from(OracleError::InterpreterDefect(format!(
+            "repack lead byte offset out of bounds: lead={lead_bytes}, expected={expected}, len={}",
+            source_bytes.len()
+        )))
+    })?;
+    let destination = repack_bytes(conversion.id, &shape, payload);
+    Ok(TensorValue::owned(
         TensorData::encoded(conversion.destination, shape, destination)
             .expect("registered conversion fills the destination storage"),
         memory,
-    )
+    ))
 }
 
 /// The canonical destination bytes of registered conversion `conversion`

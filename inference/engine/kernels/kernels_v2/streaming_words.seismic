@@ -1,0 +1,103 @@
+// Seismic v2: Typed Expert Streaming Protocol & Constants.
+//
+// Migrated from v1 `kernels/streaming_words.seismic` (579 LOC of raw i32 word
+// offsets: `STEP_LOW`/`STEP_HIGH`, `MAP_FROM`/`MAP_UNTIL`/`MAP_RECORD`,
+// `SLOT_REQUEST`/`SLOT_ANSWER`/`SLOT_PULSE`/`SLOT_VIOLATED`/`SLOT_EXPIRED`,
+// `LANDING_HEAD`/`LANDING_FROM`/`LANDING_TO`/`LANDING_DONE`, `SOURCE_RECORD`/
+// `SOURCE_SITE`, and `-1`/`-2 - t` sentinels).
+//
+// In Seismic v2, ALL 64-bit atomic header packing, epoch reincarnation safety,
+// pulse/watchdog timeouts, and linear reuse lifecycles are owned ONCE by the
+// language's checked `Ring<FLIGHT, LANES, Payload>` + `Lease<P, State>` ABI
+// (`seismic_lang::v2::channel::ChannelHeaderWord`), and routing sentinels are
+// replaced by the 3-way niche enum `ExpertSlot<S, TR>`.
+
+// Protocol geometry constants shared between kernels and host runtime.
+const DECODE_STAGE_SLOTS: u32 = 64u32;
+const LAND_GROUPS: u32 = 64u32;
+const LIST_GROUPS: u32 = 64u32;
+const LIST_ROWS: u32 = 8u32;
+const LIST_PART_BYTES: u32 = 16384u32;
+const PULSE_MS: u32 = 10u32;
+const PULSE_SPINS: u32 = 1500000u32;
+const STEP_GUESS_BITS: u32 = 2u32;
+
+// 3-way niche-packed expert placement replacing v1's `-1` / `>= 0` / `-2 - t`
+// integer sentinel encoding. Disjoint intervals are verified statically.
+enum ExpertSlot<dim S, dim TR> {
+    Absent,
+    Bank(Index<S>),
+    Tier(Index<TR>),
+}
+
+// Per-choice CPU site assignment replacing v1's `SOURCE_SITE` (`-1`, `-2`, `t`).
+enum SiteAssignment<dim TR> {
+    None,
+    PendingFile,
+    TierRecord(Index<TR>),
+}
+
+// Per-window expert placement in `routed_pass_map` replacing `-1` / `-2` / `s`.
+enum WindowPlace<dim S> {
+    Outside,
+    BankHit,
+    Scratch(Index<S>),
+}
+
+// Step metadata replacing v1's `step[STEP_WORDS]` raw i32 array (`STEP_LOW`,
+// `STEP_HIGH`, `STEP_FRONT`, `STEP_GUESSES`, `STEP_ROWS`).
+struct StepMeta {
+    epoch:        u64,
+    front_mask:   u32,
+    guess_kinds:  u32,
+    active_rows:  u32,
+}
+
+// Cost-model & EP-ownership policy replacing v1's `policy[POLICY_WORDS]`.
+struct StreamPolicy {
+    whole:             bool,
+    resolved:          bool,
+    priced:            bool,
+    home:              u32,
+    cpu_ns:            u64,
+    cpu_row_ns:        u64,
+    handshake_ns:      u64,
+    link_ns:           u64,
+    link_contended_ns: u64,
+    link_row_ns:       u64,
+    hit_ns:            u64,
+    hit_row_ns:        u64,
+    link_busy_ns:      u64,
+    ce_min_experts:    u32,
+    own_masked:        bool,
+    own_start:         u32,
+    own_end:           u32,
+}
+
+// Typed hint / front-ring entry replacing `HINT_EXPERT`/`HINT_RANK`/`HINT_ROW`/`HINT_WEIGHT`.
+struct HintEntry<dim E, dim M, dim K> {
+    expert:      Index<E>,
+    rank:        Index<K>,
+    row:         Index<M>,
+    weight_bits: u32,
+}
+
+// Typed transfer pair replacing `LIST_FROM`/`LIST_TO` raw i32 pairs.
+struct TransferPair<dim S, dim D> {
+    from: Index<S>,
+    to:   Index<D>,
+}
+
+// Nonblocking round-0 status returned by `ring.peek(slot, lane, epoch)` is
+// built-in (`PeekStatus::Pending | Answered { staged, followed } | Failed`).
+
+// Pure helper: canonical unsigned magnitude key for routing weight hints
+// (clears sign bit so -0.0 == +0.0 and u32 order matches |weight|).
+exact fn weight_magnitude_key<dim M, dim K>(
+    weights: &[M, K] f32,
+    out:     &mut [M, K] u32,
+) {
+    par for (row, choice) in (0..M, 0..K) {
+        out[row, choice] = bitcast_u32(weights[row, choice]) & 0x7fff_ffffu32;
+    }
+}

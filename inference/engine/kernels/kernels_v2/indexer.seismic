@@ -1,0 +1,285 @@
+// Selected attention history indexer operators (Seismic v2).
+//
+// Replaces all v1 `form: &host tensor[0, ...]` and `*_slots: &tensor[0, N]`
+// dummy tensors with `const` enums/integers, `Option<&[...]>`, `Range<T>`,
+// `Option<Index<T>>`, `@ Slab(slab_rows)`, and certified `TopK` reductions.
+
+enum RotaryLayout { HalfSplit, Adjacent }
+enum RotaryPlacement { Leading, Trailing }
+
+// Write prepared F32 keys into the slab-backed indexer key plane for every
+// row completing a unit (`latent_rows[row]` is Some).
+fn indexer_keys<
+    dim M, dim TB, dim P, dim S,
+    const LAYOUT: RotaryLayout,
+    const PLACEMENT: RotaryPlacement,
+    const ROUNDING: bool,
+    A: Float,
+>(
+    key:                &[M, 2 * P + S] A,
+    key_norm:           &[2 * P + S] f32,
+    latent_rows:        &[M] Option<Index<TB>>,
+    rotary_components:  &[P] Index<4>,
+    rotary_frequencies: &[P] f32,
+    rotary_amplitudes:  &[P] f32,
+    coordinates:        &[M, 4] i32,
+    keys:               &mut [TB, 2 * P + S] f32 @ Slab(slab_rows),
+    eps:                f32,
+    block:              i32,
+    element:            i32,
+    scale:              i32,
+    amax_floor:         f32,
+    slab_rows:          u32,
+) where 2 * P + S >= 1, unique_present(latent_rows) {
+    let w = 2 * P + S;
+    par for row in 0..M {
+        if let Some(dst) = latent_rows[row] {
+            let sq: f32 = reduce(Sum) for c in 0..w {
+                let v = f32(key[row, c]);
+                v * v
+            };
+            let inv = rsqrt(sq / f32(w) + eps);
+            let normed: [2 * P + S] f32 = par for c in 0..w {
+                let v = f32(key[row, c]) * inv * key_norm[c];
+                if ROUNDING { f32(A(v)) } else { v }
+            };
+            let rotated = rotate_head<LAYOUT, PLACEMENT>(
+                normed, coordinates[row, ..], rotary_components,
+                rotary_frequencies, rotary_amplitudes, 1.0,
+            );
+            let held: [2 * P + S] f32 = par for c in 0..w {
+                if ROUNDING { f32(A(rotated[c])) } else { rotated[c] }
+            };
+            keys[dst, ..] = if ROUNDING {
+                block_round(held, block, element, scale, amax_floor)
+            } else {
+                held
+            };
+        }
+    }
+}
+
+// Score each row's visible key-plane spans with H query heads:
+//   s[t, j] = scale * sum_h relu(q[h] . K[row j]) * w[h]
+fn indexer_score<
+    dim M, dim H, dim P, dim S, dim TB, dim R, dim N,
+    const LAYOUT: RotaryLayout,
+    const PLACEMENT: RotaryPlacement,
+    const ROUNDING: bool,
+    A: Float,
+>(
+    query:              &[M, H, 2 * P + S] A,
+    query_norm:         Option<&[2 * P + S] f32>,
+    head_weights:       Option<&[M, H] A>,
+    rotary_components:  &[P] Index<4>,
+    rotary_frequencies: &[P] f32,
+    rotary_amplitudes:  &[P] f32,
+    coordinates:        &[M, 4] i32,
+    keys:               &[TB, 2 * P + S] f32 @ Slab(slab_rows),
+    spans:              &[M, R] Range<TB>,
+    scale:              f32,
+    eps:                f32,
+    block:              i32,
+    element:            i32,
+    rounding_scale:     i32,
+    amax_floor:         f32,
+    slab_rows:          u32,
+    scores:             &mut [M, N] f32,
+) where 2 * P + S >= 1, H >= 1 {
+    let w = 2 * P + S;
+    par for row in 0..M {
+        let prepared: [H, 2 * P + S] f32 = par for head in 0..H {
+            let normed: [2 * P + S] f32 = if let Some(qn) = query_norm {
+                let sq: f32 = reduce(Sum) for c in 0..w {
+                    let v = f32(query[row, head, c]);
+                    v * v
+                };
+                let inv = rsqrt(sq / f32(w) + eps);
+                par for c in 0..w {
+                    let v = f32(query[row, head, c]) * inv * qn[c];
+                    if ROUNDING { f32(A(v)) } else { v }
+                }
+            } else {
+                par for c in 0..w { f32(query[row, head, c]) }
+            };
+            let rotated = rotate_head<LAYOUT, PLACEMENT>(
+                normed, coordinates[row, ..], rotary_components,
+                rotary_frequencies, rotary_amplitudes, 1.0,
+            );
+            let held: [2 * P + S] f32 = par for c in 0..w {
+                if ROUNDING { f32(A(rotated[c])) } else { rotated[c] }
+            };
+            if ROUNDING {
+                block_round(held, block, element, rounding_scale, amax_floor)
+            } else {
+                held
+            }
+        };
+
+        par for j in 0..N {
+            scores[row, j] = -inf;
+        }
+
+        for (ordinal, at) in spans[row, ..].flatten().enumerate() {
+            if ordinal < N {
+                let total: f32 = reduce(Sum) for head in 0..H {
+                    let dot: f32 = contract for c in 0..w {
+                        (prepared[head, c], keys[at, c])
+                    };
+                    let weight = if let Some(hw) = head_weights {
+                        f32(hw[row, head])
+                    } else {
+                        1.0
+                    };
+                    max(dot, 0.0) * weight
+                };
+                scores[row, ordinal] = scale * total;
+            }
+        }
+    }
+}
+
+// Select each row's top-K scored key-plane rows in span order (dense when
+// complete[row] <= K), using certified TopK with canonical tie-breaking.
+exact fn rows_topk<dim M, dim N, dim R, dim TB, const K: u32>(
+    scores:   &[M, N] f32,
+    complete: &[M] u32,
+    spans:    &[M, R] Range<TB>,
+    selected: &mut [M, K] Option<Index<TB>>,
+) where K >= 1 {
+    par for row in 0..M {
+        let top = reduce(TopK<K, LowestIndex, CanonicalPosZero, ExcludeNaN>)
+            for (ordinal, at) in spans[row, ..].flatten().enumerate()
+        {
+            let s = if complete[row] <= K {
+                0.0
+            } else if ordinal < N {
+                scores[row, ordinal]
+            } else {
+                -inf
+            };
+            (s, at)
+        };
+
+        for rank in 0..K {
+            selected[row, rank] = top[rank].index;
+        }
+    }
+}
+
+// Convert each row's picked unit ordinals plus its tail unit `complete[row]`
+// into an optional WorkList bitmap [M, B] and an ascending unit list [M, K + 1].
+fn unit_reads<dim M, dim K, dim B, dim U>(
+    picks:    &[M, K] Option<Index<U>>,
+    complete: &[M] Index<U>,
+    bitmap:   Option<&mut [M, B] u32>,
+    units:    &mut [M, K + 1] Option<Index<U>>,
+) {
+    par for row in 0..M {
+        let tail = complete[row];
+        let count: u32 = reduce(Sum) for p in 0..K {
+            if let Some(_) = picks[row, p] { 1u32 } else { 0u32 }
+        };
+        par for p in 0..K {
+            units[row, p] = picks[row, p];
+        }
+        units[row, K] = None;
+        if count <= K {
+            units[row, count] = Some(tail);
+        }
+
+        if let Some(bm) = bitmap {
+            par for word in 0..B {
+                bm[row, word] = reduce(BitOr) for bit in 0..32 {
+                    let unit = word * 32 + bit;
+                    let hit: bool = reduce(Or) for p in 0..K {
+                        if let Some(pk) = picks[row, p] { pk == unit } else { false }
+                    };
+                    if unit >= tail || hit { 1u32 << bit } else { 0u32 }
+                };
+            }
+        }
+    }
+}
+
+// Score blocks of BU consecutive units: max over block units, +inf for the
+// newest (possibly partial) block.
+fn candidate_blocks<dim M, dim N, dim NB, const BU: u32>(
+    scores:   &[M, N] f32,
+    complete: &[M] u32,
+    blocks:   &mut [M, NB] f32,
+    lists:    &mut [M, 1] Range<NB>,
+) where BU >= 1, NB >= 1, NB * BU >= N {
+    par for row in 0..M {
+        let units = min(complete[row], N);
+        let count = (units + BU - 1) / BU;
+        lists[row, 0] = range(0, count);
+
+        par for blk in 0..NB {
+            blocks[row, blk] = if blk < count {
+                if blk == count - 1 {
+                    inf
+                } else {
+                    reduce(Max) for offset in 0..BU {
+                        let u = blk * BU + offset;
+                        if u < units { scores[row, u] } else { -inf }
+                    }
+                }
+            } else {
+                -inf
+            };
+        }
+    }
+}
+
+// Expand picked blocks (plus optional lowest-ordinal fill up to K) through
+// each row's visible spans into coalesced history-plane ranges.
+fn candidate_rows<dim M, dim R, dim B, dim NB, dim TB, const BU: u32, const K: u32>(
+    blocks: &[M, B] Option<Index<NB>>,
+    spans:  &[M, R] Range<TB>,
+    pool:   &mut [M, B + R] Option<Range<TB>>,
+) where BU >= 1, R <= 64 {
+    par for row in 0..M {
+        let total_units: u32 = reduce(Sum) for sp in 0..R { spans[row, sp].len() };
+        let pooled: u32 = reduce(Sum) for p in 0..B {
+            if let Some(blk) = blocks[row, p] {
+                let lo = blk * BU;
+                let hi = min(total_units, (blk + 1) * BU);
+                if hi > lo { hi - lo } else { 0u32 }
+            } else {
+                0u32
+            }
+        };
+        let target = min(K, total_units);
+        let fill   = if target > pooled { target - pooled } else { 0u32 };
+
+        pool[row, ..] = coalesce_selected_ranges<B + R>(
+            spans[row, ..], blocks[row, ..], BU, fill,
+        );
+    }
+}
+
+// Fused decode selection for a token source over pooled keys: select top-K
+// unit ordinals in [0, complete[row]), append the tail unit, and map through
+// visible spans into coalesced token segments.
+exact fn select_unit_segments<dim M, dim N, dim R, dim TB, const K: u32, const BU: u32>(
+    scores:   &[M, N] f32,
+    complete: &[M] u32,
+    spans:    &[M, R] Range<TB>,
+    pool:     &mut [M, K + 1 + R] Option<Range<TB>>,
+) where K >= 1, BU >= 1, R <= 64 {
+    par for row in 0..M {
+        let tail  = complete[row];
+        let limit = min(tail, N);
+        let top = reduce(TopK<K, LowestIndex, CanonicalPosZero, ExcludeNaN>)
+            for unit in 0..limit
+        {
+            let s = if tail <= K { 0.0 } else { scores[row, unit] };
+            (s, unit)
+        };
+
+        pool[row, ..] = coalesce_unit_segments<K + 1 + R>(
+            spans[row, ..], top, tail, BU,
+        );
+    }
+}

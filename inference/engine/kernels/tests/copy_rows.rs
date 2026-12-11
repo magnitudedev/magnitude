@@ -78,24 +78,14 @@ fn portable_copy_moves_only_the_indexed_dense_rows() {
 }
 
 #[test]
-fn generated_surface_exposes_native_and_planned_dense_plane_bindings() {
-    fn planned(
-        device: &seismic::Device,
-        elements: copy_rows::Elements,
-    ) -> Result<seismic::Kernel<copy_rows::Entry>, seismic::LoadError> {
-        copy_rows::for_device_with(
-            &seismic::Charges::tally(device),
-            seismic::PreparationOptions::analytical(seismic::PrecisionPolicy::Exact),
-            elements,
-        )
-    }
+fn generated_surface_exposes_native_dense_plane_bindings() {
     fn native(
         device: &seismic::Device,
         elements: copy_rows::Elements,
     ) -> Result<seismic::NativeKernel<copy_rows::Entry>, seismic::LoadError> {
         copy_rows::native_for_device_with(device, elements, &seismic::NativeSpecialization::new())
     }
-    let _ = (planned, native);
+    let _ = native;
 }
 
 #[test]

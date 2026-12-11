@@ -3,10 +3,10 @@
 // its length |x| over those rounded values into `lengths`, once. The `dense`
 // projection (single, `lib/projection/operator.h`) then projects `features`
 // over the packets of the 4-bit view of a progressive head
-// (`lib/readout/progressive.h`) with the bound epilogue: each vocabulary
-// row's lower-bound score raises its output row's key (a threadgroup atomic
-// maximum, then one device maximum a threadgroup). `publish` turns the keys
-// into the thresholds and clears them.
+// (`lib/readout/progressive.h`) with the bound epilogue: each threadgroup
+// reduces its competing vocabulary rows' lower-bound scores into its disjoint
+// slot of `bounds` (no device atomics), and `publish` reduces the per-tile
+// keys into each output row's threshold.
 //
 // The head's grid is a vocabulary of threadgroups, so whatever one of them
 // does besides streaming its weight rows is paid once per threadgroup: the
@@ -61,12 +61,53 @@ struct BoundOut {
     }
 };
 
+struct BoundOutOne {
+    element::Out<element::F32> logits;
+    ulong row, col;
+    device const float *radius;
+    ulong radius_stride;
+    device const float *lengths;
+    ulong length_stride;
+    thread bool *valid;
+    thread float *plain;
+    thread uint *token;
+    progressive::Selection selection;
+    struct early {
+        bool competes;
+        float radius, length;
+    };
+    early load_early(uint m, uint n) const {
+        return {selection.competes(m, n), radius[ulong(n) * radius_stride], lengths[ulong(m) * length_stride]};
+    }
+    void store(uint m, uint n, float value, thread const early &e) const {
+        logits.put(ulong(m) * row + ulong(n) * col, value);
+        if (e.competes) {
+            *valid = true;
+            *plain = selection.transform(value - e.radius * e.length) / selection.divisor(m);
+            *token = n;
+        }
+    }
+    void store(uint m, uint n, float value) const { store(m, n, value, load_early(m, n)); }
+    void store2(uint m, uint n, float first, float second) const {
+        store(m, n, first);
+        store(m, n + 1u, second);
+    }
+};
+
 namespace projection {
 template <>
 struct early<BoundOut> {
     typedef BoundOut::early values;
     static values load(thread const BoundOut &out, uint m, uint n) { return out.load_early(m, n); }
     static void store(thread const BoundOut &out, uint m, uint n, float value, thread const values &e) {
+        out.store(m, n, value, e);
+    }
+};
+template <>
+struct early<BoundOutOne> {
+    typedef BoundOutOne::early values;
+    static values load(thread const BoundOutOne &out, uint m, uint n) { return out.load_early(m, n); }
+    static void store(thread const BoundOutOne &out, uint m, uint n, float value, thread const values &e) {
         out.store(m, n, value, e);
     }
 };
@@ -87,7 +128,7 @@ struct early<BoundOut> {
     SEISMIC_RESULT_1_PARAM(threshold),                                                  \
     SEISMIC_RESULT_2_PARAM(features),                                                   \
     SEISMIC_RESULT_3_PARAM(lengths),                                                    \
-    device atomic_uint *bounds [[buffer(SEISMIC_BUFFER_SCRATCH_BOUNDS)]],               \
+    device uint *bounds [[buffer(SEISMIC_BUFFER_SCRATCH_BOUNDS)]],                      \
     constant ulong *seismic_words [[buffer(SEISMIC_BUFFER_WORDS)]]
 
 // The rows' lengths as `stage` publishes them.
@@ -98,6 +139,7 @@ struct early<BoundOut> {
 // GEMV prologue's fixed parts (`threadgroup_squares_runtime`), so `features`
 // holds exactly the values the GEMV would form from the hidden row itself.
 #ifdef SEISMIC_FORMING_READOUT_TOP_ROWS_STAGE
+template <uint SIMDGROUPS>
 kernel void readout_top_rows_stage(PROJECTION_ARGUMENTS,
     uint item [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]],
@@ -162,24 +204,60 @@ kernel void readout_top_rows_stage(PROJECTION_ARGUMENTS,
         atomic_store_explicit(&lowest[tid], 0u, memory_order_relaxed);                  \
     const auto x = staged
 
-// This threadgroup's keys into the launch's (`bounds`, sync scratch).
+// This threadgroup's per-row keys into its disjoint slot of `bounds`
+// (reduced by `readout_top_rows_publish` without device atomics).
 #define TOP_ROWS_RAISE                                                                  \
     threadgroup_barrier(mem_flags::mem_threadgroup);                                    \
+    const uint rows_per_tg = simdgroups * ROWS * (32u / LANES);                         \
+    const uint tiles = (n + rows_per_tg - 1u) / rows_per_tg;                            \
     if (tid < m)                                                                        \
-        atomic_fetch_max_explicit(&bounds[tid], atomic_load_explicit(&lowest[tid], memory_order_relaxed), \
-            memory_order_relaxed)
+        bounds[ulong(tid) * tiles + tile] = atomic_load_explicit(&lowest[tid], memory_order_relaxed)
 
 // The `dense` projection's launches (`lib/projection/operator.h`).
 #ifdef SEISMIC_FORMING_READOUT_TOP_ROWS_GEMV
-template <uint MATRIX_FROM, uint LANES, uint TILED, uint STAGE, uint ROWS>
+template <uint MATRIX_FROM, uint LANES, uint TILED, uint STAGE, uint SIMDGROUPS, uint ROWS>
 kernel void readout_top_rows_gemv(PROJECTION_ARGUMENTS, PROJECTION_ROW_ARGUMENTS,
     uint tid [[thread_index_in_threadgroup]]) {
-    PROJECTION_SINGLE_GEMV(ONE, TILED);
-    TOP_ROWS_RAISE;
+    static_assert(ROWS <= LANES, "each lane emits at most one vocabulary row");
+    const uint tile = position.x;
+    const uint m = uint(SEISMIC_DIM_O), n = uint(SEISMIC_DIM_V), k = uint(SEISMIC_DIM_D);
+    const projection::Plain<activation_element, projection::AllRows> staged{
+        element::Out<activation_element>(features).stored(), k, 1, k, {}};
+    const projection::Weights<packets::W0> w{top, SEISMIC_TOP_STRIDE_0, scales, SEISMIC_SCALES_STRIDE_0};
+    bool local_valid = false;
+    float local_plain = -INFINITY;
+    uint local_token = 0u;
+    const progressive::Selection selection{draws, SEISMIC_DRAWS_STRIDE_0, SEISMIC_DRAWS_STRIDE_1, temperature,
+        SEISMIC_TEMPERATURE_STRIDE_0, mask, SEISMIC_MASK_STRIDE_0, SEISMIC_MASK_STRIDE_1, constrained,
+        SEISMIC_CONSTRAINED_STRIDE_0, as_type<float>(uint(SEISMIC_PARAM_SOFTCAP))};
+    /* Radius column 0: the 4-bit view's. */
+    const BoundOutOne out{element::Out<element::F32>(logits), SEISMIC_RESULT_0_STRIDE_0, SEISMIC_RESULT_0_STRIDE_1,
+        radius, SEISMIC_RADIUS_STRIDE_0, TOP_ROWS_LENGTHS, SEISMIC_RESULT_3_STRIDE_0, &local_valid, &local_plain,
+        &local_token, selection};
+    PROJECTION_OPERANDS_SHARED(globals, OPERAND_RECIPE);
+    const auto x = Operands::rows(staged, m, k, globals, simdgroups, sg, lane);
+    PROJECTION_GEMV(packets::W0, packets::W0, false, ROWS, LANES, TILED, ONE, x, out, w, w, m, n, k);
+    const bool noisy = m > 0u && selection.is_noisy(0u);
+    uint k_best = 0u;
+    if (local_valid) {
+        const float score = noisy ? (local_plain + selection.noise(0u, local_token)) : local_plain;
+        k_best = progressive::key(score);
+    }
+    k_best = simd_max(k_best);
+    threadgroup uint sg_best[32];
+    if (lane == 0u)
+        sg_best[sg] = k_best;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u && m > 0u) {
+        uint best = 0u;
+        for (uint s = 0u; s < simdgroups; ++s)
+            best = metal::max(best, sg_best[s]);
+        bounds[tile] = best;
+    }
 }
 #endif
 #ifdef SEISMIC_FORMING_READOUT_TOP_ROWS_GEMV_PAIR
-template <uint MATRIX_FROM, uint LANES, uint TILED, uint STAGE, uint ROWS>
+template <uint MATRIX_FROM, uint LANES, uint TILED, uint STAGE, uint SIMDGROUPS, uint ROWS>
 kernel void readout_top_rows_gemv_pair(PROJECTION_ARGUMENTS, PROJECTION_ROW_ARGUMENTS,
     uint tid [[thread_index_in_threadgroup]]) {
     PROJECTION_SINGLE_GEMV(PAIR, TILED);
@@ -187,7 +265,7 @@ kernel void readout_top_rows_gemv_pair(PROJECTION_ARGUMENTS, PROJECTION_ROW_ARGU
 }
 #endif
 #ifdef SEISMIC_FORMING_READOUT_TOP_ROWS_GEMV_ROWS
-template <uint MATRIX_FROM, uint LANES, uint TILED, uint STAGE, uint ROWS>
+template <uint MATRIX_FROM, uint LANES, uint TILED, uint STAGE, uint SIMDGROUPS, uint ROWS>
 kernel void readout_top_rows_gemv_rows(PROJECTION_ARGUMENTS, PROJECTION_ROW_ARGUMENTS,
     uint tid [[thread_index_in_threadgroup]]) {
     PROJECTION_SINGLE_GEMV(SEVERAL, TILED);
@@ -195,18 +273,34 @@ kernel void readout_top_rows_gemv_rows(PROJECTION_ARGUMENTS, PROJECTION_ROW_ARGU
 }
 #endif
 
-// Each row's threshold from its key (-inf where no row raised it, or where
-// the row's length is not finite: no bound holds); the keys cleared, so the
-// next launch over `bounds` starts from zero.
+// Each row's threshold from the maximum of its per-tile keys (-inf where no
+// row raised it, or where the row's length is not finite: no bound holds).
 #ifdef SEISMIC_FORMING_READOUT_TOP_ROWS_PUBLISH
-kernel void readout_top_rows_publish(PROJECTION_ARGUMENTS, uint tid [[thread_index_in_threadgroup]]) {
-    if (tid >= uint(SEISMIC_DIM_O))
-        return;
-    const uint key = atomic_load_explicit(&bounds[tid], memory_order_relaxed);
-    const float raised = key == 0u ? -INFINITY : order::value(key);
-    const float length = TOP_ROWS_LENGTHS[ulong(tid) * SEISMIC_RESULT_3_STRIDE_0];
-    element::Out<element::F32>(threshold).put(ulong(tid) * SEISMIC_RESULT_1_STRIDE_0,
-        metal::isfinite(length) ? raised : -INFINITY);
-    atomic_store_explicit(&bounds[tid], 0u, memory_order_relaxed);
+template <uint LANES, uint SIMDGROUPS, uint ROWS>
+kernel void readout_top_rows_publish(PROJECTION_ARGUMENTS,
+    uint row [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    const uint rows_per_tg = SIMDGROUPS * ROWS * (32u / LANES);
+    const uint tiles = (uint(SEISMIC_DIM_V) + rows_per_tg - 1u) / rows_per_tg;
+    device const uint *row_bounds = bounds + ulong(row) * tiles;
+    uint best = 0u;
+    for (uint t = tid; t < tiles; t += 256u)
+        best = metal::max(best, row_bounds[t]);
+    best = simd_max(best);
+    threadgroup uint parts[8];
+    if (lane == 0u)
+        parts[sg] = best;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        uint key = 0u;
+        for (uint s = 0u; s < 8u; ++s)
+            key = metal::max(key, parts[s]);
+        const float raised = key == 0u ? -INFINITY : order::value(key);
+        const float length = TOP_ROWS_LENGTHS[ulong(row) * SEISMIC_RESULT_3_STRIDE_0];
+        element::Out<element::F32>(threshold).put(ulong(row) * SEISMIC_RESULT_1_STRIDE_0,
+            metal::isfinite(length) ? raised : -INFINITY);
+    }
 }
 #endif

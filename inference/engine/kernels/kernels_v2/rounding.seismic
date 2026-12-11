@@ -1,0 +1,101 @@
+// Trained block roundings of stored rows (`RowRounding::Block`):
+// each run of `BLOCK` consecutive values x is rounded to
+//   code(clamp(x / s, -m, m)) * s,   s = scale(max(max|x|, amax_floor))
+// in F32 with exact division and ties-to-even rounding.
+
+enum BlockElement { E4M3, E2M1 }
+enum BlockScale { Ue8m0, E4M3 }
+
+// Round v to the nearest code of a float format with `mantissa` mantissa bits
+// and smallest normal exponent `min_exponent`, ties to even, unbounded above.
+exact fn round_codes(v: f32, mantissa: i32, min_exponent: i32) -> f32 {
+    let biased = (bitcast_u32(v) >> 23u32) & 255u32;
+    let step = bitcast_f32((max(biased, u32(min_exponent + 127)) - u32(mantissa)) << 23u32);
+    rint(v / step) * step
+}
+
+// Least power of two at or above positive normal f32 `v`.
+exact fn power_of_two_ceil(v: f32) -> f32 {
+    let bits = bitcast_u32(v);
+    let bump = if (bits & 8388607u32) != 0u32 { 1u32 } else { 0u32 };
+    let exponent = (bits >> 23u32) + bump;
+    bitcast_f32(exponent << 23u32)
+}
+
+fn element_mantissa<const ELEM: BlockElement>() -> i32 {
+    match ELEM {
+        BlockElement::E4M3 => 3,
+        BlockElement::E2M1 => 1,
+    }
+}
+
+fn element_min_exponent<const ELEM: BlockElement>() -> i32 {
+    match ELEM {
+        BlockElement::E4M3 => -6,
+        BlockElement::E2M1 => 0,
+    }
+}
+
+fn element_max<const ELEM: BlockElement>() -> f32 {
+    match ELEM {
+        BlockElement::E4M3 => 448.0,
+        BlockElement::E2M1 => 6.0,
+    }
+}
+
+// Scale of a run whose largest magnitude is `amax`.
+exact fn block_scale<const ELEM: BlockElement, const SCALE: BlockScale>(
+    amax:       f32,
+    amax_floor: f32,
+) -> f32 {
+    let m = match ELEM {
+        BlockElement::E4M3 => 448.0,
+        BlockElement::E2M1 => 6.0,
+    };
+    let a = max(amax, amax_floor);
+    match SCALE {
+        BlockScale::Ue8m0 => power_of_two_ceil(a * (1.0 / m)),
+        BlockScale::E4M3 => round_codes(a / m, 3, -6),
+    }
+}
+
+// One value of a run with scale `s`: code(clamp(x / s, -m, m)) * s (NaN stays NaN).
+exact fn round_element<const ELEM: BlockElement>(x: f32, s: f32) -> f32 {
+    let m = match ELEM {
+        BlockElement::E4M3 => 448.0,
+        BlockElement::E2M1 => 6.0,
+    };
+    let mantissa = match ELEM {
+        BlockElement::E4M3 => 3,
+        BlockElement::E2M1 => 1,
+    };
+    let min_exp = match ELEM {
+        BlockElement::E4M3 => -6,
+        BlockElement::E2M1 => 0,
+    };
+    let q = x / s;
+    let clamped = if q > m { m } else if q < -m { -m } else { q };
+    round_codes(clamped, mantissa, min_exp) * s
+}
+
+// Round a row of N values run by run (`BLOCK == 0` leaves values unchanged).
+exact fn block_round<dim N, const BLOCK: u32, const ELEM: BlockElement, const SCALE: BlockScale>(
+    x:          &[N] f32,
+    amax_floor: f32,
+    out:        &mut [N] f32,
+) {
+    if BLOCK == 0u32 {
+        par for i in 0..N {
+            out[i] = x[i];
+        }
+    } else {
+        par for i in 0..N {
+            let first = i - (i % BLOCK);
+            let amax: f32 = reduce(Max) for j in 0..BLOCK {
+                abs(x[first + j])
+            };
+            let s = block_scale<ELEM, SCALE>(amax, amax_floor);
+            out[i] = round_element<ELEM>(x[i], s);
+        }
+    }
+}

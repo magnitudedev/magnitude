@@ -145,28 +145,40 @@ struct Weights<readout::ProgressiveTop> {
     ulong top_stride;
     device const half *scales;
     ulong scale_stride;
-    readout::ProgressiveTop::packet packet(uint n, uint p) const {
-        const float s = float(scales[ulong(n) * scale_stride + p]);
-        return {progressive_high(top + ulong(n) * top_stride, p), float(PROGRESSIVE_COARSE_SCALE) * s,
+    struct located {
+        device const uint *top_row;
+        device const half *scale_row;
+    };
+    located locate(uint n) const {
+        return {top + ulong(n) * top_stride, scales + ulong(n) * scale_stride};
+    }
+    readout::ProgressiveTop::packet packet(thread const located &at, uint p) const {
+        const float s = float(at.scale_row[p]);
+        return {progressive_high(at.top_row, p), float(PROGRESSIVE_COARSE_SCALE) * s,
             PROGRESSIVE_COARSE_BIAS * s};
+    }
+    readout::ProgressiveTop::packet packet(uint n, uint p) const {
+        return packet(locate(n), p);
     }
     // The planes keep no coefficient run (every packet has its own scale)
     // and no row tiles.
     packets::Block<readout::ProgressiveTop>::state run(uint, uint) const { return {}; }
+    packets::Block<readout::ProgressiveTop>::state run(thread const located &, uint) const { return {}; }
     readout::ProgressiveTop::packet packet(uint n, uint p,
         thread packets::Block<readout::ProgressiveTop>::state &) const {
         return packet(n, p);
     }
+    readout::ProgressiveTop::packet packet(thread const located &at, uint p,
+        thread packets::Block<readout::ProgressiveTop>::state &) const {
+        return packet(at, p);
+    }
     uint tile() const { return 1u; }
-    // A row is located by its index.
-    typedef uint located;
-    located locate(uint n) const { return n; }
     typedef uint located_row;
     located_row locate_row(uint n) const { return n; }
-    located at_row(located_row ref) const { return ref; }
+    located at_row(located_row ref) const { return locate(ref); }
     template <uint R>
     bool together(uint) const { return false; }
-    static located after(located at, uint r) { return at + r; }
+    static located after(located at, uint) { return at; }
 };
 
 // The exact view's step assembles all eight of its codes from five planes at
@@ -305,6 +317,9 @@ struct Selection {
     float divisor(uint m) const {
         return temperature[ulong(m) * temperature_stride];
     }
+    bool is_noisy(uint m) const {
+        return draws[ulong(m) * draw_row] == 1u;
+    }
     // A score is its noise-free part plus noise of at most PROGRESSIVE_NOISE,
     // so a score whose noise-free part is further than that below where it
     // must reach (`reaches`, `raise`) is decided without drawing the noise.
@@ -314,6 +329,8 @@ struct Selection {
     // Whether the score of `logit` in row m reaches `bar`.
     bool reaches(uint m, uint v, float logit, float bar) const {
         const float plain = transform(logit) / divisor(m);
+        if (!is_noisy(m))
+            return plain >= bar;
         return plain + PROGRESSIVE_NOISE >= bar && plain + noise(m, v) >= bar;
     }
     // Whether a competing row whose view logit is within `reach` of its
@@ -328,9 +345,17 @@ struct Selection {
     void raise(threadgroup atomic_uint *lowest, uint m, uint v, float logit) const {
         const float plain = transform(logit) / divisor(m);
         const uint best = atomic_load_explicit(lowest, memory_order_relaxed);
+        if (!is_noisy(m)) {
+            const uint k = key(plain);
+            if (k > best)
+                atomic_fetch_max_explicit(lowest, k, memory_order_relaxed);
+            return;
+        }
         if (best != 0u && plain + PROGRESSIVE_NOISE < order::value(best))
             return;
-        atomic_fetch_max_explicit(lowest, key(plain + noise(m, v)), memory_order_relaxed);
+        const uint k = key(plain + noise(m, v));
+        if (k > best)
+            atomic_fetch_max_explicit(lowest, k, memory_order_relaxed);
     }
 };
 

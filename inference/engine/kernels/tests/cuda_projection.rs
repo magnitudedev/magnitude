@@ -2532,3 +2532,316 @@ fn wide_k_40960_rms_and_packed_zero_smem_parity() {
     assert_eq!(q4k_m1, &q4k_m2[..n], "project_rows q4k K=40960 M=1 must match row 0 of M=2");
     assert!(q4k_m1.iter().all(|v| v.is_finite()));
 }
+
+#[test]
+fn p12_llama3_m25_prefill_mma16_parity() {
+    use magnitude_kernels::{attention_output, attention_project};
+    use seismic::{AdmitContract, LoweringContext, ScheduleProgramOptions};
+
+    let Some(device) = cuda() else { return };
+    let charges = seismic::Charges::tally(&device);
+    let mut rng = Rng(12025);
+    let bf16 = Element::bf16();
+    let f32_el = Element::f32();
+    let q4k = Format::Q4K.resident();
+    let q6k = Format::Q6K.resident();
+    let opts = ScheduleProgramOptions::for_tests().with_row_range(9..129);
+    let ctx = LoweringContext::default();
+
+    let m = 25usize;
+    let h = 512usize;
+    let f = 1024usize;
+    let q_dim = 512usize;
+    let kv_dim = 128usize;
+
+    let absent_f32 = f32_tensor(&device, &[0], &[]);
+    let absent_i32_2d = i32_tensor(&device, &[0, 0], &[]);
+    let inject_empty = f32_tensor(&device, &[m as u64, 0], &[]);
+    let out_rows_vals: Vec<i32> = (0..m as i32).collect();
+    let out_rows = i32_tensor(&device, &[m as u64], &out_rows_vals);
+    let residual_vals: Vec<f32> = (0..m * h).map(|_| rng.uniform(-1.5, 1.5)).collect();
+    let residual = f32_tensor(&device, &[m as u64, h as u64], &residual_vals);
+    let norm_vals: Vec<f32> = (0..h).map(|_| rng.uniform(0.5, 1.5)).collect();
+    let norm = f32_tensor(&device, &[h as u64], &norm_vals);
+
+    // 1. dense_output (M=25, q4k@mma16 & q6k@mma16, A=bf16)
+    for (label, fmt) in [("q4k", Format::Q4K), ("q6k", Format::Q6K)] {
+        let down = weight(&device, fmt, h, f, &mut rng);
+        let entry = dense_output::native_entry_with(dense_output::Elements {
+            A: bf16,
+            DW: fmt.resident(),
+        });
+        let spec = NativeSpecialization::new()
+            .with_static("H", h as u64)
+            .with_static("SN", 1)
+            .with_static("IN", 0)
+            .with_static("F", f as u64)
+            .with_static("DS", 0)
+            .with_static("DB", 0);
+        let (kernel, _art) = entry
+            .prepare_from_logical_entry(&device, &spec, AdmitContract::Standard, 128, &opts, &ctx)
+            .unwrap_or_else(|e| panic!("prepare dense_output {label}: {e:?}"));
+        let prod_vals: Vec<f32> = (0..m * f).map(|_| bf16_round(rng.uniform(-1.0, 1.0))).collect();
+        let product = bf16_tensor(&device, &[m as u64, f as u64], &prod_vals);
+        let out = read_f32(
+            &kernel
+                .call(
+                    &charges,
+                    dense_output::Args {
+                        residual: &residual,
+                        inject: &inject_empty,
+                        product: &product,
+                        down_weight: &down.tensor,
+                        out_rows: &out_rows,
+                        down_scale: &absent_f32,
+                        down_bound: &absent_f32,
+                    },
+                )
+                .unwrap()
+                .value,
+        );
+        let nonfinite = out.iter().filter(|v| !v.is_finite()).count();
+        assert_eq!(nonfinite, 0, "dense_output ({label}) produced {nonfinite} non-finite values");
+        let mut max_err = 0.0f64;
+        for r in 0..m {
+            for c in 0..h {
+                let mut dot = 0.0f64;
+                for k_i in 0..f {
+                    dot += f64::from(prod_vals[r * f + k_i]) * down.values[c * f + k_i];
+                }
+                let exp = f64::from(residual_vals[r * h + c]) + dot;
+                max_err = max_err.max((f64::from(out[r * h + c]) - exp).abs());
+            }
+        }
+        assert!(max_err < 0.05, "dense_output ({label}) max_err={max_err}");
+    }
+
+    // 2. dense_expand (M=25, q4k@mma16, A=bf16)
+    {
+        let gate = weight(&device, Format::Q4K, f, h, &mut rng);
+        let up = weight(&device, Format::Q4K, f, h, &mut rng);
+        let entry = dense_expand::native_entry_with(dense_expand::Elements {
+            A: bf16,
+            NW: f32_el,
+            GW: q4k,
+            UW: q4k,
+        });
+        let spec = NativeSpecialization::new()
+            .with_static("H", h as u64)
+            .with_static("PT", 1)
+            .with_static("NM", h as u64)
+            .with_static("F", f as u64)
+            .with_static("GS", 0)
+            .with_static("US", 0)
+            .with_static("GB", 0)
+            .with_static("UB", 0)
+            .with_static("LB", 0);
+        let (kernel, _art) = entry
+            .prepare_from_logical_entry(&device, &spec, AdmitContract::Standard, 128, &opts, &ctx)
+            .unwrap_or_else(|e| panic!("prepare dense_expand: {e:?}"));
+        let out = read_bf16(
+            &kernel
+                .call(
+                    &charges,
+                    dense_expand::Args {
+                        residual: &residual,
+                        norm: &norm,
+                        gate_weight: &gate.tensor,
+                        up_weight: &up.tensor,
+                        out_rows: &out_rows,
+                        eps: 1e-5,
+                        activation: 0,
+                        glu_limit: &absent_i32_2d,
+                        gate_scale: &absent_f32,
+                        up_scale: &absent_f32,
+                        gate_bound: &absent_f32,
+                        up_bound: &absent_f32,
+                    },
+                )
+                .unwrap()
+                .value,
+        );
+        let nonfinite = out.iter().filter(|v| !v.is_finite()).count();
+        assert_eq!(nonfinite, 0, "dense_expand produced {nonfinite} non-finite values");
+        let (norm_ref_de, _) = normalized(&residual_vals, &norm_vals, m, h);
+        let mut de_max_err = 0.0f64;
+        for r in 0..m {
+            for c in 0..f {
+                let mut g = 0.0f64;
+                let mut u = 0.0f64;
+                for k_i in 0..h {
+                    let x = f64::from(norm_ref_de[r * h + k_i]);
+                    g += x * gate.values[c * h + k_i];
+                    u += x * up.values[c * h + k_i];
+                }
+                let silu_g = g / (1.0 + (-g).exp());
+                let exp = silu_g * u;
+                de_max_err = de_max_err.max((f64::from(out[r * f + c]) - exp).abs());
+            }
+        }
+        assert!(de_max_err < 0.1, "dense_expand max_err={de_max_err}");
+    }
+
+    // 3. attention_output (M=25, rank-3 gated [25, 4, 128], q4k@mma16, A=bf16)
+    {
+        let ow = weight(&device, Format::Q4K, h, q_dim, &mut rng);
+        let entry = attention_output::native_entry_with(attention_output::Elements {
+            A: bf16,
+            OW: q4k,
+        });
+        let spec = NativeSpecialization::new()
+            .with_static("D", h as u64)
+            .with_static("SN", 1)
+            .with_static("IN", 0)
+            .with_static("Q", 4)
+            .with_static("W", 128)
+            .with_static("OS", 0)
+            .with_static("OB", 0);
+        let (kernel, _art) = entry
+            .prepare_from_logical_entry(&device, &spec, AdmitContract::Standard, 128, &opts, &ctx)
+            .unwrap_or_else(|e| panic!("prepare attention_output: {e:?}"));
+        let gated_vals: Vec<f32> = (0..m * q_dim).map(|_| bf16_round(rng.uniform(-1.0, 1.0))).collect();
+        let gated = bf16_tensor(&device, &[m as u64, 4, 128], &gated_vals);
+        let out = read_f32(
+            &kernel
+                .call(
+                    &charges,
+                    attention_output::Args {
+                        hidden: &residual,
+                        inject: &inject_empty,
+                        gated: &gated,
+                        output_weight: &ow.tensor,
+                        unrounded: 0,
+                        output_scale: &absent_f32,
+                        output_bound: &absent_f32,
+                    },
+                )
+                .unwrap()
+                .value,
+        );
+        let nonfinite = out.iter().filter(|v| !v.is_finite()).count();
+        assert_eq!(nonfinite, 0, "attention_output produced {nonfinite} non-finite values");
+        let mut max_err = 0.0f64;
+        for r in 0..m {
+            for c in 0..h {
+                let mut dot = 0.0f64;
+                for k_i in 0..q_dim {
+                    dot += f64::from(gated_vals[r * q_dim + k_i]) * ow.values[c * q_dim + k_i];
+                }
+                let exp = f64::from(residual_vals[r * h + c]) + dot;
+                max_err = max_err.max((f64::from(out[r * h + c]) - exp).abs());
+            }
+        }
+        assert!(max_err < 0.05, "attention_output max_err={max_err}");
+    }
+
+    // 4. attention_project (M=25, Q=512 q4k, K=128 q4k, V=128 q6k, A=bf16)
+    {
+        let qw = weight(&device, Format::Q4K, q_dim, h, &mut rng);
+        let kw = weight(&device, Format::Q4K, kv_dim, h, &mut rng);
+        let vw = weight(&device, Format::Q6K, kv_dim, h, &mut rng);
+        let empty_w = weight(&device, Format::Q4K, 0, h, &mut rng);
+        let entry = attention_project::native_entry_with(attention_project::Elements {
+            A: bf16,
+            Y: bf16,
+            IY: bf16,
+            NW: f32_el,
+            QW: q4k,
+            GW: q4k,
+            KW: q4k,
+            VW: q6k,
+            IQW: q4k,
+            IKW: q4k,
+        });
+        let spec = NativeSpecialization::new()
+            .with_static("D", h as u64)
+            .with_static("PT", 1)
+            .with_static("NM", h as u64)
+            .with_static("Q", q_dim as u64)
+            .with_static("GR", 0)
+            .with_static("K", kv_dim as u64)
+            .with_static("V", kv_dim as u64)
+            .with_static("IQ", 0)
+            .with_static("IK", 0)
+            .with_static("QS", 0)
+            .with_static("GS", 0)
+            .with_static("KS", 0)
+            .with_static("VS", 0)
+            .with_static("QB", 0)
+            .with_static("GB", 0)
+            .with_static("KB", 0)
+            .with_static("VB", 0);
+        let (kernel, _art) = entry
+            .prepare_from_logical_entry(&device, &spec, AdmitContract::Standard, 128, &opts, &ctx)
+            .unwrap_or_else(|e| panic!("prepare attention_project: {e:?}"));
+        let res = kernel
+            .call(
+                &charges,
+                attention_project::Args {
+                    hidden: &residual,
+                    input_norm: &norm,
+                    query_weight: &qw.tensor,
+                    gate_weight: &empty_w.tensor,
+                    key_weight: &kw.tensor,
+                    value_weight: &vw.tensor,
+                    indexer_query_weight: &empty_w.tensor,
+                    indexer_key_weight: &empty_w.tensor,
+                    epsilon: 1e-5,
+                    project_mode: 0,
+                    query_scale: &absent_f32,
+                    gate_scale: &absent_f32,
+                    key_scale: &absent_f32,
+                    value_scale: &absent_f32,
+                    query_bound: &absent_f32,
+                    gate_bound: &absent_f32,
+                    key_bound: &absent_f32,
+                    value_bound: &absent_f32,
+                },
+            )
+            .unwrap();
+        let q_out = read_bf16(&res.r0);
+        let k_out = read_bf16(&res.r2);
+        let v_out = read_bf16(&res.r3);
+        let q_nf = q_out.iter().filter(|v| !v.is_finite()).count();
+        let k_nf = k_out.iter().filter(|v| !v.is_finite()).count();
+        let v_nf = v_out.iter().filter(|v| !v.is_finite()).count();
+        assert_eq!(q_nf, 0, "attention_project Q produced {q_nf} non-finite values");
+        assert_eq!(k_nf, 0, "attention_project K produced {k_nf} non-finite values");
+        assert_eq!(v_nf, 0, "attention_project V produced {v_nf} non-finite values");
+        let (norm_ref, _) = normalized(&residual_vals, &norm_vals, m, h);
+        let mut q_max_err = 0.0f64;
+        for r in 0..m {
+            for c in 0..q_dim {
+                let mut dot = 0.0f64;
+                for k_i in 0..h {
+                    dot += f64::from(norm_ref[r * h + k_i]) * qw.values[c * h + k_i];
+                }
+                q_max_err = q_max_err.max((f64::from(q_out[r * q_dim + c]) - dot).abs());
+            }
+        }
+        let mut k_max_err = 0.0f64;
+        for r in 0..m {
+            for c in 0..kv_dim {
+                let mut dot = 0.0f64;
+                for k_i in 0..h {
+                    dot += f64::from(norm_ref[r * h + k_i]) * kw.values[c * h + k_i];
+                }
+                k_max_err = k_max_err.max((f64::from(k_out[r * kv_dim + c]) - dot).abs());
+            }
+        }
+        let mut v_max_err = 0.0f64;
+        for r in 0..m {
+            for c in 0..kv_dim {
+                let mut dot = 0.0f64;
+                for k_i in 0..h {
+                    dot += f64::from(norm_ref[r * h + k_i]) * vw.values[c * h + k_i];
+                }
+                v_max_err = v_max_err.max((f64::from(v_out[r * kv_dim + c]) - dot).abs());
+            }
+        }
+        assert!(
+            q_max_err < 0.05 && k_max_err < 0.05 && v_max_err < 0.05,
+            "attention_project M=25 parity failed: q={q_max_err:.4} k={k_max_err:.4} v={v_max_err:.4}"
+        );
+    }
+}

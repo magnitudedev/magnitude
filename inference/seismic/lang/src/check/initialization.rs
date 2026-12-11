@@ -1259,12 +1259,28 @@ impl Initialization<'_, '_> {
                     indices,
                     place.as_ref().map(|place| place.axes.as_slice()),
                 );
-                let value = self.expression(world, value);
-                self.consume(world, &value, expression.span);
+                if let Some(value) = value {
+                    let value = self.expression(world, value);
+                    self.consume(world, &value, expression.span);
+                }
                 if let Some(place) = place {
                     let place = self.select(&place, &indices);
                     let region = self.region(&place);
-                    self.require(world, place.root, region.clone(), expression.span);
+                    if matches!(*op, AtomicOp::LoadAcquireU64 | AtomicOp::AwaitSlot) {
+                        self.require(world, place.root, region.clone(), expression.span);
+                        self.access(
+                            world,
+                            place.root,
+                            region,
+                            expression.span,
+                            false,
+                            Some(*op),
+                        );
+                        return self.expression_result(world, expression);
+                    }
+                    if *op != AtomicOp::StoreReleaseU64 {
+                        self.require(world, place.root, region.clone(), expression.span);
+                    }
                     self.access(
                         world,
                         place.root,
@@ -2622,7 +2638,8 @@ impl Initialization<'_, '_> {
                 for right in accesses.iter().skip(left_index) {
                     let commuting = match kind {
                         ir::LoopKind::Independent => {
-                            left.atomic.is_some() && left.atomic == right.atomic
+                            left.atomic.is_some_and(AtomicOp::is_commuting_rmw)
+                                && left.atomic == right.atomic
                         }
                         ir::LoopKind::Ordered => false,
                     };

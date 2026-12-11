@@ -648,6 +648,9 @@ pub struct EntryInfo {
     /// read-only), resolved structurally from typed contraction and projection
     /// roles on the entry's contract and native declarations.
     pub matrix_weights: Vec<String>,
+    /// Record-addressed tensor ports declared on the `fn` signature
+    /// (`records (...)`).
+    pub records: Vec<RecordPort>,
 }
 
 /// The admissible bindings of an entry's element parameters, computed by the

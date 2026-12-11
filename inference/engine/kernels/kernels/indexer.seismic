@@ -28,7 +28,7 @@ fn indexer_keys[M, TB, P, S, RA, RT](key: &tensor[M, 2 * P + S] A,
     key_norm: &tensor[1, 2 * P + S] f32, latent_rows: &tensor[M] i32,
     rotary_components: &tensor[P] i32, rotary_frequencies: &tensor[P] f32,
     rotary_amplitudes: &tensor[P] f32, coordinates: &tensor[M, 4] i32,
-    keys: &slab mut tensor[TB, 2 * P + S] f32, form: &host tensor[0, RA, RT] i32,
+    keys: &slab(slab_rows) mut tensor[TB, 2 * P + S] f32, form: &host tensor[0, RA, RT] i32,
     epsilon: f32, block: i32, element: i32, scale: i32, amax_floor: f32, slab_rows: u32)
     where P >= 0 and S >= 0 and 2 * P + S >= 1 and RA >= 0 and RA <= 1 and RT >= 0 and RT <= 1:
     let layout = tensor[0, RA, RT, 0] i32
@@ -50,7 +50,7 @@ fn indexer_score[M, H, P, S, NQ, HW, TB, R, N, RA, RT](query: &tensor[M, H, 2 * 
     query_norm: &tensor[NQ, 2 * P + S] f32, head_weights: &tensor[M, HW] A,
     rotary_components: &tensor[P] i32, rotary_frequencies: &tensor[P] f32,
     rotary_amplitudes: &tensor[P] f32, coordinates: &tensor[M, 4] i32,
-    keys: &slab tensor[TB, 2 * P + S] f32, spans: &tensor[M, R, 2] i32,
+    keys: &slab(slab_rows) tensor[TB, 2 * P + S] f32, spans: &tensor[M, R, 2] i32,
     score_slots: &tensor[0, N] i32, form: &host tensor[0, RA, RT] i32,
     scale: f32, epsilon: f32, block: i32, element: i32, rounding_scale: i32, amax_floor: f32,
     slab_rows: u32) -> tensor[M, N] f32
@@ -92,8 +92,7 @@ fn indexer_score[M, H, P, S, NQ, HW, TB, R, N, RA, RT](query: &tensor[M, H, 2 * 
 # spans (the first K); past it, the K best of its scored rows, score
 # descending with ties to the lower ordinal (the lower unit). Scores rank by
 # `ordered_key` (sampling.seismic): -0.0 and 0.0 tie, and every NaN takes the
-# canonical NaN's key, above +inf's, so NaNs tie and rank by ordinal. The
-# body's comparisons state that order for scores without NaN. A row's
+# canonical NaN's key, above +inf's, so NaNs tie and rank by ordinal. A row's
 # scored rows are the first min(N, rows of its spans). Rows are indexed by
 # class row. `top_slots` holds no values: its extent is the picks K. A
 # row's spans are a history's, or a candidate pool's entries (`candidate_rows`'
@@ -121,10 +120,12 @@ fn rows_topk[M, N, R, K](scores: &tensor[M, N] f32, complete: &tensor[M] i32,
                     if ordinal < scored:
                         let mut read = 1
                         if not dense:
+                            let score_key = ordered_key(scores[row, ordinal])
                             let mut better = 0
                             for other in 0..N:
                                 if i32(other) < scored:
-                                    if scores[row, other] > scores[row, ordinal] or (scores[row, other] == scores[row, ordinal] and i32(other) < ordinal):
+                                    let other_key = ordered_key(scores[row, other])
+                                    if other_key > score_key or (other_key == score_key and i32(other) < ordinal):
                                         better = better + 1
                             if better >= i32(K):
                                 read = 0

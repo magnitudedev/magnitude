@@ -124,6 +124,12 @@ fn sample_rows_partition<L: Isa, E: Elements>(_l: L, cx: &Context<'_, E>, group:
                 if masked && (mask.get([row, token / 32]) >> (token % 32)) & 1 == 0 {
                     continue;
                 }
+                // Bit-exact Gumbel upper-bound prune (DD 105): 23-bit uniform u <= 1 - 2^-24
+                // has -ln(-ln(u)) <= 16.635533 < 16.75f, so any finite logit with
+                // value + 16.75f < best provably cannot beat or tie best.
+                if noisy && best_token != NO_TOKEN && value + 16.75f32 < best {
+                    continue;
+                }
                 let token = token as u32;
                 let score = if noisy { gumbel(value, token, draw) } else { value };
                 if better(score, token, best, best_token) {

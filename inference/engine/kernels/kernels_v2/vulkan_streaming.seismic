@@ -1,0 +1,15 @@
+// Seismic v2: Vulkan Expert Streaming (Subsumed by Portable Ring/Lease Protocol).
+//
+// In v1, `kernels/vulkan_streaming.seismic` (184 LOC, 17 `native ... for vulkan`
+// blocks) declared Vulkan-specific launch geometries, `records (...)`, shared
+// memory budgets, and submission-boundary park shims (`SEISMIC_PARKS_IN_KERNELS = 0`)
+// for the streaming entries defined in `routed.seismic`.
+//
+// In Seismic v2, all 17 entries are defined once in `kernels_v2/routed.seismic`
+// using portable `Ring<FLIGHT, LANES, Payload>`, linear `Lease<P, State>`,
+// `stream for item in ticket`, `ticket.await()`, and `ring.peek(...)`.
+// `seismic_schedule::v2` + `seismic_codegen::spirv` + `seismic_runtime` lower
+// those protocol ops directly to Vulkan SPIR-V 1.6 + submission-boundary parks
+// with zero per-backend `.seismic` files.
+
+const VULKAN_STREAMING_LAND_WINDOW_AT: u32 = 32u32;

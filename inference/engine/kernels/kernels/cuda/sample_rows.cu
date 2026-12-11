@@ -56,6 +56,11 @@ __device__ __forceinline__ void consider_token(
         return;
     if (masked && ((bits[(token >> 5) * mask_stride] >> (token & 31u)) & 1u) == 0u)
         return;
+    // Bit-exact Gumbel upper-bound prune (DD 105): 23-bit uniform u <= 1 - 2^-24
+    // has -ln(-ln(u)) <= 16.635533 < 16.75f, so any finite logit with
+    // value + 16.75f < best.score provably cannot beat or tie best.score.
+    if (NOISY && best.token != NO_TOKEN && value + 16.75f < best.score)
+        return;
     const float score = NOISY ? (value + gumbel::noise(token, draw, draws_stride)) : value;
     if (better(score, token, best.score, best.token)) {
         best.score = score;

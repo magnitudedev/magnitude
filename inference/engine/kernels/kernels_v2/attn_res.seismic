@@ -1,0 +1,369 @@
+// Block Attention Residuals (Block AttnRes), Cross-Pass Message Controllers,
+// and Relative-Bias Head Preparation (Seismic v2).
+
+// Depth-wise softmax attention over S F32 residual sources [S, M, H] using Q
+// F32 query vectors [Q, H]. All residual sources and mixed outputs stay F32.
+fn block_attn_res_mix<dim S, dim M, dim H, dim Q, const NORMALIZE_VALUES: bool>(
+    sources: &[S, M, H] f32,
+    queries: &[Q, H] f32,
+    eps:     f32,
+    scale:   f32,
+    out:     &mut [Q, M, H] f32,
+) where S >= 1, S <= 64, Q >= 1 {
+    par for (q, row) in (0..Q, 0..M) {
+        let inv: [S] f32 = par for s in 0..S {
+            let sq: f32 = reduce(Sum) for h in 0..H {
+                let v = sources[s, row, h];
+                v * v
+            };
+            rsqrt(sq / f32(H) + eps)
+        };
+
+        let logits: [S] f32 = par for s in 0..S {
+            let dot: f32 = contract for h in 0..H { (queries[q, h], sources[s, row, h]) };
+            dot * inv[s] * scale
+        };
+
+        let maximum: f32 = reduce(Max) for s in 0..S { logits[s] };
+        let total: f32   = reduce(Sum) for s in 0..S { exp(logits[s] - maximum) };
+
+        let coeff: [S] f32 = par for s in 0..S {
+            let w = exp(logits[s] - maximum) / total;
+            if NORMALIZE_VALUES { w * inv[s] } else { w }
+        };
+
+        par for h in 0..H {
+            out[q, row, h] = reduce(Sum) for s in 0..S {
+                coeff[s] * sources[s, row, h]
+            };
+        }
+    }
+}
+
+// Fused depth-wise softmax attention over S F32 residual sources followed by
+// per-stream RMSNorm into [Q, M, H] A.
+fn block_attn_res_mix_norm<
+    dim S, dim M, dim H, dim Q, dim NG,
+    const NORMALIZE_VALUES: bool,
+    A: Float, NW: Float,
+>(
+    sources:  &[S, M, H] f32,
+    queries:  &[Q, H] f32,
+    norm:     &[NG, H] NW,
+    mix_eps:  f32,
+    scale:    f32,
+    norm_eps: f32,
+    out:      &mut [Q, M, H] A,
+) where S >= 1, S <= 64, Q >= 1, NG == 1 || NG == Q, H >= 1, H <= 4096 {
+    par for (q, row) in (0..Q, 0..M) {
+        let inv: [S] f32 = par for s in 0..S {
+            let sq: f32 = reduce(Sum) for h in 0..H {
+                let v = sources[s, row, h];
+                v * v
+            };
+            rsqrt(sq / f32(H) + mix_eps)
+        };
+
+        let logits: [S] f32 = par for s in 0..S {
+            let dot: f32 = contract for h in 0..H { (queries[q, h], sources[s, row, h]) };
+            dot * inv[s] * scale
+        };
+
+        let maximum: f32 = reduce(Max) for s in 0..S { logits[s] };
+        let total: f32   = reduce(Sum) for s in 0..S { exp(logits[s] - maximum) };
+
+        let coeff: [S] f32 = par for s in 0..S {
+            let w = exp(logits[s] - maximum) / total;
+            if NORMALIZE_VALUES { w * inv[s] } else { w }
+        };
+
+        let mixed: [H] f32 = par for h in 0..H {
+            reduce(Sum) for s in 0..S { coeff[s] * sources[s, row, h] }
+        };
+
+        let sq_out: f32 = reduce(Sum) for h in 0..H { mixed[h] * mixed[h] };
+        let inv_out     = rsqrt(sq_out / f32(H) + norm_eps);
+
+        par for h in 0..H {
+            out[q, row, h] = A((mixed[h] * inv_out) * f32(norm[q % NG, h]));
+        }
+    }
+}
+
+// Unweighted RMSNorm and concatenation of two F32 streams [QA, M, H] and
+// [Q, M, H] into [M, Q * 2 * H] A.
+fn rms_concat<dim QA, dim Q, dim M, dim H, A: Float>(
+    a:   &[QA, M, H] f32,
+    b:   &[Q, M, H] f32,
+    eps: f32,
+    out: &mut [M, Q * 2 * H] A,
+) where Q >= 1, QA == 1 || QA == Q, H >= 1 {
+    par for (q, row) in (0..Q, 0..M) {
+        let sq_a: f32 = reduce(Sum) for h in 0..H {
+            let v = a[q % QA, row, h];
+            v * v
+        };
+        let sq_b: f32 = reduce(Sum) for h in 0..H {
+            let v = b[q, row, h];
+            v * v
+        };
+        let inv_a = rsqrt(sq_a / f32(H) + eps);
+        let inv_b = rsqrt(sq_b / f32(H) + eps);
+
+        par for h in 0..H {
+            out[row, q * 2 * H + h]     = A(a[q % QA, row, h] * inv_a);
+            out[row, q * 2 * H + H + h] = A(b[q, row, h] * inv_b);
+        }
+    }
+}
+
+// Fused unweighted RMSNorm + concatenation of two F32 streams projected
+// through [Q, R, 2 * H] W into [M, Q * R] A.
+fn rms_concat_project<dim QA, dim Q, dim M, dim H, dim R, A: Float, W: Numeric>(
+    a:      &[QA, M, H] f32,
+    b:      &[Q, M, H] f32,
+    weight: &[Q, R, 2 * H] W,
+    eps:    f32,
+    out:    &mut [M, Q * R] A,
+) where Q >= 1, QA == 1 || QA == Q, H >= 1, R >= 1 {
+    par for (q, row) in (0..Q, 0..M) {
+        let sq_a: f32 = reduce(Sum) for h in 0..H {
+            let v = a[q % QA, row, h];
+            v * v
+        };
+        let sq_b: f32 = reduce(Sum) for h in 0..H {
+            let v = b[q, row, h];
+            v * v
+        };
+        let inv_a = rsqrt(sq_a / f32(H) + eps);
+        let inv_b = rsqrt(sq_b / f32(H) + eps);
+
+        let na: [H] A = par for h in 0..H { A(a[q % QA, row, h] * inv_a) };
+        let nb: [H] A = par for h in 0..H { A(b[q, row, h] * inv_b) };
+
+        par for r in 0..R {
+            let dot_a: f32 = contract for h in 0..H { (na[h], weight[q, r, h]) };
+            let dot_b: f32 = contract for h in 0..H { (nb[h], weight[q, r, H + h]) };
+            out[row, q * R + r] = A(dot_a + dot_b);
+        }
+    }
+}
+
+// Cross-pass MessageController elementwise gate:
+//   out = (1 - tanh(forget)) * dest + tanh(gain) * msg
+// Reads either materialized gain/forget or fuses low-rank projections from low.
+fn message_gate_mix<dim M, dim H, dim K, A: Float, W: Numeric>(
+    dest:     &[M, H] f32,
+    msg:      &[M, H] f32,
+    gain:     Option<&[M, H] f32>,
+    forget:   Option<&[M, H] f32>,
+    low:      Option<&[M, K] A>,
+    w_gain:   Option<&[H, K] W>,
+    w_forget: Option<&[H, K] W>,
+    out:      &mut [M, H] f32,
+) where H >= 1 {
+    par for (row, h) in (0..M, 0..H) {
+        let (g, f) = if let (Some(lv), Some(wg), Some(wf)) = (low, w_gain, w_forget) {
+            let gv: f32 = contract for k in 0..K { (lv[row, k], wg[h, k]) };
+            let fv: f32 = contract for k in 0..K { (lv[row, k], wf[h, k]) };
+            (gv, fv)
+        } else if let (Some(ga), Some(fo)) = (gain, forget) {
+            (ga[row, h], fo[row, h])
+        } else {
+            (0.0, 0.0)
+        };
+        let tf = 2.0 / (1.0 + exp(-2.0 * f)) - 1.0;
+        let tg = 2.0 / (1.0 + exp(-2.0 * g)) - 1.0;
+        out[row, h] = (1.0 - tf) * dest[row, h] + tg * msg[row, h];
+    }
+}
+
+// Cross-pass MessageController elementwise gate fused with per-stream RMSNorm.
+fn message_gate_mix_norm<
+    dim Q, dim QD, dim M, dim H, dim NG, dim K,
+    const INTERLEAVED: bool,
+    A: Float, W: Numeric, NW: Float,
+>(
+    dest:         &[QD, M, H] f32,
+    msg:          &[Q, M, H] f32,
+    gain:         Option<&[M, Q * 2 * H] f32>,
+    gain_sep:     Option<&[M, H] f32>,
+    forget_sep:   Option<&[M, H] f32>,
+    low:          Option<&[M, Q * K] A>,
+    w_gain_inter: Option<&[Q * 2 * H, K] W>,
+    w_gain_sep:   Option<&[H, K] W>,
+    w_forget_sep: Option<&[H, K] W>,
+    norm:         &[NG, H] NW,
+    eps:          f32,
+    out:          &mut [Q, M, H] A,
+) where Q >= 1, QD == 1 || QD == Q, H >= 1, NG == 1 || NG == Q {
+    par for (q, row) in (0..Q, 0..M) {
+        let y: [H] f32 = par for h in 0..H {
+            let (g, f) = if let Some(lv) = low {
+                if INTERLEAVED {
+                    let wg = w_gain_inter.unwrap();
+                    let gv: f32 = contract for k in 0..K { (lv[row, q * K + k], wg[q * 2 * H + h, k]) };
+                    let fv: f32 = contract for k in 0..K { (lv[row, q * K + k], wg[q * 2 * H + H + h, k]) };
+                    (gv, fv)
+                } else {
+                    let wg = w_gain_sep.unwrap();
+                    let wf = w_forget_sep.unwrap();
+                    let gv: f32 = contract for k in 0..K { (lv[row, k], wg[h, k]) };
+                    let fv: f32 = contract for k in 0..K { (lv[row, k], wf[h, k]) };
+                    (gv, fv)
+                }
+            } else if INTERLEAVED {
+                let ga = gain.unwrap();
+                (ga[row, q * 2 * H + h], ga[row, q * 2 * H + H + h])
+            } else {
+                (gain_sep.unwrap()[row, h], forget_sep.unwrap()[row, h])
+            };
+            let tf = 2.0 / (1.0 + exp(-2.0 * f)) - 1.0;
+            let tg = 2.0 / (1.0 + exp(-2.0 * g)) - 1.0;
+            (1.0 - tf) * dest[q % QD, row, h] + tg * msg[q, row, h]
+        };
+
+        let sq: f32 = reduce(Sum) for h in 0..H { y[h] * y[h] };
+        let inv     = rsqrt(sq / f32(H) + eps);
+        par for h in 0..H {
+            out[q, row, h] = A((y[h] * inv) * f32(norm[q % NG, h]));
+        }
+    }
+}
+
+// Small-K relative-bias projection with optional fused per-head L2 clip.
+fn rel_bias_project<dim M, dim H, dim D, dim E, dim SC, const CLIP: bool, A: Float, W: Numeric>(
+    r:           &[M, H, D] A,
+    weight:      &[E, D] W,
+    scale:       Option<&[SC, D] f32>,
+    coordinates: &[M, 4] i32,
+    threshold:   f32,
+    eps:         f32,
+    log_floor:   f32,
+    log_alpha:   f32,
+    out:         &mut [M, H, E] f32,
+) where D >= 1, E >= 1, SC == 1 || SC == H {
+    par for (row, head) in (0..M, 0..H) {
+        let tau = if CLIP && log_alpha != 0.0 {
+            let ratio = (f32(coordinates[row, 0]) + 1.0) / log_floor;
+            1.0 + log_alpha * log(max(1.0, ratio))
+        } else {
+            1.0
+        };
+
+        let r_eff: [D] A = if CLIP {
+            let sq: f32 = reduce(Sum) for d in 0..D {
+                let raw = f32(r[row, head, d]);
+                let v = if let Some(sc) = scale { raw * sc[head % SC, d] } else { raw };
+                v * v
+            };
+            let factor = min(1.0, threshold / (sqrt(sq) + eps)) * tau;
+            par for d in 0..D {
+                let raw = f32(r[row, head, d]);
+                let v = if let Some(sc) = scale { raw * sc[head % SC, d] } else { raw };
+                A(v * factor)
+            }
+        } else {
+            par for d in 0..D { r[row, head, d] }
+        };
+
+        par for ext in 0..E {
+            out[row, head, ext] = contract for d in 0..D { (r_eff[d], weight[ext, d]) };
+        }
+    }
+}
+
+// Fused Inkling 2 attention head preparation: Q L2 clip, K L2 clip, V
+// unweighted RMSNorm, and optional R L2 clip.
+fn inkling_head_prep<
+    dim M, dim HQ, dim HK, dim HV, dim HR, dim W, dim DR, dim SQ, dim SK, dim SR, dim C,
+    A: Float, Y: Float,
+>(
+    q:           &[M, HQ, W] A,
+    q_scale:     Option<&[SQ, W] f32>,
+    k:           &[M, HK, W] A,
+    k_scale:     Option<&[SK, W] f32>,
+    v:           Option<&[M, HV, W] A>,
+    r:           Option<&[M, HR, DR] A>,
+    r_scale:     Option<&[SR, DR] f32>,
+    coordinates: &[M, C] i32,
+    q_threshold: f32,
+    q_eps:       f32,
+    k_threshold: f32,
+    k_eps:       f32,
+    v_eps:       f32,
+    r_threshold: f32,
+    r_eps:       f32,
+    log_floor:   f32,
+    log_alpha:   f32,
+    q_out:       &mut [M, HQ, W] Y,
+    k_out:       &mut [M, HK, W] Y,
+    v_out:       Option<&mut [M, HV, W] Y>,
+    r_out:       Option<&mut [M, HR, DR] Y>,
+) where SQ == 1 || SQ == HQ, SK == 1 || SK == HK, SR == 1 || SR == HR, W >= 1, C >= 1 {
+    par for row in 0..M {
+        let tau = if log_alpha != 0.0 {
+            let ratio = (f32(coordinates[row, 0]) + 1.0) / log_floor;
+            1.0 + log_alpha * log(max(1.0, ratio))
+        } else {
+            1.0
+        };
+
+        par for head in 0..HQ {
+            let sq: f32 = reduce(Sum) for c in 0..W {
+                let raw = f32(q[row, head, c]);
+                let val = if let Some(sc) = q_scale { raw * sc[head % SQ, c] } else { raw };
+                val * val
+            };
+            let factor = min(1.0, q_threshold / (sqrt(sq) + q_eps)) * tau;
+            par for c in 0..W {
+                let raw = f32(q[row, head, c]);
+                let val = if let Some(sc) = q_scale { raw * sc[head % SQ, c] } else { raw };
+                q_out[row, head, c] = Y(val * factor);
+            }
+        }
+
+        par for head in 0..HK {
+            let sq: f32 = reduce(Sum) for c in 0..W {
+                let raw = f32(k[row, head, c]);
+                let val = if let Some(sc) = k_scale { raw * sc[head % SK, c] } else { raw };
+                val * val
+            };
+            let clip = min(1.0, k_threshold / (sqrt(sq) + k_eps));
+            par for c in 0..W {
+                let raw = f32(k[row, head, c]);
+                let val = if let Some(sc) = k_scale { raw * sc[head % SK, c] } else { raw };
+                k_out[row, head, c] = Y(val * clip);
+            }
+        }
+
+        if let (Some(vin), Some(vout)) = (v, v_out) {
+            par for head in 0..HV {
+                let sq: f32 = reduce(Sum) for c in 0..W {
+                    let val = f32(vin[row, head, c]);
+                    val * val
+                };
+                let inv = rsqrt(sq / f32(W) + v_eps);
+                par for c in 0..W {
+                    vout[row, head, c] = Y(f32(vin[row, head, c]) * inv);
+                }
+            }
+        }
+
+        if let (Some(rin), Some(rout)) = (r, r_out) {
+            par for head in 0..HR {
+                let sq: f32 = reduce(Sum) for d in 0..DR {
+                    let raw = f32(rin[row, head, d]);
+                    let val = if let Some(sc) = r_scale { raw * sc[head % SR, d] } else { raw };
+                    val * val
+                };
+                let factor = min(1.0, r_threshold / (sqrt(sq) + r_eps)) * tau;
+                par for d in 0..DR {
+                    let raw = f32(rin[row, head, d]);
+                    let val = if let Some(sc) = r_scale { raw * sc[head % SR, d] } else { raw };
+                    rout[row, head, d] = Y(val * factor);
+                }
+            }
+        }
+    }
+}

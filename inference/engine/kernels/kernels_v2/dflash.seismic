@@ -1,0 +1,276 @@
+// Separate draft model kernels (DFlash, DFlash2, DSpark).
+
+// Tap of the target residual stream into column block `index` of `[M, T, D]`.
+fn tap_rows<dim M, dim D, dim T, A: Float>(
+    residual: &[M, D] f32,
+    index:    Index<T>,
+    taps:     &mut [M, T, D] A,
+) {
+    par for (row, col) in (0..M, 0..D) {
+        taps[row, index, col] = A(residual[row, col]);
+    }
+}
+
+// Gather and round fused conditioning features for `out_rows`.
+fn feature_rows<dim M, dim O, dim D, A: Float>(
+    fused:    &[M, D] f32,
+    out_rows: &[O] Index<M>,
+    features: &mut [O, D] A,
+) {
+    par for (row, col) in (0..O, 0..D) {
+        features[row, col] = A(fused[out_rows[row], col]);
+    }
+}
+
+// Widen activation rows to F32.
+fn widen_rows<dim M, dim D, A: Float>(
+    rows:    &[M, D] A,
+    widened: &mut [M, D] f32,
+) {
+    par for (row, col) in (0..M, 0..D) {
+        widened[row, col] = f32(rows[row, col]);
+    }
+}
+
+// DSpark's per-slot confidence: declines a proposal when
+// sigmoid(weight . [features ; memory] + bias) < threshold.
+fn draft_confidence<dim S, dim D, dim R, A: Float>(
+    features:  &[S, D] A,
+    memory:    &[S, R] A,
+    weight:    &[D + R] f32,
+    bias:      &[1] f32,
+    threshold: f32,
+    declined:  &mut [S] bool,
+) {
+    par for row in 0..S {
+        let hidden: f32 = reduce(Sum) for d in 0..D {
+            f32(features[row, d]) * weight[d]
+        };
+        let markov: f32 = reduce(Sum) for r in 0..R {
+            f32(memory[row, r]) * weight[D + r]
+        };
+        let score = hidden + markov + bias[0];
+        declined[row] = (1.0 / (1.0 + exp(-score))) < threshold;
+    }
+}
+
+// Proposal probability under softmax of its readout logits; 0.0 when absent.
+fn token_confidence<dim M, dim N, dim V>(
+    logits:     &[N, V] f32,
+    rows:       &[M] Option<Index<N>>,
+    selected:   &[M] Option<Index<V>>,
+    confidence: &mut [M] f32,
+) {
+    par for row in 0..M {
+        confidence[row] = if let (Some(line), Some(tok)) = (rows[row], selected[row]) {
+            let maximum: f32 = reduce(Max) for v in 0..V { logits[line, v] };
+            let total: f32 = reduce(Sum) for v in 0..V { exp(logits[line, v] - maximum) };
+            exp(logits[line, tok] - maximum) / total
+        } else {
+            0.0
+        };
+    }
+}
+
+// DFlash2's grouped dynamic causal convolution over input rows (half 0).
+fn draft_convolve_input<dim M, dim G, dim C, dim K, A: Float, Y: Float>(
+    input:   &[M, G, C] A,
+    dynamic: &[M, 2, K, G] f32,
+    base:    &[2, K, G, C] f32,
+    block:   u32,
+    out:     &mut [M, G, C] Y,
+) where block > 0 {
+    par for (row, group, lane) in (0..M, 0..G, 0..C) {
+        let position = row % block;
+        let acc: f32 = reduce(Sum) for offset in 0..K {
+            if offset <= position && offset <= row {
+                let coeff = base[0, offset, group, lane] + dynamic[row, 0, offset, group];
+                coeff * f32(input[row - offset, group, lane])
+            } else {
+                0.0
+            }
+        };
+        out[row, group, lane] = Y(acc);
+    }
+}
+
+// DFlash2's grouped dynamic causal convolution over output rows + residual (half 1).
+fn draft_convolve_residual<dim M, dim G, dim C, dim K>(
+    residual: &[M, G, C] f32,
+    output:   &[M, G, C] f32,
+    dynamic:  &[M, 2, K, G] f32,
+    base:     &[2, K, G, C] f32,
+    block:    u32,
+    out:      &mut [M, G, C] f32,
+) where block > 0 {
+    par for (row, group, lane) in (0..M, 0..G, 0..C) {
+        let position = row % block;
+        let acc: f32 = reduce(Sum) for offset in 0..K {
+            if offset <= position && offset <= row {
+                let coeff = base[1, offset, group, lane] + dynamic[row, 1, offset, group];
+                coeff * output[row - offset, group, lane]
+            } else {
+                0.0
+            }
+        };
+        out[row, group, lane] = residual[row, group, lane] + acc;
+    }
+}
+
+// Half 1 residual convolution fused with the next sublayer's RMSNorm.
+fn draft_convolve_residual_norm<dim M, dim G, dim C, dim K, A: Float, NW: Float>(
+    residual: &[M, G, C] f32,
+    output:   &[M, G, C] f32,
+    dynamic:  &[M, 2, K, G] f32,
+    base:     &[2, K, G, C] f32,
+    norm:     &[G, C] NW,
+    block:    u32,
+    eps:      f32,
+    next:     &mut [M, G, C] f32,
+    normed:   &mut [M, G, C] A,
+) where block > 0 {
+    par for row in 0..M {
+        let position = row % block;
+        let row_next: [G, C] f32 = par for (group, lane) in (0..G, 0..C) {
+            let acc: f32 = reduce(Sum) for offset in 0..K {
+                if offset <= position && offset <= row {
+                    let coeff = base[1, offset, group, lane] + dynamic[row, 1, offset, group];
+                    coeff * output[row - offset, group, lane]
+                } else {
+                    0.0
+                }
+            };
+            residual[row, group, lane] + acc
+        };
+        let sq: f32 = reduce(Sum) for group in 0..G {
+            reduce(Sum) for lane in 0..C {
+                let v = row_next[group, lane];
+                v * v
+            }
+        };
+        let scale = rsqrt(sq / f32(G * C) + eps);
+        par for (group, lane) in (0..G, 0..C) {
+            let v = row_next[group, lane];
+            next[row, group, lane] = v;
+            normed[row, group, lane] = A((v * scale) * f32(norm[group, lane]));
+        }
+    }
+}
+
+// Draft feed-forward gated product silu(gate) * up rounded once to A.
+fn draft_gated_rows<dim M, dim F, A: Float>(
+    gate: &[M, F] A,
+    up:   &[M, F] A,
+    out:  &mut [M, F] A,
+) {
+    par for (row, col) in (0..M, 0..F) {
+        let a = f32(gate[row, col]);
+        out[row, col] = A(a / (1.0 + exp(-a)) * f32(up[row, col]));
+    }
+}
+
+// DFlash2's exact top-K candidates per row (ties to lowest index, canonical +0.0, NaN excluded).
+exact fn draft_top_k<dim M, dim V, const K: u32>(
+    logits:     &[M, V] f32,
+    candidates: &mut [M, K] Option<Index<V>>,
+    unary:      &mut [M, K] f32,
+) where K >= 1, K <= 64 {
+    par for row in 0..M {
+        let top = reduce(TopK<K, LowestIndex, CanonicalPosZero, ExcludeNaN>)
+            for token in 0..V
+        {
+            (logits[row, token], token)
+        };
+        for rank in 0..K {
+            candidates[row, rank] = top[rank].index;
+            unary[row, rank] = top[rank].value;
+        }
+    }
+}
+
+// One ordered step of DFlash2's candidate path over S rows.
+fn draft_path_step<dim S, dim K, dim R, dim V, A: Float>(
+    candidates:  &[S, K] Option<Index<V>>,
+    unary:       &[S, K] f32,
+    hidden:      &[S, R] A,
+    predecessor: &[S, R] A,
+    successor:   &[S, K, R] A,
+    selection:   &mut [S] Option<Index<V>>,
+) where K >= 1 {
+    par for row in 0..S {
+        let joint: [R] f32 = par for r in 0..R {
+            f32(predecessor[row, r]) * f32(hidden[row, r])
+        };
+        let best = reduce(ArgMaxTieLowest) for k in 0..K {
+            let dot: f32 = reduce(Sum) for r in 0..R {
+                joint[r] * f32(successor[row, k, r])
+            };
+            Some((unary[row, k] + dot, k))
+        };
+        selection[row] = if let Some((_, best_k)) = best {
+            candidates[row, best_k]
+        } else {
+            candidates[row, 0]
+        };
+    }
+}
+
+// Full ordered candidate chain over P steps and S slots.
+fn draft_select_chain<dim P, dim S, dim K, dim R, dim V, A: Float, EW: Numeric>(
+    table:      &[V, R] EW,
+    anchors:    &[S] Option<Index<V>>,
+    candidates: &[P, S, K] Option<Index<V>>,
+    unary:      &[P, S, K] f32,
+    hidden:     &[P, S, R] A,
+    successor:  &[P, S, K, R] A,
+    selection:  &mut [P, S] Option<Index<V>>,
+) where K >= 1 {
+    par for slot in 0..S {
+        let prev = anchors[slot];
+        for step in 0..P {
+            let pred: [R] A = par for r in 0..R {
+                if let Some(p) = prev { A(f32(table[p, r])) } else { A(0.0) }
+            };
+            let joint: [R] f32 = par for r in 0..R {
+                f32(pred[r]) * f32(hidden[step, slot, r])
+            };
+            let best = reduce(ArgMaxTieLowest) for k in 0..K {
+                let dot: f32 = reduce(Sum) for r in 0..R {
+                    joint[r] * f32(successor[step, slot, k, r])
+                };
+                Some((unary[step, slot, k] + dot, k))
+            };
+            let chosen = if let Some((_, best_k)) = best {
+                candidates[step, slot, best_k]
+            } else {
+                candidates[step, slot, 0]
+            };
+            selection[step, slot] = chosen;
+            prev = chosen;
+        }
+    }
+}
+
+// Recurrent gate step of Inkling 2 DSpark's MarkovHead::RnnHidden.
+fn rnn_markov_gate<dim S, dim R, A: Float>(
+    h_prev:    &[S, R] f32,
+    base_frnn: &[S, 3, R] f32,
+    base_x:    &[S, 3, R] f32,
+    he_h:      &[S, 3, R] f32,
+    he_e:      &[S, 3, R] f32,
+    h_next:    &mut [S, R] f32,
+    h_next_a:  &mut [S, R] A,
+    latent:    &mut [S, R] A,
+) {
+    par for (s, r) in (0..S, 0..R) {
+        let g0 = base_frnn[s, 0, r] + base_x[s, 0, r] + he_h[s, 0, r] + he_e[s, 0, r];
+        let g1 = base_frnn[s, 1, r] + base_x[s, 1, r] + he_h[s, 1, r] + he_e[s, 1, r];
+        let g2 = base_frnn[s, 2, r] + base_x[s, 2, r] + he_h[s, 2, r] + he_e[s, 2, r];
+        let gate = 1.0 / (1.0 + exp(-g0));
+        let cand = 2.0 / (1.0 + exp(-2.0 * g1)) - 1.0;
+        let next = gate * h_prev[s, r] + (1.0 - gate) * cand;
+        h_next[s, r] = next;
+        h_next_a[s, r] = A(next);
+        latent[s, r] = A(2.0 / (1.0 + exp(-2.0 * g2)) - 1.0);
+    }
+}

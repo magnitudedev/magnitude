@@ -1,0 +1,149 @@
+// Target input rows: token embeddings, streamed-table lookup, conditioning overlay,
+// selection notices, and feature copies.
+
+// Murmur3 32-bit finalizer masked to `buckets` (a power of two).
+exact fn gathered_bucket(row: u32, buckets: u32) -> u32 {
+    let h0 = row ^ (row >> 16u32);
+    let h1 = h0 * 2246822507u32;
+    let h2 = h1 ^ (h1 >> 13u32);
+    let h3 = h2 * 3266489909u32;
+    let h4 = h3 ^ (h3 >> 16u32);
+    h4 & (buckets - 1u32)
+}
+
+// Resolve a selected row through an optional dense (F == 1) or open-addressed
+// hashed (F == 2) directory; returns `selected` directly when directory is absent.
+exact fn gathered_row<dim R, dim F, dim V>(
+    directory: Option<&[R, F] i32>,
+    selected:  Option<Index<V>>,
+) -> Option<Index<V>> where F >= 1 {
+    if let Some(sel) = selected {
+        if let Some(dir) = directory {
+            if F == 1 {
+                if sel < R {
+                    let slot = dir[sel, 0];
+                    if slot >= 0 { Some(slot) } else { None }
+                } else {
+                    None
+                }
+            } else {
+                let bucket = gathered_bucket(u32(sel), R);
+                let found = None;
+                let searching = true;
+                for probe in 0..R {
+                    if searching {
+                        let key = dir[bucket, 0];
+                        if key == i32(sel) {
+                            let slot = dir[bucket, 1];
+                            found = if slot >= 0 { Some(slot) } else { None };
+                            searching = false;
+                        } else if key == -1 {
+                            searching = false;
+                        }
+                        bucket = (bucket + 1u32) & (R - 1u32);
+                    }
+                }
+                found
+            }
+        } else {
+            Some(sel)
+        }
+    } else {
+        None
+    }
+}
+
+// Token embedding gather: decode table row, scale, optionally RMS-normalize,
+// round once to A, and publish both A and widened F32 copies.
+fn embedding_rows<
+    dim M, dim V, dim D, dim R, dim F,
+    const NORMALIZE: bool,
+    A: Float, EW: Numeric,
+>(
+    table:     &[V, D] EW,
+    tokens:    &[M] Option<Index<V>>,
+    directory: Option<&[R, F] i32>,
+    scale:     f32,
+    eps:       f32,
+    embedded:  &mut [M, D] A,
+    widened:   &mut [M, D] f32,
+) where F >= 1 {
+    par for row in 0..M {
+        let slot = gathered_row(directory, tokens[row]);
+        if let Some(t) = slot {
+            let scaled: [D] f32 = par for col in 0..D {
+                f32(table[t, col]) * scale
+            };
+            let inv = if NORMALIZE {
+                let sq: f32 = reduce(Sum) for col in 0..D {
+                    let v = scaled[col];
+                    v * v
+                };
+                rsqrt(sq / f32(D) + eps)
+            } else {
+                1.0
+            };
+            par for col in 0..D {
+                let q = A(scaled[col] * inv);
+                embedded[row, col] = q;
+                widened[row, col] = f32(q);
+            }
+        } else {
+            par for col in 0..D {
+                embedded[row, col] = A(0.0);
+                widened[row, col] = 0.0;
+            }
+        }
+    }
+}
+
+// Device-to-device publication of F32 conditioned features into embedding rows.
+fn conditioning_overlay<dim M, dim D>(
+    input: &[M, D] f32,
+    out:   &mut [M, D] f32,
+) {
+    par for (row, col) in (0..M, 0..D) {
+        out[row, col] = input[row, col];
+    }
+}
+
+// Gather rows of a streamed table whose slots are organized in C records of P rows.
+fn stored_rows<dim M, dim C, dim P, dim W, dim R, dim F, dim V, A: Float, E: Numeric>(
+    slots:     &[C, P, W] E,
+    tokens:    &[M] Option<Index<V>>,
+    directory: Option<&[R, F] i32>,
+    rows:      &mut [M, W] A,
+) where P >= 1, F >= 1 {
+    par for row in 0..M {
+        let slot = gathered_row(directory, tokens[row]);
+        if let Some(s) = slot {
+            par for col in 0..W {
+                rows[row, col] = A(f32(slots[s / P, s % P, col]));
+            }
+        } else {
+            par for col in 0..W {
+                rows[row, col] = A(0.0);
+            }
+        }
+    }
+}
+
+// Publish device selections into host-visible notice storage.
+fn selection_notice<dim M, dim V>(
+    selection: &[M] Option<Index<V>>,
+    notice:    &mut [M] Option<Index<V>>,
+) {
+    par for row in 0..M {
+        notice[row] = selection[row];
+    }
+}
+
+// Copy activation rows across independently owned feature lifetimes.
+fn feature_copy<dim M, dim D, A: Float>(
+    input: &[M, D] A,
+    out:   &mut [M, D] A,
+) {
+    par for (row, col) in (0..M, 0..D) {
+        out[row, col] = input[row, col];
+    }
+}

@@ -1,0 +1,15 @@
+// Seismic v2: CUDA Expert Streaming (Subsumed by Portable Ring/Lease Protocol).
+//
+// In v1, `kernels/cuda_streaming.seismic` (171 LOC, 18 `native ... for cuda`
+// blocks) declared CUDA-specific launch geometries, `records (...)`, `MIRROR_BYTES`,
+// and in-kernel spin-wait shims (`SEISMIC_PARKS_IN_KERNELS = 1`) for the
+// streaming entries defined in `routed.seismic`.
+//
+// In Seismic v2, all 18 entries are defined once in `kernels_v2/routed.seismic`
+// using portable `Ring<FLIGHT, LANES, Payload>`, linear `Lease<P, State>`,
+// `stream for item in ticket`, `ticket.await()`, and `ring.peek(...)`.
+// `seismic_schedule::v2` + `seismic_codegen::ptx` lower those protocol ops
+// directly to CUDA PTX system-scope acquire/release atomics and spin-wait
+// polling with zero per-backend `.seismic` files.
+
+const CUDA_STREAMING_MIRROR_BYTES: u32 = 32768u32;

@@ -198,16 +198,12 @@ fn portable_shaping_matches_the_ordered_host_reference() {
 }
 
 #[test]
-fn generated_surface_exposes_planned_and_native_preparation() {
-    let planned: fn(&seismic::Charges, seismic::PreparationOptions) -> _ = shape_rows::for_device;
+fn generated_surface_exposes_native_preparation() {
     let native: fn(&seismic::Device, &seismic::NativeSpecialization) -> _ =
         shape_rows::native_for_device;
-    let _ = (planned, native);
-    let planned_sample: fn(&seismic::Charges, seismic::PreparationOptions) -> _ =
-        sample_rows::for_device;
     let native_sample: fn(&seismic::Device, &seismic::NativeSpecialization) -> _ =
         sample_rows::native_for_device;
-    let _ = (planned_sample, native_sample);
+    let _ = (native, native_sample);
 }
 
 const PARTITIONS: [u64; 3] = [64, 32, 128];

@@ -12,16 +12,20 @@ fn delta_steps[M, NK, GV, W](qkv: &tensor[M, 2 * NK + NK * GV, W] A, beta: &tens
             let mut key_head = heads % NK
             if grouped:
                 key_head = heads / GV
-            let mut row = to_owned(state[heads, rows])
+            for j in 0..W:
+                next_state[heads, rows, j] = state[heads, rows, j]
             for t in 0..M:
-                let key = qkv[t, NK + key_head]
-                let query = qkv[t, key_head]
-                let remembered = sum_any_order(row * decay[t, heads] * f32(key))
-                let residual = (f32(qkv[t, 2 * NK + heads, rows]) - remembered) * f32(beta[t, heads])
+                let d = decay[t, heads]
+                let mut remembered = f32(0.0)
                 for j in 0..W:
-                    row[j] = fma(residual, f32(key[j]), row[j] * decay[t, heads])
-                result[t, heads, rows] = sum_any_order(row * f32(query))
-            next_state[heads, rows] = row
+                    remembered = remembered + next_state[heads, rows, j] * d * f32(qkv[t, NK + key_head, j])
+                let residual = (f32(qkv[t, 2 * NK + heads, rows]) - remembered) * f32(beta[t, heads])
+                let mut out = f32(0.0)
+                for j in 0..W:
+                    let updated = fma(residual, f32(qkv[t, NK + key_head, j]), next_state[heads, rows, j] * d)
+                    next_state[heads, rows, j] = updated
+                    out = out + updated * f32(qkv[t, key_head, j])
+                result[t, heads, rows] = out
 
 # One step: the M = 1 case of `delta_steps`.
 fn delta_step[NK, GV, W](qkv: &tensor[2 * NK + NK * GV, W] A, beta: &tensor[NK * GV] A, decay: &tensor[NK * GV] f32,

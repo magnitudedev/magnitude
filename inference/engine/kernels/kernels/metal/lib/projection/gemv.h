@@ -181,6 +181,41 @@ inline float gemv_step_add(float acc, thread const typename W::packet &k, uint s
         return gemv_step_dot(acc, we, wo, xe, xo);
 }
 
+template <typename T>
+struct is_plain_input {
+    static constant constexpr bool value = false;
+};
+template <typename A, typename Rows>
+struct is_plain_input<Plain<A, Rows>> {
+    static constant constexpr bool value = true;
+};
+
+// Accumulate one loaded packet directly from a Plain activation row in L1
+// without threadgroup staging or barriers (MAXM == 1, !F32).
+template <typename W, typename U, bool PAIRED, uint R, typename In>
+inline void gemv_accumulate_direct(thread float (&acc)[R][1], thread float (&acc2)[R][1],
+    thread const gemv_packets<W, U, PAIRED, R> &packets, thread const In &in, uint m_rows, uint p) {
+    PROJECTION_UNROLL
+    for (uint step = 0; step < 4; ++step) {
+        float4 ae[R], ao[R], be[R], bo[R];
+        PROJECTION_UNROLL
+        for (uint r = 0; r < R; ++r) {
+            gemv_step_weights<W>(packets.a[r], step, ae[r], ao[r]);
+            if (PAIRED)
+                gemv_step_weights<U>(packets.b[r], step, be[r], bo[r]);
+        }
+        float4 xe = float4(0.0f), xo = float4(0.0f);
+        if (m_rows > 0u)
+            in.load8(0u, 32u * p + 8u * step, 0.0f, xe, xo);
+        PROJECTION_UNROLL
+        for (uint r = 0; r < R; ++r) {
+            acc[r][0] = gemv_step_add<W>(acc[r][0], packets.a[r], step, ae[r], ao[r], xe, xo);
+            if (PAIRED)
+                acc2[r][0] = gemv_step_add<U>(acc2[r][0], packets.b[r], step, be[r], bo[r], xe, xo);
+        }
+    }
+}
+
 // Accumulate one loaded packet (chunk-local `local` of a chunk of `count`)
 // into the accumulators of all MAXM staged rows.
 template <typename W, typename U, bool PAIRED, uint R, uint MAXM, typename A, bool F32 = false>
@@ -345,25 +380,42 @@ inline void gemv_body(thread const In &in, thread const Out &out, thread const W
     for (uint r = 0; r < R; ++r)
         for (uint m = 0; m < MAXM; ++m)
             acc[r][m] = acc2[r][m] = 0.0f;
-    for (uint first = 0; first < packets; first += chunk) {
-        uint count = min(chunk, packets - first);
-        // A threadgroup may run several GEMVs in turn: the previous chunk's or
-        // call's reads of the threadgroup memory finish before this one
-        // writes it.
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        gemv_stage<MAXM, In, F32>(in, m_rows, first, count, words, sg * 32u + lane, simdgroups * 32u);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+    if constexpr (is_plain_input<In>::value && MAXM == 1u && !F32) {
         if (active) {
-            for (uint local = sub; local < count; local += LANES) {
+            for (uint p = sub; p < packets; p += LANES) {
                 if constexpr (prefetch_packets) {
                     gemv_packets<W, U, PAIRED, R> next;
-                    if (first + local + LANES < packets)
-                        next.load(w, u, at, first_packet + first + local + LANES);
-                    gemv_accumulate<W, U, PAIRED, R, MAXM, A, F32>(acc, acc2, current, local, count, words);
+                    if (p + LANES < packets)
+                        next.load(w, u, at, first_packet + p + LANES);
+                    gemv_accumulate_direct<W, U, PAIRED, R>(acc, acc2, current, in, m_rows, p);
                     current = next;
                 } else {
-                    current.load(w, u, at, first_packet + first + local);
-                    gemv_accumulate<W, U, PAIRED, R, MAXM, A, F32>(acc, acc2, current, local, count, words);
+                    current.load(w, u, at, first_packet + p);
+                    gemv_accumulate_direct<W, U, PAIRED, R>(acc, acc2, current, in, m_rows, p);
+                }
+            }
+        }
+    } else {
+        for (uint first = 0; first < packets; first += chunk) {
+            uint count = min(chunk, packets - first);
+            // A threadgroup may run several GEMVs in turn: the previous chunk's or
+            // call's reads of the threadgroup memory finish before this one
+            // writes it.
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            gemv_stage<MAXM, In, F32>(in, m_rows, first, count, words, sg * 32u + lane, simdgroups * 32u);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (active) {
+                for (uint local = sub; local < count; local += LANES) {
+                    if constexpr (prefetch_packets) {
+                        gemv_packets<W, U, PAIRED, R> next;
+                        if (first + local + LANES < packets)
+                            next.load(w, u, at, first_packet + first + local + LANES);
+                        gemv_accumulate<W, U, PAIRED, R, MAXM, A, F32>(acc, acc2, current, local, count, words);
+                        current = next;
+                    } else {
+                        current.load(w, u, at, first_packet + first + local);
+                        gemv_accumulate<W, U, PAIRED, R, MAXM, A, F32>(acc, acc2, current, local, count, words);
+                    }
                 }
             }
         }

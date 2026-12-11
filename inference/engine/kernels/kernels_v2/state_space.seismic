@@ -1,0 +1,139 @@
+// State-space (Mamba-2 SSD) mixer execution:
+// - `state_space`: unified causal conv + DiagonalSsm recurrence (subsumes step & SSD chunk)
+// - `state_space_gate`: SiLU(z) gating followed by grouped RMS-norm
+
+fn state_space<
+    dim M, dim B, dim S, dim NH, dim P, dim G, dim N, dim C, dim T,
+    A: Float,
+>(
+    projection:       &[M, 2 * NH * P + 2 * G * N + NH] A,
+    convolution:      &[NH * P + 2 * G * N, C] f32,
+    convolution_bias: &[NH * P + 2 * G * N] f32,
+    rate:             &[NH] f32,
+    time_bias:        &[NH] f32,
+    skip:             &[NH] f32,
+    segments:         &[B] Range<M>,
+    stop:             &[B] Index<M + 1>,
+    previous_bank:    &[B] Index<S>,
+    previous_tape:    &[B] Index<T + 1>,
+    following_bank:   &[B] Index<S>,
+    window:           &mut [S, C - 1 + T, NH * P + 2 * G * N] A @ Slab(slab_banks),
+    state:            &mut [S, NH, P, N] f32 @ Slab(slab_banks),
+    tape:             &mut [S, T, NH * P + G * N + NH] f32 @ Slab(slab_banks),
+    slab_banks:       u32,
+    out:              &mut [M, NH, P] A,
+) where disjoint_segments(segments),
+        unique_present(following_bank),
+        disjoint_values(previous_bank, following_bank),
+        NH % G == 0,
+        N % 32 == 0 {
+    let convolved: [M, NH * P + 2 * G * N] f32 = par for (slot, ch) in (0..B, 0..(NH * P + 2 * G * N)) {
+        let src = previous_bank[slot];
+        let taped = previous_tape[slot];
+        let dst = following_bank[slot];
+        let seg = segments[slot];
+        let pub_len = min(stop[slot], seg.len());
+
+        for (local, row) in seg.enumerate() {
+            let tap_sum: f32 = reduce(Sum) for tap in 0..C {
+                let raw = if local + tap < C - 1 {
+                    f32(window[src, taped + local + tap, ch])
+                } else {
+                    f32(projection[seg.start + local + tap - (C - 1), NH * P + ch])
+                };
+                convolution[ch, tap] * raw
+            };
+            let biased = tap_sum + convolution_bias[ch];
+            convolved[row, ch] = biased / (1.0 + exp(-biased));
+        }
+
+        for tap in 0..(C - 1 + T) {
+            if tap < C - 1 || pub_len + tap - (C - 1) < seg.len() {
+                window[dst, tap, ch] = if pub_len + tap < C - 1 {
+                    window[src, taped + pub_len + tap, ch]
+                } else {
+                    projection[seg.start + pub_len + tap - (C - 1), NH * P + ch]
+                };
+            }
+        }
+    };
+
+    publish(window);
+
+    par for (slot, head) in (0..B, 0..NH) {
+        let group = head * G / NH;
+        let src = previous_bank[slot];
+        let dst = following_bank[slot];
+
+        let s0: [P, N] f32 = scan(DiagonalSsm, init = state[src, head, .., ..])
+            for j in 0..previous_tape[slot]
+        {
+            let (u_j, b_j, d_j) = unpack_ssm_tape(tape[src, j, ..], head, group);
+            ssm_replay_step(d_j, u_j, b_j)
+        };
+
+        let split = min(stop[slot], segments[slot].len());
+        let (prefix, suffix) = segments[slot].split_at(split);
+
+        let (s_pub, prefix_out) = scan(DiagonalSsm, init = s0)
+            for row in prefix
+        {
+            let shifted = f32(projection[row, 2 * NH * P + 2 * G * N + head]) + time_bias[head];
+            let dt = max(shifted, 0.0) + log(1.0 + exp(-abs(shifted)));
+            let decay = exp(rate[head] * dt);
+            let x_vec = convolved[row, head * P..(head + 1) * P];
+            let b_vec = convolved[row, NH * P + group * N..NH * P + (group + 1) * N];
+            let c_vec = convolved[row, NH * P + G * N + group * N..NH * P + G * N + (group + 1) * N];
+            ssm_step(decay, dt, x_vec, b_vec, c_vec, skip[head])
+        };
+        state[dst, head, .., ..] = s_pub;
+
+        let (_, suffix_out) = scan(DiagonalSsm, init = s_pub)
+            for row in suffix
+        {
+            let shifted = f32(projection[row, 2 * NH * P + 2 * G * N + head]) + time_bias[head];
+            let dt = max(shifted, 0.0) + log(1.0 + exp(-abs(shifted)));
+            let decay = exp(rate[head] * dt);
+            let x_vec = convolved[row, head * P..(head + 1) * P];
+            let b_vec = convolved[row, NH * P + group * N..NH * P + (group + 1) * N];
+            let c_vec = convolved[row, NH * P + G * N + group * N..NH * P + G * N + (group + 1) * N];
+            ssm_step_taped(decay, dt, x_vec, b_vec, c_vec, skip[head], tape[dst, .., ..], head, group)
+        };
+
+        for (row, mixed) in chain(prefix.zip(prefix_out), suffix.zip(suffix_out)) {
+            for ch in 0..P {
+                out[row, head, ch] = A(mixed[ch]);
+            }
+        }
+    }
+}
+
+fn state_space_gate<
+    dim M, dim G, dim U, dim P, dim J,
+    A: Float,
+>(
+    mixed:      &[M, G * U, P] A,
+    projection: &[M, J] A,
+    state_norm: &[G, U, P] f32,
+    eps:        f32,
+    out:        &mut [M, G * U, P] A,
+) where J >= G * U * P {
+    par for (row, group) in (0..M, 0..G) {
+        let gated: [U, P] f32 = par for (local, ch) in (0..U, 0..P) {
+            let head = group * U + local;
+            let z = f32(projection[row, head * P + ch]);
+            f32(mixed[row, head, ch]) * (z / (1.0 + exp(-z)))
+        };
+
+        let sq: f32 = reduce(Sum) for idx in 0..(U * P) {
+            let v = gated[idx / P, idx % P];
+            v * v
+        };
+        let inv = rsqrt(sq / f32(U * P) + eps);
+
+        par for (local, ch) in (0..U, 0..P) {
+            let head = group * U + local;
+            out[row, head, ch] = A(gated[local, ch] * inv * state_norm[group, local, ch]);
+        }
+    }
+}

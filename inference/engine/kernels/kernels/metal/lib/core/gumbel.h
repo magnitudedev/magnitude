@@ -8,8 +8,7 @@
 namespace gumbel {
 
 inline uint2 multiply(uint left, uint right) {
-    ulong product = ulong(left) * ulong(right);
-    return uint2(uint(product >> 32), uint(product));
+    return uint2(metal::mulhi(left, right), left * right);
 }
 
 inline float noise(uint token, device const uint *draw, ulong stride) {

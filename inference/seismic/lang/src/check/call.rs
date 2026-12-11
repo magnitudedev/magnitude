@@ -293,10 +293,30 @@ impl<'a> Checker<'a> {
                 None
             }
             "repack" => {
-                if !self.positional(&name.name, args, 1, span) {
+                let lead = match args.get(1) {
+                    Some(ast::Arg {
+                        name: Some(label),
+                        value,
+                    }) if label.name == "lead" && args.len() == 2 => Some(value),
+                    None if args.len() == 1 => None,
+                    _ => {
+                        self.error(
+                            DiagnosticRule::Type,
+                            span,
+                            "`repack` takes one positional source tensor and an optional `lead=<bytes>` argument",
+                        );
+                        return None;
+                    }
+                };
+                if args[0].name.is_some() {
+                    self.error(
+                        DiagnosticRule::Type,
+                        args[0].value.span,
+                        "`repack` source must be positional",
+                    );
                     return None;
                 }
-                self.repack(bindings, &args[0].value, expected, span)
+                self.repack(bindings, &args[0].value, lead, expected, span)
             }
             "to_owned" => {
                 if !self.positional(&name.name, args, 1, span) {
@@ -336,6 +356,9 @@ impl<'a> Checker<'a> {
             "extent" => self.extent(args, span),
             "operands" => self.operands_code(args, span),
             "atomic" => self.atomic(args, span),
+            "load_acquire_u64" => self.load_acquire_u64(args, span),
+            "store_release_u64" => self.store_release_u64(args, span),
+            "await_slot" => self.await_slot(args, span),
             _ => self.user_call(name, bindings, args, span),
         }
     }
@@ -580,10 +603,28 @@ impl<'a> Checker<'a> {
         &mut self,
         bindings: &[(ast::Ident, ast::Expr)],
         source: &ast::Expr,
+        lead: Option<&ast::Expr>,
         expected: Option<&ValueType>,
         span: Span,
     ) -> Option<CheckedExpr> {
         let source = self.expr(source, None)?;
+        let lead = match lead {
+            Some(lead_expr) => {
+                let checked = self.expr(lead_expr, Some(&ValueType::Scalar(DType::I32)))?;
+                match checked.ty {
+                    ValueType::Scalar(DType::I32 | DType::U32 | DType::U64) => Some(checked),
+                    _ => {
+                        self.error(
+                            DiagnosticRule::Type,
+                            checked.span,
+                            "`repack` `lead` byte offset must be an integer scalar (`i32`, `u32`, or `u64`)",
+                        );
+                        return None;
+                    }
+                }
+            }
+            None => None,
+        };
         let ValueType::Tensor(source_tensor) = source.ty.clone() else {
             self.error(
                 DiagnosticRule::Type,
@@ -691,9 +732,13 @@ impl<'a> Checker<'a> {
             RepresentationTarget::Parameter(parameter) => Elem::Param(parameter.clone()),
         };
         let ty = ValueType::Tensor(TensorType::new(source_tensor.axes, destination_elem));
+        let mut args = vec![source];
+        if let Some(lead) = lead {
+            args.push(lead);
+        }
         Some(self.primitive_expr(
             PrimitiveId::RepresentationConvert(destination),
-            vec![source],
+            args,
             ty,
             None,
             span,
@@ -1313,7 +1358,12 @@ impl<'a> Checker<'a> {
             intrinsics::AtomicOp::Add if dtype.is_float() => {
                 super::ir::CheckedAssociationOutcome::Reassociated { accumulator: dtype }
             }
-            intrinsics::AtomicOp::Add | intrinsics::AtomicOp::Max | intrinsics::AtomicOp::Min => {
+            intrinsics::AtomicOp::Add
+            | intrinsics::AtomicOp::Max
+            | intrinsics::AtomicOp::Min
+            | intrinsics::AtomicOp::LoadAcquireU64
+            | intrinsics::AtomicOp::StoreReleaseU64
+            | intrinsics::AtomicOp::AwaitSlot => {
                 super::ir::CheckedAssociationOutcome::Exact
             }
         };
@@ -1330,7 +1380,311 @@ impl<'a> Checker<'a> {
                 op,
                 place: super::ownership::LocalPlace::root(binding),
                 indices,
-                value: Box::new(value),
+                value: Some(Box::new(value)),
+                authority,
+            },
+            ValueType::Void,
+            None,
+            span,
+        ))
+    }
+
+    fn load_acquire_u64(&mut self, args: &[ast::Arg], span: Span) -> Option<CheckedExpr> {
+        if args.len() != 1 || args[0].name.is_some() {
+            self.error(
+                DiagnosticRule::Atomic,
+                span,
+                "`load_acquire_u64(place)` takes one positional argument",
+            );
+            return None;
+        }
+        let A::Index { base, .. } = &args[0].value.kind else {
+            self.error(
+                DiagnosticRule::Atomic,
+                args[0].value.span,
+                "the `load_acquire_u64` place is an element of an `i32` tensor: `load_acquire_u64(t[i, at])`",
+            );
+            return None;
+        };
+        let (root, indices, selected) = self.place(&args[0].value)?;
+        let ValueType::Scalar(dtype) = selected else {
+            let shown = self.shown(&selected);
+            self.error(
+                DiagnosticRule::Atomic,
+                args[0].value.span,
+                format!("the `load_acquire_u64` place selects one `i32` word, found {shown}"),
+            );
+            return None;
+        };
+        if dtype != DType::I32 {
+            self.error(
+                DiagnosticRule::Atomic,
+                span,
+                format!("`load_acquire_u64` reads an aligned pair of `i32` words, not {}", dtype.name()),
+            );
+            return None;
+        }
+        if let Some(shaped) = self.locals[root.index()].ty.shaped() {
+            if matches!(shaped.elem, Elem::Repr(_)) {
+                self.error(
+                    DiagnosticRule::Type,
+                    span,
+                    "`load_acquire_u64` requires an unpacked `i32` tensor",
+                );
+                return None;
+            }
+        }
+        let A::Name(name) = &base.kind else {
+            unreachable!("a checked element place indexes a named tensor")
+        };
+        let binding = self
+            .lookup(&name.name)
+            .expect("a checked place names a local");
+        let storage_place = self.local_storage_place(binding);
+        let storage_root = storage_place.local;
+        let participants = self
+            .logical_parallel
+            .iter()
+            .filter(|(floor, _)| storage_root.index() < *floor)
+            .map(|(_, binder)| *binder)
+            .collect::<Vec<_>>();
+        let authority = super::ir::AtomicCapability::checked_with_order(
+            super::ir::Place::Element {
+                root: super::ownership::LocalPlace::root(storage_root),
+                indices: indices.clone(),
+            },
+            participants,
+            super::ir::CheckedAtomicOrder::Acquire,
+            super::ir::CheckedAssociationOutcome::Exact,
+        );
+        Some(CheckedExpr::new(
+            CheckedExprKind::Atomic {
+                op: intrinsics::AtomicOp::LoadAcquireU64,
+                place: super::ownership::LocalPlace::root(binding),
+                indices,
+                value: None,
+                authority,
+            },
+            ValueType::Scalar(DType::U64),
+            None,
+            span,
+        ))
+    }
+
+    fn await_slot(&mut self, args: &[ast::Arg], span: Span) -> Option<CheckedExpr> {
+        if args.len() != 2 || args.iter().any(|a| a.name.is_some()) {
+            self.error(
+                DiagnosticRule::Atomic,
+                span,
+                "`await_slot(place, step)` takes two positional arguments",
+            );
+            return None;
+        }
+        let A::Index { base, .. } = &args[0].value.kind else {
+            self.error(
+                DiagnosticRule::Atomic,
+                args[0].value.span,
+                "the `await_slot` place is an element of an `&await mut` `i32` tensor: `await_slot(t[slot, lane], q)`",
+            );
+            return None;
+        };
+        let (root, indices, selected) = self.place(&args[0].value)?;
+        let ValueType::Scalar(dtype) = selected else {
+            let shown = self.shown(&selected);
+            self.error(
+                DiagnosticRule::Atomic,
+                args[0].value.span,
+                format!("the `await_slot` place selects one `i32` word, found {shown}"),
+            );
+            return None;
+        };
+        if dtype != DType::I32 {
+            self.error(
+                DiagnosticRule::Atomic,
+                span,
+                format!("`await_slot` awaits an aligned `i32` exchange slot, not {}", dtype.name()),
+            );
+            return None;
+        }
+        if let Some(shaped) = self.locals[root.index()].ty.shaped() {
+            if matches!(shaped.elem, Elem::Repr(_)) {
+                self.error(
+                    DiagnosticRule::Type,
+                    span,
+                    "`await_slot` requires an unpacked `i32` tensor",
+                );
+                return None;
+            }
+        }
+        let value = self.expr(&args[1].value, Some(&ValueType::Scalar(DType::U64)))?;
+        if value.ty.scalar_dtype() != Some(DType::U64) {
+            let shown = self.shown(&value.ty);
+            self.error(
+                DiagnosticRule::Atomic,
+                value.span,
+                format!("the `await_slot` step sequence must be u64, found {shown}"),
+            );
+            return None;
+        }
+        let A::Name(name) = &base.kind else {
+            unreachable!("a checked element place indexes a named tensor")
+        };
+        let binding = self
+            .lookup(&name.name)
+            .expect("a checked place names a local");
+        let storage_place = self.local_storage_place(binding);
+        let storage_root = storage_place.local;
+        let is_awaited = matches!(
+            self.kinds.get(storage_root.index()),
+            Some(super::LocalKind::Param(param_idx))
+                if self
+                    .sig
+                    .params
+                    .get(*param_idx)
+                    .is_some_and(|p| matches!(p.binding, super::ir::ParamBinding::Awaited))
+        );
+        if !is_awaited || !self.writable_place(&storage_place) || !self.writable_root(binding) {
+            self.error(
+                DiagnosticRule::Ownership,
+                args[0].value.span,
+                "`await_slot` requires a writable `&await mut` `i32` tensor port",
+            );
+            return None;
+        }
+        let participants = self
+            .logical_parallel
+            .iter()
+            .filter(|(floor, _)| storage_root.index() < *floor)
+            .map(|(_, binder)| *binder)
+            .collect::<Vec<_>>();
+        let authority = super::ir::AtomicCapability::checked_with_order(
+            super::ir::Place::Element {
+                root: super::ownership::LocalPlace::root(storage_root),
+                indices: indices.clone(),
+            },
+            participants,
+            super::ir::CheckedAtomicOrder::Acquire,
+            super::ir::CheckedAssociationOutcome::Exact,
+        );
+        Some(CheckedExpr::new(
+            CheckedExprKind::Atomic {
+                op: intrinsics::AtomicOp::AwaitSlot,
+                place: super::ownership::LocalPlace::root(binding),
+                indices,
+                value: Some(Box::new(value)),
+                authority,
+            },
+            ValueType::Scalar(DType::Bool),
+            None,
+            span,
+        ))
+    }
+
+    fn store_release_u64(&mut self, args: &[ast::Arg], span: Span) -> Option<CheckedExpr> {
+        if args.len() != 2 || args.iter().any(|a| a.name.is_some()) {
+            self.error(
+                DiagnosticRule::Atomic,
+                span,
+                "`store_release_u64(place, value)` takes two positional arguments",
+            );
+            return None;
+        }
+        let A::Index { base, .. } = &args[0].value.kind else {
+            self.error(
+                DiagnosticRule::Atomic,
+                args[0].value.span,
+                "the `store_release_u64` place is an element of a `&mut` or `let mut` `i32` tensor: `store_release_u64(t[i, at], v)`",
+            );
+            return None;
+        };
+        let (root, indices, selected) = self.place(&args[0].value)?;
+        let ValueType::Scalar(dtype) = selected else {
+            let shown = self.shown(&selected);
+            self.error(
+                DiagnosticRule::Atomic,
+                args[0].value.span,
+                format!("the `store_release_u64` place selects one `i32` word, found {shown}"),
+            );
+            return None;
+        };
+        if dtype != DType::I32 {
+            self.error(
+                DiagnosticRule::Atomic,
+                span,
+                format!("`store_release_u64` writes an aligned pair of `i32` words, not {}", dtype.name()),
+            );
+            return None;
+        }
+        if let Some(shaped) = self.locals[root.index()].ty.shaped() {
+            if matches!(shaped.elem, Elem::Repr(_)) {
+                self.error(
+                    DiagnosticRule::Type,
+                    span,
+                    "packed representations are readable and decodable but not writable",
+                );
+                return None;
+            }
+        }
+        let value = self.expr(&args[1].value, Some(&ValueType::Scalar(DType::U64)))?;
+        if value.ty.scalar_dtype() != Some(DType::U64) {
+            let shown = self.shown(&value.ty);
+            self.error(
+                DiagnosticRule::Atomic,
+                value.span,
+                format!("the `store_release_u64` value must be u64, found {shown}"),
+            );
+            return None;
+        }
+        let A::Name(name) = &base.kind else {
+            unreachable!("a checked element place indexes a named tensor")
+        };
+        let binding = self
+            .lookup(&name.name)
+            .expect("a checked place names a local");
+        let storage_place = self.local_storage_place(binding);
+        let storage_root = storage_place.local;
+        if !self.writable_place(&storage_place) || !self.writable_root(binding) {
+            self.error(
+                DiagnosticRule::Atomic,
+                span,
+                "a `store_release_u64` place is an element of a `&mut tensor` parameter or of a `let mut` tensor",
+            );
+            return None;
+        }
+        if self
+            .live_borrows()
+            .iter()
+            .any(|(borrow, borrowed, _)| borrowed.overlaps(&storage_place) && borrow.local != binding)
+        {
+            let name = self.locals[storage_root.index()].name.clone();
+            self.error(
+                DiagnosticRule::Ownership,
+                span,
+                format!("cannot update `{name}` atomically while a tensor borrow is live"),
+            );
+            return None;
+        }
+        let participants = self
+            .logical_parallel
+            .iter()
+            .filter(|(floor, _)| storage_root.index() < *floor)
+            .map(|(_, binder)| *binder)
+            .collect::<Vec<_>>();
+        let authority = super::ir::AtomicCapability::checked_with_order(
+            super::ir::Place::Element {
+                root: super::ownership::LocalPlace::root(storage_root),
+                indices: indices.clone(),
+            },
+            participants,
+            super::ir::CheckedAtomicOrder::Release,
+            super::ir::CheckedAssociationOutcome::Exact,
+        );
+        Some(CheckedExpr::new(
+            CheckedExprKind::Atomic {
+                op: intrinsics::AtomicOp::StoreReleaseU64,
+                place: super::ownership::LocalPlace::root(binding),
+                indices,
+                value: Some(Box::new(value)),
                 authority,
             },
             ValueType::Void,
@@ -2105,9 +2459,9 @@ impl<'a> Checker<'a> {
             // Only a binding reaches an awaited or slab port: a definition
             // passes a logical tensor.
             let port = match parameter.binding {
-                crate::entry::PortBinding::Ordinary => None,
-                crate::entry::PortBinding::Awaited => Some("awaited"),
-                crate::entry::PortBinding::Slab => Some("slab"),
+                super::ir::ParamBinding::Ordinary => None,
+                super::ir::ParamBinding::Awaited => Some("awaited"),
+                super::ir::ParamBinding::Slab { .. } => Some("slab"),
             };
             if let Some(port) = port {
                 self.error(DiagnosticRule::Ownership, args[*ordinal].span,

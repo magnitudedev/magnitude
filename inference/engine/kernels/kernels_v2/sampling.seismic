@@ -1,0 +1,244 @@
+// Per-row sampling shaping (penalties, constraint mask, temperature, top-k,
+// min-p, top-p) and exact Gumbel-max / argmax token selection.
+
+enum SampleStatus { Ok, NoCompeting, NonFinite }
+
+// Order-preserving u32 key for f32: a < b iff ordered_key(a) < ordered_key(b),
+// -0.0 and +0.0 share one key, and every NaN maps to 0xFFC00000 above +inf.
+exact fn ordered_key(value: f32) -> u32 {
+    let bits = bitcast_u32(value + 0.0);
+    let key = if bits >= 0x8000_0000u32 {
+        0xffff_ffffu32 - bits
+    } else {
+        bits ^ 0x8000_0000u32
+    };
+    if value != value { 0xffc0_0000u32 } else { key }
+}
+
+// Least key with fewer than `count` non-NaN keys strictly above it.
+exact fn count_boundary<dim V>(values: &[V] f32, count: u32) -> u32 {
+    let low = 0u32;
+    let high = 0xffff_ffffu32;
+    for step in 0..32 {
+        if low < high {
+            let middle = low + (high - low) / 2u32;
+            let greater: u32 = reduce(Sum) for other in 0..V {
+                let v = values[other];
+                if v == v && ordered_key(v) > middle { 1u32 } else { 0u32 }
+            };
+            if greater < count {
+                high = middle;
+            } else {
+                low = middle + 1u32;
+            }
+        }
+    }
+    low
+}
+
+// Least key whose strictly greater probability mass is below `limit`.
+exact fn mass_boundary<dim V>(
+    values:      &[V] f32,
+    row_max:     f32,
+    denominator: f32,
+    limit:       f32,
+) -> u32 {
+    let low = 0u32;
+    let high = 0xffff_ffffu32;
+    for step in 0..32 {
+        if low < high {
+            let middle = low + (high - low) / 2u32;
+            let above: f32 = reduce(Sum) for other in 0..V {
+                let v = values[other];
+                if ordered_key(v) > middle {
+                    exp(v - row_max) / denominator
+                } else {
+                    0.0
+                }
+            };
+            if above < limit {
+                high = middle;
+            } else {
+                low = middle + 1u32;
+            }
+        }
+    }
+    low
+}
+
+// Least index whose preceding probability mass reaches `limit`; V + 1 when none.
+exact fn tie_cutoff<dim V>(
+    values:      &[V] f32,
+    row_max:     f32,
+    denominator: f32,
+    boundary:    u32,
+    limit:       f32,
+) -> u32 {
+    let begin = 0u32;
+    let end = V + 1u32;
+    for step in 0..33 {
+        if begin < end {
+            let middle = begin + (end - begin) / 2u32;
+            let before: f32 = reduce(Sum) for other in 0..V {
+                let v = values[other];
+                let key = ordered_key(v);
+                if key > boundary || (key == boundary && other < middle) {
+                    exp(v - row_max) / denominator
+                } else {
+                    0.0
+                }
+            };
+            if before >= limit {
+                end = middle;
+            } else {
+                begin = middle + 1u32;
+            }
+        }
+    }
+    begin
+}
+
+// In-place per-row sampling shaping in specification order.
+exact fn shape_rows<dim SX, dim V, dim HN>(
+    logits:  &mut [SX, V] f32,
+    mask:    Option<&[SX, (V + 31) / 32] u32>,
+    params:  &[SX, 8] f32,
+    history: &[SX, HN] Option<Index<V>>,
+) {
+    par for row in 0..SX {
+        let temperature = params[row, 0];
+        let top_k = u32(params[row, 1]);
+        let top_p = params[row, 2];
+        let min_p = params[row, 3];
+        let repetition = params[row, 4];
+        let presence = params[row, 5];
+        let frequency = params[row, 6];
+
+        par for token in 0..V {
+            let count: u32 = reduce(Sum) for h in 0..HN {
+                if let Some(ht) = history[row, h] {
+                    if ht == token { 1u32 } else { 0u32 }
+                } else {
+                    0u32
+                }
+            };
+            let raw = logits[row, token];
+            let penalized = if count > 0u32 {
+                let rep = if raw < 0.0 { raw * repetition } else { raw / repetition };
+                rep - presence - frequency * f32(count)
+            } else {
+                raw
+            };
+            let rejected = if let Some(m) = mask {
+                ((m[row, token / 32] >> (token % 32)) & 1u32) == 0u32
+            } else {
+                false
+            };
+            let masked = if rejected && penalized < inf { -inf } else { penalized };
+            logits[row, token] = if temperature != 0.0 { masked / temperature } else { masked };
+        }
+
+        if temperature != 0.0 {
+            if top_k > 0u32 {
+                let kept_from = count_boundary(logits[row, ..], top_k);
+                par for token in 0..V {
+                    let value = logits[row, token];
+                    if value == value && ordered_key(value) < kept_from {
+                        logits[row, token] = -inf;
+                    }
+                }
+            }
+            if min_p > 0.0 {
+                let maximum: f32 = reduce(Max) for token in 0..V { logits[row, token] };
+                par for token in 0..V {
+                    if exp(logits[row, token] - maximum) < min_p {
+                        logits[row, token] = -inf;
+                    }
+                }
+            }
+            if top_p < 1.0 {
+                let row_max: f32 = reduce(Max) for token in 0..V { logits[row, token] };
+                let denominator: f32 = reduce(Sum) for token in 0..V {
+                    exp(logits[row, token] - row_max)
+                };
+                let degenerate: bool = reduce(Or) for token in 0..V {
+                    let mass = exp(logits[row, token] - row_max) / denominator;
+                    mass != mass
+                };
+                if !degenerate {
+                    let boundary = mass_boundary(logits[row, ..], row_max, denominator, top_p);
+                    let first = tie_cutoff(logits[row, ..], row_max, denominator, boundary, top_p);
+                    par for token in 0..V {
+                        let key = ordered_key(logits[row, token]);
+                        if 0.0 >= top_p || key < boundary || (key == boundary && token >= first) {
+                            logits[row, token] = -inf;
+                        }
+                    }
+                } else if 0.0 >= top_p {
+                    let best = reduce(ArgMaxTieLowest) for token in 0..V {
+                        let v = logits[row, token];
+                        if v == v { Some((v, token)) } else { None }
+                    };
+                    par for token in 0..V {
+                        let v = logits[row, token];
+                        let is_best = if let Some((_, bt)) = best { token == bt } else { false };
+                        if v != v || is_best {
+                            logits[row, token] = -inf;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Exact token selection per row with certified Gumbel-Philox upper-bound pruning.
+exact fn sample_rows<dim SX, dim V>(
+    logits: &[SX, V] f32,
+    mask:   Option<&[SX, (V + 31) / 32] u32>,
+    draws:  &[SX, 6] u32,
+    tokens: &mut [SX] Option<Index<V>>,
+    status: &mut [SX] SampleStatus,
+) {
+    par for row in 0..SX {
+        let use_gumbel = draws[row, 0] == 1u32;
+        let seed = (draws[row, 1], draws[row, 2]);
+        let step = (draws[row, 3], draws[row, 4], draws[row, 5]);
+        let (bad, best) = reduce(
+            (bad: Or, best: ArgMaxTieLowest),
+            prune_when(GumbelPhiloxUpperBound(16.75f32))
+        ) for token in 0..V {
+            let value = logits[row, token];
+            let is_bad = value != value || value == inf;
+            let admitted = !is_bad && value > -inf && (
+                if let Some(m) = mask {
+                    ((m[row, token / 32] >> (token % 32)) & 1u32) != 0u32
+                } else {
+                    true
+                }
+            );
+            let best_elem = if admitted {
+                let cand = if use_gumbel {
+                    gumbel_candidate(value, seed, step, token)
+                } else {
+                    exact_candidate(value)
+                };
+                Some((cand.bounded_score, token))
+            } else {
+                None
+            };
+            (is_bad, best_elem)
+        };
+
+        if bad {
+            tokens[row] = None;
+            status[row] = SampleStatus::NonFinite;
+        } else if let Some((_, winner)) = best {
+            tokens[row] = Some(winner);
+            status[row] = SampleStatus::Ok;
+        } else {
+            tokens[row] = None;
+            status[row] = SampleStatus::NoCompeting;
+        }
+    }
+}

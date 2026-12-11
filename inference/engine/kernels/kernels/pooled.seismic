@@ -51,9 +51,9 @@ fn pool_rows[M, TW, TB, P, S, GT, PR, TN, R, RA, RT, RATE](
     rotary_amplitudes: &tensor[P] f32, coordinates: &tensor[M, 4] i32,
     window_visible: &tensor[M, R, 2] i32, window_destinations: &tensor[M] i32,
     block_destinations: &tensor[M] i32,
-    window_rows: &slab mut tensor[TW, (1 + GT) * (2 * P + S)] f32,
-    window_coordinates: &slab mut tensor[TW, 4] i32,
-    block_rows: &slab mut tensor[TB, 2 * P + S] Y, form: &host tensor[0, RA, RT, RATE, GT] i32,
+    window_rows: &slab(window_slab_rows) mut tensor[TW, (1 + GT) * (2 * P + S)] f32,
+    window_coordinates: &slab(window_slab_rows) mut tensor[TW, 4] i32,
+    block_rows: &slab(block_slab_rows) mut tensor[TB, 2 * P + S] Y, form: &host tensor[0, RA, RT, RATE, GT] i32,
     epsilon: f32, window_slab_rows: u32, block_slab_rows: u32,
     block: i32, element: i32, scale: i32, amax_floor: f32)
     -> (tensor[M, 2 * P + S] f32, tensor[M] i32, tensor[M, 4] i32)
@@ -86,8 +86,10 @@ fn pool_rows[M, TW, TB, P, S, GT, PR, TN, R, RA, RT, RATE](
                 members[member] = -1
             let mut earlier = 0
             for span in 0..R:
-                if window_visible[row, span, 1] > window_visible[row, span, 0]:
-                    earlier = earlier + window_visible[row, span, 1] - window_visible[row, span, 0]
+                let first = window_visible[row, span, 0]
+                let last = window_visible[row, span, 1]
+                if first >= 0 and last > first:
+                    earlier = earlier + last - first
             let mut ordinal = 0
             for span in 0..R:
                 let first = window_visible[row, span, 0]
@@ -98,60 +100,69 @@ fn pool_rows[M, TW, TB, P, S, GT, PR, TN, R, RA, RT, RATE](
                         if member >= 0 and member < RATE - 1:
                             members[member] = i32(window_row)
                         ordinal = ordinal + 1
-            let mut values = tensor[RATE, 2 * P + S] f32
-            let mut gates = tensor[RATE, GT * (2 * P + S)] f32
-            for member in 0..RATE - 1:
-                for column in 0..2 * P + S:
-                    values[member, column] = window_rows[members[member], column]
-                for column in 0..GT * (2 * P + S):
-                    gates[member, column] = window_rows[members[member], 2 * P + S + column]
-            let own = token_norm(u[row], norm, bias, epsilon)
-            for column in 0..2 * P + S:
-                values[RATE - 1, column] = own[column]
-            for column in 0..GT * (2 * P + S):
-                gates[RATE - 1, column] = g[row, column]
-            # Each member's place term (PR = RATE; a gated pool only).
-            if GT == 1:
-                for place in 0..PR:
+            if earlier >= RATE - 1:
+                let mut values = tensor[RATE, 2 * P + S] f32
+                let mut gates = tensor[RATE, GT * (2 * P + S)] f32
+                for member in 0..RATE - 1:
+                    let src = members[member]
                     for column in 0..2 * P + S:
-                        gates[place, column] = gates[place, column] + position[place, column]
-            let mut origin = tensor[4] i32
-            origin[:] = window_coordinates[members[0]]
-            let mut pooled = tensor[2 * P + S] f32
-            for column in 0..2 * P + S:
+                        values[member, column] = 0.0
+                        if src >= 0:
+                            values[member, column] = window_rows[src, column]
+                    for column in 0..GT * (2 * P + S):
+                        gates[member, column] = 0.0
+                        if src >= 0:
+                            gates[member, column] = window_rows[src, 2 * P + S + column]
+                let own = token_norm(u[row], norm, bias, epsilon)
+                for column in 0..2 * P + S:
+                    values[RATE - 1, column] = own[column]
+                for column in 0..GT * (2 * P + S):
+                    gates[RATE - 1, column] = g[row, column]
+                # Each member's place term (PR = RATE; a gated pool only).
                 if GT == 1:
-                    let mut top = -inf
-                    for member in 0..RATE:
-                        top = max(top, gates[member, column])
-                    let mut total = 0.0
-                    for member in 0..RATE:
-                        total = total + exp(gates[member, column] - top)
-                    let mut sum = 0.0
-                    for member in 0..RATE:
-                        sum = sum + exp(gates[member, column] - top) / total * values[member, column]
-                    pooled[column] = sum
+                    for place in 0..PR:
+                        for column in 0..2 * P + S:
+                            gates[place, column] = gates[place, column] + position[place, column]
+                let mut origin = tensor[4] i32
+                for axis in 0..4:
+                    origin[axis] = 0
+                if members[0] >= 0:
+                    origin[:] = window_coordinates[members[0]]
+                let mut pooled = tensor[2 * P + S] f32
+                for column in 0..2 * P + S:
+                    if GT == 1:
+                        let mut top = -inf
+                        for member in 0..RATE:
+                            top = max(top, gates[member, column])
+                        let mut total = 0.0
+                        for member in 0..RATE:
+                            total = total + exp(gates[member, column] - top)
+                        let mut sum = 0.0
+                        for member in 0..RATE:
+                            sum = sum + exp(gates[member, column] - top) / total * values[member, column]
+                        pooled[column] = sum
+                    else:
+                        let mut sum = 0.0
+                        for member in 0..RATE:
+                            sum = sum + values[member, column]
+                        pooled[column] = sum / f32(RATE)
+                let mut held = tensor[2 * P + S] A
+                if block > 0:
+                    pooled[:] = held_in_activation(pooled, held)
+                if TN == 0:
+                    latent[row] = head_norm(pooled, norm, epsilon)
                 else:
-                    let mut sum = 0.0
-                    for member in 0..RATE:
-                        sum = sum + values[member, column]
-                    pooled[column] = sum / f32(RATE)
-            let mut held = tensor[2 * P + S] A
-            if block > 0:
-                pooled[:] = held_in_activation(pooled, held)
-            if TN == 0:
-                latent[row] = head_norm(pooled, norm, epsilon)
-            else:
-                latent[row] = pooled
-            if block > 0:
-                latent[row] = held_in_activation(latent[row], held)
-            let mut rotated = tensor[2 * P + S] f32
-            rotated[:] = rotate_pairs(latent[row], origin, rotary_components, rotary_frequencies,
-                rotary_amplitudes, layout, 1.0)
-            if block > 0:
-                rotated[:] = held_in_activation(rotated, held)
-            block_rows[block_destinations[row]] = block_round(rotated, block, element, scale, amax_floor)
-            latent_rows[row] = block_destinations[row]
-            latent_coordinates[row] = origin
+                    latent[row] = pooled
+                if block > 0:
+                    latent[row] = held_in_activation(latent[row], held)
+                let mut rotated = tensor[2 * P + S] f32
+                rotated[:] = rotate_pairs(latent[row], origin, rotary_components, rotary_frequencies,
+                    rotary_amplitudes, layout, 1.0)
+                if block > 0:
+                    rotated[:] = held_in_activation(rotated, held)
+                block_rows[block_destinations[row]] = block_round(rotated, block, element, scale, amax_floor)
+                latent_rows[row] = block_destinations[row]
+                latent_coordinates[row] = origin
     return (latent, latent_rows, latent_coordinates)
 
 # A token's projection under `PoolNorm::Token` (N = 1):

@@ -8,6 +8,14 @@
 
 include!(concat!(env!("OUT_DIR"), "/kernels.rs"));
 
+/// Checked, generated Seismic v2 typed bindings (`Spec`, `Args`, `Results`,
+/// `OutputArgs`, `Entry`, `unsafe impl seismic::v2::EntryV2`) for all 32
+/// `kernels_v2/*.seismic` modules.
+pub mod v2 {
+    #![allow(non_snake_case, dead_code, unused_imports, unused_variables, unused_mut)]
+    include!(concat!(env!("OUT_DIR"), "/kernels_v2.rs"));
+}
+
 /// Pack `(gate_cap, up_cap)` into the `LB` static extent of `glu_limit` for
 /// SITU activation (`activation = 3`): top 16 bits are `gate_cap` rounded to
 /// nearest-even BF16, bottom 16 bits are `up_cap` rounded to nearest-even BF16.

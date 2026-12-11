@@ -121,18 +121,30 @@ fn readout_project_rows[O, V, D, S, I, WS](features: &tensor[O, D] A,
     let mut rows = tensor[O, D] A
     operand_rows(features, operands(weight), rows)
     let mut logits = tensor[O, S] f32
-    parallel for row in 0..O:
-        parallel for col in 0..S:
-            let mut token = i32(col)
-            if I == 1:
-                token = token_rows[row, 0, col]
-            if token < 0 or token >= i32(V):
-                logits[row, col] = -inf
-            else:
-                let mut value = reduce(f32(rows[row]) * f32(weight[token]), 0, sum)
+    if I == 0:
+        parallel for row in 0..O:
+            parallel for col in 0..S:
+                let mut acc = f32(0.0)
+                for k in 0..D:
+                    acc = acc + f32(rows[row, k]) * f32(weight[col, k])
+                logits[row, col] = acc
+        parallel for row in 0..O:
+            parallel for col in 0..S:
+                let mut value = logits[row, col]
                 if WS == 1:
                     value = value * weight_scale[0]
                 logits[row, col] = cap_logit(value, softcap)
+    else:
+        parallel for row in 0..O:
+            parallel for col in 0..S:
+                let token = token_rows[row, 0, col]
+                if token < 0 or token >= i32(V):
+                    logits[row, col] = -inf
+                else:
+                    let mut value = reduce(f32(rows[row]) * f32(weight[token]), 0, sum)
+                    if WS == 1:
+                        value = value * weight_scale[0]
+                    logits[row, col] = cap_logit(value, softcap)
     return logits
 
 # Metal: where I is 0, the `dense` projection (`dense.seismic`), single, over

@@ -83,6 +83,7 @@ fn build_schema_info(
             bound_tensor_param_count: 0,
             tensor_result_count: 0,
             result_ranks: Vec::new(),
+            tensor_writes: Vec::new(),
             disjoint: Vec::new(),
             parks: false,
         })
@@ -223,6 +224,7 @@ struct ExtractedSchemaInfo {
     bound_tensor_param_count: usize,
     tensor_result_count: usize,
     result_ranks: Vec<Option<usize>>,
+    tensor_writes: Vec<bool>,
     disjoint: Vec<[usize; 2]>,
     parks: bool,
 }
@@ -449,6 +451,7 @@ fn extract_schema_info(
     let mut tensor_params = Vec::new();
     let mut tensor_param_count = 0usize;
     let mut bound_tensor_param_count = 0usize;
+    let mut tensor_writes = Vec::new();
     for (summary, leaf) in entry.parameters.iter().zip(schema.parameters().iter()) {
         if let (
             ParameterSummaryKind::Tensor { element, .. },
@@ -456,6 +459,7 @@ fn extract_schema_info(
         ) = (&summary.kind, &leaf.kind)
         {
             tensor_param_count += 1;
+            tensor_writes.push(access.writer().is_some());
             if !matches!(access, TensorAccess::Host { .. }) {
                 bound_tensor_param_count += 1;
             }
@@ -529,6 +533,7 @@ fn extract_schema_info(
         tensor_param_count,
         bound_tensor_param_count,
         result_ranks,
+        tensor_writes,
         disjoint,
         parks: schema.parks(),
     })
@@ -2142,6 +2147,15 @@ fn render_contract_node_shape_helper(
     }
     ranks_lit.push(']');
 
+    let mut writes_lit = String::from("&[");
+    for (i, &w) in schema_info.tensor_writes.iter().enumerate() {
+        if i > 0 {
+            writes_lit.push_str(", ");
+        }
+        writes_lit.push_str(if w { "true" } else { "false" });
+    }
+    writes_lit.push(']');
+
     out.push_str("      match backend {\n");
     for &(backend, native) in natives {
         let variant = backend_variant(backend);
@@ -2238,7 +2252,7 @@ fn render_contract_node_shape_helper(
         let conditions: usize = native.launches.iter().map(|l| l.conditions.len()).sum();
         let _ = writeln!(
             out,
-            "        seismic::BackendName::{variant} => Ok(seismic::ContractNodeShape {{ buffers: {buffers}usize, arguments: {arguments}usize, words: {words}usize, launches: {launches}usize, conditions: {conditions}usize, disjoint: {disjoint_lit}, parks: {}, result_ranks: {ranks_lit}, statics: {statics_lit}, sizing_dims: {sizing_dims_lit}, monotonic_sizing_dims: {monotonic_sizing_dims_lit}, launch_when_dims: {launch_when_dims_lit} }}),",
+            "        seismic::BackendName::{variant} => Ok(seismic::ContractNodeShape {{ buffers: {buffers}usize, arguments: {arguments}usize, words: {words}usize, launches: {launches}usize, conditions: {conditions}usize, disjoint: {disjoint_lit}, parks: {}, result_ranks: {ranks_lit}, writes: {writes_lit}, statics: {statics_lit}, sizing_dims: {sizing_dims_lit}, monotonic_sizing_dims: {monotonic_sizing_dims_lit}, launch_when_dims: {launch_when_dims_lit} }}),",
             schema_info.parks
         );
     }

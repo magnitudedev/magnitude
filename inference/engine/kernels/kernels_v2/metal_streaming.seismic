@@ -1,0 +1,15 @@
+// Seismic v2: Metal Expert Streaming (Subsumed by Portable Ring/Lease Protocol).
+//
+// In v1, `kernels/metal_streaming.seismic` (160 LOC, 16 `native ... for metal`
+// blocks) declared Metal-specific launch geometries, `records (...)`, and
+// in-kernel spin-wait shims (`SEISMIC_PARKS_IN_KERNELS = 1`) for the streaming
+// entries defined in `routed.seismic`.
+//
+// In Seismic v2, all 16 entries are defined once in `kernels_v2/routed.seismic`
+// using portable `Ring<FLIGHT, LANES, Payload>`, linear `Lease<P, State>`,
+// `stream for item in ticket`, `ticket.await()`, and `ring.peek(...)`.
+// `seismic_schedule::v2` + `seismic_codegen::msl` lower those protocol ops
+// directly to Metal MSL 3.2 device-coherent atomics and threadgroup polling
+// with zero per-backend `.seismic` files.
+
+const METAL_STREAMING_WINDOW_BYTES: u32 = 20480u32;

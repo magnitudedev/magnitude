@@ -369,6 +369,7 @@ pub struct NativeCoverage {
 
 mod boundary;
 mod render_contract;
+pub mod v2;
 
 mod internals {
     use super::*;
@@ -2573,38 +2574,6 @@ mod internals {
         out.push_str("    ] }\n");
         out.push_str("  }\n");
 
-        render_invocation_scope(out, entry);
-
-        if entry.element_parameters.is_empty() {
-            out.push_str("  pub fn for_device(charges: &seismic::Charges, options: seismic::PreparationOptions) -> Result<seismic::Kernel<Entry>, seismic::LoadError> { seismic::generated::prepare::<Entry>(charges, options, &[]) }\n");
-        } else {
-            out.push_str("  pub fn for_device_with(charges: &seismic::Charges, options: seismic::PreparationOptions, elements: Elements) -> Result<seismic::Kernel<Entry>, seismic::LoadError> {\n");
-            out.push_str("    seismic::generated::prepare::<Entry>(charges, options, &[\n");
-            for parameter in &entry.element_parameters {
-                out.push_str(&format!(
-                    "      ({:?}, elements.{}),\n",
-                    parameter,
-                    rust_ident(parameter)
-                ));
-            }
-            out.push_str("    ])\n  }\n");
-        }
-        if entry.element_parameters.is_empty() {
-            out.push_str("  pub fn start_feedback(charges: &seismic::Charges, precision: seismic::PrecisionPolicy, options: seismic::FeedbackOptions) -> Result<(seismic::FeedbackPreparation<'_, Entry>, seismic::Kernel<Entry>), seismic::LoadError> { seismic::generated::start_feedback::<Entry>(charges, precision, options, &[]) }\n");
-        } else {
-            out.push_str("  pub fn start_feedback_with(charges: &seismic::Charges, precision: seismic::PrecisionPolicy, options: seismic::FeedbackOptions, elements: Elements) -> Result<(seismic::FeedbackPreparation<'_, Entry>, seismic::Kernel<Entry>), seismic::LoadError> {\n");
-            out.push_str(
-                "    seismic::generated::start_feedback::<Entry>(charges, precision, options, &[\n",
-            );
-            for parameter in &entry.element_parameters {
-                out.push_str(&format!(
-                    "      ({:?}, elements.{}),\n",
-                    parameter,
-                    rust_ident(parameter)
-                ));
-            }
-            out.push_str("    ])\n  }\n");
-        }
         if let Some((contracts_crate, cpu_crate)) = split {
             let prefix = format!("{contracts_crate}::{module_name}::__contract");
             crate::render_contract::render_contract_delegating(out, module, entry, &prefix)?;
@@ -4229,105 +4198,6 @@ mod internals {
                 "seismic::WorkflowScalar<(seismic::BigUint, seismic::BigUint)>".to_owned()
             }
         }
-    }
-
-    fn render_invocation_scope(out: &mut String, entry: &EntryInfo) {
-        out.push_str("  pub struct OptimizeFor { scope: seismic::InvocationScope }\n");
-        out.push_str("  pub fn optimize_for() -> Result<OptimizeFor, seismic::CheckedBundleError> { Ok(OptimizeFor { scope: seismic::generated::invocation_scope::<Entry>()? }) }\n");
-        out.push_str("  impl OptimizeFor {\n");
-        for (ordinal, name) in entry.dimensions.iter().enumerate() {
-            render_range(
-                out,
-                &format!("dimension_{}", ident_fragment(name)),
-                "seismic::BigUint",
-                "Nat",
-                false,
-                "Dimension",
-                ordinal,
-            );
-        }
-        for (ordinal, parameter) in entry.parameters.iter().enumerate() {
-            let suffix = if parameter.path.is_empty() {
-                String::new()
-            } else {
-                format!(
-                    "_{}",
-                    parameter
-                        .path
-                        .iter()
-                        .map(u32::to_string)
-                        .collect::<Vec<_>>()
-                        .join("_")
-                )
-            };
-            let name = format!("{}_{}{}", "parameter", ident_fragment(&parameter.name), suffix);
-            match parameter.kind {
-                ParameterSummaryKind::Tensor { .. } => {}
-                ParameterSummaryKind::Scalar(dtype) => {
-                    let (variant, bits) = match dtype {
-                        DType::F32 => ("F32", false),
-                        DType::F16 => ("F16", true),
-                        DType::BF16 => ("BF16", true),
-                        DType::I32 => ("I32", false),
-                        DType::U32 => ("U32", false),
-                        DType::U64 => ("U64", false),
-                        DType::Bool => ("Bool", false),
-                    };
-                    render_range(
-                        out,
-                        &name,
-                        scalar_type(dtype),
-                        variant,
-                        bits,
-                        "Scalar",
-                        ordinal,
-                    );
-                }
-                ParameterSummaryKind::Index => render_range(
-                    out,
-                    &name,
-                    "seismic::BigUint",
-                    "Nat",
-                    false,
-                    "Scalar",
-                    ordinal,
-                ),
-                ParameterSummaryKind::Range => {
-                    render_range(
-                        out,
-                        &format!("{name}_start"),
-                        "seismic::BigUint",
-                        "Nat",
-                        false,
-                        "RangeStart",
-                        ordinal,
-                    );
-                    render_range(
-                        out,
-                        &format!("{name}_end"),
-                        "seismic::BigUint",
-                        "Nat",
-                        false,
-                        "RangeEnd",
-                        ordinal,
-                    );
-                }
-            }
-        }
-        out.push_str("    pub fn finish(self) -> seismic::InvocationScope { self.scope }\n  }\n");
-    }
-
-    fn render_range(
-        out: &mut String,
-        name: &str,
-        ty: &str,
-        variant: &str,
-        bits: bool,
-        parameter: &str,
-        ordinal: usize,
-    ) {
-        let bits = if bits { ".to_bits()" } else { "" };
-        out.push_str(&format!("    #[allow(non_snake_case)] pub fn {name}(mut self, values: impl Into<seismic::InvocationRange<{ty}>>) -> Self {{ let values = values.into(); self.scope.constrain(seismic::generated::InvocationParameter::{parameter}({ordinal}), seismic::generated::SymbolValue::{variant}(values.lower{bits}), seismic::generated::SymbolValue::{variant}(values.upper{bits})); self }}\n"));
     }
 
     fn scalar_type(dtype: DType) -> &'static str {

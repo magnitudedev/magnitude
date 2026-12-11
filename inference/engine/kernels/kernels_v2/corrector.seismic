@@ -1,0 +1,206 @@
+// Candidate Corrector operators (Seismic v2).
+//
+// Numerics: node rows and projections are F32; rows read by a downstream
+// projection are rounded once to the activation representation A.
+
+enum CorrectorRowForm { BiasResidual, Silu, UnitNorm }
+
+// Per-candidate features (log-prob, prob, margin to best, normalized rank,
+// is-best), layer-normed over the 5 features and projected with SiLU into A.
+fn corrector_features<dim M, dim V, dim K, dim H, A: Float>(
+    logits:      &[M, V] f32,
+    unary:       &[M, K] f32,
+    norm_weight: &[5] f32,
+    norm_bias:   &[5] f32,
+    up_weight:   &[H, 5] f32,
+    up_bias:     &[H] f32,
+    eps:         f32,
+    out:         &mut [M * K, H] A,
+) {
+    par for row in 0..M {
+        let maximum: f32 = reduce(Max) for v in 0..V { logits[row, v] };
+        let total: f32   = reduce(Sum) for v in 0..V { exp(logits[row, v] - maximum) };
+        let normalizer   = maximum + log(total);
+
+        par for rank in 0..K {
+            let lp = unary[row, rank] - normalizer;
+            let f0 = lp;
+            let f1 = exp(lp);
+            let f2 = unary[row, rank] - unary[row, 0];
+            let f3 = if K > 1 { f32(rank) / f32(K - 1) } else { 0.0 };
+            let f4 = if rank == 0 { 1.0 } else { 0.0 };
+
+            let mean = (f0 + f1 + f2 + f3 + f4) / 5.0;
+            let c0 = f0 - mean;
+            let c1 = f1 - mean;
+            let c2 = f2 - mean;
+            let c3 = f3 - mean;
+            let c4 = f4 - mean;
+            let inv = rsqrt((c0 * c0 + c1 * c1 + c2 * c2 + c3 * c3 + c4 * c4) / 5.0 + eps);
+
+            let n0 = c0 * inv * norm_weight[0] + norm_bias[0];
+            let n1 = c1 * inv * norm_weight[1] + norm_bias[1];
+            let n2 = c2 * inv * norm_weight[2] + norm_bias[2];
+            let n3 = c3 * inv * norm_weight[3] + norm_bias[3];
+            let n4 = c4 * inv * norm_weight[4] + norm_bias[4];
+
+            par for col in 0..H {
+                let value = up_bias[col]
+                    + up_weight[col, 0] * n0
+                    + up_weight[col, 1] * n1
+                    + up_weight[col, 2] * n2
+                    + up_weight[col, 3] * n3
+                    + up_weight[col, 4] * n4;
+                out[row * K + rank, col] = A(value / (1.0 + exp(-value)));
+            }
+        }
+    }
+}
+
+// Post-projection F32 row epilogue: bias (+ optional residual), SiLU, or
+// unit-length normalization, published to Y.
+fn corrector_rows<dim M, dim N, const FORM: CorrectorRowForm, Y: Float>(
+    values:   &[M, N] f32,
+    bias:     &[N] f32,
+    residual: Option<&[M, N] f32>,
+    eps:      f32,
+    out:      &mut [M, N] Y,
+) {
+    par for row in 0..M {
+        let inv_norm = match FORM {
+            CorrectorRowForm::UnitNorm => {
+                let sq: f32 = reduce(Sum) for col in 0..N {
+                    let b = values[row, col] + bias[col];
+                    b * b
+                };
+                1.0 / max(sqrt(sq), eps)
+            }
+            CorrectorRowForm::BiasResidual => 1.0,
+            CorrectorRowForm::Silu => 1.0,
+        };
+
+        par for col in 0..N {
+            let b = values[row, col] + bias[col];
+            let base = match FORM {
+                CorrectorRowForm::BiasResidual => b,
+                CorrectorRowForm::Silu         => b / (1.0 + exp(-b)),
+                CorrectorRowForm::UnitNorm     => b * inv_norm,
+            };
+            let with_res = if let Some(res) = residual {
+                base + res[row, col]
+            } else {
+                base
+            };
+            out[row, col] = Y(with_res);
+        }
+    }
+}
+
+// Assemble corrector node rows of S slots (J mask rows x K candidates).
+fn corrector_nodes<dim S, dim J, dim K, dim H>(
+    token:        &[S, J, K, H] f32,
+    token_bias:   Option<&[H] f32>,
+    pass:         &[S, J, H] f32,
+    pass_bias:    &[H] f32,
+    feature:      &[S, J, K, H] f32,
+    feature_bias: &[H] f32,
+    slot:         &[J, H] f32,
+    rank:         &[K, H] f32,
+    out:          &mut [S, J, K, H] f32,
+) {
+    par for (s, j, k, h) in (0..S, 0..J, 0..K, 0..H) {
+        let base = token[s, j, k, h]
+            + pass[s, j, h]
+            + pass_bias[h]
+            + feature[s, j, k, h]
+            + feature_bias[h]
+            + slot[j, h]
+            + rank[k, h];
+        out[s, j, k, h] = if let Some(tb) = token_bias {
+            base + tb[h]
+        } else {
+            base
+        };
+    }
+}
+
+// All-to-all per-block multi-head attention with additive bias, published to A.
+fn corrector_attention<dim S, dim N, dim NH, dim W, A: Float>(
+    qkv:        &[S, N, 3, NH, W] f32,
+    input_bias: &[3, NH, W] f32,
+    bias:       &[NH, N, N] f32,
+    out:        &mut [S, N, NH, W] A,
+) {
+    let scale = rsqrt(f32(W));
+
+    par for (block, query, head) in (0..S, 0..N, 0..NH) {
+        let q: [W] f32 = par for c in 0..W {
+            qkv[block, query, 0, head, c] + input_bias[0, head, c]
+        };
+
+        let (_, l, acc, ok): (f32, f32, [W] f32, bool) = reduce(OnlineSoftmax)
+            for key in 0..N
+        {
+            let k: [W] f32 = par for c in 0..W {
+                qkv[block, key, 1, head, c] + input_bias[1, head, c]
+            };
+            let v: [W] f32 = par for c in 0..W {
+                qkv[block, key, 2, head, c] + input_bias[2, head, c]
+            };
+            let dot: f32 = contract for c in 0..W { (q[c], k[c]) };
+            online_softmax_term(dot * scale + bias[head, query, key], v)
+        };
+
+        par for c in 0..W {
+            out[block, query, head, c] = if ok { A(acc[c] / l) } else { A(0.0) };
+        }
+    }
+}
+
+// Factor projection input: [x ; a ; x * a], rounded to A.
+fn corrector_factors<dim S, dim N, dim H, A: Float>(
+    nodes:  &[S, N, H] A,
+    anchor: &[S, H] A,
+    out:    &mut [S, N, 3, H] A,
+) {
+    par for (block, node, col) in (0..S, 0..N, 0..H) {
+        let x = f32(nodes[block, node, col]);
+        let a = f32(anchor[block, col]);
+        out[block, node, 0, col] = A(x);
+        out[block, node, 1, col] = A(a);
+        out[block, node, 2, col] = A(x * a);
+    }
+}
+
+// Greedy walk of each slot's candidate lattice for its first P mask rows.
+fn corrector_path<dim S, dim J, dim K, dim F, dim P, dim V>(
+    candidates: &[S, J, K] Index<V>,
+    incoming:   &[S, J, K, F] f32,
+    outgoing:   &[S, J, K, F] f32,
+    anchor:     &[S, F] f32,
+    selection:  &mut [P, S] Index<V>,
+) where P >= 1, P <= J {
+    par for block in 0..S {
+        let first_best = reduce(ArgMaxTieLowest) for cand in 0..K {
+            let score: f32 = contract for f in 0..F {
+                (incoming[block, 0, cand, f], anchor[block, f])
+            };
+            Some((score, cand))
+        };
+        let mut_prev = if let Some((_, c)) = first_best { c } else { 0u32 };
+        selection[0, block] = candidates[block, 0, mut_prev];
+
+        for step in 1..P {
+            let prev = selection[step - 1, block];
+            let best = reduce(ArgMaxTieLowest) for cand in 0..K {
+                let score: f32 = contract for f in 0..F {
+                    (incoming[block, step, cand, f], outgoing[block, step - 1, prev, f])
+                };
+                Some((score, cand))
+            };
+            if let Some((_, chosen)) = best {
+                selection[step, block] = candidates[block, step, chosen];
+            }
+        }
+    }
+}

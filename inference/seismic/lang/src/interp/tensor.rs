@@ -98,6 +98,13 @@ impl TensorData {
         })
     }
 
+    pub fn encoded_byte_len(
+        representation: RepresentationId,
+        shape: &[usize],
+    ) -> Result<usize, String> {
+        encoded_bytes(representation, shape)
+    }
+
     pub fn encoded(
         representation: RepresentationId,
         shape: Vec<usize>,
@@ -107,6 +114,32 @@ impl TensorData {
         if bytes.len() != expected {
             return Err(format!(
                 "encoded tensor has {} bytes; canonical layout requires {expected}",
+                bytes.len()
+            ));
+        }
+        Ok(Self::Encoded {
+            representation,
+            shape,
+            bytes,
+        })
+    }
+
+    /// Construct an encoded tensor whose raw storage buffer has `lead_bytes`
+    /// leading padding bytes before the canonical encoded payload (for
+    /// `repack(src, lead=...)` staging buffers).
+    pub fn encoded_with_lead(
+        representation: RepresentationId,
+        shape: Vec<usize>,
+        lead_bytes: usize,
+        bytes: Vec<u8>,
+    ) -> Result<Self, String> {
+        let expected = encoded_bytes(representation, &shape)?;
+        let required = lead_bytes
+            .checked_add(expected)
+            .ok_or_else(|| "encoded_with_lead byte length overflow".to_string())?;
+        if bytes.len() < required {
+            return Err(format!(
+                "encoded tensor with lead={lead_bytes} has {} bytes; requires at least {required}",
                 bytes.len()
             ));
         }

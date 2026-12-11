@@ -1119,6 +1119,33 @@ pub(crate) fn check_closed<E>(
     let mut native_diagnostics = Vec::new();
     for (file, parsed_file) in &parsed {
         for declaration in &parsed_file.decls {
+            let crate::syntax::ast::Decl::Fn(function) = declaration else {
+                continue;
+            };
+            if function.records.is_empty() {
+                continue;
+            }
+            if let Some((entry_idx, entry)) = entries
+                .iter_mut()
+                .enumerate()
+                .find(|(_, entry)| entry.name == function.name.name)
+            {
+                let contract = &definitions[families[entry_families[entry_idx]].contract.index()];
+                let mut errors = Vec::new();
+                entry.records = native_records(&function.records, contract, &mut errors);
+                for (span, message) in errors {
+                    native_diagnostics.push(SourceDiagnostic::new(
+                        &sources.files()[*file],
+                        span,
+                        DiagnosticRule::NativeDeclaration,
+                        message,
+                    ));
+                }
+            }
+        }
+    }
+    for (file, parsed_file) in &parsed {
+        for declaration in &parsed_file.decls {
             let crate::syntax::ast::Decl::Native(native) = declaration else {
                 continue;
             };
@@ -3165,6 +3192,7 @@ fn entry_info(
         results,
         element_domain: definition.element_domain.clone(),
         matrix_weights: Vec::new(),
+        records: Vec::new(),
     }
 }
 
@@ -3445,7 +3473,9 @@ fn populate_matrix_weights(
                 for index in indices {
                     walk_index(index, origins, families, definitions, memo, out);
                 }
-                walk_expr(value, origins, families, definitions, memo, out);
+                if let Some(value) = value {
+                    walk_expr(value, origins, families, definitions, memo, out);
+                }
             }
             ir::ExprKind::PlaneView { base, .. } | ir::ExprKind::IndexPosition(base) => {
                 walk_expr(base, origins, families, definitions, memo, out);

@@ -1,0 +1,36 @@
+// Gemma's per-layer input gate:
+// gate projection of the hidden rows (rounded to A), optional second-level
+// weight scale, activation, and product with the layer's per-layer inputs.
+
+enum GateActivation { Silu, GeluTanh, ReluSquared }
+
+fn per_layer_gate<dim M, dim D, dim L, dim P, const ACT: GateActivation, A: Float, GW: Numeric>(
+    hidden:      &[M, D] f32,
+    gate_weight: &[P, D] GW,
+    inputs:      &[M, L, P] f32,
+    layer:       Index<L>,
+    gate_scale:  Option<&[1] f32>,
+    out:         &mut [M, P] A,
+) {
+    let rounded: [M, D] A = par for (row, col) in (0..M, 0..D) {
+        A(hidden[row, col])
+    };
+
+    par for (row, col) in (0..M, 0..P) {
+        let raw: f32 = contract for k in 0..D { (rounded[row, k], gate_weight[col, k]) };
+        let scaled = if let Some(s) = gate_scale { raw * s[0] } else { raw };
+        let g = f32(A(scaled));
+        let act = match ACT {
+            GateActivation::Silu => g / (1.0 + exp(-g)),
+            GateActivation::GeluTanh => {
+                let u = 0.7978845608028654 * (g + 0.044715 * (g * g * g));
+                g / (1.0 + exp(-2.0 * u))
+            }
+            GateActivation::ReluSquared => {
+                let r = max(g, 0.0);
+                r * r
+            }
+        };
+        out[row, col] = A(f32(A(act)) * inputs[row, layer, col]);
+    }
+}

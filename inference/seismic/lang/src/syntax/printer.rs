@@ -74,6 +74,16 @@ impl Printer {
                 let _ = write!(self.out, "fn {}", f.name.name);
                 self.signature(&f.signature);
                 self.requires(&f.requires);
+                if !f.records.is_empty() {
+                    self.out.push_str(" records (");
+                    self.list(&f.records, |p, record| match record {
+                        NativeRecordDecl::Parameter(name) => p.out.push_str(&name.name),
+                        NativeRecordDecl::Result { ordinal, .. } => {
+                            let _ = write!(p.out, "result {ordinal}");
+                        }
+                    });
+                    self.out.push(')');
+                }
                 self.predicates(&f.signature.predicates);
                 self.out.push_str(":\n");
                 self.block(&f.body);
@@ -599,17 +609,27 @@ impl Printer {
                 self.out.push(']');
             }
             TypeKind::Shaped { head, shape, elem } => {
-                self.out.push_str(match head {
-                    ShapedHead::Tensor => "tensor",
-                    ShapedHead::SharedTensor => "&tensor",
-                    ShapedHead::MutTensor => "&mut tensor",
-                    ShapedHead::HostTensor { write: false } => "&host tensor",
-                    ShapedHead::HostTensor { write: true } => "&host mut tensor",
-                    ShapedHead::AwaitTensor { write: false } => "&await tensor",
-                    ShapedHead::AwaitTensor { write: true } => "&await mut tensor",
-                    ShapedHead::SlabTensor { write: false } => "&slab tensor",
-                    ShapedHead::SlabTensor { write: true } => "&slab mut tensor",
-                });
+                match head {
+                    ShapedHead::Tensor => self.out.push_str("tensor"),
+                    ShapedHead::SharedTensor => self.out.push_str("&tensor"),
+                    ShapedHead::MutTensor => self.out.push_str("&mut tensor"),
+                    ShapedHead::HostTensor { write: false } => self.out.push_str("&host tensor"),
+                    ShapedHead::HostTensor { write: true } => self.out.push_str("&host mut tensor"),
+                    ShapedHead::AwaitTensor { write: false } => self.out.push_str("&await tensor"),
+                    ShapedHead::AwaitTensor { write: true } => {
+                        self.out.push_str("&await mut tensor")
+                    }
+                    ShapedHead::SlabTensor {
+                        write,
+                        rows_per_slab,
+                    } => {
+                        self.out.push_str("&slab");
+                        if let Some(rows) = rows_per_slab {
+                            let _ = write!(self.out, "({})", rows.name);
+                        }
+                        self.out.push_str(if *write { " mut tensor" } else { " tensor" });
+                    }
+                }
                 self.shape_and_elem(shape, elem);
             }
             TypeKind::Tuple(items) => {

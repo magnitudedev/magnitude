@@ -657,20 +657,44 @@ impl<'a> Trace<'a> {
                 output,
             } => {
                 let place_value = frame.values[&place].clone();
-                if let (Value::Tensor(tensor), Some((value, indices))) =
-                    (&place_value, arguments.split_last())
-                {
-                    let index = indices.iter().map(|index| scalar(&frame.values[index])).collect::<Vec<_>>();
-                    let value = scalar(&frame.values[value]);
-                    let current = self.read(&place_value, &index);
-                    let next = match op {
-                        AtomicOp::Add => current.add(value),
-                        AtomicOp::Max => Term::binary(Binary::Max, current, value),
-                        AtomicOp::Min => Term::binary(Binary::Min, current, value),
-                    };
-                    self.write(tensor, index, next);
+                match op {
+                    AtomicOp::LoadAcquireU64 => {
+                        frame.values.insert(output, Value::Scalar(Term::opaque(Vec::new())));
+                    }
+                    AtomicOp::AwaitSlot => {
+                        if let Some((value, _indices)) = arguments.split_last() {
+                            let _ = scalar(&frame.values[value]);
+                        }
+                        frame.values.insert(output, Value::Scalar(Term::opaque(Vec::new())));
+                    }
+                    AtomicOp::StoreReleaseU64 => {
+                        if let (Value::Tensor(tensor), Some((value, indices))) =
+                            (&place_value, arguments.split_last())
+                        {
+                            let index = indices.iter().map(|index| scalar(&frame.values[index])).collect::<Vec<_>>();
+                            let _ = scalar(&frame.values[value]);
+                            self.write(tensor, index, Term::opaque(Vec::new()));
+                        }
+                        frame.values.insert(output, place_value);
+                    }
+                    AtomicOp::Add | AtomicOp::Max | AtomicOp::Min => {
+                        if let (Value::Tensor(tensor), Some((value, indices))) =
+                            (&place_value, arguments.split_last())
+                        {
+                            let index = indices.iter().map(|index| scalar(&frame.values[index])).collect::<Vec<_>>();
+                            let value = scalar(&frame.values[value]);
+                            let current = self.read(&place_value, &index);
+                            let next = match op {
+                                AtomicOp::Add => current.add(value),
+                                AtomicOp::Max => Term::binary(Binary::Max, current, value),
+                                AtomicOp::Min => Term::binary(Binary::Min, current, value),
+                                AtomicOp::LoadAcquireU64 | AtomicOp::StoreReleaseU64 | AtomicOp::AwaitSlot => unreachable!(),
+                            };
+                            self.write(tensor, index, next);
+                        }
+                        frame.values.insert(output, place_value);
+                    }
                 }
-                frame.values.insert(output, place_value);
             }
             SemanticNodeView::If {
                 condition,

@@ -6,7 +6,7 @@
 # write ordinary storage.
 
 # Dense import between every qualified dense source/destination representation.
-fn import_dense[B, N, K](source: &tensor[B, N, K] E) -> tensor[B, N, K] U:
+fn import_dense[B, N, K](source: &tensor[B, N, K] E) -> tensor[B, N, K] U records (result 0):
     let mut destination = tensor[B, N, K] U
     parallel for b in 0..B:
         for n in 0..N:
@@ -66,7 +66,7 @@ native packing_bound for metal from "metal/packing_bound.metal":
 # storage U = (representation, layout); the grid covers every stored column
 # of every k-quant packet. Each backend's launch below gives the tile one
 # threadgroup converts.
-fn repack_weight[B, N, K](source: &tensor[B, N, K] E) -> tensor[B, N, K] U:
+fn repack_weight[B, N, K](source: &tensor[B, N, K] E) -> tensor[B, N, K] U records (result 0):
     return repack[U = U](source)
 
 # Metal: each threadgroup (32 threads) converts one 16-row tile of a

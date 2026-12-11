@@ -81,6 +81,11 @@ void sample_consider(
     inout float best_score, inout uint best_token, inout uint bad) {
     bad |= (isnan(value) || value == SAMPLE_INF) ? 1u : 0u;
     if (allowed && value > -SAMPLE_INF && value < SAMPLE_INF) {
+        // Bit-exact Gumbel upper-bound prune (DD 105): 23-bit uniform u <= 1 - 2^-24
+        // has -ln(-ln(u)) <= 16.635533 < 16.75, so any finite logit with
+        // value + 16.75 < best_score provably cannot beat or tie best_score.
+        if (draw.enabled && best_token != SAMPLE_NO_TOKEN && value + 16.75 < best_score)
+            return;
         const float candidate = sample_gumbel_score(value, token, draw);
         if (sample_better(candidate, token, best_score, best_token)) {
             best_score = candidate;

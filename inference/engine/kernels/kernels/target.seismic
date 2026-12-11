@@ -33,7 +33,10 @@ fn gathered_row[R, F](directory: &tensor[R, F] i32, selected: i32) -> i32 where 
     if R > 0:
         if selected >= 0:
             if F == 1:
-                row = directory[selected, 0]
+                if selected < i32(R):
+                    row = directory[selected, 0]
+                else:
+                    row = -1
             else:
                 row = -1
                 let mut bucket = gathered_bucket(selected, u32(R))
@@ -150,7 +153,7 @@ native conditioning_overlay for cpu from "cpu/conditioning_overlay.rs":
 # A selection that names no row and a row without a slot read zeros. Unlike
 # `embedding_rows`, no F32 copy, scale or normalization.
 fn stored_rows[M, C, P, W, R, F](slots: &tensor[C, P, W] E, tokens: &tensor[M, 2] i32,
-    directory: &tensor[R, F] i32) -> tensor[M, W] A where P >= 1 and R >= 0 and F >= 1:
+    directory: &tensor[R, F] i32) -> tensor[M, W] A records (slots) where P >= 1 and R >= 0 and F >= 1:
     let mut rows = tensor[M, W] A
     parallel for row in 0..M:
         let slot = gathered_row(directory, tokens[row, 0])

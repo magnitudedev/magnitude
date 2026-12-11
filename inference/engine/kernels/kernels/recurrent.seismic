@@ -215,6 +215,21 @@ fn delta_advance[M, B, S, NK, NV, W, T, DW](
         for head in 0..NV:
             for column in 0..W:
                 mixed[row, head, column] = 0.0
+    let mut prepared = tensor[M, 2 * NK + NV, W] f32
+    for row in 0..M:
+        for head in 0..2 * NK + NV:
+            let mut squares = f32(0.0)
+            for column in 0..W:
+                let value = convolved[row, head * W + column]
+                prepared[row, head, column] = value
+                squares = fma(value, value, squares)
+            let mut inverse = f32(1.0)
+            if head < 2 * NK:
+                inverse = rsqrt(squares + norm_epsilon)
+                if head < NK:
+                    inverse = inverse * rsqrt(f32(W))
+            for column in 0..W:
+                prepared[row, head, column] = prepared[row, head, column] * inverse
     for slot in 0..B:
         let lo = segments[slot, 0]
         let hi = segments[slot, 1]
@@ -223,77 +238,78 @@ fn delta_advance[M, B, S, NK, NV, W, T, DW](
         let target = following_bank[slot]
         let publish = lo + stop[slot]
         let mut state = tensor[NV, W, W] f32
-        for head in 0..NV:
-            for state_row in 0..W:
-                for column in 0..W:
-                    state[head, state_row, column] = delta[source, head, state_row, column]
-        for entry in 0..T:
-            if entry < taped:
-                for head in 0..NV:
-                    let mut key_head = head % NK
-                    if grouped:
-                        key_head = head * NK / NV
-                    for state_row in 0..W:
-                        let innovation = tape[source, entry, head * W + state_row]
-                        for column in 0..W:
-                            let factor = tape[source, entry, NV * W + NK * W + head * DW + column % DW]
-                            state[head, state_row, column] = fma(innovation,
-                                tape[source, entry, NV * W + key_head * W + column],
-                                state[head, state_row, column] * factor)
-        if lo < hi and publish == lo:
+        if lo < hi:
             for head in 0..NV:
                 for state_row in 0..W:
                     for column in 0..W:
-                        delta[target, head, state_row, column] = state[head, state_row, column]
-        for row in 0..M:
-            if row >= lo and row < hi:
-                let mut prepared = tensor[2 * NK + NV, W] f32
-                for head in 0..2 * NK + NV:
-                    let mut squares = f32(0.0)
-                    for column in 0..W:
-                        let value = convolved[row, head * W + column]
-                        prepared[head, column] = value
-                        squares = fma(value, value, squares)
-                    let mut inverse = f32(1.0)
-                    if head < 2 * NK:
-                        inverse = rsqrt(squares + norm_epsilon)
-                        if head < NK:
-                            inverse = inverse * rsqrt(f32(W))
-                    for column in 0..W:
-                        prepared[head, column] = prepared[head, column] * inverse
-                for value_head in 0..NV:
-                    let mut key_head = value_head % NK
-                    if grouped:
-                        key_head = value_head * NK / NV
-                    if row >= publish and row - publish < T:
-                        for channel in 0..DW:
-                            let at = NV * W + NK * W + value_head * DW + channel
-                            tape[target, row - publish, at] = factors[row, value_head, channel]
-                    for state_row in 0..W:
-                        let mut remembered = f32(0.0)
-                        for column in 0..W:
-                            remembered = fma(state[value_head, state_row, column] * factors[row, value_head, column % DW],
-                                prepared[NK + key_head, column], remembered)
-                        let residual = (prepared[2 * NK + value_head, state_row] - remembered) * beta[row, value_head]
-                        if row >= publish and row - publish < T:
-                            tape[target, row - publish, value_head * W + state_row] = residual
-                        let mut output = f32(0.0)
-                        for column in 0..W:
-                            state[value_head, state_row, column] = fma(residual,
-                                prepared[NK + key_head, column],
-                                state[value_head, state_row, column] * factors[row, value_head, column % DW])
-                            output = fma(state[value_head, state_row, column],
-                                prepared[key_head, column], output)
-                        mixed[row, value_head, state_row] = output
-                if row >= publish and row - publish < T:
-                    for key_head in 0..NK:
-                        for column in 0..W:
-                            tape[target, row - publish, NV * W + key_head * W + column] = prepared[NK + key_head, column]
-                if row + 1 == publish:
+                        state[head, state_row, column] = delta[source, head, state_row, column]
+            for entry in 0..T:
+                if entry < taped:
                     for head in 0..NV:
+                        let mut key_head = head % NK
+                        if grouped:
+                            key_head = head * NK / NV
                         for state_row in 0..W:
+                            let innovation = tape[source, entry, head * W + state_row]
                             for column in 0..W:
-                                delta[target, head, state_row, column] = state[head, state_row, column]
+                                let factor = tape[source, entry, NV * W + NK * W + head * DW + column % DW]
+                                state[head, state_row, column] = fma(innovation,
+                                    tape[source, entry, NV * W + key_head * W + column],
+                                    state[head, state_row, column] * factor)
+            if publish == lo:
+                for head in 0..NV:
+                    for state_row in 0..W:
+                        for column in 0..W:
+                            delta[target, head, state_row, column] = state[head, state_row, column]
+            for row in 0..M:
+                if row >= lo and row < hi:
+                    for value_head in 0..NV:
+                        let mut key_head = value_head % NK
+                        if grouped:
+                            key_head = value_head * NK / NV
+                        for state_row in 0..W:
+                            let mut remembered = f32(0.0)
+                            for column in 0..W:
+                                remembered = fma(state[value_head, state_row, column] * factors[row, value_head, column % DW],
+                                    prepared[row, NK + key_head, column], remembered)
+                            let residual = (prepared[row, 2 * NK + value_head, state_row] - remembered) * beta[row, value_head]
+                            if row >= publish and row - publish < T:
+                                tape[target, row - publish, value_head * W + state_row] = residual
+                            for column in 0..W:
+                                state[value_head, state_row, column] = fma(residual,
+                                    prepared[row, NK + key_head, column],
+                                    state[value_head, state_row, column] * factors[row, value_head, column % DW])
+                            let mut output = f32(0.0)
+                            for column in 0..W:
+                                output = fma(state[value_head, state_row, column],
+                                    prepared[row, key_head, column], output)
+                            mixed[row, value_head, state_row] = output
+                    if row + 1 == publish:
+                        for head in 0..NV:
+                            for state_row in 0..W:
+                                for column in 0..W:
+                                    delta[target, head, state_row, column] = state[head, state_row, column]
+    for value_head in 0..NV:
+        for channel in 0..DW:
+            let at = NV * W + NK * W + value_head * DW + channel
+            for slot in 0..B:
+                let lo = segments[slot, 0]
+                let hi = segments[slot, 1]
+                let target = following_bank[slot]
+                let publish = lo + stop[slot]
+                for row in 0..M:
+                    if row >= lo and row < hi and row >= publish and row - publish < T:
+                        tape[target, row - publish, at] = factors[row, value_head, channel]
+    for key_head in 0..NK:
+        for column in 0..W:
+            for slot in 0..B:
+                let lo = segments[slot, 0]
+                let hi = segments[slot, 1]
+                let target = following_bank[slot]
+                let publish = lo + stop[slot]
+                for row in 0..M:
+                    if row >= lo and row < hi and row >= publish and row - publish < T:
+                        tape[target, row - publish, NV * W + key_head * W + column] = prepared[row, NK + key_head, column]
     let mut gated = tensor[M, NV, W] A
     let mut normalized = tensor[M, NV, W] A
     let mut activated = tensor[M, NV, W] A
@@ -373,9 +389,9 @@ fn gated_delta_step[M, B, S, NK, NV, W, C, T](
     rate: &tensor[NV] f32, time_bias: &tensor[NV] f32, recurrent_norm: &tensor[W] RN,
     segments: &tensor[B + 1, 2] i32, stop: &tensor[B] i32,
     previous_bank: &tensor[B] i32, previous_tape: &tensor[B] i32, following_bank: &tensor[B] i32,
-    window: &slab mut tensor[S, C - 1 + T, (2 * NK + NV) * W] A,
-    delta: &slab mut tensor[S, NV, W, W] f32,
-    tape: &slab mut tensor[S, T, NV * W + NK * W + NV] f32,
+    window: &slab(slab_banks) mut tensor[S, C - 1 + T, (2 * NK + NV) * W] A,
+    delta: &slab(slab_banks) mut tensor[S, NV, W, W] f32,
+    tape: &slab(slab_banks) mut tensor[S, T, NV * W + NK * W + NV] f32,
     norm_epsilon: f32, epsilon: f32, grouped: bool, gate_function: i32, slab_banks: u32)
     -> tensor[M, NV, W] A where T >= 0:
     return gated_delta_rows(projection, convolution, rate, time_bias, recurrent_norm, segments, stop,
@@ -471,7 +487,7 @@ fn gated_delta_project_convolved[M, B, S, H, PT, NM, NK, NV, W, C, T](hidden: &t
     beta_weight: &tensor[NV, H] BW, convolution: &tensor[(2 * NK + NV) * W, C] f32,
     segments: &tensor[B + 1, 2] i32, stop: &tensor[B] i32,
     previous_bank: &tensor[B] i32, previous_tape: &tensor[B] i32, following_bank: &tensor[B] i32,
-    window: &slab mut tensor[S, C - 1 + T, (2 * NK + NV) * W] A, epsilon: f32, slab_banks: u32)
+    window: &slab(slab_banks) mut tensor[S, C - 1 + T, (2 * NK + NV) * W] A, epsilon: f32, slab_banks: u32)
     -> (tensor[M, (2 * NK + NV) * W + NV * W + 2 * NV] A, tensor[M, (2 * NK + NV) * W] f32)
     where M <= 16 and T >= 0 and NM >= 0 and ((NM == H and PT == 1) or (NM == 0 and PT >= 1)) and operands(QW) == operands(GW) and operands(QW) == operands(AW) and operands(QW) == operands(BW):
     # Decode classes: no packed form, so no packing bounds.
@@ -511,8 +527,8 @@ fn gated_delta_step_convolved[M, B, S, NK, NV, W, T](
     rate: &tensor[NV] f32, time_bias: &tensor[NV] f32, recurrent_norm: &tensor[W] RN,
     segments: &tensor[B + 1, 2] i32, stop: &tensor[B] i32,
     previous_bank: &tensor[B] i32, previous_tape: &tensor[B] i32, following_bank: &tensor[B] i32,
-    delta: &slab mut tensor[S, NV, W, W] f32,
-    tape: &slab mut tensor[S, T, NV * W + NK * W + NV] f32,
+    delta: &slab(slab_banks) mut tensor[S, NV, W, W] f32,
+    tape: &slab(slab_banks) mut tensor[S, T, NV * W + NK * W + NV] f32,
     norm_epsilon: f32, epsilon: f32, grouped: bool, gate_function: i32, slab_banks: u32)
     -> tensor[M, NV, W] A where T >= 0:
     return gated_delta_advance(projection, convolved, rate, time_bias, recurrent_norm, segments, stop,
@@ -570,9 +586,9 @@ fn gated_delta_chunk[M, B, S, NK, NV, W, C, T](
     rate: &tensor[NV] f32, time_bias: &tensor[NV] f32, recurrent_norm: &tensor[W] RN,
     segments: &tensor[B + 1, 2] i32, stop: &tensor[B] i32,
     previous_bank: &tensor[B] i32, previous_tape: &tensor[B] i32, following_bank: &tensor[B] i32,
-    window: &slab mut tensor[S, C - 1 + T, (2 * NK + NV) * W] A,
-    delta: &slab mut tensor[S, NV, W, W] f32,
-    tape: &slab mut tensor[S, T, NV * W + NK * W + NV] f32,
+    window: &slab(slab_banks) mut tensor[S, C - 1 + T, (2 * NK + NV) * W] A,
+    delta: &slab(slab_banks) mut tensor[S, NV, W, W] f32,
+    tape: &slab(slab_banks) mut tensor[S, T, NV * W + NK * W + NV] f32,
     norm_epsilon: f32, epsilon: f32, grouped: bool, gate_function: i32, slab_banks: u32)
     -> tensor[M, NV, W] A where T >= 0:
     return gated_delta_rows(projection, convolution, rate, time_bias, recurrent_norm, segments, stop,
@@ -761,9 +777,9 @@ fn kimi_delta_step[M, B, S, NK, NV, W, C, T](
     rate: &tensor[NV] f32, time_bias: &tensor[NV * W] f32, recurrent_norm: &tensor[W] RN,
     segments: &tensor[B + 1, 2] i32, stop: &tensor[B] i32,
     previous_bank: &tensor[B] i32, previous_tape: &tensor[B] i32, following_bank: &tensor[B] i32,
-    window: &slab mut tensor[S, C - 1 + T, (2 * NK + NV) * W] A,
-    delta: &slab mut tensor[S, NV, W, W] f32,
-    tape: &slab mut tensor[S, T, 2 * NV * W + NK * W] f32,
+    window: &slab(slab_banks) mut tensor[S, C - 1 + T, (2 * NK + NV) * W] A,
+    delta: &slab(slab_banks) mut tensor[S, NV, W, W] f32,
+    tape: &slab(slab_banks) mut tensor[S, T, 2 * NV * W + NK * W] f32,
     norm_epsilon: f32, epsilon: f32, decay_lower: f32, grouped: bool, gate_function: i32,
     slab_banks: u32) -> tensor[M, NV, W] A where T >= 0:
     return kimi_delta_rows(projection, beta, gate, decay, convolution, rate, time_bias,
@@ -844,9 +860,9 @@ fn kimi_delta_chunk[M, B, S, NK, NV, W, C, T](
     rate: &tensor[NV] f32, time_bias: &tensor[NV * W] f32, recurrent_norm: &tensor[W] RN,
     segments: &tensor[B + 1, 2] i32, stop: &tensor[B] i32,
     previous_bank: &tensor[B] i32, previous_tape: &tensor[B] i32, following_bank: &tensor[B] i32,
-    window: &slab mut tensor[S, C - 1 + T, (2 * NK + NV) * W] A,
-    delta: &slab mut tensor[S, NV, W, W] f32,
-    tape: &slab mut tensor[S, T, 2 * NV * W + NK * W] f32,
+    window: &slab(slab_banks) mut tensor[S, C - 1 + T, (2 * NK + NV) * W] A,
+    delta: &slab(slab_banks) mut tensor[S, NV, W, W] f32,
+    tape: &slab(slab_banks) mut tensor[S, T, 2 * NV * W + NK * W] f32,
     norm_epsilon: f32, epsilon: f32, decay_lower: f32, grouped: bool, gate_function: i32,
     slab_banks: u32) -> tensor[M, NV, W] A where T >= 0:
     return kimi_delta_rows(projection, beta, gate, decay, convolution, rate, time_bias,

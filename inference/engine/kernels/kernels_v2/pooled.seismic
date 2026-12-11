@@ -1,0 +1,125 @@
+// Pooled rows (`PooledRows`): one block row per complete group of RATE tokens,
+// supporting Mean or SoftmaxGated pooling, Token or Pooled normalization,
+// rotary embedding, and optional trained block rounding.
+
+enum PoolMode { Mean, SoftmaxGated }
+enum PoolNorm { Pooled, Token }
+enum RotaryLayout { Interleaved, SplitHalf }
+
+// Token-level LayerNorm when `NORM == PoolNorm::Token`, identity when `PoolNorm::Pooled`.
+fn token_norm<dim W, const NORM: PoolNorm>(
+    u:      &[W] f32,
+    weight: &[W] f32,
+    bias:   Option<&[W] f32>,
+    eps:    f32,
+    out:    &mut [W] f32,
+) {
+    match NORM {
+        PoolNorm::Token => {
+            let mean: f32 = (reduce(Sum) for i in 0..W { u[i] }) / f32(W);
+            let var: f32 = (reduce(Sum) for i in 0..W {
+                let c = u[i] - mean;
+                c * c
+            }) / f32(W);
+            let inv = rsqrt(var + eps);
+            let b = bias.unwrap();
+            par for i in 0..W {
+                out[i] = (u[i] - mean) * inv * weight[i] + b[i];
+            }
+        }
+        PoolNorm::Pooled => {
+            par for i in 0..W {
+                out[i] = u[i];
+            }
+        }
+    }
+}
+
+// Pool RATE tokens into a block row, publish producer window state, and emit
+// latent rows, block row destinations, and rotary origin coordinates.
+fn pool_rows<
+    dim M, dim TW, dim TB, dim W, dim R,
+    const RATE: u32, const MODE: PoolMode, const NORM: PoolNorm,
+    const ROTARY: RotaryLayout, const ROUND_IN_ACT: bool,
+    A: Float, Y: Float,
+>(
+    u:                   &[M, W] f32,
+    g:                   Option<&[M, W] f32>,
+    position:            Option<&[RATE, W] f32>,
+    norm:                &[W] f32,
+    bias:                Option<&[W] f32>,
+    coordinates:         &[M, 4] i32,
+    window_visible:      &[M, R] Range<TW>,
+    window_destinations: &[M] Option<Index<TW>>,
+    block_destinations:  &[M] Option<Index<TB>>,
+    window_rows:         &mut [TW, 2, W] f32 @ Slab(win_slab),
+    window_coordinates:  &mut [TW, 4] i32 @ Slab(win_slab),
+    block_rows:          &mut [TB, W] Y @ Slab(blk_slab),
+    win_slab:            u32,
+    blk_slab:            u32,
+    eps:                 f32,
+    latent:              &mut [M, W] f32,
+    latent_rows:         &mut [M] Option<Index<TB>>,
+    latent_coordinates:  &mut [M, 4] i32,
+) where RATE >= 2,
+        unique_present(block_destinations),
+        (MODE == PoolMode::SoftmaxGated) == g.is_some() {
+    for row in 0..M {
+        if let Some(dst) = window_destinations[row] {
+            let normed = if NORM == PoolNorm::Token {
+                layer_norm(u[row, ..], norm, bias.unwrap(), eps)
+            } else {
+                u[row, ..]
+            };
+            window_rows[dst, 0, ..] = normed;
+            if MODE == PoolMode::SoftmaxGated {
+                window_rows[dst, 1, ..] = g.unwrap()[row, ..];
+            }
+            window_coordinates[dst, ..] = coordinates[row, ..];
+        }
+    }
+
+    publish(window_rows, window_coordinates);
+
+    par for row in 0..M {
+        if let (Some(blk_dst), Some(members)) = (
+            block_destinations[row],
+            last_k_checked<RATE - 1>(chain(window_visible[row, ..])),
+        ) {
+            let origin = window_coordinates[members[0], ..];
+
+            let rotated: [W] f32 = par for c in 0..W {
+                let raw_pooled = match MODE {
+                    PoolMode::Mean => {
+                        let s: f32 = reduce(Sum) for m in 0..(RATE - 1) {
+                            window_rows[members[m], 0, c]
+                        } + token_u(u[row, c], norm[c], bias, eps);
+                        s / f32(RATE)
+                    }
+                    PoolMode::SoftmaxGated => {
+                        softmax_pool_channel(members, window_rows, u, g.unwrap(), position, row, c)
+                    }
+                };
+                let p_held = if ROUND_IN_ACT { f32(A(raw_pooled)) } else { raw_pooled };
+                let l_val = if NORM == PoolNorm::Pooled {
+                    rms_norm_elem(p_held, norm[c], eps)
+                } else {
+                    p_held
+                };
+                let l_held = if ROUND_IN_ACT { f32(A(l_val)) } else { l_val };
+
+                latent[row, c] = l_held;
+                let rot = rotate_elem(l_held, origin, c);
+                if ROUND_IN_ACT { f32(A(rot)) } else { rot }
+            };
+
+            block_rows[blk_dst, ..] = encode<Y>(rotated);
+            latent_rows[row] = Some(blk_dst);
+            latent_coordinates[row, ..] = origin;
+        } else {
+            latent_rows[row] = None;
+            latent[row, ..] = zeros;
+            latent_coordinates[row, ..] = zeros;
+        }
+    }
+}

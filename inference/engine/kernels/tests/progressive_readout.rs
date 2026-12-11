@@ -49,18 +49,25 @@ fn scan_spec<E: seismic::Entry>(
         spec.with_launch_param(1, width_param(device), scan)
             .with_launch_param(1, "ROWS", rows)
     } else {
-        let spec = spec
-            .with_param(width_param(device), scan)
-            .with_param("ROWS", rows)
-            .with_param("LANES", 32);
+        let spec = spec.with_param("LANES", 32);
         if planes {
+            let gemv = common::metal_launch::<E>("gemv");
+            let gemv_pair = common::metal_launch::<E>("gemv_pair");
+            let gemv_rows = common::metal_launch::<E>("gemv_rows");
             let (batch, gemm) = (common::metal_launch::<E>("batch"), common::metal_launch::<E>("gemm"));
-            spec.with_launch_param(batch, "BATCH_SIMDGROUPS", scan)
+            spec.with_launch_param(gemv, width_param(device), scan)
+                .with_launch_param(gemv, "ROWS", rows)
+                .with_launch_param(gemv_pair, width_param(device), scan)
+                .with_launch_param(gemv_pair, "ROWS", rows)
+                .with_launch_param(gemv_rows, width_param(device), scan)
+                .with_launch_param(gemv_rows, "ROWS", rows)
+                .with_launch_param(batch, "BATCH_SIMDGROUPS", scan)
                 .with_launch_param(batch, "BATCH_ROWS", rows.min(2))
                 .with_launch_param(gemm, "TILE_M", 64)
                 .with_launch_param(gemm, "TILE_N", 64)
         } else {
-            spec
+            spec.with_param(width_param(device), scan)
+                .with_param("ROWS", rows)
         }
     }
 }

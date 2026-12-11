@@ -58,6 +58,12 @@ impl BackendName {
         }
     }
 
+    /// Whether this backend streams MoE experts (every GPU backend; CPU keeps
+    /// weights in host memory and streams none).
+    pub const fn streams_experts(self) -> bool {
+        !matches!(self, BackendName::Cpu)
+    }
+
     pub const fn as_str(self) -> &'static str {
         match self {
             BackendName::Cpu => "cpu",
@@ -3507,6 +3513,55 @@ pub fn storage_units(id: RepresentationId, extents: &[u64]) -> Option<(Vec<u64>,
     }
 }
 
+/// Concrete per-axis storage units and the byte width of one unit
+/// ([`storage_units`]), `None` for a unit of no bytes.
+pub fn concrete_storage_units(
+    representation: RepresentationId,
+    extents: &[u64],
+) -> Option<(Vec<u64>, u64)> {
+    storage_units(representation, extents).filter(|(_, width)| *width != 0)
+}
+
+/// Exact byte span and unit width for one concrete affine tensor descriptor.
+/// An empty view addresses no storage, regardless of its strides.
+pub fn addressed_span_u64(
+    representation: RepresentationId,
+    extents: &[u64],
+    strides: &[u64],
+) -> Option<(u64, u64)> {
+    if extents.len() != strides.len() {
+        return None;
+    }
+    let (units, width) = concrete_storage_units(representation, extents)?;
+    if units.contains(&0) {
+        return Some((0, width));
+    }
+    let last = units
+        .iter()
+        .zip(strides)
+        .try_fold(0u64, |offset, (extent, stride)| {
+            offset.checked_add((extent - 1).checked_mul(*stride)?)
+        })?;
+    Some((last.checked_add(1)?.checked_mul(width)?, width))
+}
+
+/// A public concrete view must describe exactly its addressed byte range.
+/// The backing allocation's actual length is checked by its binding owner.
+pub fn valid_concrete_view(
+    representation: RepresentationId,
+    extents: &[u64],
+    strides: &[u64],
+    byte_offset: u64,
+    byte_len: u64,
+) -> bool {
+    let alignment = representation_alignment(representation);
+    alignment != 0
+        && byte_offset % alignment == 0
+        && byte_offset.checked_add(byte_len).is_some()
+        && addressed_span_u64(representation, extents, strides)
+            .is_some_and(|(span, _)| span == byte_len)
+}
+
 /// The bytes of contiguous storage `units` of `width` bytes each, `None`
 /// where a row-major stride over them overflows: their product accumulated
 /// from the last axis, as their strides are, times the width.
@@ -3619,6 +3674,17 @@ pub fn decode_axes(id: RepresentationId) -> Option<DecodeAxes> {
     match representation_info(id).kind {
         RepresentationKind::PackedRows(_) => internals::packed(id).map(|representation| representation.decode_axes()),
         RepresentationKind::Packed(_) | RepresentationKind::Dense(_) | RepresentationKind::External(_) => None,
+    }
+}
+
+/// Coding axes (`factor_exponent`, `LocalBias::Signed`, etc.) for any packed
+/// or row-layout representation `id`; `None` for dense or external storage.
+pub fn coding_axes(id: RepresentationId) -> Option<DecodeAxes> {
+    match representation_info(id).kind {
+        RepresentationKind::Packed(_) | RepresentationKind::PackedRows(_) => {
+            internals::packed(id).map(|representation| representation.decode_axes())
+        }
+        RepresentationKind::Dense(_) | RepresentationKind::External(_) => None,
     }
 }
 

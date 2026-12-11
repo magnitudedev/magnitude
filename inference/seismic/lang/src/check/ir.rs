@@ -88,12 +88,24 @@ pub(crate) enum Ownership {
     Host { write: bool },
 }
 
+/// How a checked definition parameter's binding reaches its elements,
+/// before call-schema parameter IDs exist.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub(crate) enum ParamBinding {
+    Ordinary,
+    Awaited,
+    /// A slab port (`&slab` or `&slab(rows_param)`). When `rows_per_slab` is
+    /// `Some(source_ordinal)`, it names the source parameter ordinal of the
+    /// `u32` scalar parameter in the same function supplying `rows_per_slab`.
+    Slab { rows_per_slab: Option<u32> },
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct Param {
     pub name: String,
     pub ownership: Ownership,
     /// How the parameter's binding reaches its elements.
-    pub binding: crate::entry::PortBinding,
+    pub binding: ParamBinding,
     pub ty: ValueType,
     pub local: LocalId,
     pub span: Span,
@@ -390,6 +402,8 @@ impl ExclusiveWriteCapability {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub(crate) enum CheckedAtomicOrder {
     Relaxed,
+    Acquire,
+    Release,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -426,6 +440,14 @@ impl AtomicCapability {
         participants: Vec<LocalId>,
         outcome: CheckedAssociationOutcome,
     ) -> Self {
+        Self::checked_with_order(region, participants, CheckedAtomicOrder::Relaxed, outcome)
+    }
+    pub(super) fn checked_with_order(
+        region: Place,
+        participants: Vec<LocalId>,
+        order: CheckedAtomicOrder,
+        outcome: CheckedAssociationOutcome,
+    ) -> Self {
         let participants = participants.into_boxed_slice();
         let scope = if participants.is_empty() {
             CheckedAtomicScope::Participant
@@ -435,7 +457,7 @@ impl AtomicCapability {
         Self {
             region: Box::new(region),
             participants,
-            order: CheckedAtomicOrder::Relaxed,
+            order,
             scope,
             publication: CheckedAtomicPublication::CommandCompletion,
             outcome,
@@ -638,7 +660,8 @@ impl Expr {
             ExprKind::Call { call, args } => {
                 call.seeds.iter().map(|(_, seed)| seed.nesting()).fold(deepest(args), usize::max)
             }
-            ExprKind::Atomic { indices, value, .. } => indices_nesting(indices).max(value.nesting()),
+            ExprKind::Atomic { indices, value, .. } => indices_nesting(indices)
+                .max(value.as_ref().map_or(0, |v| v.nesting())),
             ExprKind::PlaneView { base, .. } => base.nesting(),
             ExprKind::IndexPosition(word) => word.nesting(),
         }
@@ -671,12 +694,12 @@ pub(crate) enum ExprKind {
         /// Whether the primitive's scalar recipe can fail at this site.
         failure: PrimitiveFailure,
     },
-    /// An atomic update of one element of a tensor place (L12).
+    /// An atomic RMW or ordered word-pair load/store on a tensor place (L12).
     Atomic {
         op: crate::intrinsics::AtomicOp,
         place: LocalPlace,
         indices: Vec<Index>,
-        value: Box<Expr>,
+        value: Option<Box<Expr>>,
         authority: AtomicCapability,
     },
     /// A named physical plane of a logical packed representation. This is a

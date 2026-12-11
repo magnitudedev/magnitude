@@ -1,0 +1,169 @@
+// Short convolution (LFM2 ShortConv & Inkling 2 causal short conv) mixers:
+// - `short_conv_rows`: gated causal depthwise convolution over versioned window arena
+// - `short_conv_project`: segmented RMS-normed projection producing unrounded F32 (B * X | C)
+// - `causal_short_conv`: generalized causal depthwise conv with optional dynamic taps and accumulation
+
+fn short_conv_rows<
+    dim M, dim B, dim S, dim CH, dim C, dim T,
+    A: Float,
+>(
+    projection:     &[M, 2 * CH] f32,
+    convolution:    &[CH, C] f32,
+    segments:       &[B] Range<M>,
+    stop:           &[B] Index<M + 1>,
+    previous_bank:  &[B] Index<S>,
+    previous_tape:  &[B] Index<T + 1>,
+    following_bank: &[B] Index<S>,
+    window:         &mut [S, C - 1 + T, CH] f32 @ Slab(slab_banks),
+    slab_banks:     u32,
+    out:            &mut [M, CH] A,
+) where disjoint_segments(segments),
+        unique_present(following_bank),
+        disjoint_values(previous_bank, following_bank) {
+    par for (row, ch) in (0..M, 0..CH) {
+        out[row, ch] = A(0.0);
+    }
+
+    publish(out);
+
+    par for (slot, ch) in (0..B, 0..CH) {
+        let src = previous_bank[slot];
+        let taped = previous_tape[slot];
+        let dst = following_bank[slot];
+        let seg = segments[slot];
+        let pub_len = min(stop[slot], seg.len());
+
+        for (local, row) in seg.enumerate() {
+            let sum: f32 = reduce(Sum) for tap in 0..C {
+                let value = if local + tap < C - 1 {
+                    window[src, taped + local + tap, ch]
+                } else {
+                    projection[seg.start + local + tap - (C - 1), ch]
+                };
+                convolution[ch, tap] * value
+            };
+            out[row, ch] = A(projection[row, CH + ch] * sum);
+        }
+
+        for tap in 0..(C - 1 + T) {
+            if tap < C - 1 || pub_len + tap - (C - 1) < seg.len() {
+                window[dst, tap, ch] = if pub_len + tap < C - 1 {
+                    window[src, taped + pub_len + tap, ch]
+                } else {
+                    projection[seg.start + pub_len + tap - (C - 1), ch]
+                };
+            }
+        }
+    }
+}
+
+fn short_conv_project<
+    dim M, dim H, dim CH,
+    A: Float, NW: Float, BW: Numeric, CW: Numeric, XW: Numeric,
+>(
+    residual: &[M, H] f32,
+    norm:     &[H] NW,
+    b_weight: &[CH, H] BW,
+    c_weight: &[CH, H] CW,
+    x_weight: &[CH, H] XW,
+    b_scale:  Option<&[1] f32>,
+    c_scale:  Option<&[1] f32>,
+    x_scale:  Option<&[1] f32>,
+    eps:      f32,
+    out:      &mut [M, 2 * CH] f32,
+) {
+    let x_norm: [M, H] A = par for (row, col) in (0..M, 0..H) {
+        let sq: f32 = reduce(Sum) for k in 0..H {
+            let v = residual[row, k];
+            v * v
+        };
+        A(residual[row, col] * rsqrt(sq / f32(H) + eps) * f32(norm[col]))
+    };
+
+    par for (row, ch) in (0..M, 0..CH) {
+        let b_raw: f32 = contract for k in 0..H { (x_norm[row, k], b_weight[ch, k]) };
+        let c_raw: f32 = contract for k in 0..H { (x_norm[row, k], c_weight[ch, k]) };
+        let x_raw: f32 = contract for k in 0..H { (x_norm[row, k], x_weight[ch, k]) };
+
+        let b = if let Some(s) = b_scale { b_raw * s[0] } else { b_raw };
+        let c = if let Some(s) = c_scale { c_raw * s[0] } else { c_raw };
+        let x = if let Some(s) = x_scale { x_raw * s[0] } else { x_raw };
+
+        out[row, ch] = b * x;
+        out[row, CH + ch] = c;
+    }
+}
+
+fn causal_short_conv<
+    dim M, dim B, dim S, dim CH, dim C, dim T, dim HD,
+    const ACCUMULATE: bool,
+    A: Float, Y: Float,
+>(
+    input:          &[M, CH] A,
+    convolution:    &[CH, C] f32,
+    dynamic_taps:   Option<&[M, HD, C] f32>,
+    segments:       &[B] Range<M>,
+    stop:           &[B] Index<M + 1>,
+    previous_bank:  &[B] Index<S>,
+    previous_tape:  &[B] Index<T + 1>,
+    following_bank: &[B] Index<S>,
+    window:         &mut [S, C - 1 + T, CH] f32 @ Slab(slab_banks),
+    output:         &mut [M, CH] Y,
+    residual_scale: f32,
+    slab_banks:     u32,
+) where disjoint_segments(segments),
+        unique_present(following_bank),
+        disjoint_values(previous_bank, following_bank),
+        dynamic_taps.is_none() || CH % HD == 0 {
+    if !ACCUMULATE {
+        par for (row, ch) in (0..M, 0..CH) {
+            output[row, ch] = Y(0.0);
+        }
+        publish(output);
+    }
+
+    par for (slot, ch) in (0..B, 0..CH) {
+        let src = previous_bank[slot];
+        let taped = previous_tape[slot];
+        let dst = following_bank[slot];
+        let seg = segments[slot];
+        let pub_len = min(stop[slot], seg.len());
+
+        for (local, row) in seg.enumerate() {
+            let static_sum: f32 = reduce(Sum) for tap in 0..C {
+                let value = if local + tap < C - 1 {
+                    window[src, taped + local + tap, ch]
+                } else {
+                    f32(input[seg.start + local + tap - (C - 1), ch])
+                };
+                convolution[ch, tap] * value
+            };
+            let dyn_sum: f32 = if let Some(dtaps) = dynamic_taps {
+                let head = ch / (CH / HD);
+                reduce(Sum) for tap in 0..C {
+                    let value = if local + tap < C - 1 {
+                        window[src, taped + local + tap, ch]
+                    } else {
+                        f32(input[seg.start + local + tap - (C - 1), ch])
+                    };
+                    dtaps[row, head, C - 1 - tap] * value
+                }
+            } else {
+                0.0
+            };
+            let y_base = (f32(input[row, ch]) + static_sum + dyn_sum) * residual_scale;
+            let y_val = if ACCUMULATE { y_base + f32(output[row, ch]) } else { y_base };
+            output[row, ch] = Y(y_val);
+        }
+
+        for tap in 0..(C - 1 + T) {
+            if tap < C - 1 || pub_len + tap - (C - 1) < seg.len() {
+                window[dst, tap, ch] = if pub_len + tap < C - 1 {
+                    window[src, taped + pub_len + tap, ch]
+                } else {
+                    f32(input[seg.start + pub_len + tap - (C - 1), ch])
+                };
+            }
+        }
+    }
+}

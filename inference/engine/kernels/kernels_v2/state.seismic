@@ -1,0 +1,20 @@
+// Dense plane row movement used by state compaction.
+// Copies each present (from, to) row bit-for-bit across all heads and columns.
+
+exact fn copy_rows<
+    dim N, dim T, dim KV, dim W,
+    A: Repr,
+>(
+    rows:      &mut [T, KV, W] A @ Slab(slab_rows),
+    from:      &[N] Option<Index<T>>,
+    to:        &[N] Option<Index<T>>,
+    slab_rows: u32,
+) {
+    for item in 0..N {
+        if let (Some(src), Some(dst)) = (from[item], to[item]) {
+            par for head in 0..KV {
+                rows[dst, head, ..] = rows[src, head, ..];
+            }
+        }
+    }
+}

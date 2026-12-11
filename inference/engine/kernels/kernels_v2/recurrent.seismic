@@ -1,0 +1,298 @@
+// Recurrent block execution:
+// - `gated_delta_project`: segmented normed projection qkv | z | alpha | beta
+// - `gated_delta`: unified Gated Delta Net recurrence (subsumes step & WY-chunked prefill)
+// - `kimi_delta`: unified Kimi Delta Attention recurrence (per-key-channel diagonal decay)
+
+enum GateFunction { Silu, Sigmoid }
+
+fn gated_delta_project<
+    dim M, dim H, dim PT, dim NK, dim NV, dim W,
+    A: Float, NW: Float, QW: Numeric, GW: Numeric, AW: Numeric, BW: Numeric,
+>(
+    hidden:      &[M, PT, H] f32,
+    input_norm:  Option<&[H] NW>,
+    qkv_weight:  &[(2 * NK + NV) * W, H] QW,
+    gate_weight: &[NV * W, H] GW,
+    alpha_weight: &[NV, H] AW,
+    beta_weight: &[NV, H] BW,
+    qkv_bound:   witness Option<&[H / 32] f32>,
+    gate_bound:  witness Option<&[H / 32] f32>,
+    eps:         f32,
+    out:         &mut [M, (2 * NK + NV) * W + NV * W + 2 * NV] A,
+) where H % 32 == 0,
+        (input_norm.is_some() && PT == 1) || (input_norm.is_none() && PT >= 1) {
+    let x: [M, H] A = par for (row, col) in (0..M, 0..H) {
+        if let Some(n) = input_norm {
+            let sq: f32 = reduce(Sum) for k in 0..H {
+                let v = hidden[row, 0, k];
+                v * v
+            };
+            A(hidden[row, 0, col] * rsqrt(sq / f32(H) + eps) * f32(n[col]))
+        } else {
+            let summed: f32 = reduce(Sum) for part in 0..PT {
+                hidden[row, part, col]
+            };
+            A(summed)
+        }
+    };
+
+    par for (row, col) in (0..M, 0..(2 * NK + NV) * W) {
+        let sum: f32 = contract for k in 0..H { (x[row, k], qkv_weight[col, k]) };
+        out[row, col] = A(sum);
+    }
+
+    par for (row, col) in (0..M, 0..NV * W) {
+        let sum: f32 = contract for k in 0..H { (x[row, k], gate_weight[col, k]) };
+        out[row, (2 * NK + NV) * W + col] = A(sum);
+    }
+
+    par for (row, head) in (0..M, 0..NV) {
+        let a_sum: f32 = contract for k in 0..H { (x[row, k], alpha_weight[head, k]) };
+        let b_sum: f32 = contract for k in 0..H { (x[row, k], beta_weight[head, k]) };
+        out[row, (2 * NK + NV) * W + NV * W + head] = A(a_sum);
+        out[row, (2 * NK + NV) * W + NV * W + NV + head] = A(b_sum);
+    }
+}
+
+fn gated_delta<
+    dim M, dim B, dim S, dim NK, dim NV, dim W, dim C, dim T,
+    const GROUPED: bool, const GATE_FN: GateFunction,
+    A: Float, RN: Float,
+>(
+    projection:     &[M, (2 * NK + NV) * W + NV * W + 2 * NV] A,
+    convolution:    &[(2 * NK + NV) * W, C] f32,
+    rate:           &[NV] f32,
+    time_bias:      &[NV] f32,
+    recurrent_norm: &[W] RN,
+    segments:       &[B] Range<M>,
+    stop:           &[B] Index<M + 1>,
+    previous_bank:  &[B] Index<S>,
+    previous_tape:  &[B] Index<T + 1>,
+    following_bank: &[B] Index<S>,
+    window:         &mut [S, C - 1 + T, (2 * NK + NV) * W] A @ Slab(slab_banks),
+    delta:          &mut [S, NV, W, W] f32 @ Slab(slab_banks),
+    tape:           &mut [S, T, NV * W + NK * W + NV] f32 @ Slab(slab_banks),
+    norm_eps:       f32,
+    eps:            f32,
+    slab_banks:     u32,
+    out:            &mut [M, NV, W] A,
+) where disjoint_segments(segments),
+        unique_present(following_bank),
+        disjoint_values(previous_bank, following_bank),
+        NV % NK == 0,
+        W % 32 == 0 {
+    let convolved: [M, 2 * NK + NV, W] f32 = par for (slot, ch) in (0..B, 0..(2 * NK + NV) * W) {
+        let src = previous_bank[slot];
+        let taped = previous_tape[slot];
+        let dst = following_bank[slot];
+        let seg = segments[slot];
+        let pub_len = min(stop[slot], seg.len());
+
+        for (local, row) in seg.enumerate() {
+            let tap_sum: f32 = reduce(Sum) for tap in 0..C {
+                let raw = if local + tap < C - 1 {
+                    f32(window[src, taped + local + tap, ch])
+                } else {
+                    f32(projection[seg.start + local + tap - (C - 1), ch])
+                };
+                convolution[ch, tap] * raw
+            };
+            let act = tap_sum / (1.0 + exp(-tap_sum));
+            convolved[row, ch / W, ch % W] = act;
+        }
+
+        for tap in 0..(C - 1 + T) {
+            if tap < C - 1 || pub_len + tap - (C - 1) < seg.len() {
+                window[dst, tap, ch] = if pub_len + tap < C - 1 {
+                    window[src, taped + pub_len + tap, ch]
+                } else {
+                    projection[seg.start + pub_len + tap - (C - 1), ch]
+                };
+            }
+        }
+    };
+
+    publish(window);
+
+    par for (slot, vh) in (0..B, 0..NV) {
+        let kh = if GROUPED { vh / (NV / NK) } else { vh % NK };
+        let src = previous_bank[slot];
+        let dst = following_bank[slot];
+
+        let s0: [W, W] f32 = scan(HouseholderDelta, init = delta[src, vh, .., ..])
+            for j in 0..previous_tape[slot]
+        {
+            let (u_j, k_j, d_j) = unpack_tape(tape[src, j, ..], vh, kh);
+            delta_replay_step(d_j, u_j, k_j)
+        };
+
+        let split = min(stop[slot], segments[slot].len());
+        let (prefix, suffix) = segments[slot].split_at(split);
+
+        let (s_pub, prefix_out) = scan(HouseholderDelta, init = s0)
+            for row in prefix
+        {
+            let q = l2_norm_scaled(convolved[row, kh, ..], norm_eps, rsqrt(f32(W)));
+            let k = l2_norm(convolved[row, NK + kh, ..], norm_eps);
+            let v = convolved[row, 2 * NK + vh, ..];
+            let alpha = f32(projection[row, (2 * NK + NV) * W + NV * W + vh]);
+            let b_in = f32(projection[row, (2 * NK + NV) * W + NV * W + NV + vh]);
+            let b = 1.0 / (1.0 + exp(-b_in));
+            let shifted = alpha + time_bias[vh];
+            let d = exp(rate[vh] * (max(shifted, 0.0) + log(1.0 + exp(-abs(shifted)))));
+            householder_step(d, b, q, k, v)
+        };
+        delta[dst, vh, .., ..] = s_pub;
+
+        let (_, suffix_out) = scan(HouseholderDelta, init = s_pub)
+            for row in suffix
+        {
+            let q = l2_norm_scaled(convolved[row, kh, ..], norm_eps, rsqrt(f32(W)));
+            let k = l2_norm(convolved[row, NK + kh, ..], norm_eps);
+            let v = convolved[row, 2 * NK + vh, ..];
+            let alpha = f32(projection[row, (2 * NK + NV) * W + NV * W + vh]);
+            let b_in = f32(projection[row, (2 * NK + NV) * W + NV * W + NV + vh]);
+            let b = 1.0 / (1.0 + exp(-b_in));
+            let shifted = alpha + time_bias[vh];
+            let d = exp(rate[vh] * (max(shifted, 0.0) + log(1.0 + exp(-abs(shifted)))));
+            householder_step_taped(d, b, q, k, v, tape[dst, .., ..], vh, kh)
+        };
+
+        for (row, mixed) in chain(prefix.zip(prefix_out), suffix.zip(suffix_out)) {
+            let y_a = A(mixed);
+            let inv = rsqrt((reduce(Sum) for c in 0..W { f32(y_a[c]) * f32(y_a[c]) }) / f32(W) + eps);
+            for c in 0..W {
+                let n = A(f32(y_a[c]) * inv * f32(recurrent_norm[c]));
+                let z = f32(projection[row, (2 * NK + NV) * W + vh * W + c]);
+                let g = match GATE_FN {
+                    GateFunction::Silu    => A(z / (1.0 + exp(-z))),
+                    GateFunction::Sigmoid => A(1.0 / (1.0 + exp(-z))),
+                };
+                out[row, vh, c] = A(f32(n) * f32(g));
+            }
+        }
+    }
+}
+
+fn kimi_delta<
+    dim M, dim B, dim S, dim NK, dim NV, dim W, dim C, dim T,
+    const GROUPED: bool, const GATE_FN: GateFunction,
+    A: Float, RN: Float,
+>(
+    projection:     &[M, (2 * NK + NV) * W] A,
+    beta:           &[M, NV] A,
+    gate:           &[M, NV, W] A,
+    decay:          &[M, NV, W] A,
+    convolution:    &[(2 * NK + NV) * W, C] f32,
+    rate:           &[NV] f32,
+    time_bias:      &[NV, W] f32,
+    recurrent_norm: &[W] RN,
+    segments:       &[B] Range<M>,
+    stop:           &[B] Index<M + 1>,
+    previous_bank:  &[B] Index<S>,
+    previous_tape:  &[B] Index<T + 1>,
+    following_bank: &[B] Index<S>,
+    window:         &mut [S, C - 1 + T, (2 * NK + NV) * W] A @ Slab(slab_banks),
+    delta:          &mut [S, NV, W, W] f32 @ Slab(slab_banks),
+    tape:           &mut [S, T, 2 * NV * W + NK * W] f32 @ Slab(slab_banks),
+    norm_eps:       f32,
+    eps:            f32,
+    decay_lower:    f32,
+    slab_banks:     u32,
+    out:            &mut [M, NV, W] A,
+) where disjoint_segments(segments),
+        unique_present(following_bank),
+        disjoint_values(previous_bank, following_bank),
+        NV % NK == 0,
+        W % 32 == 0 {
+    let convolved: [M, 2 * NK + NV, W] f32 = par for (slot, ch) in (0..B, 0..(2 * NK + NV) * W) {
+        let src = previous_bank[slot];
+        let taped = previous_tape[slot];
+        let dst = following_bank[slot];
+        let seg = segments[slot];
+        let pub_len = min(stop[slot], seg.len());
+
+        for (local, row) in seg.enumerate() {
+            let tap_sum: f32 = reduce(Sum) for tap in 0..C {
+                let raw = if local + tap < C - 1 {
+                    f32(window[src, taped + local + tap, ch])
+                } else {
+                    f32(projection[seg.start + local + tap - (C - 1), ch])
+                };
+                convolution[ch, tap] * raw
+            };
+            convolved[row, ch / W, ch % W] = tap_sum / (1.0 + exp(-tap_sum));
+        }
+
+        for tap in 0..(C - 1 + T) {
+            if tap < C - 1 || pub_len + tap - (C - 1) < seg.len() {
+                window[dst, tap, ch] = if pub_len + tap < C - 1 {
+                    window[src, taped + pub_len + tap, ch]
+                } else {
+                    projection[seg.start + pub_len + tap - (C - 1), ch]
+                };
+            }
+        }
+    };
+
+    publish(window);
+
+    par for (slot, vh) in (0..B, 0..NV) {
+        let kh = if GROUPED { vh / (NV / NK) } else { vh % NK };
+        let src = previous_bank[slot];
+        let dst = following_bank[slot];
+
+        let s0: [W, W] f32 = scan(KimiDelta, init = delta[src, vh, .., ..])
+            for j in 0..previous_tape[slot]
+        {
+            let (u_j, k_j, d_j) = unpack_kimi_tape(tape[src, j, ..], vh, kh);
+            kimi_replay_step(d_j, u_j, k_j)
+        };
+
+        let split = min(stop[slot], segments[slot].len());
+        let (prefix, suffix) = segments[slot].split_at(split);
+
+        let (s_pub, prefix_out) = scan(KimiDelta, init = s0)
+            for row in prefix
+        {
+            let q = l2_norm_scaled(convolved[row, kh, ..], norm_eps, rsqrt(f32(W)));
+            let k = l2_norm(convolved[row, NK + kh, ..], norm_eps);
+            let v = convolved[row, 2 * NK + vh, ..];
+            let b = 1.0 / (1.0 + exp(-f32(beta[row, vh])));
+            let d: [W] f32 = par for c in 0..W {
+                let shifted = f32(decay[row, vh, c]) + time_bias[vh, c];
+                exp(decay_lower / (1.0 + exp(rate[vh] * shifted)))
+            };
+            kimi_step(d, b, q, k, v)
+        };
+        delta[dst, vh, .., ..] = s_pub;
+
+        let (_, suffix_out) = scan(KimiDelta, init = s_pub)
+            for row in suffix
+        {
+            let q = l2_norm_scaled(convolved[row, kh, ..], norm_eps, rsqrt(f32(W)));
+            let k = l2_norm(convolved[row, NK + kh, ..], norm_eps);
+            let v = convolved[row, 2 * NK + vh, ..];
+            let b = 1.0 / (1.0 + exp(-f32(beta[row, vh])));
+            let d: [W] f32 = par for c in 0..W {
+                let shifted = f32(decay[row, vh, c]) + time_bias[vh, c];
+                exp(decay_lower / (1.0 + exp(rate[vh] * shifted)))
+            };
+            kimi_step_taped(d, b, q, k, v, tape[dst, .., ..], vh, kh)
+        };
+
+        for (row, mixed) in chain(prefix.zip(prefix_out), suffix.zip(suffix_out)) {
+            let y_a = A(mixed);
+            let inv = rsqrt((reduce(Sum) for c in 0..W { f32(y_a[c]) * f32(y_a[c]) }) / f32(W) + eps);
+            for c in 0..W {
+                let n = A(f32(y_a[c]) * inv * f32(recurrent_norm[c]));
+                let z = f32(gate[row, vh, c]);
+                let g = match GATE_FN {
+                    GateFunction::Silu    => A(z / (1.0 + exp(-z))),
+                    GateFunction::Sigmoid => A(1.0 / (1.0 + exp(-z))),
+                };
+                out[row, vh, c] = A(f32(n) * f32(g));
+            }
+        }
+    }
+}

@@ -1,0 +1,77 @@
+// Dense projections over activation rows.
+//
+// `project_rows` projects G independent groups of K columns through G blocks of N weight rows.
+// `project_segments` fuses 2-way, 3-way, or 4-way projections sharing the same input rows.
+
+fn project_rows<
+    dim M, dim G, dim K, dim N,
+    A: Float, W: Numeric, Y: Float,
+>(
+    source:       &[M, G, K] A,
+    weight:       &[G, N, K] W,
+    weight_scale: Option<&[1] f32>,
+    weight_bound: witness Option<&[K / 32] f32>,
+    out:          &mut [M, G, N] Y,
+) where G >= 1,
+        K % 32 == 0 {
+    par for (row, group, col) in (0..M, 0..G, 0..N) {
+        let raw: f32 = contract for k in 0..K { (source[row, group, k], weight[group, col, k]) };
+        let scaled = if let Some(s) = weight_scale { raw * s[0] } else { raw };
+        out[row, group, col] = Y(scaled);
+    }
+}
+
+fn project_segments<
+    dim M, dim K, dim N0, dim N1, dim N2, dim N3,
+    A: Float, W0: Numeric, W1: Numeric, W2: Numeric, W3: Numeric, Y: Float,
+>(
+    source:   &[M, K] A,
+    w0:       &[N0, K] W0,
+    w1:       &[N1, K] W1,
+    w2:       Option<&[N2, K] W2>,
+    w3:       Option<&[N3, K] W3>,
+    w0_scale: Option<&[1] f32>,
+    w1_scale: Option<&[1] f32>,
+    w2_scale: Option<&[1] f32>,
+    w3_scale: Option<&[1] f32>,
+    w0_bound: witness Option<&[K / 32] f32>,
+    w1_bound: witness Option<&[K / 32] f32>,
+    w2_bound: witness Option<&[K / 32] f32>,
+    w3_bound: witness Option<&[K / 32] f32>,
+    y0:       &mut [M, N0] Y,
+    y1:       &mut [M, N1] Y,
+    y2:       Option<&mut [M, N2] Y>,
+    y3:       Option<&mut [M, N3] Y>,
+) where N0 >= 1,
+        N1 >= 1,
+        K % 32 == 0,
+        w2.is_some() == y2.is_some(),
+        w3.is_some() == y3.is_some() {
+    par for (row, col) in (0..M, 0..N0) {
+        let raw: f32 = contract for k in 0..K { (source[row, k], w0[col, k]) };
+        let scaled = if let Some(s) = w0_scale { raw * s[0] } else { raw };
+        y0[row, col] = Y(scaled);
+    }
+
+    par for (row, col) in (0..M, 0..N1) {
+        let raw: f32 = contract for k in 0..K { (source[row, k], w1[col, k]) };
+        let scaled = if let Some(s) = w1_scale { raw * s[0] } else { raw };
+        y1[row, col] = Y(scaled);
+    }
+
+    if let (Some(w2_v), Some(y2_v)) = (w2, y2) {
+        par for (row, col) in (0..M, 0..N2) {
+            let raw: f32 = contract for k in 0..K { (source[row, k], w2_v[col, k]) };
+            let scaled = if let Some(s) = w2_scale { raw * s[0] } else { raw };
+            y2_v[row, col] = Y(scaled);
+        }
+    }
+
+    if let (Some(w3_v), Some(y3_v)) = (w3, y3) {
+        par for (row, col) in (0..M, 0..N3) {
+            let raw: f32 = contract for k in 0..K { (source[row, k], w3_v[col, k]) };
+            let scaled = if let Some(s) = w3_scale { raw * s[0] } else { raw };
+            y3_v[row, col] = Y(scaled);
+        }
+    }
+}

@@ -756,7 +756,7 @@ pub struct NativeLaunchDecl {
     pub span: Span,
 }
 
-/// `fn name[shape](params) [-> result] [requires capability] [where pred]: body`
+/// `fn name[shape](params) [-> result] [requires capability] [records (port, ...)] [where pred]: body`
 #[derive(Clone, Debug, PartialEq)]
 pub struct FnDecl {
     pub signature: Signature,
@@ -764,6 +764,10 @@ pub struct FnDecl {
     /// Capability namespaces named by the declaration; a portable function
     /// requires none, and the resolver rejects any.
     pub requires: Vec<CapabilityPath>,
+    /// Optional entry-level record ports (`records (port, ...)`) carried on the
+    /// logical contract so 4-layer lowering and runtime binding do not consult
+    /// legacy `native` declarations.
+    pub records: Vec<NativeRecordDecl>,
     pub body: Block,
     pub span: Span,
 }
@@ -831,7 +835,7 @@ pub enum TypeKind {
     Void,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum ShapedHead {
     /// Owned logical tensor.
     Tensor,
@@ -851,12 +855,17 @@ pub enum ShapedHead {
     /// kernel; one whose devices do not ends the submission before the
     /// launch and resumes it on the host's signal).
     AwaitTensor { write: bool },
-    /// A slab port (`&slab tensor`, `&slab mut tensor`): a shared or
-    /// (`write`) mutable borrow whose binding is a slab view, its rows held
-    /// by the slabs its address table names. Its natives reach its rows
-    /// through that table, so it binds no other storage
-    /// ([`crate::entry::PortBinding::Slab`]).
-    SlabTensor { write: bool },
+    /// A slab port (`&slab tensor`, `&slab mut tensor`, or `&slab(rows_param)
+    /// [mut] tensor`): a shared or (`write`) mutable borrow whose binding is a
+    /// slab view, its rows held by the slabs its address table names. Its
+    /// natives reach its rows through that table, so it binds no other storage
+    /// ([`crate::entry::PortBinding::Slab`]). When `rows_per_slab` is `Some`,
+    /// it names the `u32` scalar parameter of the same entry supplying the
+    /// runtime `rows_per_slab` count.
+    SlabTensor {
+        write: bool,
+        rows_per_slab: Option<Ident>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq)]

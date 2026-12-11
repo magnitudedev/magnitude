@@ -1,0 +1,496 @@
+// Attention operator family & declarative multi-plane KV codecs (Seismic v2).
+//
+// One polymorphic `attention_kv` and `attention_append` cover BOTH dense
+// (`f16` / `bf16`) and quantized multi-plane (`AffineK8` / `AffineV4`) KV
+// histories, and both decode and prefill workloads — deleting >1,800 lines
+// of v1 backend `native` blocks and duplicated k8v4 reference code.
+
+struct AffineCoeff {
+    scale: f16,
+    zero:  f16,
+}
+
+// 8-bit affine per-32-element group KV key representation (4 codes / u32).
+repr AffineK8: Numeric {
+    group = 32;
+    plane codes:  [8] u32;
+    plane coeffs: AffineCoeff;
+
+    fn decode(self) -> [32] f32 {
+        let s = f32(self.coeffs.scale);
+        let z = f32(self.coeffs.zero);
+        par for i in 0..32 {
+            let byte = (self.codes[i / 4] >> ((i % 4) * 8)) & 0xffu32;
+            f32(byte) * s + z
+        }
+    }
+
+    fn encode(x: [32] f32) -> Self {
+        let lo: f32 = reduce(Min) for i in 0..32 { x[i] };
+        let hi: f32 = reduce(Max) for i in 0..32 { x[i] };
+        let scale = f16((hi - lo) / 255.0);
+        let zero  = f16(lo);
+        let inv   = if f32(scale) > 0.0 { 1.0 / f32(scale) } else { 0.0 };
+        let codes: [8] u32 = par for w in 0..8 {
+            reduce(BitOr) for b in 0..4 {
+                let q = u32(clamp(round((x[w * 4 + b] - f32(zero)) * inv), 0.0, 255.0));
+                q << (b * 8)
+            }
+        };
+        Self { codes, coeffs: AffineCoeff { scale, zero } }
+    }
+}
+
+// 4-bit affine per-32-element group KV value representation (8 codes / u32).
+repr AffineV4: Numeric {
+    group = 32;
+    plane codes:  [4] u32;
+    plane coeffs: AffineCoeff;
+
+    fn decode(self) -> [32] f32 {
+        let s = f32(self.coeffs.scale);
+        let z = f32(self.coeffs.zero);
+        par for i in 0..32 {
+            let nibble = (self.codes[i / 8] >> ((i % 8) * 4)) & 0xfu32;
+            f32(nibble) * s + z
+        }
+    }
+
+    fn encode(x: [32] f32) -> Self {
+        let lo: f32 = reduce(Min) for i in 0..32 { x[i] };
+        let hi: f32 = reduce(Max) for i in 0..32 { x[i] };
+        let scale = f16((hi - lo) / 15.0);
+        let zero  = f16(lo);
+        let inv   = if f32(scale) > 0.0 { 1.0 / f32(scale) } else { 0.0 };
+        let codes: [4] u32 = par for w in 0..4 {
+            reduce(BitOr) for b in 0..8 {
+                let q = u32(clamp(round((x[w * 8 + b] - f32(zero)) * inv), 0.0, 15.0));
+                q << (b * 4)
+            }
+        };
+        Self { codes, coeffs: AffineCoeff { scale, zero } }
+    }
+}
+
+enum RotaryLayout { HalfSplit, Adjacent }
+enum RotaryPlacement { Leading, Trailing }
+enum GateFunction { Sigmoid, Softplus }
+enum ProjectMode { Full, DraftHistoryOnly }
+
+// Segmented Q | Gate | K | V | IndexerQ | IndexerK projection with RMSNorm
+// prologue over the F32 residual stream.
+fn attention_project<
+    dim M, dim D, dim Q, dim GR, dim K, dim V, dim IQ, dim IK,
+    const MODE: ProjectMode,
+    A: Float, NW: Float, Y: Float, IY: Float,
+    QW: Numeric, GW: Numeric, KW: Numeric, VW: Numeric, IQW: Numeric, IKW: Numeric,
+>(
+    hidden:               &[M, D] f32,
+    input_norm:           Option<&[D] NW>,
+    query_weight:         Option<&[Q, D] QW>,
+    gate_weight:          Option<&[GR, D] GW>,
+    key_weight:           Option<&[K, D] KW>,
+    value_weight:         Option<&[V, D] VW>,
+    indexer_query_weight: Option<&[IQ, D] IQW>,
+    indexer_key_weight:   Option<&[IK, D] IKW>,
+    query_scale:          Option<&[1] f32>,
+    gate_scale:           Option<&[1] f32>,
+    key_scale:            Option<&[1] f32>,
+    value_scale:          Option<&[1] f32>,
+    query_bound:          witness Option<&[D / 32] f32>,
+    gate_bound:           witness Option<&[D / 32] f32>,
+    key_bound:            witness Option<&[D / 32] f32>,
+    value_bound:          witness Option<&[D / 32] f32>,
+    eps:                  f32,
+    query_out:            Option<&mut [M, Q] Y>,
+    gate_out:             Option<&mut [M, GR] Y>,
+    key_out:              Option<&mut [M, K] Y>,
+    value_out:            Option<&mut [M, V] Y>,
+    indexer_query_out:    Option<&mut [M, IQ] Y>,
+    indexer_key_out:      Option<&mut [M, IK] IY>,
+) where D % 32 == 0 {
+    let x: [M, D] A = par for (row, col) in (0..M, 0..D) {
+        let r = hidden[row, col];
+        if let Some(n) = input_norm {
+            let sq: f32 = reduce(Sum) for k in 0..D {
+                let v = hidden[row, k];
+                v * v
+            };
+            A(r * rsqrt(sq / f32(D) + eps) * f32(n[col]))
+        } else {
+            A(r)
+        }
+    };
+
+    if let (Some(qw), Some(qo)) = (query_weight, query_out) {
+        par for (row, col) in (0..M, 0..Q) {
+            qo[row, col] = match MODE {
+                ProjectMode::Full => {
+                    let raw: f32 = contract for k in 0..D { (x[row, k], qw[col, k]) };
+                    let s = if let Some(sc) = query_scale { raw * sc[0] } else { raw };
+                    Y(s)
+                }
+                ProjectMode::DraftHistoryOnly => Y(0.0),
+            };
+        }
+    }
+
+    if let (Some(gw), Some(go)) = (gate_weight, gate_out) {
+        par for (row, col) in (0..M, 0..GR) {
+            go[row, col] = match MODE {
+                ProjectMode::Full => {
+                    let raw: f32 = contract for k in 0..D { (x[row, k], gw[col, k]) };
+                    let s = if let Some(sc) = gate_scale { raw * sc[0] } else { raw };
+                    Y(s)
+                }
+                ProjectMode::DraftHistoryOnly => Y(0.0),
+            };
+        }
+    }
+
+    if let (Some(kw), Some(ko)) = (key_weight, key_out) {
+        par for (row, col) in (0..M, 0..K) {
+            let raw: f32 = contract for k in 0..D { (x[row, k], kw[col, k]) };
+            let s = if let Some(sc) = key_scale { raw * sc[0] } else { raw };
+            ko[row, col] = Y(s);
+        }
+    }
+
+    if let (Some(vw), Some(vo)) = (value_weight, value_out) {
+        par for (row, col) in (0..M, 0..V) {
+            let raw: f32 = contract for k in 0..D { (x[row, k], vw[col, k]) };
+            let s = if let Some(sc) = value_scale { raw * sc[0] } else { raw };
+            vo[row, col] = Y(s);
+        }
+    }
+
+    if let (Some(iqw), Some(iqo)) = (indexer_query_weight, indexer_query_out) {
+        par for (row, col) in (0..M, 0..IQ) {
+            let raw: f32 = contract for k in 0..D { (x[row, k], iqw[col, k]) };
+            iqo[row, col] = Y(raw);
+        }
+    }
+
+    if let (Some(ikw), Some(iko)) = (indexer_key_weight, indexer_key_out) {
+        par for (row, col) in (0..M, 0..IK) {
+            let raw: f32 = contract for k in 0..D { (x[row, k], ikw[col, k]) };
+            iko[row, col] = IY(raw);
+        }
+    }
+}
+
+// Output projection of Q gated attention heads plus F32 residual stream.
+fn attention_output<
+    dim M, dim D, dim Q, dim W,
+    const UNROUNDED: bool,
+    A: Float, OW: Numeric,
+>(
+    hidden:        &[M, D] f32,
+    gated:         &[M, Q, W] A,
+    output_weight: &[D, Q * W] OW,
+    output_scale:  Option<&[1] f32>,
+    output_bound:  witness Option<&[(Q * W) / 32] f32>,
+    out:           &mut [M, D] f32,
+) where (Q * W) % 32 == 0 {
+    par for (row, col) in (0..M, 0..D) {
+        let summed: f32 = contract for (h, c) in (0..Q, 0..W) {
+            (gated[row, h, c], output_weight[col, h * W + c])
+        };
+        let scaled = if let Some(s) = output_scale { summed * s[0] } else { summed };
+        let delta  = if UNROUNDED { scaled } else { f32(A(scaled)) };
+        out[row, col] = hidden[row, col] + delta;
+    }
+}
+
+// Unified polymorphic attention over dense (`f16`/`bf16`) or multi-plane
+// (`AffineK8`/`AffineV4`) KV history, covering decode, prefill, WorkList
+// block selection, index-list picks, sinks, rotary, and output gating.
+fn attention_kv<
+    dim M, dim T, dim KV, dim G, dim P, dim S, dim U, dim R, dim B, dim KS, dim TS,
+    const ROTARY_LAYOUT: RotaryLayout,
+    const ROTARY_PLACEMENT: RotaryPlacement,
+    const OUTPUT_ROTARY: bool,
+    const STORED_KEY_VALUE: bool,
+    const KEY_ROUNDING: bool,
+    const GATE_FN: GateFunction,
+    A: Float, K: Numeric, V: Numeric,
+>(
+    q:                  &[M, KV, G, 2 * P + S] A,
+    gate:               Option<&[M, KV, G, U] A>,
+    fresh_k:            Option<&[M, KV, 2 * P + S] A>,
+    fresh_v:            Option<&[M, KV, 2 * P + S] A>,
+    query_norm:         Option<&[2 * P + S] f32>,
+    key_norm:           Option<&[2 * P + S] f32>,
+    value_norm:         Option<&[2 * P + S] f32>,
+    sinks:              Option<&[KV, G] f32>,
+    rotary_components:  &[P] Index<4>,
+    rotary_frequencies: &[P] f32,
+    rotary_amplitudes:  &[P] f32,
+    coordinates:        &[M, 4] i32,
+    visible:            &[M, R] Range<T>,
+    fresh:              &[M] Range<M>,
+    selection:          Option<&[M, B] u32>,
+    selected_rows:      Option<&[M, KS] Option<Index<TS>>>,
+    selected:           Option<&[TS, KV, 2 * P + S] A @ Slab(selected_slab_rows)>,
+    destinations:       &[M] Option<Index<T>>,
+    history_k:          &mut [T, KV, 2 * P + S] K @ Slab(slab_rows),
+    history_v:          Option<&mut [T, KV, 2 * P + S] V @ Slab(slab_rows)>,
+    slab_rows:          u32,
+    selected_slab_rows: u32,
+    block_rows:         u32,
+    eps:                f32,
+    scale:              f32,
+    out:                &mut [M, KV, G, 2 * P + S] A,
+) where (2 * P + S) % 32 == 0,
+        block_rows > 0,
+        unique_present(destinations),
+        selection.is_none() || selection_capacity(visible, fresh, block_rows, B * 32) {
+    let w = 2 * P + S;
+
+    if let Some(fk) = fresh_k {
+        par for (row, kv) in (0..M, 0..KV) {
+            if let Some(dst) = destinations[row] {
+                let k_prep = prepare_head<ROTARY_LAYOUT, ROTARY_PLACEMENT, KEY_ROUNDING>(
+                    fk[row, kv, ..], key_norm, coordinates[row, ..],
+                    rotary_components, rotary_frequencies, rotary_amplitudes, eps,
+                );
+                history_k[dst, kv, ..] = encode<K>(k_prep);
+                if let (Some(fv), Some(hv)) = (fresh_v, history_v) {
+                    if !STORED_KEY_VALUE {
+                        let v_prep = norm_head(fv[row, kv, ..], value_norm, eps);
+                        hv[dst, kv, ..] = encode<V>(v_prep);
+                    }
+                }
+            }
+        }
+    }
+
+    publish(history_k, history_v);
+
+    par for (row, kv, g) in (0..M, 0..KV, 0..G) {
+        let qh = prepare_head<ROTARY_LAYOUT, ROTARY_PLACEMENT, false>(
+            q[row, kv, g, ..], query_norm, coordinates[row, ..],
+            rotary_components, rotary_frequencies, rotary_amplitudes, eps,
+        );
+
+        let (m, l, acc, ok): (f32, f32, [2 * P + S] f32, bool) = reduce(OnlineSoftmax)
+            for (ordinal, src) in chain(visible[row, ..].flatten(), fresh[row]).enumerate()
+        {
+            let active = if let Some(sel) = selection {
+                let blk = ordinal / block_rows;
+                ((sel[row, blk / 32] >> (blk % 32)) & 1u32) != 0u32
+            } else {
+                true
+            };
+
+            if active {
+                let (k_vec, v_vec) = match src {
+                    Chain::Left(t) => {
+                        let kv_k = history_k[t, kv, ..];
+                        let kv_v = if STORED_KEY_VALUE {
+                            kv_k
+                        } else {
+                            history_v.unwrap()[t, kv, ..]
+                        };
+                        (kv_k, kv_v)
+                    }
+                    Chain::Right(f) => {
+                        let fk_vec = encode<K>(fresh_k.unwrap()[f, kv, ..]);
+                        let fv_vec = if STORED_KEY_VALUE {
+                            fk_vec
+                        } else {
+                            encode<V>(fresh_v.unwrap()[f, kv, ..])
+                        };
+                        (fk_vec, fv_vec)
+                    }
+                };
+                let dot: f32 = contract for c in 0..w { (qh[c], k_vec[c]) };
+                online_softmax_term(dot * scale, v_vec)
+            } else {
+                online_softmax_identity()
+            }
+        };
+
+        let denom = if let Some(s) = sinks { softmax_sink(m, l, s[kv, g]) } else { l };
+        let attended: [2 * P + S] f32 = par for c in 0..w {
+            if ok { acc[c] / max(denom, 1e-30) } else { 0.0 }
+        };
+        let rotated: [2 * P + S] f32 = if OUTPUT_ROTARY {
+            rotate_head<ROTARY_LAYOUT, ROTARY_PLACEMENT>(
+                attended, coordinates[row, ..], rotary_components,
+                rotary_frequencies, rotary_amplitudes, -1.0,
+            )
+        } else {
+            attended
+        };
+
+        par for c in 0..w {
+            let val = if let Some(gt) = gate {
+                let gv = f32(gt[row, kv, g, c % U]);
+                match GATE_FN {
+                    GateFunction::Sigmoid  => rotated[c] / (1.0 + exp(-gv)),
+                    GateFunction::Softplus => rotated[c] * (max(gv, 0.0) + log(1.0 + exp(-abs(gv)))),
+                }
+            } else {
+                rotated[c]
+            };
+            out[row, kv, g, c] = A(val);
+        }
+    }
+}
+
+// Standalone KV history append, polymorphic over dense (`f16`/`bf16`) and
+// multi-plane (`AffineK8`/`AffineV4`) history representations.
+fn attention_append<
+    dim M, dim T, dim KV, dim P, dim S,
+    const ROTARY_LAYOUT: RotaryLayout,
+    const ROTARY_PLACEMENT: RotaryPlacement,
+    const STORED_KEY_VALUE: bool,
+    const KEY_ROUNDING: bool,
+    A: Float, K: Numeric, V: Numeric,
+>(
+    fresh_k:            &[M, KV, 2 * P + S] A,
+    fresh_v:            Option<&[M, KV, 2 * P + S] A>,
+    key_norm:           Option<&[2 * P + S] f32>,
+    value_norm:         Option<&[2 * P + S] f32>,
+    rotary_components:  &[P] Index<4>,
+    rotary_frequencies: &[P] f32,
+    rotary_amplitudes:  &[P] f32,
+    coordinates:        &[M, 4] i32,
+    destinations:       &[M] Option<Index<T>>,
+    history_k:          &mut [T, KV, 2 * P + S] K @ Slab(slab_rows),
+    history_v:          Option<&mut [T, KV, 2 * P + S] V @ Slab(slab_rows)>,
+    slab_rows:          u32,
+    eps:                f32,
+) where (2 * P + S) % 32 == 0, unique_present(destinations) {
+    par for (row, kv) in (0..M, 0..KV) {
+        if let Some(dst) = destinations[row] {
+            let k_prep = prepare_head<ROTARY_LAYOUT, ROTARY_PLACEMENT, KEY_ROUNDING>(
+                fresh_k[row, kv, ..], key_norm, coordinates[row, ..],
+                rotary_components, rotary_frequencies, rotary_amplitudes, eps,
+            );
+            history_k[dst, kv, ..] = encode<K>(k_prep);
+            if let (Some(fv), Some(hv)) = (fresh_v, history_v) {
+                if !STORED_KEY_VALUE {
+                    let v_prep = norm_head(fv[row, kv, ..], value_norm, eps);
+                    hv[dst, kv, ..] = encode<V>(v_prep);
+                }
+            }
+        }
+    }
+}
+
+// Per-head L2 norm clip with optional channel scale and log-position tau.
+fn head_l2_clip<dim M, dim H, dim W, dim SC, A: Float, Y: Float>(
+    x:           &[M, H, W] A,
+    scale:       Option<&[SC, W] f32>,
+    coordinates: &[M, 4] i32,
+    threshold:   f32,
+    eps:         f32,
+    log_floor:   f32,
+    log_alpha:   f32,
+    out:         &mut [M, H, W] Y,
+) where SC == 1 || SC == H {
+    par for (row, head) in (0..M, 0..H) {
+        let tau = if log_alpha != 0.0 {
+            let ratio = (f32(coordinates[row, 0]) + 1.0) / log_floor;
+            1.0 + log_alpha * log(max(1.0, ratio))
+        } else {
+            1.0
+        };
+        let sq: f32 = reduce(Sum) for c in 0..W {
+            let raw = f32(x[row, head, c]);
+            let v = if let Some(sc) = scale { raw * sc[head % SC, c] } else { raw };
+            v * v
+        };
+        let factor = min(1.0, threshold / (sqrt(sq) + eps)) * tau;
+        par for c in 0..W {
+            let raw = f32(x[row, head, c]);
+            let v = if let Some(sc) = scale { raw * sc[head % SC, c] } else { raw };
+            out[row, head, c] = Y(v * factor);
+        }
+    }
+}
+
+// Attention with relative-position bias (either on-the-fly low-rank projection
+// or precomputed bias table), static/dynamic sinks, and optional output gate.
+fn attention_rel_bias<
+    dim M, dim T, dim KV, dim G, dim W, dim EXT, dim DR, dim RE, dim U, dim SK, dim R,
+    const GATE_FN: GateFunction,
+    A: Float,
+>(
+    query:        &[M, KV, G, W] A,
+    gate:         Option<&[M, KV, G, U] A>,
+    fresh_k:      &[M, KV, W] A,
+    fresh_v:      &[M, KV, W] A,
+    rel_bias:     Option<&[M, KV, G, EXT] f32>,
+    rel_query:    Option<&[M, KV, G, DR] A>,
+    rel_proj:     Option<&[RE, DR] A>,
+    sinks:        Option<&[SK, KV, G] f32>,
+    visible:      &[M, R] Range<T>,
+    fresh:        &[M] Range<M>,
+    destinations: &[M] Option<Index<T>>,
+    history_k:    &mut [T, KV, W] A @ Slab(slab_rows),
+    history_v:    &mut [T, KV, W] A @ Slab(slab_rows),
+    slab_rows:    u32,
+    scale:        f32,
+    out:          &mut [M, KV, G, W] A,
+) where W <= 256, SK == 1 || SK == M, unique_present(destinations) {
+    par for (row, kv) in (0..M, 0..KV) {
+        if let Some(dst) = destinations[row] {
+            history_k[dst, kv, ..] = fresh_k[row, kv, ..];
+            history_v[dst, kv, ..] = fresh_v[row, kv, ..];
+        }
+    }
+
+    publish(history_k, history_v);
+
+    par for (row, kv, g) in (0..M, 0..KV, 0..G) {
+        let total_vis: u32 = reduce(Sum) for sp in 0..R { visible[row, sp].len() };
+        let total_keys     = total_vis + fresh[row].len();
+        let qh             = query[row, kv, g, ..];
+
+        let (m, l, acc, ok): (f32, f32, [W] f32, bool) = reduce(OnlineSoftmax)
+            for (ordinal, src) in chain(visible[row, ..].flatten(), fresh[row]).enumerate()
+        {
+            let (k_vec, v_vec) = match src {
+                Chain::Left(t)  => (history_k[t, kv, ..], history_v[t, kv, ..]),
+                Chain::Right(f) => (fresh_k[f, kv, ..], fresh_v[f, kv, ..]),
+            };
+            let dot: f32 = contract for c in 0..W { (qh[c], k_vec[c]) };
+            let dist = (total_keys - 1) - ordinal;
+            let rb: f32 = if let (Some(rq), Some(rp)) = (rel_query, rel_proj) {
+                if dist < RE {
+                    contract for k in 0..DR { (rq[row, kv, g, k], rp[dist, k]) }
+                } else {
+                    0.0
+                }
+            } else if let Some(rt) = rel_bias {
+                if dist < EXT { rt[row, kv, g, dist] } else { 0.0 }
+            } else {
+                0.0
+            };
+            online_softmax_term(dot * scale + rb, v_vec)
+        };
+
+        let denom = if let Some(s) = sinks {
+            softmax_sink(m, l, s[row % SK, kv, g])
+        } else {
+            l
+        };
+
+        par for c in 0..W {
+            let base = if ok { acc[c] / max(denom, 1e-30) } else { 0.0 };
+            let val = if let Some(gt) = gate {
+                let gv = f32(gt[row, kv, g, c % U]);
+                match GATE_FN {
+                    GateFunction::Sigmoid  => base / (1.0 + exp(-gv)),
+                    GateFunction::Softplus => base * (max(gv, 0.0) + log(1.0 + exp(-abs(gv)))),
+                }
+            } else {
+                base
+            };
+            out[row, kv, g, c] = A(val);
+        }
+    }
+}

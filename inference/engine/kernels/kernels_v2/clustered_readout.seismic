@@ -1,0 +1,131 @@
+// Clustered readout & compact shortlist sampling (Seismic v2).
+//
+// Expands selected clusters into canonical vocabulary IDs, places compact
+// shortlist scores into full logits, or samples directly from a compact
+// shortlist with Philox4x32-10 Gumbel draws and softmax confidence.
+
+enum SampleStatus { Ok, NoCompeting, NonFinite }
+
+// Expand selected clusters into per-row canonical vocabulary IDs.
+fn cluster_token_rows<dim M, dim C, dim B, dim K, dim V>(
+    selected:    &[M, K] Option<Index<C>>,
+    token_order: &[C, B] Option<Index<V>>,
+    rows:        &mut [M, K * B] Option<Index<V>>,
+) {
+    par for (row, rank, offset) in (0..M, 0..K, 0..B) {
+        rows[row, rank * B + offset] = if let Some(cluster) = selected[row, rank] {
+            token_order[cluster, offset]
+        } else {
+            None
+        };
+    }
+}
+
+// Extract canonical vocabulary IDs from candidate pairs into a flat shortlist.
+fn shortlist_token_rows<dim M, dim K, dim V>(
+    selected: &[M, K] Option<Index<V>>,
+    rows:     &mut [M, K] Option<Index<V>>,
+) {
+    par for (row, rank) in (0..M, 0..K) {
+        rows[row, rank] = selected[row, rank];
+    }
+}
+
+// Place compact scores in canonical vocabulary order. Each row's present
+// tokens are unique by model permutation and distinct cluster selection.
+fn place_logits_rows<dim M, dim V, dim S>(
+    scores:     &[M, S] f32,
+    token_rows: &[M, S] Option<Index<V>>,
+    logits:     &mut [M, V] f32,
+) where unique_present(token_rows) {
+    par for (row, token) in (0..M, 0..V) {
+        logits[row, token] = -inf;
+    }
+
+    publish(logits);
+
+    par for (row, index) in (0..M, 0..S) {
+        if let Some(token) = token_rows[row, index] {
+            logits[row, token] = scores[row, index];
+        }
+    }
+}
+
+// Select a token and its softmax confidence directly from a row's compact
+// S-element shortlist, avoiding scattering into a [M, V] logits tensor.
+exact fn select_compact_rows<dim M, dim V, dim S>(
+    scores:     &[M, S] f32,
+    token_rows: &[M, S] Option<Index<V>>,
+    mask:       Option<&[M, (V + 31) / 32] u32>,
+    draws:      &[M, 6] u32,
+    tokens:     &mut [M] Option<Index<V>>,
+    status:     &mut [M] SampleStatus,
+    confidence: &mut [M] f32,
+) {
+    par for row in 0..M {
+        let use_gumbel = draws[row, 0] == 1u32;
+        let seed       = (draws[row, 1], draws[row, 2]);
+        let step       = (draws[row, 3], draws[row, 4], draws[row, 5]);
+
+        let (bad, max_logit, best) = reduce(
+            (bad: Or, max_logit: Max, best: ArgMaxTieLowest)
+        ) for col in 0..S {
+            if let Some(token) = token_rows[row, col] {
+                let value = scores[row, col];
+                let is_bad = value != value || value == inf;
+                let admitted = !is_bad && value > -inf && (
+                    if let Some(m) = mask {
+                        ((m[row, token / 32] >> (token % 32)) & 1u32) != 0u32
+                    } else {
+                        true
+                    }
+                );
+                let best_elem = if admitted {
+                    let cand = if use_gumbel {
+                        gumbel_candidate(value, seed, step, token)
+                    } else {
+                        exact_candidate(value)
+                    };
+                    Some((cand.bounded_score, token))
+                } else {
+                    None
+                };
+                (is_bad, value, best_elem)
+            } else {
+                (false, -inf, None)
+            }
+        };
+
+        if bad {
+            tokens[row]     = None;
+            status[row]     = SampleStatus::NonFinite;
+            confidence[row] = 0.0;
+        } else if let Some((_, winner)) = best {
+            let total: f32 = reduce(Sum) for col in 0..S {
+                if let Some(_) = token_rows[row, col] {
+                    exp(scores[row, col] - max_logit)
+                } else {
+                    0.0
+                }
+            };
+            let winner_logit: f32 = reduce(Max) for col in 0..S {
+                if let Some(tok) = token_rows[row, col] {
+                    if tok == winner { scores[row, col] } else { -inf }
+                } else {
+                    -inf
+                }
+            };
+            tokens[row]     = Some(winner);
+            status[row]     = SampleStatus::Ok;
+            confidence[row] = if total != 0.0 {
+                exp(winner_logit - max_logit) / total
+            } else {
+                0.0
+            };
+        } else {
+            tokens[row]     = None;
+            status[row]     = SampleStatus::NoCompeting;
+            confidence[row] = 0.0;
+        }
+    }
+}

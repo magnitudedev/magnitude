@@ -93,7 +93,9 @@ const STEP_GUESS_SHIFT(R) = STEP_GUESS_BITS * R
 #   unstaged. Read with acquire after `streaming_held` misses: if its tag
 #   matches (q & 0xFFFF) and its slot is nonzero, the step computes from VRAM
 #   record `slot - 1` with zero spin; otherwise it falls through immediately
-#   to `tier[e]`.
+#   to `tier[e]`. `LinkMover` explicitly clears `MAP_STAGE` back to 0 once
+#   `(q, layer)` is served (`Steps::step_served`), eliminating 16-bit ABA
+#   wraparound collisions after 65,536 steps.
 const MAP_FROM = 0
 const MAP_UNTIL = 2
 const MAP_RECORD = 4

@@ -1,0 +1,399 @@
+// Vision tower operators (Seismic v2).
+//
+// Residual stream and image features are F32; published intermediates are
+// rounded to activation representation A (or Y).
+
+enum VisionActivation { None, GeluTanh, GeluErf, QuickGelu, ReluSq, Silu }
+enum VisionNormKind { PassThrough, Rms, Layer }
+
+// Patch stem: patch convolution over frame 0 and S optional further frames,
+// optional bias, and optional 4-corner position-table blend.
+fn vision_patch_stem<
+    dim M, dim C, dim S, dim P, dim H, dim L,
+    W0: Numeric, W1: Numeric, B: Float, PE: Float,
+>(
+    pixels:            &[M, C, 1 + S, P, P] f32,
+    frame_weight:      &[H, C, P, P] W0,
+    next_frame_weight: Option<&[S, H, C, P, P] W1>,
+    bias:              Option<&[H] B>,
+    table:             Option<&[L, H] PE>,
+    indices:           Option<&[M, 4] Index<L>>,
+    coefficients:      Option<&[M, 4] f32>,
+    out:               &mut [M, H] f32,
+) {
+    par for (row, output) in (0..M, 0..H) {
+        let base: f32 = contract for (c, y, x) in (0..C, 0..P, 0..P) {
+            (pixels[row, c, 0, y, x], frame_weight[output, c, y, x])
+        };
+
+        let extra: f32 = if let Some(nfw) = next_frame_weight {
+            reduce(Sum) for frame in 0..S {
+                contract for (c, y, x) in (0..C, 0..P, 0..P) {
+                    (pixels[row, c, 1 + frame, y, x], nfw[frame, output, c, y, x])
+                }
+            }
+        } else {
+            0.0
+        };
+
+        let with_bias = if let Some(b) = bias {
+            base + extra + f32(b[output])
+        } else {
+            base + extra
+        };
+
+        let blended: f32 = if let (Some(tbl), Some(idx), Some(coeff)) = (table, indices, coefficients) {
+            reduce(Sum) for corner in 0..4 {
+                f32(tbl[idx[row, corner], output]) * coeff[row, corner]
+            }
+        } else {
+            0.0
+        };
+
+        out[row, output] = with_bias + blended;
+    }
+}
+
+// Elementwise vision activation selected by compile-time enum.
+fn vision_activate<dim N, const ACT: VisionActivation>(
+    values: &[N] f32,
+    out:    &mut [N] f32,
+) {
+    par for col in 0..N {
+        let a = values[col];
+        out[col] = match ACT {
+            VisionActivation::None => a,
+            VisionActivation::GeluTanh => {
+                let u = 0.7978845608028654 * (a + 0.044715 * a * a * a);
+                0.5 * a * (1.0 + (2.0 / (1.0 + exp(-2.0 * u)) - 1.0))
+            }
+            VisionActivation::GeluErf => 0.5 * a * (1.0 + erf(a * 0.7071067811865476)),
+            VisionActivation::QuickGelu => a / (1.0 + exp(-1.702 * a)),
+            VisionActivation::ReluSq => {
+                let p = max(a, 0.0);
+                p * p
+            }
+            VisionActivation::Silu => a / (1.0 + exp(-a)),
+        };
+    }
+}
+
+// Cell-grouped row normalization (PassThrough, RMS, or LayerNorm) with
+// optional gather order, channel interleaving, and activation.
+fn vision_norm<
+    dim C, dim G, dim H,
+    const KIND: VisionNormKind,
+    const INTERLEAVE: bool,
+    const ACT: VisionActivation,
+    NWE: Float, NBE: Float, Y: Float,
+>(
+    source: &[C, G, H] f32,
+    weight: Option<&[H] NWE>,
+    bias:   Option<&[H] NBE>,
+    order:  Option<&[C * G] Index<C * G>>,
+    eps:    f32,
+    out:    &mut [C, G * H] Y,
+) {
+    par for (cell, member) in (0..C, 0..G) {
+        let src_row = if let Some(ord) = order {
+            ord[cell * G + member]
+        } else {
+            cell * G + member
+        };
+        let src_cell   = src_row / G;
+        let src_member = src_row % G;
+
+        let mean: f32 = match KIND {
+            VisionNormKind::Layer => {
+                (reduce(Sum) for h in 0..H { source[src_cell, src_member, h] }) / f32(H)
+            }
+            VisionNormKind::Rms => 0.0,
+            VisionNormKind::PassThrough => 0.0,
+        };
+
+        let inv: f32 = match KIND {
+            VisionNormKind::PassThrough => 1.0,
+            VisionNormKind::Rms => {
+                let sq: f32 = reduce(Sum) for h in 0..H {
+                    let v = source[src_cell, src_member, h];
+                    v * v
+                };
+                rsqrt(sq / f32(H) + eps)
+            }
+            VisionNormKind::Layer => {
+                let sq: f32 = reduce(Sum) for h in 0..H {
+                    let v = source[src_cell, src_member, h] - mean;
+                    v * v
+                };
+                rsqrt(sq / f32(H) + eps)
+            }
+        };
+
+        par for col in 0..H {
+            let raw = source[src_cell, src_member, col];
+            let normed = match KIND {
+                VisionNormKind::PassThrough => raw,
+                VisionNormKind::Rms => {
+                    let r = raw * inv;
+                    let rw = if let Some(w) = weight { r * f32(w[col]) } else { r };
+                    if let Some(b) = bias { rw + f32(b[col]) } else { rw }
+                }
+                VisionNormKind::Layer => {
+                    let r = (raw - mean) * inv;
+                    let rw = if let Some(w) = weight { r * f32(w[col]) } else { r };
+                    if let Some(b) = bias { rw + f32(b[col]) } else { rw }
+                }
+            };
+            let activated = match ACT {
+                VisionActivation::None => normed,
+                VisionActivation::GeluTanh => {
+                    let u = 0.7978845608028654 * (normed + 0.044715 * normed * normed * normed);
+                    0.5 * normed * (1.0 + (2.0 / (1.0 + exp(-2.0 * u)) - 1.0))
+                }
+                VisionActivation::GeluErf   => 0.5 * normed * (1.0 + erf(normed * 0.7071067811865476)),
+                VisionActivation::QuickGelu => normed / (1.0 + exp(-1.702 * normed)),
+                VisionActivation::ReluSq    => { let p = max(normed, 0.0); p * p }
+                VisionActivation::Silu      => normed / (1.0 + exp(-normed)),
+            };
+            let dst_col = if INTERLEAVE { col * G + member } else { member * H + col };
+            out[cell, dst_col] = Y(activated);
+        }
+    }
+}
+
+// Vision linear projection with optional bias, clamp, activation, GLU gate,
+// and residual addition.
+fn vision_linear<
+    dim M, dim N, dim K,
+    const ACT: VisionActivation,
+    A: Float, W: Numeric, B: Float, Y: Float,
+>(
+    x:         &[M, K] A,
+    weight:    &[N, K] W,
+    bias:      Option<&[N] B>,
+    residual:  Option<&[M, N] f32>,
+    gate:      Option<&[M, N] A>,
+    clamp_min: Option<&[1] f32>,
+    clamp_max: Option<&[1] f32>,
+    out:       &mut [M, N] Y,
+) {
+    par for (row, col) in (0..M, 0..N) {
+        let dot: f32 = contract for k in 0..K { (x[row, k], weight[col, k]) };
+        let with_bias = if let Some(b) = bias { dot + f32(b[col]) } else { dot };
+        let clamped = if let (Some(lo), Some(hi)) = (clamp_min, clamp_max) {
+            min(max(with_bias, lo[0]), hi[0])
+        } else {
+            with_bias
+        };
+
+        let post = if let Some(g) = gate {
+            clamped * f32(g[row, col])
+        } else {
+            match ACT {
+                VisionActivation::None => clamped,
+                VisionActivation::GeluTanh => {
+                    let u = 0.7978845608028654 * (clamped + 0.044715 * clamped * clamped * clamped);
+                    0.5 * clamped * (1.0 + (2.0 / (1.0 + exp(-2.0 * u)) - 1.0))
+                }
+                VisionActivation::GeluErf   => 0.5 * clamped * (1.0 + erf(clamped * 0.7071067811865476)),
+                VisionActivation::QuickGelu => clamped / (1.0 + exp(-1.702 * clamped)),
+                VisionActivation::ReluSq    => { let p = max(clamped, 0.0); p * p }
+                VisionActivation::Silu      => clamped / (1.0 + exp(-clamped)),
+            }
+        };
+
+        let final_val = if let Some(res) = residual {
+            res[row, col] + post
+        } else {
+            post
+        };
+        out[row, col] = Y(final_val);
+    }
+}
+
+// Clippable linear input clamp: A(clamp(x, min, max)).
+fn vision_clamp<dim M, dim N, A: Float>(
+    x:       &[M, N] A,
+    minimum: &[1] f32,
+    maximum: &[1] f32,
+    out:     &mut [M, N] A,
+) {
+    par for (row, col) in (0..M, 0..N) {
+        out[row, col] = A(min(max(f32(x[row, col]), minimum[0]), maximum[0]));
+    }
+}
+
+// 2-D rotary embedding of one F32 head row of width 4P.
+fn vision_rotate<dim P>(
+    source:      &[4 * P] f32,
+    coordinates: &[2] i32,
+    log_base:    f32,
+    out:         &mut [4 * P] f32,
+) {
+    par for i in 0..(4 * P) {
+        let pair         = i % (2 * P);
+        let spatial_axis = pair / P;
+        let frequency    = pair % P;
+        let angle        = f32(coordinates[spatial_axis]) * exp(-log_base * f32(frequency) / f32(P));
+        out[i] = if i < 2 * P {
+            source[i] * cos(angle) - source[i + 2 * P] * sin(angle)
+        } else {
+            source[i] * cos(angle) + source[i - 2 * P] * sin(angle)
+        };
+    }
+}
+
+// Non-causal vision attention over full image or per-row window spans,
+// with optional per-head norms and 2-D rotary embedding.
+fn vision_attention<dim M, dim KV, dim G, dim P, const UNIT_SCALE: bool, A: Float>(
+    query:       &[M, KV * G, 4 * P] A,
+    key:         &[M, KV, 4 * P] A,
+    value:       &[M, KV, 4 * P] A,
+    query_norm:  Option<&[4 * P] f32>,
+    key_norm:    Option<&[4 * P] f32>,
+    value_norm:  Option<&[4 * P] f32>,
+    coordinates: &[M, 2] i32,
+    spans:       Option<&[M] Range<M>>,
+    log_base:    f32,
+    eps:         f32,
+    out:         &mut [M, KV * G, 4 * P] A,
+) where KV >= 1, G >= 1 {
+    let w = 4 * P;
+    let scale = if UNIT_SCALE { 1.0 } else { rsqrt(f32(w)) };
+
+    let prep_q: [M, KV * G, 4 * P] A = par for (row, head) in (0..M, 0..(KV * G)) {
+        let qn: [4 * P] f32 = if let Some(qn_w) = query_norm {
+            let sq: f32 = reduce(Sum) for c in 0..w { let v = f32(query[row, head, c]); v * v };
+            let inv = rsqrt(sq / f32(w) + eps);
+            par for c in 0..w { f32(query[row, head, c]) * inv * qn_w[c] }
+        } else {
+            par for c in 0..w { f32(query[row, head, c]) }
+        };
+        par for c in 0..w {
+            if log_base != 0.0 {
+                let pair  = c % (2 * P);
+                let angle = f32(coordinates[row, pair / P]) * exp(-log_base * f32(pair % P) / f32(P));
+                let r = if c < 2 * P {
+                    qn[c] * cos(angle) - qn[c + 2 * P] * sin(angle)
+                } else {
+                    qn[c] * cos(angle) + qn[c - 2 * P] * sin(angle)
+                };
+                A(r)
+            } else {
+                A(qn[c])
+            }
+        }
+    };
+
+    let prep_k: [M, KV, 4 * P] A = par for (row, kv) in (0..M, 0..KV) {
+        let kn: [4 * P] f32 = if let Some(kn_w) = key_norm {
+            let sq: f32 = reduce(Sum) for c in 0..w { let v = f32(key[row, kv, c]); v * v };
+            let inv = rsqrt(sq / f32(w) + eps);
+            par for c in 0..w { f32(key[row, kv, c]) * inv * kn_w[c] }
+        } else {
+            par for c in 0..w { f32(key[row, kv, c]) }
+        };
+        par for c in 0..w {
+            if log_base != 0.0 {
+                let pair  = c % (2 * P);
+                let angle = f32(coordinates[row, pair / P]) * exp(-log_base * f32(pair % P) / f32(P));
+                let r = if c < 2 * P {
+                    kn[c] * cos(angle) - kn[c + 2 * P] * sin(angle)
+                } else {
+                    kn[c] * cos(angle) + kn[c - 2 * P] * sin(angle)
+                };
+                A(r)
+            } else {
+                A(kn[c])
+            }
+        }
+    };
+
+    let prep_v: [M, KV, 4 * P] A = par for (row, kv) in (0..M, 0..KV) {
+        if let Some(vn_w) = value_norm {
+            let sq: f32 = reduce(Sum) for c in 0..w { let v = f32(value[row, kv, c]); v * v };
+            let inv = rsqrt(sq / f32(w) + eps);
+            par for c in 0..w { A(f32(value[row, kv, c]) * inv * vn_w[c]) }
+        } else {
+            par for c in 0..w { value[row, kv, c] }
+        }
+    };
+
+    par for (row, head) in (0..M, 0..(KV * G)) {
+        let kv = head / G;
+        let qh = prep_q[row, head, ..];
+        let domain = if let Some(sp) = spans { sp[row] } else { 0..M };
+
+        let (_, l, acc, ok): (f32, f32, [4 * P] f32, bool) = reduce(OnlineSoftmax)
+            for src in domain
+        {
+            let kv_k = prep_k[src, kv, ..];
+            let kv_v = prep_v[src, kv, ..];
+            let dot: f32 = contract for c in 0..w { (qh[c], kv_k[c]) };
+            online_softmax_term(dot * scale, kv_v)
+        };
+
+        par for c in 0..w {
+            out[row, head, c] = if ok { A(acc[c] / l) } else { A(0.0) };
+        }
+    }
+}
+
+// Gated depthwise 2-D convolution over patch neighbor table.
+fn vision_gated_convolution<dim M, dim H, dim T, A: Float, KE: Float>(
+    value:     &[M, H] A,
+    gate:      &[M, H] A,
+    weight:    &[H, T] KE,
+    neighbors: &[M, T] Option<Index<M>>,
+    out:       &mut [M, H] A,
+) {
+    par for (row, ch) in (0..M, 0..H) {
+        let conv_sum: f32 = reduce(Sum) for tap in 0..T {
+            if let Some(src) = neighbors[row, tap] {
+                f32(value[src, ch]) * f32(weight[ch, tap])
+            } else {
+                0.0
+            }
+        };
+        let rounded = A(conv_sum);
+        out[row, ch] = A(f32(rounded) * f32(gate[row, ch]));
+    }
+}
+
+// Cell mean pooling with optional standardization.
+fn vision_pool<dim M, dim G, dim H, SB: Float, SS: Float>(
+    source:         &[M, G, H] f32,
+    standard_bias:  Option<&[H] SB>,
+    standard_scale: Option<&[H] SS>,
+    weight:         f32,
+    scale:          f32,
+    out:            &mut [M, H] f32,
+) {
+    par for (row, col) in (0..M, 0..H) {
+        let sum: f32 = reduce(Sum) for member in 0..G {
+            source[row, member, col] * weight
+        };
+        let scaled = sum * scale;
+        out[row, col] = if let (Some(sb), Some(ss)) = (standard_bias, standard_scale) {
+            (scaled - f32(sb[col])) * f32(ss[col])
+        } else {
+            scaled
+        };
+    }
+}
+
+// Add 4-corner blended position-table rows to F32 feature rows.
+fn vision_position<dim M, dim H, dim L, PE: Float>(
+    source:       &[M, H] f32,
+    table:        &[L, H] PE,
+    indices:      &[M, 4] Index<L>,
+    coefficients: &[M, 4] f32,
+    out:          &mut [M, H] f32,
+) {
+    par for (row, col) in (0..M, 0..H) {
+        let blended: f32 = reduce(Sum) for corner in 0..4 {
+            f32(table[indices[row, corner], col]) * coefficients[row, corner]
+        };
+        out[row, col] = source[row, col] + blended;
+    }
+}

@@ -1,0 +1,1978 @@
+// Seismic v2: Routed (Mixture-of-Experts) Feed-Forward & Expert Streaming.
+//
+// Migrated from v1 `kernels/routed.seismic` (3997 LOC: 38+ fns + 2500 LOC of
+// `projection routed` and per-backend `native` blocks).
+//
+// Replaces:
+// - Raw `&await` integer arrays and manual 64-bit `STEP_LOW`/`STEP_HIGH` packing
+//   with typed `&Ring<FLIGHT, LANES, Payload>` and linear `Lease<P, InFlight | Ready | Draining>`.
+// - Raw `-1` / `>= 0` / `-2 - t` routing sentinels with the 3-way niche
+//   `enum ExpertSlot<dim S, dim TR> { Absent, Bank(Index<S>), Tier(Index<TR>) }`.
+// - `0..1` feature-flag dimensions (`ES`, `GS`, `US`, `NM`, `XS`, `LB`, `RHT`)
+//   with `Option<&[...]>` ports and staged `const` enums / `Option<f32>`.
+// - `records (...)` and all `projection routed` / `native ...` backend blocks
+//   with portable `contract for`, `reduce(...)`, `reduce_by_index(Sum)`,
+//   `stream for item in ticket`, `ticket.await()`, `ring.peek(...)`, and `publish(...)`.
+
+// ---------------------------------------------------------------------------
+// Staged Enums, Niche Routing Types & Async Ring Payload Bundles
+// ---------------------------------------------------------------------------
+
+enum GluActivation {
+    Silu,
+    Gelu,
+    Relu,
+}
+
+enum UpActivation {
+    Relu2,
+    Gelu,
+    Silu,
+}
+
+enum RouterScore {
+    Softmax,
+    Sigmoid,
+    SqrtSoftplus,
+}
+
+enum WeightNorm {
+    None,
+    Sum,
+    SumEps,
+    MaxEps,
+}
+
+enum DecodePass {
+    Full,
+    Late,
+    HitsOnly,
+    BackAll,
+    BackNonHits,
+}
+
+// 3-way niche-packed expert placement replacing v1 `-1` / `>= 0` / `-2 - t`.
+enum ExpertSlot<dim S, dim TR> {
+    Absent,
+    Bank(Index<S>),
+    Tier(Index<TR>),
+}
+
+// Per-window expert placement replacing v1 `-1` / `-2` / `s`.
+enum WindowPlace<dim S> {
+    Outside,
+    BankHit,
+    Scratch(Index<S>),
+}
+
+// Payload bundle projected on `Ready` / `stream for` for scratch rounds.
+struct RoundBundle<
+    dim L, dim V, dim S, dim F, dim H,
+    SG: Numeric, SU: Numeric, SD: Numeric,
+> {
+    conveyor_gate: Option<&[V, F, H] SG>,
+    conveyor_up:   &[V, F, H] SU,
+    conveyor_down: &[V, H, F] SD,
+    landing_meta:  &[L] (Option<Index<V>>, Index<S>),
+}
+
+// Payload bundle projected on `Ready` / `stream for` for decode file-miss landing.
+struct FileBundle<
+    dim M, dim K, dim L, dim V, dim S, dim TR, dim F, dim H,
+    SG: Numeric, SU: Numeric, SD: Numeric,
+> {
+    staging_gate: Option<&[V, F, H] SG>,
+    staging_up:   &[V, F, H] SU,
+    staging_down: &[V, H, F] SD,
+    landing_meta: &[L] (Option<Index<V>>, Index<S>),
+    landed_slots: &[M, K] ExpertSlot<S, TR>,
+}
+
+// Payload bundle for CPU-sited decode offload answers.
+struct SitePayload<dim M, dim H> {
+    site_output: &[M, H] f32,
+}
+
+// Payload bundle for scratch-served step requests.
+struct ScratchAskPayload<dim E> {
+    counts: &[E] u32,
+}
+
+// Payload bundle for 3-tier decode host staging wakeups.
+struct StagePayload<dim M, dim K, dim S, dim TR> {
+    front_sources: &[M, K] ExpertSlot<S, TR>,
+    flags:         u32,
+}
+
+const LAND_GROUPS: u32 = 64u32;
+const RHT_BLOCK_SIZE: u32 = 256u32;
+
+// ---------------------------------------------------------------------------
+// 1. Core MoE Routing, Expansion, Grouping, Grouped GEMM & Combine
+// ---------------------------------------------------------------------------
+
+// Fused Qwen-style router: optional RMS norm, router logits, top-K selection
+// (ties to higher expert index), optional score normalization & per-expert
+// scale, and shared-expert sigmoid gate coefficient.
+fn routed_route<
+    dim M, dim H, dim E, dim K,
+    const NORMALIZE: bool,
+    A: Float, NW: Float, RW: Numeric, SRW: Numeric,
+>(
+    residual:      &[M, H] f32,
+    norm:          Option<&[H] NW>,
+    router:        &[E, H] RW,
+    shared_router: &[H] SRW,
+    expert_scale:  Option<&[E] f32>,
+    eps:           f32,
+    normalized:    &mut [M, H] A,
+    routes:        &mut [M, K] Index<E>,
+    scores:        &mut [M, K] f32,
+    coefficient:   &mut [M] f32,
+) where K >= 1, K <= E, K <= 32 {
+    par for (row, col) in (0..M, 0..H) {
+        let r = residual[row, col];
+        if let Some(n) = norm {
+            let sq: f32 = reduce(Sum) for k in 0..H {
+                let v = residual[row, k];
+                v * v
+            };
+            normalized[row, col] = A(r * rsqrt(sq / f32(H) + eps) * f32(n[col]));
+        } else {
+            normalized[row, col] = A(r);
+        }
+    }
+
+    publish(normalized);
+
+    par for row in 0..M {
+        let logits: [E] f32 = par for e in 0..E {
+            contract for k in 0..H { (normalized[row, k], router[e, k]) }
+        };
+        let max_l: f32 = reduce(Max) for e in 0..E { logits[e] };
+        let sum_e: f32 = reduce(Sum) for e in 0..E { exp(logits[e] - max_l) };
+        let top = reduce(TopK<K, HighestIndex, CanonicalPosZero, ExcludeNaN>) for e in 0..E {
+            (exp(logits[e] - max_l) / sum_e, e)
+        };
+
+        let denom: f32 = if NORMALIZE {
+            reduce(Sum) for r in 0..K { top[r].value }
+        } else {
+            1.0
+        };
+
+        for r in 0..K {
+            let slot = K - 1 - r;
+            let idx = top[r].index;
+            let base_w = if NORMALIZE { top[r].value / denom } else { top[r].value };
+            let scaled = if let Some(es) = expert_scale { base_w * es[idx] } else { base_w };
+            routes[row, slot] = idx;
+            scores[row, slot] = scaled;
+        }
+
+        let gate: f32 = contract for k in 0..H { (normalized[row, k], shared_router[k]) };
+        coefficient[row] = 1.0 / (1.0 + exp(-gate));
+    }
+}
+
+// Decode fused routing with the shared expert's SiLU GLU expansion.
+fn routed_route_shared<
+    dim M, dim H, dim E, dim K, dim S,
+    const NORMALIZE: bool,
+    A: Float, NW: Float, RW: Numeric, SRW: Numeric, SGW: Numeric, SUW: Numeric,
+>(
+    residual:       &[M, H] f32,
+    norm:           Option<&[H] NW>,
+    router:         &[E, H] RW,
+    shared_router:  &[H] SRW,
+    shared_gate:    &[S, H] SGW,
+    shared_up:      &[S, H] SUW,
+    expert_scale:   Option<&[E] f32>,
+    eps:            f32,
+    normalized:     &mut [M, H] A,
+    routes:         &mut [M, K] Index<E>,
+    scores:         &mut [M, K] f32,
+    coefficient:    &mut [M] f32,
+    shared_product: &mut [M, S] A,
+) where K >= 1, K <= E, K <= 32 {
+    par for (row, col) in (0..M, 0..H) {
+        let r = residual[row, col];
+        if let Some(n) = norm {
+            let sq: f32 = reduce(Sum) for k in 0..H {
+                let v = residual[row, k];
+                v * v
+            };
+            normalized[row, col] = A(r * rsqrt(sq / f32(H) + eps) * f32(n[col]));
+        } else {
+            normalized[row, col] = A(r);
+        }
+    }
+
+    publish(normalized);
+
+    par for row in 0..M {
+        let logits: [E] f32 = par for e in 0..E {
+            contract for k in 0..H { (normalized[row, k], router[e, k]) }
+        };
+        let max_l: f32 = reduce(Max) for e in 0..E { logits[e] };
+        let sum_e: f32 = reduce(Sum) for e in 0..E { exp(logits[e] - max_l) };
+        let top = reduce(TopK<K, HighestIndex, CanonicalPosZero, ExcludeNaN>) for e in 0..E {
+            (exp(logits[e] - max_l) / sum_e, e)
+        };
+        let denom: f32 = if NORMALIZE {
+            reduce(Sum) for r in 0..K { top[r].value }
+        } else {
+            1.0
+        };
+        for r in 0..K {
+            let slot = K - 1 - r;
+            let idx = top[r].index;
+            let base_w = if NORMALIZE { top[r].value / denom } else { top[r].value };
+            routes[row, slot] = idx;
+            scores[row, slot] = if let Some(es) = expert_scale { base_w * es[idx] } else { base_w };
+        }
+        let gate: f32 = contract for k in 0..H { (normalized[row, k], shared_router[k]) };
+        coefficient[row] = 1.0 / (1.0 + exp(-gate));
+    }
+
+    par for (row, f) in (0..M, 0..S) {
+        let g_raw: f32 = contract for k in 0..H { (normalized[row, k], shared_gate[f, k]) };
+        let u_raw: f32 = contract for k in 0..H { (normalized[row, k], shared_up[f, k]) };
+        let g = f32(A(g_raw));
+        let u = f32(A(u_raw));
+        shared_product[row, f] = A((g / (1.0 + exp(-g))) * u);
+    }
+}
+
+// Decode gated expansion: each choice's expert gate/up + shared expert gate/up.
+fn routed_expand<
+    dim M, dim H, dim E, dim K, dim F, dim S,
+    A: Float, EGW: Numeric, EUW: Numeric, SGW: Numeric, SUW: Numeric,
+>(
+    normalized:     &[M, H] A,
+    routes:         &[M, K] Index<E>,
+    expert_gate:    &[E, F, H] EGW,
+    expert_up:      &[E, F, H] EUW,
+    shared_gate:    &[S, H] SGW,
+    shared_up:      &[S, H] SUW,
+    gate_scale:     Option<&[E] f32>,
+    up_scale:       Option<&[E] f32>,
+    expert_product: &mut [M, K, F] A,
+    shared_product: &mut [M, S] A,
+) {
+    par for (row, choice, f) in (0..M, 0..K, 0..F) {
+        let e = routes[row, choice];
+        let g_raw: f32 = contract for k in 0..H { (normalized[row, k], expert_gate[e, f, k]) };
+        let u_raw: f32 = contract for k in 0..H { (normalized[row, k], expert_up[e, f, k]) };
+        let gs = if let Some(s) = gate_scale { s[e] } else { 1.0 };
+        let us = if let Some(s) = up_scale   { s[e] } else { 1.0 };
+        let g = f32(A(g_raw * gs));
+        let u = f32(A(u_raw * us));
+        expert_product[row, choice, f] = A((g / (1.0 + exp(-g))) * u);
+    }
+
+    par for (row, f) in (0..M, 0..S) {
+        let g_raw: f32 = contract for k in 0..H { (normalized[row, k], shared_gate[f, k]) };
+        let u_raw: f32 = contract for k in 0..H { (normalized[row, k], shared_up[f, k]) };
+        let g = f32(A(g_raw));
+        let u = f32(A(u_raw));
+        shared_product[row, f] = A((g / (1.0 + exp(-g))) * u);
+    }
+}
+
+// Decode fused output: each choice's down projection over `ExpertSlot<E, TR>`
+// plus the shared expert's down projection, joined into `SN` residual streams.
+fn routed_output<
+    dim M, dim H, dim SN, dim E, dim K, dim F, dim S, dim TR,
+    A: Float, EDW: Numeric, SDW: Numeric,
+>(
+    residual:       &[M, SN, H] f32,
+    inject:         Option<&[M, SN] f32>,
+    expert_product: &[M, K, F] A,
+    shared_product: &[M, S] A,
+    sources:        &[M, K] ExpertSlot<E, TR>,
+    scores:         &[M, K] f32,
+    coefficient:    &[M] f32,
+    expert_down:    &[E, H, F] EDW,
+    tier_down:      Option<&[TR, H, F] EDW>,
+    shared_down:    &[H, S] SDW,
+    out:            &mut [M, SN, H] f32,
+) where SN >= 1 {
+    let published: [M, K, H] A = par for (row, choice, col) in (0..M, 0..K, 0..H) {
+        match sources[row, choice] {
+            ExpertSlot::Absent => A(0.0),
+            ExpertSlot::Bank(r) => {
+                let d: f32 = contract for f in 0..F { (expert_product[row, choice, f], expert_down[r, col, f]) };
+                A(d)
+            }
+            ExpertSlot::Tier(t) => {
+                if let Some(td) = tier_down {
+                    let d: f32 = contract for f in 0..F { (expert_product[row, choice, f], td[t, col, f]) };
+                    A(d)
+                } else {
+                    A(0.0)
+                }
+            }
+        }
+    };
+
+    let shared: [M, H] A = par for (row, col) in (0..M, 0..H) {
+        let d: f32 = contract for f in 0..S { (shared_product[row, f], shared_down[col, f]) };
+        A(d)
+    };
+
+    par for (row, col) in (0..M, 0..H) {
+        let selected: f32 = reduce(Sum) for choice in 0..K {
+            scores[row, choice] * f32(published[row, choice, col])
+        };
+        let shared_val = f32(shared[row, col]) * coefficient[row];
+        par for s in 0..SN {
+            if let Some(inj) = inject {
+                out[row, s, col] = residual[row, s, col] + (selected + shared_val) * inj[row, s];
+            } else {
+                out[row, s, col] = residual[row, s, col] + selected + shared_val;
+            }
+        }
+    }
+}
+
+// Groups routed choices of `[first, first + active_rows)` by expert into `[B, T]`
+// tile blocks with typed `Option<Index<M>>` padding (eliminating `-1` sentinels).
+exact fn routed_group<dim M, dim E, dim K, dim B, dim T>(
+    first:       u32,
+    active_rows: u32,
+    routes:      &[M, K] Option<Index<E>>,
+    counts:      &mut [E] u32,
+    order:       &mut [B, T] Option<Index<M>>,
+    inverse:     &mut [M, K] Option<Index<B * T>>,
+    blocks:      &mut [B] Index<E>,
+    used:        &mut [1] u32,
+) {
+    par for e in 0..E {
+        counts[e] = 0u32;
+    }
+
+    reduce_by_index(Sum) for flat in 0..(M * K) {
+        let row = flat / K;
+        let choice = flat % K;
+        if u32(row) >= first && u32(row) < first + active_rows {
+            if let Some(e) = routes[row, choice] {
+                1u32 into counts[e];
+            }
+        }
+    }
+
+    publish(counts);
+
+    let block_idx: [1] u32 = par for _ in 0..1 { 0u32 };
+    for e in 0..E {
+        let mut_b = block_idx[0];
+        let mut_lane = 0u32;
+        for row in 0..M {
+            if u32(row) >= first && u32(row) < first + active_rows {
+                for choice in 0..K {
+                    if let Some(re) = routes[row, choice] {
+                        if re == e {
+                            blocks[mut_b] = e;
+                            order[mut_b, mut_lane] = Some(row);
+                            inverse[row, choice] = Some(mut_b * T + mut_lane);
+                        }
+                    } else {
+                        inverse[row, choice] = None;
+                    }
+                }
+            }
+        }
+    }
+    used[0] = block_idx[0];
+}
+
+// Prefill grouped gated experts over `ExpertSlot<R, E>`, staged `ACT` &
+// `GLU_LIMIT`, optional per-expert `gate_scale` / `up_scale`.
+fn routed_experts<
+    dim M, dim H, dim E, dim F, dim B, dim T, dim R,
+    const ACT: GluActivation, const GLU_LIMIT: Option<f32>,
+    A: Float, EGW: Numeric, EUW: Numeric, EDW: Numeric,
+>(
+    normalized:   &[M, H] A,
+    order:        &[B, T] Option<Index<M>>,
+    blocks:       &[B] Index<E>,
+    used:         u32,
+    placement:    &[E] ExpertSlot<R, E>,
+    expert_gate:  &[E, F, H] EGW,
+    expert_up:    &[E, F, H] EUW,
+    expert_down:  &[E, H, F] EDW,
+    records_gate: Option<&[R, F, H] EGW>,
+    records_up:   Option<&[R, F, H] EUW>,
+    records_down: Option<&[R, H, F] EDW>,
+    gate_scale:   Option<&[E] f32>,
+    up_scale:     Option<&[E] f32>,
+    out:          &mut [B, T, H] A,
+) {
+    par for (b, lane) in (0..B, 0..T) {
+        if u32(b) < used {
+            if let Some(row) = order[b, lane] {
+                let e = blocks[b];
+                let gs = if let Some(s) = gate_scale { s[e] } else { 1.0 };
+                let us = if let Some(s) = up_scale   { s[e] } else { 1.0 };
+
+                match placement[e] {
+                    ExpertSlot::Absent => {}
+                    ExpertSlot::Bank(r) => {
+                        if let (Some(rg), Some(ru), Some(rd)) = (records_gate, records_up, records_down) {
+                            let prod: [F] A = par for f in 0..F {
+                                let g_raw: f32 = contract for k in 0..H { (normalized[row, k], rg[r, f, k]) };
+                                let u_raw: f32 = contract for k in 0..H { (normalized[row, k], ru[r, f, k]) };
+                                let g = f32(A(g_raw * gs));
+                                let u = f32(A(u_raw * us));
+                                let gc = if let Some(lim) = GLU_LIMIT { min(g, lim) } else { g };
+                                let uc = if let Some(lim) = GLU_LIMIT { clamp(u, -lim, lim) } else { u };
+                                let act = match ACT {
+                                    GluActivation::Silu => gc / (1.0 + exp(-gc)),
+                                    GluActivation::Gelu => gelu(gc),
+                                    GluActivation::Relu => max(gc, 0.0),
+                                };
+                                A(act * uc)
+                            };
+                            par for col in 0..H {
+                                let d: f32 = contract for f in 0..F { (prod[f], rd[r, col, f]) };
+                                out[b, lane, col] = A(d);
+                            }
+                        }
+                    }
+                    ExpertSlot::Tier(s_idx) => {
+                        let prod: [F] A = par for f in 0..F {
+                            let g_raw: f32 = contract for k in 0..H { (normalized[row, k], expert_gate[s_idx, f, k]) };
+                            let u_raw: f32 = contract for k in 0..H { (normalized[row, k], expert_up[s_idx, f, k]) };
+                            let g = f32(A(g_raw * gs));
+                            let u = f32(A(u_raw * us));
+                            let gc = if let Some(lim) = GLU_LIMIT { min(g, lim) } else { g };
+                            let uc = if let Some(lim) = GLU_LIMIT { clamp(u, -lim, lim) } else { u };
+                            let act = match ACT {
+                                GluActivation::Silu => gc / (1.0 + exp(-gc)),
+                                GluActivation::Gelu => gelu(gc),
+                                GluActivation::Relu => max(gc, 0.0),
+                            };
+                            A(act * uc)
+                        };
+                        par for col in 0..H {
+                            let d: f32 = contract for f in 0..F { (prod[f], expert_down[s_idx, col, f]) };
+                            out[b, lane, col] = A(d);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Prefill fused combine: shared expert SiLU GLU + down, plus unpermuted
+// grouped expert outputs weighted in slot order.
+fn routed_combine<
+    dim M, dim H, dim SN, dim K, dim B, dim T, dim S,
+    A: Float, SGW: Numeric, SUW: Numeric, SDW: Numeric,
+>(
+    residual:      &[M, SN, H] f32,
+    inject:        Option<&[M, SN] f32>,
+    expert_output: &[B, T, H] A,
+    inverse:       &[M, K] Option<Index<B * T>>,
+    scores:        &[M, K] f32,
+    normalized:    &[M, H] A,
+    coefficient:   &[M] f32,
+    shared_gate:   &[S, H] SGW,
+    shared_up:     &[S, H] SUW,
+    shared_down:   &[H, S] SDW,
+    out:           &mut [M, SN, H] f32,
+) where SN >= 1 {
+    let shared_prod: [M, S] A = par for (row, f) in (0..M, 0..S) {
+        let g_raw: f32 = contract for k in 0..H { (normalized[row, k], shared_gate[f, k]) };
+        let u_raw: f32 = contract for k in 0..H { (normalized[row, k], shared_up[f, k]) };
+        let g = f32(A(g_raw));
+        let u = f32(A(u_raw));
+        A((g / (1.0 + exp(-g))) * u)
+    };
+
+    let shared: [M, H] A = par for (row, col) in (0..M, 0..H) {
+        let d: f32 = contract for f in 0..S { (shared_prod[row, f], shared_down[col, f]) };
+        A(d)
+    };
+
+    par for (row, col) in (0..M, 0..H) {
+        let selected: f32 = reduce(Sum) for choice in 0..K {
+            if let Some(pos) = inverse[row, choice] {
+                scores[row, choice] * f32(expert_output[pos / T, pos % T, col])
+            } else {
+                0.0
+            }
+        };
+        let shared_val = f32(shared[row, col]) * coefficient[row];
+        par for s in 0..SN {
+            if let Some(inj) = inject {
+                out[row, s, col] = residual[row, s, col] + (selected + shared_val) * inj[row, s];
+            } else {
+                out[row, s, col] = residual[row, s, col] + selected + shared_val;
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. General Routed Feed-Forward (No Fused Shared Expert)
+// ---------------------------------------------------------------------------
+
+// General MoE router with typed `RouterScore` and `WeightNorm` enums.
+fn routed_select<
+    dim M, dim H, dim E, dim K,
+    const SCORE: RouterScore, const NORM_KIND: WeightNorm,
+    A: Float, NW: Float, RNW: Float, RW: Numeric,
+>(
+    residual:     &[M, H] f32,
+    norm:         &[H] NW,
+    router_norm:  &[H] RNW,
+    router:       &[E, H] RW,
+    bias:         Option<&[E] f32>,
+    expert_scale: Option<&[E] f32>,
+    eps:          f32,
+    norm_eps:     f32,
+    scale:        f32,
+    normalized:   &mut [M, H] A,
+    routes:       &mut [M, K] Index<E>,
+    weights:      &mut [M, K] f32,
+) where K >= 1, K <= E, K <= 32 {
+    let router_in: [M, H] A = par for (row, col) in (0..M, 0..H) {
+        let sq: f32 = reduce(Sum) for k in 0..H {
+            let v = residual[row, k];
+            v * v
+        };
+        let inv = rsqrt(sq / f32(H) + eps);
+        let r = residual[row, col];
+        normalized[row, col] = A(r * inv * f32(norm[col]));
+        A(r * inv * f32(router_norm[col]))
+    };
+
+    par for row in 0..M {
+        let logits: [E] f32 = par for e in 0..E {
+            contract for k in 0..H { (router_in[row, k], router[e, k]) }
+        };
+        let max_l: f32 = reduce(Max) for e in 0..E { logits[e] };
+        let sum_e: f32 = reduce(Sum) for e in 0..E { exp(logits[e] - max_l) };
+
+        let scored: [E] f32 = par for e in 0..E {
+            match SCORE {
+                RouterScore::Softmax      => exp(logits[e] - max_l) / sum_e,
+                RouterScore::Sigmoid      => 1.0 / (1.0 + exp(-logits[e])),
+                RouterScore::SqrtSoftplus => sqrt(log(1.0 + exp(logits[e]))),
+            }
+        };
+
+        let top = reduce(TopK<K, HighestIndex, CanonicalPosZero, ExcludeNaN>) for e in 0..E {
+            let b = if let Some(bv) = bias { bv[e] } else { 0.0 };
+            (scored[e] + b, e)
+        };
+
+        let denom: f32 = reduce(Sum) for r in 0..K { scored[top[r].index] };
+        for r in 0..K {
+            let slot = K - 1 - r;
+            let idx = top[r].index;
+            let raw_w = scored[idx];
+            let norm_w = match NORM_KIND {
+                WeightNorm::None   => raw_w,
+                WeightNorm::Sum    => raw_w / denom,
+                WeightNorm::SumEps => raw_w / (denom + norm_eps),
+                WeightNorm::MaxEps => raw_w / max(denom, norm_eps),
+            };
+            let w_scaled = norm_w * scale;
+            routes[row, slot] = idx;
+            weights[row, slot] = if let Some(es) = expert_scale { w_scaled * es[idx] } else { w_scaled };
+        }
+    }
+}
+
+// Decode gated expansion over 3-way niche `ExpertSlot<E, TR>`.
+fn routed_gate_up<
+    dim M, dim H, dim E, dim K, dim F, dim TR,
+    const ACT: GluActivation, const GLU_LIMIT: Option<f32>,
+    A: Float, EGW: Numeric, EUW: Numeric,
+>(
+    normalized:  &[M, H] A,
+    routes:      &[M, K] Index<E>,
+    sources:     &[M, K] ExpertSlot<E, TR>,
+    expert_gate: &[E, F, H] EGW,
+    expert_up:   &[E, F, H] EUW,
+    tier_gate:   Option<&[TR, F, H] EGW>,
+    tier_up:     Option<&[TR, F, H] EUW>,
+    gate_scale:  Option<&[E] f32>,
+    up_scale:    Option<&[E] f32>,
+    product:     &mut [M, K, F] A,
+) {
+    par for (row, choice, f) in (0..M, 0..K, 0..F) {
+        let e = routes[row, choice];
+        let gs = if let Some(s) = gate_scale { s[e] } else { 1.0 };
+        let us = if let Some(s) = up_scale   { s[e] } else { 1.0 };
+        match sources[row, choice] {
+            ExpertSlot::Absent => {
+                product[row, choice, f] = A(0.0);
+            }
+            ExpertSlot::Bank(r) => {
+                let g_raw: f32 = contract for k in 0..H { (normalized[row, k], expert_gate[r, f, k]) };
+                let u_raw: f32 = contract for k in 0..H { (normalized[row, k], expert_up[r, f, k]) };
+                let g = f32(A(g_raw * gs));
+                let u = f32(A(u_raw * us));
+                let gc = if let Some(lim) = GLU_LIMIT { min(g, lim) } else { g };
+                let uc = if let Some(lim) = GLU_LIMIT { clamp(u, -lim, lim) } else { u };
+                let act = match ACT {
+                    GluActivation::Silu => gc / (1.0 + exp(-gc)),
+                    GluActivation::Gelu => gelu(gc),
+                    GluActivation::Relu => max(gc, 0.0),
+                };
+                product[row, choice, f] = A(act * uc);
+            }
+            ExpertSlot::Tier(t) => {
+                if let (Some(tg), Some(tu)) = (tier_gate, tier_up) {
+                    let g_raw: f32 = contract for k in 0..H { (normalized[row, k], tg[t, f, k]) };
+                    let u_raw: f32 = contract for k in 0..H { (normalized[row, k], tu[t, f, k]) };
+                    let g = f32(A(g_raw * gs));
+                    let u = f32(A(u_raw * us));
+                    let gc = if let Some(lim) = GLU_LIMIT { min(g, lim) } else { g };
+                    let uc = if let Some(lim) = GLU_LIMIT { clamp(u, -lim, lim) } else { u };
+                    let act = match ACT {
+                        GluActivation::Silu => gc / (1.0 + exp(-gc)),
+                        GluActivation::Gelu => gelu(gc),
+                        GluActivation::Relu => max(gc, 0.0),
+                    };
+                    product[row, choice, f] = A(act * uc);
+                } else {
+                    product[row, choice, f] = A(0.0);
+                }
+            }
+        }
+    }
+}
+
+// Two-pass streamed decode gate/up (`DecodePass` replaces raw `late: i32`).
+fn routed_gate_up_part<
+    dim M, dim H, dim E, dim K, dim F, dim TR,
+    const PASS: DecodePass, const ACT: GluActivation, const GLU_LIMIT: Option<f32>,
+    A: Float, EGW: Numeric, EUW: Numeric,
+>(
+    normalized:      &[M, H] A,
+    routes:          &[M, K] Index<E>,
+    initial_sources: &[M, K] ExpertSlot<E, TR>,
+    sources:         &[M, K] ExpertSlot<E, TR>,
+    expert_gate:     &[E, F, H] EGW,
+    expert_up:       &[E, F, H] EUW,
+    tier_gate:       Option<&[TR, F, H] EGW>,
+    tier_up:         Option<&[TR, F, H] EUW>,
+    gate_scale:      Option<&[E] f32>,
+    up_scale:        Option<&[E] f32>,
+    product:         &mut [M, K, F] A,
+) {
+    par for (row, choice, f) in (0..M, 0..K, 0..F) {
+        let e = routes[row, choice];
+        let gs = if let Some(s) = gate_scale { s[e] } else { 1.0 };
+        let us = if let Some(s) = up_scale   { s[e] } else { 1.0 };
+        let is_init_absent = match initial_sources[row, choice] {
+            ExpertSlot::Absent => true,
+            ExpertSlot::Bank(_) => false,
+            ExpertSlot::Tier(_) => false,
+        };
+        let is_init_hit = match initial_sources[row, choice] {
+            ExpertSlot::Bank(_) => true,
+            ExpertSlot::Absent => false,
+            ExpertSlot::Tier(_) => false,
+        };
+        let active = match PASS {
+            DecodePass::Full        => true,
+            DecodePass::Late        => is_init_absent,
+            DecodePass::HitsOnly    => true,
+            DecodePass::BackAll     => true,
+            DecodePass::BackNonHits => !is_init_hit,
+        };
+        if active {
+            match sources[row, choice] {
+                ExpertSlot::Absent => {
+                    if PASS == DecodePass::Full {
+                        product[row, choice, f] = A(0.0);
+                    }
+                }
+                ExpertSlot::Bank(r) => {
+                    let g_raw: f32 = contract for k in 0..H { (normalized[row, k], expert_gate[r, f, k]) };
+                    let u_raw: f32 = contract for k in 0..H { (normalized[row, k], expert_up[r, f, k]) };
+                    let g = f32(A(g_raw * gs));
+                    let u = f32(A(u_raw * us));
+                    let gc = if let Some(lim) = GLU_LIMIT { min(g, lim) } else { g };
+                    let uc = if let Some(lim) = GLU_LIMIT { clamp(u, -lim, lim) } else { u };
+                    let act = match ACT {
+                        GluActivation::Silu => gc / (1.0 + exp(-gc)),
+                        GluActivation::Gelu => gelu(gc),
+                        GluActivation::Relu => max(gc, 0.0),
+                    };
+                    product[row, choice, f] = A(act * uc);
+                }
+                ExpertSlot::Tier(t) => {
+                    if PASS != DecodePass::HitsOnly {
+                        if let (Some(tg), Some(tu)) = (tier_gate, tier_up) {
+                            let g_raw: f32 = contract for k in 0..H { (normalized[row, k], tg[t, f, k]) };
+                            let u_raw: f32 = contract for k in 0..H { (normalized[row, k], tu[t, f, k]) };
+                            let g = f32(A(g_raw * gs));
+                            let u = f32(A(u_raw * us));
+                            let gc = if let Some(lim) = GLU_LIMIT { min(g, lim) } else { g };
+                            let uc = if let Some(lim) = GLU_LIMIT { clamp(u, -lim, lim) } else { u };
+                            let act = match ACT {
+                                GluActivation::Silu => gc / (1.0 + exp(-gc)),
+                                GluActivation::Gelu => gelu(gc),
+                                GluActivation::Relu => max(gc, 0.0),
+                            };
+                            product[row, choice, f] = A(act * uc);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Decode up-only expert expansion (`UpActivation` replaces raw `activation: i32`).
+fn routed_up<
+    dim M, dim H, dim E, dim K, dim F, dim TR,
+    const ACT: UpActivation,
+    A: Float, EUW: Numeric,
+>(
+    normalized: &[M, H] A,
+    routes:     &[M, K] Index<E>,
+    sources:    &[M, K] ExpertSlot<E, TR>,
+    expert_up:  &[E, F, H] EUW,
+    tier_up:    Option<&[TR, F, H] EUW>,
+    up_scale:   Option<&[E] f32>,
+    product:    &mut [M, K, F] A,
+) {
+    par for (row, choice, f) in (0..M, 0..K, 0..F) {
+        let e = routes[row, choice];
+        let us = if let Some(s) = up_scale { s[e] } else { 1.0 };
+        match sources[row, choice] {
+            ExpertSlot::Absent => {
+                product[row, choice, f] = A(0.0);
+            }
+            ExpertSlot::Bank(r) => {
+                let u_raw: f32 = contract for k in 0..H { (normalized[row, k], expert_up[r, f, k]) };
+                let u = f32(A(u_raw * us));
+                let act = match ACT {
+                    UpActivation::Relu2 => max(u, 0.0) * max(u, 0.0),
+                    UpActivation::Gelu  => gelu(u),
+                    UpActivation::Silu  => u / (1.0 + exp(-u)),
+                };
+                product[row, choice, f] = A(act);
+            }
+            ExpertSlot::Tier(t) => {
+                if let Some(tu) = tier_up {
+                    let u_raw: f32 = contract for k in 0..H { (normalized[row, k], tu[t, f, k]) };
+                    let u = f32(A(u_raw * us));
+                    let act = match ACT {
+                        UpActivation::Relu2 => max(u, 0.0) * max(u, 0.0),
+                        UpActivation::Gelu  => gelu(u),
+                        UpActivation::Silu  => u / (1.0 + exp(-u)),
+                    };
+                    product[row, choice, f] = A(act);
+                } else {
+                    product[row, choice, f] = A(0.0);
+                }
+            }
+        }
+    }
+}
+
+// Two-pass streamed decode up-only expansion.
+fn routed_up_part<
+    dim M, dim H, dim E, dim K, dim F, dim TR,
+    const PASS: DecodePass, const ACT: UpActivation,
+    A: Float, EUW: Numeric,
+>(
+    normalized:      &[M, H] A,
+    routes:          &[M, K] Index<E>,
+    initial_sources: &[M, K] ExpertSlot<E, TR>,
+    sources:         &[M, K] ExpertSlot<E, TR>,
+    expert_up:       &[E, F, H] EUW,
+    tier_up:         Option<&[TR, F, H] EUW>,
+    up_scale:        Option<&[E] f32>,
+    product:         &mut [M, K, F] A,
+) {
+    par for (row, choice, f) in (0..M, 0..K, 0..F) {
+        let e = routes[row, choice];
+        let us = if let Some(s) = up_scale { s[e] } else { 1.0 };
+        let is_init_absent = match initial_sources[row, choice] {
+            ExpertSlot::Absent => true,
+            ExpertSlot::Bank(_) => false,
+            ExpertSlot::Tier(_) => false,
+        };
+        let active = match PASS {
+            DecodePass::Full        => true,
+            DecodePass::Late        => is_init_absent,
+            DecodePass::HitsOnly    => true,
+            DecodePass::BackAll     => true,
+            DecodePass::BackNonHits => is_init_absent,
+        };
+        if active {
+            match sources[row, choice] {
+                ExpertSlot::Absent => {
+                    if PASS == DecodePass::Full {
+                        product[row, choice, f] = A(0.0);
+                    }
+                }
+                ExpertSlot::Bank(r) => {
+                    let u_raw: f32 = contract for k in 0..H { (normalized[row, k], expert_up[r, f, k]) };
+                    let u = f32(A(u_raw * us));
+                    let act = match ACT {
+                        UpActivation::Relu2 => max(u, 0.0) * max(u, 0.0),
+                        UpActivation::Gelu  => gelu(u),
+                        UpActivation::Silu  => u / (1.0 + exp(-u)),
+                    };
+                    product[row, choice, f] = A(act);
+                }
+                ExpertSlot::Tier(t) => {
+                    if PASS != DecodePass::HitsOnly {
+                        if let Some(tu) = tier_up {
+                            let u_raw: f32 = contract for k in 0..H { (normalized[row, k], tu[t, f, k]) };
+                            let u = f32(A(u_raw * us));
+                            let act = match ACT {
+                                UpActivation::Relu2 => max(u, 0.0) * max(u, 0.0),
+                                UpActivation::Gelu  => gelu(u),
+                                UpActivation::Silu  => u / (1.0 + exp(-u)),
+                            };
+                            product[row, choice, f] = A(act);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Decode down projection + weighted combine into `R`.
+fn routed_down<
+    dim M, dim H, dim E, dim K, dim F, dim TR,
+    A: Float, R: Float, EDW: Numeric,
+>(
+    base:        &[M, H] f32,
+    product:     &[M, K, F] A,
+    sources:     &[M, K] ExpertSlot<E, TR>,
+    weights:     &[M, K] f32,
+    expert_down: &[E, H, F] EDW,
+    tier_down:   Option<&[TR, H, F] EDW>,
+    out:         &mut [M, H] R,
+) {
+    let published: [M, K, H] A = par for (row, choice, col) in (0..M, 0..K, 0..H) {
+        match sources[row, choice] {
+            ExpertSlot::Absent => A(0.0),
+            ExpertSlot::Bank(r) => {
+                let d: f32 = contract for f in 0..F { (product[row, choice, f], expert_down[r, col, f]) };
+                A(d)
+            }
+            ExpertSlot::Tier(t) => {
+                if let Some(td) = tier_down {
+                    let d: f32 = contract for f in 0..F { (product[row, choice, f], td[t, col, f]) };
+                    A(d)
+                } else {
+                    A(0.0)
+                }
+            }
+        }
+    };
+
+    par for (row, col) in (0..M, 0..H) {
+        let selected: f32 = reduce(Sum) for choice in 0..K {
+            weights[row, choice] * f32(published[row, choice, col])
+        };
+        out[row, col] = R(base[row, col] + selected);
+    }
+}
+
+// Prefill grouped up-only experts with optional staged `USE_RHT` block-256 FWHT.
+fn routed_experts_up<
+    dim M, dim H, dim E, dim F, dim B, dim T, dim R,
+    const ACT: UpActivation, const USE_RHT: bool,
+    A: Float, EUW: Numeric, EDW: Numeric,
+>(
+    normalized:   &[M, H] A,
+    order:        &[B, T] Option<Index<M>>,
+    blocks:       &[B] Index<E>,
+    used:         u32,
+    placement:    &[E] ExpertSlot<R, E>,
+    expert_up:    &[E, F, H] EUW,
+    expert_down:  &[E, H, F] EDW,
+    records_up:   Option<&[R, F, H] EUW>,
+    records_down: Option<&[R, H, F] EDW>,
+    up_scale:     Option<&[E] f32>,
+    rht_seed:     u64,
+    rht_layer:    u32,
+    out:          &mut [B, T, H] A,
+) where !USE_RHT || (F >= 256 && F % 256 == 0) {
+    par for (b, lane) in (0..B, 0..T) {
+        if u32(b) < used {
+            if let Some(row) = order[b, lane] {
+                let e = blocks[b];
+                let us = if let Some(s) = up_scale { s[e] } else { 1.0 };
+                match placement[e] {
+                    ExpertSlot::Absent => {}
+                    ExpertSlot::Bank(r) => {
+                        if let (Some(ru), Some(rd)) = (records_up, records_down) {
+                            let activated: [F] A = par for f in 0..F {
+                                let u_raw: f32 = contract for k in 0..H { (normalized[row, k], ru[r, f, k]) };
+                                let u = f32(A(u_raw * us));
+                                let act = match ACT {
+                                    UpActivation::Relu2 => max(u, 0.0) * max(u, 0.0),
+                                    UpActivation::Gelu  => gelu(u),
+                                    UpActivation::Silu  => u / (1.0 + exp(-u)),
+                                };
+                                A(act)
+                            };
+                            let down_in: [F] A = if USE_RHT {
+                                par for f in 0..F { rht256_elem(activated, rht_seed, rht_layer, 1u32, f) }
+                            } else {
+                                activated
+                            };
+                            par for col in 0..H {
+                                let d: f32 = contract for f in 0..F { (down_in[f], rd[r, col, f]) };
+                                out[b, lane, col] = A(d);
+                            }
+                        }
+                    }
+                    ExpertSlot::Tier(s_idx) => {
+                        let activated: [F] A = par for f in 0..F {
+                            let u_raw: f32 = contract for k in 0..H { (normalized[row, k], expert_up[s_idx, f, k]) };
+                            let u = f32(A(u_raw * us));
+                            let act = match ACT {
+                                UpActivation::Relu2 => max(u, 0.0) * max(u, 0.0),
+                                UpActivation::Gelu  => gelu(u),
+                                UpActivation::Silu  => u / (1.0 + exp(-u)),
+                            };
+                            A(act)
+                        };
+                        let down_in: [F] A = if USE_RHT {
+                            par for f in 0..F { rht256_elem(activated, rht_seed, rht_layer, 1u32, f) }
+                        } else {
+                            activated
+                        };
+                        par for col in 0..H {
+                            let d: f32 = contract for f in 0..F { (down_in[f], expert_down[s_idx, col, f]) };
+                            out[b, lane, col] = A(d);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Prefill output: unpermutes grouped expert outputs in slot order and adds to `base`.
+fn routed_scatter<
+    dim M, dim H, dim K, dim B, dim T,
+    A: Float, R: Float,
+>(
+    base:          &[M, H] f32,
+    expert_output: &[B, T, H] A,
+    inverse:       &[M, K] Option<Index<B * T>>,
+    weights:       &[M, K] f32,
+    out:           &mut [M, H] R,
+) {
+    par for (row, col) in (0..M, 0..H) {
+        let selected: f32 = reduce(Sum) for choice in 0..K {
+            if let Some(pos) = inverse[row, choice] {
+                weights[row, choice] * f32(expert_output[pos / T, pos % T, col])
+            } else {
+                0.0
+            }
+        };
+        out[row, col] = R(base[row, col] + selected);
+    }
+}
+
+// Per-expert RMSNorm over grouped or choice-published expert outputs `[B, T, H]`.
+fn routed_expert_norm<
+    dim B, dim T, dim H, dim E,
+    A: Float, NW: Float,
+>(
+    rows:    &[B, T, H] A,
+    experts: &[B] Option<Index<E>>,
+    used:    u32,
+    norm:    &[E, H] NW,
+    eps:     f32,
+    result:  &mut [B, T, H] A,
+) {
+    par for (b, t) in (0..B, 0..T) {
+        if u32(b) < used {
+            if let Some(e) = experts[b] {
+                let sq: f32 = reduce(Sum) for h in 0..H {
+                    let v = f32(rows[b, t, h]);
+                    v * v
+                };
+                let inv = rsqrt(sq / f32(H) + eps);
+                par for h in 0..H {
+                    result[b, t, h] = A(f32(rows[b, t, h]) * inv * f32(norm[e, h]));
+                }
+            } else {
+                par for h in 0..H {
+                    result[b, t, h] = A(0.0);
+                }
+            }
+        }
+    }
+}
+
+// Fused per-expert RMSNorm + weighted slot-order combine over `[M, K, H]`.
+fn routed_down_norm_combine<
+    dim M, dim H, dim K, dim E,
+    A: Float, R: Float, NW: Float,
+>(
+    base:      &[M, H] f32,
+    published: &[M, K, H] A,
+    routes:    &[M, K] Option<Index<E>>,
+    weights:   &[M, K] f32,
+    norm:      &[E, H] NW,
+    eps:       f32,
+    out:       &mut [M, H] R,
+) {
+    let normed: [M, K, H] A = par for (row, k, h) in (0..M, 0..K, 0..H) {
+        if let Some(e) = routes[row, k] {
+            let sq: f32 = reduce(Sum) for c in 0..H {
+                let v = f32(published[row, k, c]);
+                v * v
+            };
+            let inv = rsqrt(sq / f32(H) + eps);
+            A(f32(published[row, k, h]) * inv * f32(norm[e, h]))
+        } else {
+            A(0.0)
+        }
+    };
+
+    par for (row, h) in (0..M, 0..H) {
+        let sum: f32 = reduce(Sum) for k in 0..K {
+            if let Some(_) = routes[row, k] {
+                weights[row, k] * f32(normed[row, k, h])
+            } else {
+                0.0
+            }
+        };
+        out[row, h] = R(base[row, h] + sum);
+    }
+}
+
+// Expert-parallelism (E-split) route filtering: keeps global experts in
+// `[e_start, e_end)` (optionally rebased to `0..(e_end - e_start)`), `None` outside.
+exact fn routed_own_routes<
+    dim M, dim K, dim E,
+    const REBASE: bool,
+>(
+    routes:  &[M, K] Index<E>,
+    e_start: u32,
+    e_end:   u32,
+    owned:   &mut [M, K] Option<Index<E>>,
+) {
+    par for (row, choice) in (0..M, 0..K) {
+        let e = u32(routes[row, choice]);
+        if e >= e_start && e < e_end {
+            owned[row, choice] = if REBASE { Some(e - e_start) } else { Some(e) };
+        } else {
+            owned[row, choice] = None;
+        }
+    }
+}
+
+// Expert-parallelism (E-split) decode sources over `ExpertSlot<E, 1>`.
+exact fn routed_own_sources<dim M, dim K, dim E>(
+    routes:  &[M, K] Index<E>,
+    e_start: u32,
+    e_end:   u32,
+    sources: &mut [M, K] ExpertSlot<E, 1>,
+) {
+    par for (row, choice) in (0..M, 0..K) {
+        let e = u32(routes[row, choice]);
+        if e >= e_start && e < e_end {
+            sources[row, choice] = ExpertSlot::Bank(e - e_start);
+        } else {
+            sources[row, choice] = ExpertSlot::Absent;
+        }
+    }
+}
+
+// Exact 256-lane block-diagonal randomized Walsh-Hadamard transform (`rht256`).
+exact fn block_fwht_256<dim R, dim W, A: Float>(
+    input:        &[R, W] A,
+    seed:         u64,
+    layer:        u32,
+    role:         u32,
+    block_offset: u32,
+    result:       &mut [R, W] A,
+) where W >= 256, W % 256 == 0 {
+    par for (row, block) in (0..R, 0..(W / 256)) {
+        let block_idx = block_offset + u32(block);
+        let signed: [256] f32 = par for lane in 0..256 {
+            f32(input[row, block * 256 + lane]) * rht_sign(seed, layer, role, block_idx, u32(lane))
+        };
+        let transformed: [256] f32 = fwht_256(signed);
+        par for lane in 0..256 {
+            result[row, block * 256 + lane] = A(transformed[lane] * 0.0625f32);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Expert Streaming Protocol Entries (Token-Receiver Ring/Lease v2)
+// ---------------------------------------------------------------------------
+
+// Streamed decode routing (fused Qwen form): routes + resolves `ExpertSlot<S, TR>`
+// and signals the file-miss ring when any active choice is `Absent`.
+exact fn routed_route_streamed<
+    dim M, dim H, dim E, dim K, dim S, dim TR, dim FLIGHT, dim LANES, dim L, dim V, dim F,
+    const NORMALIZE: bool,
+    A: Float, NW: Float, RW: Numeric, SRW: Numeric, SG: Numeric, SU: Numeric, SD: Numeric,
+>(
+    residual:      &[M, H] f32,
+    norm:          Option<&[H] NW>,
+    router:        &[E, H] RW,
+    shared_router: &[H] SRW,
+    placement:     &[E] ExpertSlot<S, TR>,
+    file_ring:     &Ring<FLIGHT, LANES, FileBundle<M, K, L, V, S, TR, F, H, SG, SU, SD>>,
+    slot:          Index<FLIGHT>,
+    lane:          Index<LANES>,
+    epoch:         u64,
+    eps:           f32,
+    normalized:    &mut [M, H] A,
+    routes:        &mut [M, K] Index<E>,
+    scores:        &mut [M, K] f32,
+    coefficient:   &mut [M] f32,
+    sources:       &mut [M, K] ExpertSlot<S, TR>,
+) -> Option<Lease<FileBundle<M, K, L, V, S, TR, F, H, SG, SU, SD>, InFlight>>
+    where K >= 1, K <= E, K <= 32
+{
+    par for (row, col) in (0..M, 0..H) {
+        let r = residual[row, col];
+        if let Some(n) = norm {
+            let sq: f32 = reduce(Sum) for k in 0..H {
+                let v = residual[row, k];
+                v * v
+            };
+            normalized[row, col] = A(r * rsqrt(sq / f32(H) + eps) * f32(n[col]));
+        } else {
+            normalized[row, col] = A(r);
+        }
+    }
+
+    publish(normalized);
+
+    let any_absent: bool = reduce(Or) for row in 0..M {
+        let logits: [E] f32 = par for e in 0..E {
+            contract for k in 0..H { (normalized[row, k], router[e, k]) }
+        };
+        let max_l: f32 = reduce(Max) for e in 0..E { logits[e] };
+        let sum_e: f32 = reduce(Sum) for e in 0..E { exp(logits[e] - max_l) };
+        let top = reduce(TopK<K, HighestIndex, CanonicalPosZero, ExcludeNaN>) for e in 0..E {
+            (exp(logits[e] - max_l) / sum_e, e)
+        };
+        let denom: f32 = if NORMALIZE { reduce(Sum) for r in 0..K { top[r].value } } else { 1.0 };
+
+        let row_absent: bool = reduce(Or) for r in 0..K {
+            let s_idx = K - 1 - r;
+            let idx = top[r].index;
+            routes[row, s_idx] = idx;
+            scores[row, s_idx] = if NORMALIZE { top[r].value / denom } else { top[r].value };
+            let resolved = placement[idx];
+            sources[row, s_idx] = resolved;
+            match resolved {
+                ExpertSlot::Absent  => true,
+                ExpertSlot::Bank(_) => false,
+                ExpertSlot::Tier(_) => false,
+            }
+        };
+        let gate: f32 = contract for k in 0..H { (normalized[row, k], shared_router[k]) };
+        coefficient[row] = 1.0 / (1.0 + exp(-gate));
+        row_absent
+    };
+
+    publish(sources);
+
+    if any_absent {
+        let ticket = file_ring.signal(slot, lane, epoch);
+        Some(ticket)
+    } else {
+        None
+    }
+}
+
+// Streamed decode selection (general form): selects + resolves `ExpertSlot<S, TR>`
+// and signals the file-miss ring when any active choice is `Absent`.
+exact fn routed_select_streamed<
+    dim M, dim H, dim E, dim K, dim S, dim TR, dim FLIGHT, dim LANES, dim L, dim V, dim F,
+    const SCORE: RouterScore, const NORM_KIND: WeightNorm,
+    A: Float, NW: Float, RNW: Float, RW: Numeric, SG: Numeric, SU: Numeric, SD: Numeric,
+>(
+    residual:    &[M, H] f32,
+    norm:        &[H] NW,
+    router_norm: &[H] RNW,
+    router:      &[E, H] RW,
+    bias:        Option<&[E] f32>,
+    placement:   &[E] ExpertSlot<S, TR>,
+    file_ring:   &Ring<FLIGHT, LANES, FileBundle<M, K, L, V, S, TR, F, H, SG, SU, SD>>,
+    slot:        Index<FLIGHT>,
+    lane:        Index<LANES>,
+    epoch:       u64,
+    eps:         f32,
+    norm_eps:    f32,
+    scale:       f32,
+    normalized:  &mut [M, H] A,
+    routes:      &mut [M, K] Index<E>,
+    weights:     &mut [M, K] f32,
+    sources:     &mut [M, K] ExpertSlot<S, TR>,
+) -> Option<Lease<FileBundle<M, K, L, V, S, TR, F, H, SG, SU, SD>, InFlight>>
+    where K >= 1, K <= E, K <= 32
+{
+    let router_in: [M, H] A = par for (row, col) in (0..M, 0..H) {
+        let sq: f32 = reduce(Sum) for k in 0..H {
+            let v = residual[row, k];
+            v * v
+        };
+        let inv = rsqrt(sq / f32(H) + eps);
+        let r = residual[row, col];
+        normalized[row, col] = A(r * inv * f32(norm[col]));
+        A(r * inv * f32(router_norm[col]))
+    };
+
+    let any_absent: bool = reduce(Or) for row in 0..M {
+        let logits: [E] f32 = par for e in 0..E {
+            contract for k in 0..H { (router_in[row, k], router[e, k]) }
+        };
+        let max_l: f32 = reduce(Max) for e in 0..E { logits[e] };
+        let sum_e: f32 = reduce(Sum) for e in 0..E { exp(logits[e] - max_l) };
+        let scored: [E] f32 = par for e in 0..E {
+            match SCORE {
+                RouterScore::Softmax      => exp(logits[e] - max_l) / sum_e,
+                RouterScore::Sigmoid      => 1.0 / (1.0 + exp(-logits[e])),
+                RouterScore::SqrtSoftplus => sqrt(log(1.0 + exp(logits[e]))),
+            }
+        };
+        let top = reduce(TopK<K, HighestIndex, CanonicalPosZero, ExcludeNaN>) for e in 0..E {
+            let b = if let Some(bv) = bias { bv[e] } else { 0.0 };
+            (scored[e] + b, e)
+        };
+        let denom: f32 = reduce(Sum) for r in 0..K { scored[top[r].index] };
+        reduce(Or) for r in 0..K {
+            let s_idx = K - 1 - r;
+            let idx = top[r].index;
+            let raw_w = scored[idx];
+            let norm_w = match NORM_KIND {
+                WeightNorm::None   => raw_w,
+                WeightNorm::Sum    => raw_w / denom,
+                WeightNorm::SumEps => raw_w / (denom + norm_eps),
+                WeightNorm::MaxEps => raw_w / max(denom, norm_eps),
+            };
+            routes[row, s_idx] = idx;
+            weights[row, s_idx] = norm_w * scale;
+            let resolved = placement[idx];
+            sources[row, s_idx] = resolved;
+            match resolved {
+                ExpertSlot::Absent  => true,
+                ExpertSlot::Bank(_) => false,
+                ExpertSlot::Tier(_) => false,
+            }
+        }
+    };
+
+    publish(sources);
+
+    if any_absent {
+        let ticket = file_ring.signal(slot, lane, epoch);
+        Some(ticket)
+    } else {
+        None
+    }
+}
+
+// Publishes widened input rows and signals the CPU site ring when any choice is
+// assigned to the CPU site; returns a linear `InFlight` lease to be awaited in
+// `routed_down_sited` or `routed_output_sited`.
+exact fn routed_site_request<
+    dim M, dim H, dim K, dim TR, dim FLIGHT, dim LANES,
+    A: Float,
+>(
+    site_assignments: &[M, K] Option<Index<TR>>,
+    normalized:       &[M, H] A,
+    site_rows:        &mut [M, H] f32,
+    site_ring:        &Ring<FLIGHT, LANES, SitePayload<M, H>>,
+    slot:             Index<FLIGHT>,
+    lane:             Index<LANES>,
+    epoch:            u64,
+) -> Option<Lease<SitePayload<M, H>, InFlight>> {
+    let any_sited: bool = reduce(Or) for flat in 0..(M * K) {
+        let row = flat / K;
+        let choice = flat % K;
+        if let Some(_) = site_assignments[row, choice] { true } else { false }
+    };
+
+    if any_sited {
+        par for (row, col) in (0..M, 0..H) {
+            site_rows[row, col] = f32(normalized[row, col]);
+        }
+        publish(site_rows);
+        let ticket = site_ring.signal(slot, lane, epoch);
+        Some(ticket)
+    } else {
+        None
+    }
+}
+
+// Streamed decode down projection without waiting on the CPU site.
+fn routed_down_project<
+    dim M, dim H, dim E, dim K, dim F, dim TR,
+    const PASS: DecodePass,
+    A: Float, EDW: Numeric,
+>(
+    product:         &[M, K, F] A,
+    initial_sources: &[M, K] ExpertSlot<E, TR>,
+    sources:         &[M, K] ExpertSlot<E, TR>,
+    expert_down:     &[E, H, F] EDW,
+    tier_down:       Option<&[TR, H, F] EDW>,
+    published:       &mut [M, K, H] A,
+) {
+    par for (row, choice, col) in (0..M, 0..K, 0..H) {
+        let is_init_absent = match initial_sources[row, choice] {
+            ExpertSlot::Absent => true,
+            ExpertSlot::Bank(_) => false,
+            ExpertSlot::Tier(_) => false,
+        };
+        let active = match PASS {
+            DecodePass::Full        => true,
+            DecodePass::Late        => is_init_absent,
+            DecodePass::HitsOnly    => true,
+            DecodePass::BackAll     => true,
+            DecodePass::BackNonHits => is_init_absent,
+        };
+        if active {
+            match sources[row, choice] {
+                ExpertSlot::Absent => {
+                    if PASS == DecodePass::Full || PASS == DecodePass::HitsOnly {
+                        published[row, choice, col] = A(0.0);
+                    }
+                }
+                ExpertSlot::Bank(r) => {
+                    let d: f32 = contract for f in 0..F { (product[row, choice, f], expert_down[r, col, f]) };
+                    published[row, choice, col] = A(d);
+                }
+                ExpertSlot::Tier(t) => {
+                    if PASS == DecodePass::HitsOnly {
+                        published[row, choice, col] = A(0.0);
+                    } else if let Some(td) = tier_down {
+                        let d: f32 = contract for f in 0..F { (product[row, choice, f], td[t, col, f]) };
+                        published[row, choice, col] = A(d);
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Streamed decode combine (general form): awaits the linear CPU `site_ticket`
+// token, adds `r.view().site_output` on `Ready`, or drains on `TimedOut`/`Cancelled`.
+exact fn routed_down_sited<
+    dim M, dim H, dim K,
+    A: Float, R: Float,
+>(
+    base:        &[M, H] f32,
+    published:   &[M, K, H] A,
+    weights:     &[M, K] f32,
+    site_ticket: Option<Lease<SitePayload<M, H>, InFlight>>,
+    out:         &mut [M, H] R,
+) {
+    if let Some(st) = site_ticket {
+        match st.await() {
+            Ready(r) => {
+                par for (row, col) in (0..M, 0..H) {
+                    let selected: f32 = reduce(Sum) for choice in 0..K {
+                        weights[row, choice] * f32(published[row, choice, col])
+                    };
+                    out[row, col] = R(base[row, col] + selected + r.view().site_output[row, col]);
+                }
+                r.retire();
+            }
+            TimedOut(d) => {
+                d.drain_and_retire();
+                par for (row, col) in (0..M, 0..H) {
+                    let selected: f32 = reduce(Sum) for choice in 0..K {
+                        weights[row, choice] * f32(published[row, choice, col])
+                    };
+                    out[row, col] = R(base[row, col] + selected);
+                }
+            }
+            Cancelled(d) => {
+                d.drain_and_retire();
+                par for (row, col) in (0..M, 0..H) {
+                    let selected: f32 = reduce(Sum) for choice in 0..K {
+                        weights[row, choice] * f32(published[row, choice, col])
+                    };
+                    out[row, col] = R(base[row, col] + selected);
+                }
+            }
+        }
+    } else {
+        par for (row, col) in (0..M, 0..H) {
+            let selected: f32 = reduce(Sum) for choice in 0..K {
+                weights[row, choice] * f32(published[row, choice, col])
+            };
+            out[row, col] = R(base[row, col] + selected);
+        }
+    }
+}
+
+// Streamed decode fused down + shared down projection without waiting.
+fn routed_output_project<
+    dim M, dim H, dim E, dim K, dim F, dim S, dim TR,
+    A: Float, EDW: Numeric, SDW: Numeric,
+>(
+    expert_product: &[M, K, F] A,
+    shared_product: &[M, S] A,
+    sources:        &[M, K] ExpertSlot<E, TR>,
+    expert_down:    &[E, H, F] EDW,
+    tier_down:      Option<&[TR, H, F] EDW>,
+    shared_down:    &[H, S] SDW,
+    published:      &mut [M, K, H] A,
+    shared_pub:     &mut [M, H] A,
+) {
+    par for (row, choice, col) in (0..M, 0..K, 0..H) {
+        match sources[row, choice] {
+            ExpertSlot::Absent => {
+                published[row, choice, col] = A(0.0);
+            }
+            ExpertSlot::Bank(r) => {
+                let d: f32 = contract for f in 0..F { (expert_product[row, choice, f], expert_down[r, col, f]) };
+                published[row, choice, col] = A(d);
+            }
+            ExpertSlot::Tier(t) => {
+                if let Some(td) = tier_down {
+                    let d: f32 = contract for f in 0..F { (expert_product[row, choice, f], td[t, col, f]) };
+                    published[row, choice, col] = A(d);
+                } else {
+                    published[row, choice, col] = A(0.0);
+                }
+            }
+        }
+    }
+
+    par for (row, col) in (0..M, 0..H) {
+        let d: f32 = contract for f in 0..S { (shared_product[row, f], shared_down[col, f]) };
+        shared_pub[row, col] = A(d);
+    }
+}
+
+// Streamed decode fused combine awaiting the linear CPU `site_ticket`.
+exact fn routed_output_sited<
+    dim M, dim H, dim SN, dim K,
+    A: Float,
+>(
+    residual:    &[M, SN, H] f32,
+    inject:      Option<&[M, SN] f32>,
+    published:   &[M, K, H] A,
+    shared_pub:  &[M, H] A,
+    scores:      &[M, K] f32,
+    coefficient: &[M] f32,
+    site_ticket: Option<Lease<SitePayload<M, H>, InFlight>>,
+    out:         &mut [M, SN, H] f32,
+) where SN >= 1 {
+    if let Some(st) = site_ticket {
+        match st.await() {
+            Ready(r) => {
+                par for (row, col) in (0..M, 0..H) {
+                    let selected: f32 = reduce(Sum) for choice in 0..K {
+                        scores[row, choice] * f32(published[row, choice, col])
+                    };
+                    let total = selected + r.view().site_output[row, col] + f32(shared_pub[row, col]) * coefficient[row];
+                    par for s in 0..SN {
+                        if let Some(inj) = inject {
+                            out[row, s, col] = residual[row, s, col] + total * inj[row, s];
+                        } else {
+                            out[row, s, col] = residual[row, s, col] + total;
+                        }
+                    }
+                }
+                r.retire();
+            }
+            TimedOut(d) => {
+                d.drain_and_retire();
+                par for (row, col) in (0..M, 0..H) {
+                    let selected: f32 = reduce(Sum) for choice in 0..K {
+                        scores[row, choice] * f32(published[row, choice, col])
+                    };
+                    let total = selected + f32(shared_pub[row, col]) * coefficient[row];
+                    par for s in 0..SN {
+                        if let Some(inj) = inject {
+                            out[row, s, col] = residual[row, s, col] + total * inj[row, s];
+                        } else {
+                            out[row, s, col] = residual[row, s, col] + total;
+                        }
+                    }
+                }
+            }
+            Cancelled(d) => {
+                d.drain_and_retire();
+                par for (row, col) in (0..M, 0..H) {
+                    let selected: f32 = reduce(Sum) for choice in 0..K {
+                        scores[row, choice] * f32(published[row, choice, col])
+                    };
+                    let total = selected + f32(shared_pub[row, col]) * coefficient[row];
+                    par for s in 0..SN {
+                        if let Some(inj) = inject {
+                            out[row, s, col] = residual[row, s, col] + total * inj[row, s];
+                        } else {
+                            out[row, s, col] = residual[row, s, col] + total;
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        par for (row, col) in (0..M, 0..H) {
+            let selected: f32 = reduce(Sum) for choice in 0..K {
+                scores[row, choice] * f32(published[row, choice, col])
+            };
+            let total = selected + f32(shared_pub[row, col]) * coefficient[row];
+            par for s in 0..SN {
+                if let Some(inj) = inject {
+                    out[row, s, col] = residual[row, s, col] + total * inj[row, s];
+                } else {
+                    out[row, s, col] = residual[row, s, col] + total;
+                }
+            }
+        }
+    }
+}
+
+// Single-entry streamed fused decode output (projects + awaits `site_ticket` + joins).
+exact fn routed_output_streamed<
+    dim M, dim H, dim SN, dim E, dim K, dim F, dim S, dim TR,
+    A: Float, EDW: Numeric, SDW: Numeric,
+>(
+    residual:       &[M, SN, H] f32,
+    inject:         Option<&[M, SN] f32>,
+    expert_product: &[M, K, F] A,
+    shared_product: &[M, S] A,
+    sources:        &[M, K] ExpertSlot<E, TR>,
+    scores:         &[M, K] f32,
+    coefficient:    &[M] f32,
+    expert_down:    &[E, H, F] EDW,
+    tier_down:      Option<&[TR, H, F] EDW>,
+    shared_down:    &[H, S] SDW,
+    site_ticket:    Option<Lease<SitePayload<M, H>, InFlight>>,
+    out:            &mut [M, SN, H] f32,
+) where SN >= 1 {
+    let published: [M, K, H] A = par for (row, choice, col) in (0..M, 0..K, 0..H) {
+        match sources[row, choice] {
+            ExpertSlot::Absent => A(0.0),
+            ExpertSlot::Bank(r) => {
+                let d: f32 = contract for f in 0..F { (expert_product[row, choice, f], expert_down[r, col, f]) };
+                A(d)
+            }
+            ExpertSlot::Tier(t) => {
+                if let Some(td) = tier_down {
+                    let d: f32 = contract for f in 0..F { (expert_product[row, choice, f], td[t, col, f]) };
+                    A(d)
+                } else {
+                    A(0.0)
+                }
+            }
+        }
+    };
+
+    let shared_pub: [M, H] A = par for (row, col) in (0..M, 0..H) {
+        let d: f32 = contract for f in 0..S { (shared_product[row, f], shared_down[col, f]) };
+        A(d)
+    };
+
+    if let Some(st) = site_ticket {
+        match st.await() {
+            Ready(r) => {
+                par for (row, col) in (0..M, 0..H) {
+                    let selected: f32 = reduce(Sum) for choice in 0..K {
+                        scores[row, choice] * f32(published[row, choice, col])
+                    };
+                    let total = selected + r.view().site_output[row, col] + f32(shared_pub[row, col]) * coefficient[row];
+                    par for s in 0..SN {
+                        if let Some(inj) = inject {
+                            out[row, s, col] = residual[row, s, col] + total * inj[row, s];
+                        } else {
+                            out[row, s, col] = residual[row, s, col] + total;
+                        }
+                    }
+                }
+                r.retire();
+            }
+            TimedOut(d) => {
+                d.drain_and_retire();
+                par for (row, col) in (0..M, 0..H) {
+                    let selected: f32 = reduce(Sum) for choice in 0..K {
+                        scores[row, choice] * f32(published[row, choice, col])
+                    };
+                    let total = selected + f32(shared_pub[row, col]) * coefficient[row];
+                    par for s in 0..SN {
+                        if let Some(inj) = inject {
+                            out[row, s, col] = residual[row, s, col] + total * inj[row, s];
+                        } else {
+                            out[row, s, col] = residual[row, s, col] + total;
+                        }
+                    }
+                }
+            }
+            Cancelled(d) => {
+                d.drain_and_retire();
+                par for (row, col) in (0..M, 0..H) {
+                    let selected: f32 = reduce(Sum) for choice in 0..K {
+                        scores[row, choice] * f32(published[row, choice, col])
+                    };
+                    let total = selected + f32(shared_pub[row, col]) * coefficient[row];
+                    par for s in 0..SN {
+                        if let Some(inj) = inject {
+                            out[row, s, col] = residual[row, s, col] + total * inj[row, s];
+                        } else {
+                            out[row, s, col] = residual[row, s, col] + total;
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        par for (row, col) in (0..M, 0..H) {
+            let selected: f32 = reduce(Sum) for choice in 0..K {
+                scores[row, choice] * f32(published[row, choice, col])
+            };
+            let total = selected + f32(shared_pub[row, col]) * coefficient[row];
+            par for s in 0..SN {
+                if let Some(inj) = inject {
+                    out[row, s, col] = residual[row, s, col] + total * inj[row, s];
+                } else {
+                    out[row, s, col] = residual[row, s, col] + total;
+                }
+            }
+        }
+    }
+}
+
+// Streamed decode file-miss landing: incrementally repacks each landed expert
+// via `stream for item in ticket`, then updates `sources` from `r.view().landed_slots`.
+exact fn routed_land<
+    dim M, dim K, dim L, dim V, dim S, dim TR, dim F, dim H,
+    SG: Numeric, SU: Numeric, SD: Numeric, U: Numeric,
+>(
+    file_ticket: Option<Lease<FileBundle<M, K, L, V, S, TR, F, H, SG, SU, SD>, InFlight>>,
+    gate_dst:    Option<&mut [S, F, H] U>,
+    up_dst:      &mut [S, F, H] U,
+    down_dst:    &mut [S, H, F] U,
+    sources:     &mut [M, K] ExpertSlot<S, TR>,
+) {
+    if let Some(ticket) = file_ticket {
+        let outcome = stream for item in ticket {
+            let (stg_opt, dst_slot) = item.meta();
+            if let Some(c) = stg_opt {
+                par for (f, h) in (0..F, 0..H) {
+                    if let (Some(gd), Some(sg)) = (gate_dst, item.view().staging_gate) {
+                        gd[dst_slot, f, h] = U(sg[c, f, h]);
+                    }
+                    up_dst[dst_slot, f, h]   = U(item.view().staging_up[c, f, h]);
+                    down_dst[dst_slot, h, f] = U(item.view().staging_down[c, h, f]);
+                }
+            }
+        };
+
+        match outcome {
+            Ready(r) => {
+                par for (row, choice) in (0..M, 0..K) {
+                    match sources[row, choice] {
+                        ExpertSlot::Absent => {
+                            sources[row, choice] = r.view().landed_slots[row, choice];
+                        }
+                        ExpertSlot::Bank(_) => {}
+                        ExpertSlot::Tier(_) => {}
+                    }
+                }
+                r.retire();
+            }
+            TimedOut(d) => {
+                d.drain_and_retire();
+            }
+            Cancelled(d) => {
+                d.drain_and_retire();
+            }
+        }
+    }
+}
+
+// Step guess-kind packing (replaces `STEP_LOW`/`STEP_HIGH` raw word copying;
+// 64-bit epoch is carried directly by `Ring` / `u64`).
+exact fn routed_step<dim T>(
+    front_mask:  u32,
+    guesses:     &[T, 2] u32,
+    guess_kinds: &mut [1] u32,
+) where T <= 32 {
+    let packed: u32 = reduce(BitOr) for row in 1..T {
+        if ((front_mask >> u32(row)) & 1u32) != 0u32 {
+            guesses[row - 1, 1] << (2u32 * u32(row))
+        } else {
+            0u32
+        }
+    };
+    guess_kinds[0] = packed;
+}
+
+// Scratch-served step request: histograms routed choices into `flags[E]` via
+// `reduce_by_index(Sum)` and signals the scratch-ask ring lane.
+exact fn routed_scratch_request<
+    dim M, dim K, dim E, dim FLIGHT, dim LANES,
+>(
+    routes:       &[M, K] Option<Index<E>>,
+    active_rows:  u32,
+    resident:     bool,
+    flags:        &mut [E] u32,
+    scratch_ring: &Ring<FLIGHT, LANES, ScratchAskPayload<E>>,
+    slot:         Index<FLIGHT>,
+    ask_lane:     Index<LANES>,
+    epoch:        u64,
+) -> Option<Lease<ScratchAskPayload<E>, InFlight>> {
+    if !resident {
+        par for e in 0..E {
+            flags[e] = 0u32;
+        }
+        reduce_by_index(Sum) for flat in 0..(M * K) {
+            let row = flat / K;
+            let choice = flat % K;
+            if u32(row) < active_rows {
+                if let Some(e) = routes[row, choice] {
+                    1u32 into flags[e];
+                }
+            }
+        }
+        publish(flags);
+        let ticket = scratch_ring.signal(slot, ask_lane, epoch);
+        Some(ticket)
+    } else {
+        None
+    }
+}
+
+// Token-receiver incremental streaming scratch round: retires `prev_ready`,
+// signals this round's lane, streams conveyed records as they land via
+// `stream for item in ticket`, awaits any concurrent `site_ticket`, and
+// returns `Option<Lease<RoundBundle, Ready>>` (or drains on timeout/cancel).
+exact fn routed_round<
+    dim FLIGHT, dim LANES, dim L, dim V, dim S, dim F, dim H, dim M,
+    SG: Numeric, SU: Numeric, SD: Numeric, U: Numeric,
+>(
+    round_ring:  &Ring<FLIGHT, LANES, RoundBundle<L, V, S, F, H, SG, SU, SD>>,
+    slot:        Index<FLIGHT>,
+    round_lane:  Index<LANES>,
+    epoch:       u64,
+    prev_ready:  Option<Lease<RoundBundle<L, V, S, F, H, SG, SU, SD>, Ready>>,
+    site_ticket: Option<Lease<SitePayload<M, H>, InFlight>>,
+    gate_dst:    Option<&mut [S, F, H] U>,
+    up_dst:      &mut [S, F, H] U,
+    down_dst:    &mut [S, H, F] U,
+) -> Option<Lease<RoundBundle<L, V, S, F, H, SG, SU, SD>, Ready>> {
+    if let Some(prev) = prev_ready {
+        prev.retire();
+    }
+
+    let ticket = round_ring.signal(slot, round_lane, epoch);
+
+    let outcome = stream for item in ticket {
+        let (conv_opt, dst_slot) = item.meta();
+        if let Some(c) = conv_opt {
+            par for (f, h) in (0..F, 0..H) {
+                if let (Some(gd), Some(cg)) = (gate_dst, item.view().conveyor_gate) {
+                    gd[dst_slot, f, h] = U(cg[c, f, h]);
+                }
+                up_dst[dst_slot, f, h]   = U(item.view().conveyor_up[c, f, h]);
+                down_dst[dst_slot, h, f] = U(item.view().conveyor_down[c, h, f]);
+            }
+        }
+    };
+
+    if let Some(st) = site_ticket {
+        match st.await() {
+            Ready(r)     => { publish_site(r.view()); r.retire(); }
+            TimedOut(d)  => { d.drain_and_retire(); }
+            Cancelled(d) => { d.drain_and_retire(); }
+        }
+    }
+
+    match outcome {
+        Ready(r)     => Some(r),
+        TimedOut(d)  => { d.drain_and_retire(); None }
+        Cancelled(d) => { d.drain_and_retire(); None }
+    }
+}
+
+// Nonblocking scratch window round grid computation using `ring.peek(...)`
+// (`AcquireRead`, `forbid_cse`, `forbid_licm_hoist`).
+exact fn routed_scratch_grids<dim FLIGHT, dim LANES, dim RW>(
+    ring:          &Ring<FLIGHT, LANES, RoundBundle<..>>,
+    slot:          Index<FLIGHT>,
+    window_base:   Index<LANES>,
+    epoch:         u64,
+    round_records: u32,
+    grids:         &mut [RW, 3] u32,
+) {
+    let status = ring.peek(slot, window_base, epoch);
+    let (count, unanswered, after) = match status {
+        PeekStatus::Answered { staged, followed } => {
+            (u32(staged), 0u32, if followed { 0u32 } else { 1u32 })
+        }
+        PeekStatus::Failed  => (0u32, 0u32, 1u32),
+        PeekStatus::Pending => (0u32, 1u32, 1u32),
+    };
+
+    par for r in 0..RW {
+        let cur_rem = if count > u32(r) * round_records { count - u32(r) * round_records } else { 0u32 };
+        let prev_r = if r > 0 { u32(r) - 1u32 } else { 0u32 };
+        let prev_rem = if count > prev_r * round_records { count - prev_r * round_records } else { 0u32 };
+        let has_cur = if cur_rem > 0u32 { 1u32 } else { 0u32 };
+        let has_prev = if prev_rem > 0u32 { after } else { 0u32 };
+        let parks = max(max(has_cur, has_prev), unanswered);
+        grids[r, 0] = parks * LAND_GROUPS;
+        grids[r, 1] = 1u32;
+        grids[r, 2] = 1u32;
+    }
+}
+
+// Stages a host-written transfer list into device memory and sets its launch grid.
+exact fn routed_list_grid<dim L, dim S, dim D>(
+    list_epoch: u64,
+    step_epoch: u64,
+    list_count: u32,
+    list_pairs: &[L] (Index<S>, Index<D>),
+    staged:     &mut [L] (Index<S>, Index<D>),
+    grid:       &mut [3] u32,
+) {
+    let entries = if list_epoch == step_epoch { list_count } else { 0u32 };
+    par for i in 0..L {
+        if u32(i) < entries {
+            staged[i] = list_pairs[i];
+        }
+    }
+    grid[1] = if entries > 0u32 { 1u32 } else { 0u32 };
+    grid[2] = 1u32;
+}
+
+// Resolves a merge set pass's per-window `ExpertSlot<R, S>` map into device memory.
+exact fn routed_pass_map<dim E, dim R, dim S>(
+    bank_map: &[E] Option<Index<R>>,
+    window:   &[E] WindowPlace<S>,
+    resolved: &mut [E] ExpertSlot<R, S>,
+) {
+    par for e in 0..E {
+        resolved[e] = match window[e] {
+            WindowPlace::Outside    => ExpertSlot::Absent,
+            WindowPlace::Scratch(s) => ExpertSlot::Tier(s),
+            WindowPlace::BankHit    => {
+                if let Some(r) = bank_map[e] {
+                    ExpertSlot::Bank(r)
+                } else {
+                    ExpertSlot::Absent
+                }
+            }
+        };
+    }
+}
+
+// Byte-for-byte record copy of listed `(from, to)` pairs.
+exact fn routed_copy<dim S, dim D, dim L, dim N, dim K, U: Numeric>(
+    source:      &[S, N, K] U,
+    list_epoch:  u64,
+    step_epoch:  u64,
+    list_count:  u32,
+    list_pairs:  &[L] (Index<S>, Index<D>),
+    destination: &mut [D, N, K] U,
+) {
+    if list_epoch == step_epoch {
+        for entry in 0..L {
+            if u32(entry) < list_count {
+                let (from, to) = list_pairs[entry];
+                par for (n, k) in (0..N, 0..K) {
+                    destination[to, n, k] = source[from, n, k];
+                }
+            }
+        }
+    }
+}
+
+// Commits seeded bank records after checking the window's final round via `ring.peek(...)`.
+exact fn routed_seed_commit<dim X, dim BANK, dim FLIGHT, dim LANES>(
+    list_epoch: u64,
+    step_epoch: u64,
+    list_count: u32,
+    list_dsts:  &[X] Index<BANK>,
+    ring:       &Ring<FLIGHT, LANES, RoundBundle<..>>,
+    slot:       Index<FLIGHT>,
+    last_lane:  Index<LANES>,
+    commits:    &mut [BANK] u64,
+) where unique_present(list_dsts) {
+    let status = ring.peek(slot, last_lane, step_epoch);
+    let ok = match status {
+        PeekStatus::Answered { staged, followed } => list_epoch == step_epoch,
+        PeekStatus::Pending => false,
+        PeekStatus::Failed  => false,
+    };
+    if ok {
+        par for entry in 0..X {
+            if u32(entry) < list_count {
+                commits[list_dsts[entry]] = step_epoch;
+            }
+        }
+    }
+}
+
+// Unified device-classified 3-tier decode staging over `ExpertSlot<E, TR>`:
+// copies small host-RAM bursts via SM staging into per-flight VRAM scratch
+// slots, or signals the `stage_ring` to wake the host `DecodeReactor`.
+exact fn routed_stage_host<
+    dim M, dim K, dim TR, dim E, dim F, dim H, dim FLIGHT, dim LANES,
+    UG: Numeric, UU: Numeric, UD: Numeric,
+>(
+    front_sources: &[M, K] ExpertSlot<E, TR>,
+    stage_tiers:   &[E] Option<Index<TR>>,
+    stage_count:   u32,
+    publish_host:  bool,
+    tier_gate:     Option<&[TR, F, H] UG>,
+    tier_up:       &[TR, F, H] UU,
+    tier_down:     &[TR, H, F] UD,
+    expert_gate:   Option<&mut [E, F, H] UG>,
+    expert_up:     &mut [E, F, H] UU,
+    expert_down:   &mut [E, H, F] UD,
+    back_sources:  &mut [M, K] ExpertSlot<E, TR>,
+    stage_ring:    &Ring<FLIGHT, LANES, StagePayload<M, K, E, TR>>,
+    slot:          Index<FLIGHT>,
+    lane:          Index<LANES>,
+    epoch:         u64,
+) -> Option<Lease<StagePayload<M, K, E, TR>, InFlight>> {
+    par for (row, choice) in (0..M, 0..K) {
+        back_sources[row, choice] = front_sources[row, choice];
+    }
+
+    if stage_count > 0u32 {
+        par for i in 0..E {
+            if u32(i) < stage_count {
+                if let Some(tr) = stage_tiers[i] {
+                    par for (f, h) in (0..F, 0..H) {
+                        if let (Some(eg), Some(tg)) = (expert_gate, tier_gate) {
+                            eg[i, f, h] = tg[tr, f, h];
+                        }
+                        expert_up[i, f, h]   = tier_up[tr, f, h];
+                        expert_down[i, h, f] = tier_down[tr, h, f];
+                    }
+                }
+            }
+        }
+    }
+
+    publish(back_sources);
+
+    if publish_host {
+        let ticket = stage_ring.signal(slot, lane, epoch);
+        Some(ticket)
+    } else {
+        None
+    }
+}

@@ -24,7 +24,7 @@ pub(crate) struct SigParam {
     pub ownership: Ownership,
     /// How the parameter's binding reaches its elements
     /// ([`ShapedHead::AwaitTensor`], [`ShapedHead::SlabTensor`]).
-    pub binding: crate::entry::PortBinding,
+    pub binding: super::ir::ParamBinding,
     pub ty: ValueType,
     pub span: Span,
 }
@@ -311,6 +311,9 @@ pub(crate) fn is_builtin_name(name: &str) -> bool {
                 | "reshape"
                 | "extent"
                 | "atomic"
+                | "load_acquire_u64"
+                | "store_release_u64"
+                | "await_slot"
                 | "repack"
                 | "index"
                 | "range"
@@ -989,6 +992,7 @@ pub(crate) fn signature_of(
     }
     let mut elem_params = Vec::new();
     let mut params: Vec<SigParam> = Vec::new();
+    let mut pending_slab_rows: Vec<(usize, ast::Ident)> = Vec::new();
     for p in &s.params {
         if params.iter().any(|q| q.name == p.name.name) || shape_params.contains(&p.name.name) {
             return Err(Diagnostic::with_rule(
@@ -1034,13 +1038,13 @@ pub(crate) fn signature_of(
                 TypeKind::Shaped {
                     head:
                         ShapedHead::AwaitTensor { write: false }
-                        | ShapedHead::SlabTensor { write: false },
+                        | ShapedHead::SlabTensor { write: false, .. },
                     ..
                 } => Ownership::Shared,
                 TypeKind::Shaped {
                     head:
                         ShapedHead::AwaitTensor { write: true }
-                        | ShapedHead::SlabTensor { write: true },
+                        | ShapedHead::SlabTensor { write: true, .. },
                     ..
                 } => Ownership::Exclusive,
                 _ => Ownership::Value,
@@ -1049,29 +1053,46 @@ pub(crate) fn signature_of(
         let ownership = ownership(&p.ty);
         // An awaited or slab port is a parameter of its own, so its binding
         // is the parameter's.
-        fn binding(ty: &ast::TypeExpr) -> Option<(crate::entry::PortBinding, &'static str)> {
+        fn binding(
+            ty: &ast::TypeExpr,
+        ) -> Option<(super::ir::ParamBinding, Option<ast::Ident>, &'static str)> {
             match &ty.kind {
                 TypeKind::Shaped {
                     head: ShapedHead::AwaitTensor { .. },
                     ..
-                } => Some((crate::entry::PortBinding::Awaited, "an awaited port")),
+                } => Some((super::ir::ParamBinding::Awaited, None, "an awaited port")),
                 TypeKind::Shaped {
-                    head: ShapedHead::SlabTensor { .. },
+                    head:
+                        ShapedHead::SlabTensor {
+                            rows_per_slab, ..
+                        },
                     ..
-                } => Some((crate::entry::PortBinding::Slab, "a slab port")),
+                } => Some((
+                    super::ir::ParamBinding::Slab {
+                        rows_per_slab: None,
+                    },
+                    rows_per_slab.clone(),
+                    "a slab port",
+                )),
                 TypeKind::Tuple(parts) => parts.iter().find_map(binding),
                 _ => None,
             }
         }
         let bound = binding(&p.ty);
-        if let (Some((_, port)), Ownership::Tuple(_)) = (bound, &ownership) {
+        if let (Some((_, _, port)), Ownership::Tuple(_)) = (&bound, &ownership) {
             return Err(Diagnostic::with_rule(
                 DiagnosticRule::Ownership,
                 p.ty.span,
                 format!("{port} is a parameter of its own, never a tuple's part"),
             ));
         }
-        let binding = bound.map_or(crate::entry::PortBinding::Ordinary, |(binding, _)| binding);
+        let (binding, slab_rows_ident) = match bound {
+            Some((binding, rows_ident, _)) => (binding, rows_ident),
+            None => (super::ir::ParamBinding::Ordinary, None),
+        };
+        if let Some(rows_ident) = slab_rows_ident {
+            pending_slab_rows.push((params.len(), rows_ident));
+        }
         // The body never names a host port, so none is a tuple's part.
         fn holds_host(ownership: &Ownership) -> bool {
             match ownership {
@@ -1110,6 +1131,35 @@ pub(crate) fn signature_of(
             ty,
             span: p.name.span,
         });
+    }
+    for (param_idx, rows_ident) in pending_slab_rows {
+        let Some(target_idx) = params.iter().position(|q| q.name == rows_ident.name) else {
+            return Err(Diagnostic::with_rule(
+                DiagnosticRule::Resolution,
+                rows_ident.span,
+                format!(
+                    "slab rows parameter `{}` is not a parameter of `{}`",
+                    rows_ident.name, name
+                ),
+            ));
+        };
+        let target = &params[target_idx];
+        if !matches!(target.ty, ValueType::Scalar(DType::U32)) || target.ownership != Ownership::Value
+        {
+            return Err(Diagnostic::with_rule(
+                DiagnosticRule::Type,
+                rows_ident.span,
+                format!(
+                    "slab rows parameter `{}` must be a `u32` scalar parameter",
+                    rows_ident.name
+                ),
+            ));
+        }
+        params[param_idx].binding = super::ir::ParamBinding::Slab {
+            rows_per_slab: Some(
+                u32::try_from(target_idx).expect("signature has more than u32::MAX parameters"),
+            ),
+        };
     }
     fn borrowed_result(ty: &ast::TypeExpr) -> bool {
         match &ty.kind {

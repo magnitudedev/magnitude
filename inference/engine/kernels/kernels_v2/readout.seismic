@@ -1,0 +1,359 @@
+// Packed target readout: features, full vocabulary head, selected vocabulary rows,
+// and progressive bit-plane certified selection (`top`, `refine`, `exact`, `planes`).
+
+const PROGRESSIVE_GROUP: u32 = 32u32;
+const PROGRESSIVE_LANES: u32 = 8u32;
+
+fn readout_features_rows<
+    dim M, dim O, dim D, dim PT,
+    A: Float, NW: Float,
+>(
+    hidden:   &[M, PT, D] f32,
+    norm:     Option<&[D] NW>,
+    out_rows: &[O] Index<M>,
+    eps:      f32,
+    out:      &mut [O, D] A,
+) where (norm.is_some() && PT == 1) || (norm.is_none() && PT >= 1) {
+    par for (row, col) in (0..O, 0..D) {
+        if let Some(n) = norm {
+            let sq: f32 = reduce(Sum) for k in 0..D {
+                let v = hidden[out_rows[row], 0, k];
+                v * v
+            };
+            out[row, col] = A(hidden[out_rows[row], 0, col] * rsqrt(sq / f32(D) + eps) * f32(n[col]));
+        } else {
+            let summed: f32 = reduce(Sum) for part in 0..PT {
+                hidden[out_rows[row], part, col]
+            };
+            out[row, col] = A(summed);
+        }
+    }
+}
+
+fn readout_head_rows<
+    dim M, dim O, dim V, dim D, dim PT,
+    const SOFTCAP: Option<f32>,
+    A: Float, NW: Float, OW: Numeric,
+>(
+    hidden:       &[M, PT, D] f32,
+    norm:         Option<&[D] NW>,
+    weight:       &[V, D] OW,
+    out_rows:     &[O] Index<M>,
+    weight_scale: Option<&[1] f32>,
+    eps:          f32,
+    out:          &mut [O, V] f32,
+) where (norm.is_some() && PT == 1) || (norm.is_none() && PT >= 1) {
+    let features: [O, D] A = par for (row, col) in (0..O, 0..D) {
+        if let Some(n) = norm {
+            let sq: f32 = reduce(Sum) for k in 0..D {
+                let v = hidden[out_rows[row], 0, k];
+                v * v
+            };
+            A(hidden[out_rows[row], 0, col] * rsqrt(sq / f32(D) + eps) * f32(n[col]))
+        } else {
+            let summed: f32 = reduce(Sum) for part in 0..PT {
+                hidden[out_rows[row], part, col]
+            };
+            A(summed)
+        }
+    };
+
+    par for (row, col) in (0..O, 0..V) {
+        let raw: f32 = contract for k in 0..D { (features[row, k], weight[col, k]) };
+        let z = if let Some(s) = weight_scale { raw * s[0] } else { raw };
+        out[row, col] = if let Some(sc) = SOFTCAP {
+            sc * (2.0 / (1.0 + exp(-2.0 * (z / sc))) - 1.0)
+        } else {
+            z
+        };
+    }
+}
+
+fn readout_selected_rows<
+    dim M, dim O, dim V, dim D, dim PT, dim SV,
+    const SOFTCAP: Option<f32>,
+    A: Float, NW: Float, OW: Numeric,
+>(
+    hidden:   &[M, PT, D] f32,
+    norm:     Option<&[D] NW>,
+    weight:   &[V, D] OW,
+    out_rows: &[O] Index<M>,
+    selected: &[SV] Index<V>,
+    eps:      f32,
+    out:      &mut [O, SV] f32,
+) where (norm.is_some() && PT == 1) || (norm.is_none() && PT >= 1) {
+    let features: [O, D] A = par for (row, col) in (0..O, 0..D) {
+        if let Some(n) = norm {
+            let sq: f32 = reduce(Sum) for k in 0..D {
+                let v = hidden[out_rows[row], 0, k];
+                v * v
+            };
+            A(hidden[out_rows[row], 0, col] * rsqrt(sq / f32(D) + eps) * f32(n[col]))
+        } else {
+            let summed: f32 = reduce(Sum) for part in 0..PT {
+                hidden[out_rows[row], part, col]
+            };
+            A(summed)
+        }
+    };
+
+    par for (row, col) in (0..O, 0..SV) {
+        let z: f32 = contract for k in 0..D { (features[row, k], weight[selected[col], k]) };
+        out[row, col] = if let Some(sc) = SOFTCAP {
+            sc * (2.0 / (1.0 + exp(-2.0 * (z / sc))) - 1.0)
+        } else {
+            z
+        };
+    }
+}
+
+exact fn readout_top_rows<
+    dim M, dim O, dim V, dim D, dim PT, dim P,
+    const SOFTCAP: Option<f32>,
+    A: Float, NW: Float,
+>(
+    hidden:      &[M, PT, D] f32,
+    norm:        Option<&[D] NW>,
+    top:         &[V, (D + 31) / 32, P + 1] u32,
+    scales:      &[V, (D + 31) / 32] f16,
+    radius:      &[V, 2] f32,
+    out_rows:    &[O] Index<M>,
+    draws:       &[O, 6] u32,
+    temperature: &[O] f32,
+    mask:        Option<&[O, (V + 31) / 32] u32>,
+    eps:         f32,
+    logits:      &mut [O, V] f32,
+    threshold:   &mut [O] f32,
+    features:    &mut [O, D] A,
+    length:      &mut [O] f32,
+) where O <= 8,
+        D % 32 == 0,
+        P >= 1,
+        P <= 3,
+        P % 2 == 1,
+        (norm.is_some() && PT == 1) || (norm.is_none() && PT >= 1) {
+    par for (row, col) in (0..O, 0..D) {
+        if let Some(n) = norm {
+            let sq: f32 = reduce(Sum) for k in 0..D {
+                let v = hidden[out_rows[row], 0, k];
+                v * v
+            };
+            features[row, col] = A(hidden[out_rows[row], 0, col] * rsqrt(sq / f32(D) + eps) * f32(n[col]));
+        } else {
+            let summed: f32 = reduce(Sum) for part in 0..PT {
+                hidden[out_rows[row], part, col]
+            };
+            features[row, col] = A(summed);
+        }
+    }
+
+    publish(features);
+
+    par for row in 0..O {
+        let sq: f32 = reduce(Sum) for k in 0..D {
+            let v = f32(features[row, k]);
+            v * v
+        };
+        length[row] = sqrt(sq);
+    }
+
+    publish(length);
+
+    par for (row, token) in (0..O, 0..V) {
+        let z: f32 = contract for k in 0..D {
+            (features[row, k], progressive_coarse_weight(top, scales, token, k, P))
+        };
+        logits[row, token] = z;
+    }
+
+    publish(logits);
+
+    par for row in 0..O {
+        let len = length[row];
+        let best_lb: f32 = reduce(Max) for token in 0..V {
+            let competes = (if let Some(m) = mask {
+                ((m[row, token / 32] >> u32(token % 32)) & 1u32) != 0u32
+            } else {
+                true
+            }) && logits[row, token] > -inf;
+            if competes {
+                let raw_lb = logits[row, token] - radius[token, 0] * len;
+                let capped = if let Some(sc) = SOFTCAP {
+                    sc * (2.0 / (1.0 + exp(-2.0 * (raw_lb / sc))) - 1.0)
+                } else {
+                    raw_lb
+                };
+                let noise = philox_gumbel(draws[row, ..], token);
+                capped / temperature[row] + noise
+            } else {
+                -inf
+            }
+        };
+        threshold[row] = if len == inf || len != len { -inf } else { best_lb };
+    }
+}
+
+exact fn readout_refine_rows<
+    dim O, dim V, dim D, dim P,
+    const SOFTCAP: Option<f32>,
+    A: Float,
+>(
+    features:    &[O, D] A,
+    top:         &[V, (D + 31) / 32, P + 1] u32,
+    bit3:        &[V, (D + 31) / 32] u32,
+    scales:      &[V, (D + 31) / 32] f16,
+    radius:      &[V, 2] f32,
+    coarse:      &[O, V] f32,
+    floor:       &[O] f32,
+    length:      &[O] f32,
+    draws:       &[O, 6] u32,
+    temperature: &[O] f32,
+    mask:        Option<&[O, (V + 31) / 32] u32>,
+    finer:       &mut [O, V] f32,
+    threshold:   &mut [O] f32,
+) where D % 32 == 0,
+        P >= 1,
+        P <= 3,
+        P % 2 == 1 {
+    par for (row, token) in (0..O, 0..V) {
+        let competes = (if let Some(m) = mask {
+            ((m[row, token / 32] >> u32(token % 32)) & 1u32) != 0u32
+        } else {
+            true
+        }) && coarse[row, token] > -inf;
+        let raw_ub = coarse[row, token] + radius[token, 0] * length[row];
+        let capped_ub = if let Some(sc) = SOFTCAP {
+            sc * (2.0 / (1.0 + exp(-2.0 * (raw_ub / sc))) - 1.0)
+        } else {
+            raw_ub
+        };
+        let noise = philox_gumbel(draws[row, ..], token);
+        let survives = competes && (capped_ub / temperature[row] + noise >= floor[row]);
+        if survives {
+            let z: f32 = contract for k in 0..D {
+                (features[row, k], progressive_mid_weight(top, bit3, scales, token, k, P))
+            };
+            finer[row, token] = z;
+        } else {
+            finer[row, token] = -inf;
+        }
+    }
+
+    publish(finer);
+
+    par for row in 0..O {
+        let len = length[row];
+        let best_lb: f32 = reduce(Max) for token in 0..V {
+            if finer[row, token] > -inf {
+                let raw_lb = finer[row, token] - radius[token, 1] * len;
+                let capped = if let Some(sc) = SOFTCAP {
+                    sc * (2.0 / (1.0 + exp(-2.0 * (raw_lb / sc))) - 1.0)
+                } else {
+                    raw_lb
+                };
+                let noise = philox_gumbel(draws[row, ..], token);
+                capped / temperature[row] + noise
+            } else {
+                -inf
+            }
+        };
+        threshold[row] = if len == inf || len != len { -inf } else { max(floor[row], best_lb) };
+    }
+}
+
+exact fn readout_exact_rows<
+    dim O, dim V, dim D, dim P,
+    const SOFTCAP: Option<f32>,
+    A: Float,
+>(
+    features:    &[O, D] A,
+    top:         &[V, (D + 31) / 32, P + 1] u32,
+    bit3:        &[V, (D + 31) / 32] u32,
+    rest:        &[V, (D + 31) / 32, P] u32,
+    scales:      &[V, (D + 31) / 32] f16,
+    radius:      &[V, 2] f32,
+    fine:        &[O, V] f32,
+    floor:       &[O] f32,
+    length:      &[O] f32,
+    draws:       &[O, 6] u32,
+    temperature: &[O] f32,
+    mask:        Option<&[O, (V + 31) / 32] u32>,
+    logits:      &mut [O, V] f32,
+) where D % 32 == 0,
+        P >= 1,
+        P <= 3,
+        P % 2 == 1 {
+    par for (row, token) in (0..O, 0..V) {
+        let competes = (if let Some(m) = mask {
+            ((m[row, token / 32] >> u32(token % 32)) & 1u32) != 0u32
+        } else {
+            true
+        }) && fine[row, token] > -inf;
+        let raw_ub = fine[row, token] + radius[token, 1] * length[row];
+        let capped_ub = if let Some(sc) = SOFTCAP {
+            sc * (2.0 / (1.0 + exp(-2.0 * (raw_ub / sc))) - 1.0)
+        } else {
+            raw_ub
+        };
+        let noise = philox_gumbel(draws[row, ..], token);
+        let survives = competes && (capped_ub / temperature[row] + noise >= floor[row]);
+        if survives {
+            let z: f32 = contract for k in 0..D {
+                (features[row, k], progressive_exact_weight(top, bit3, rest, scales, token, k, P))
+            };
+            logits[row, token] = if let Some(sc) = SOFTCAP {
+                sc * (2.0 / (1.0 + exp(-2.0 * (z / sc))) - 1.0)
+            } else {
+                z
+            };
+        } else {
+            logits[row, token] = -inf;
+        }
+    }
+}
+
+fn readout_planes_rows<
+    dim M, dim O, dim V, dim D, dim PT, dim P,
+    const SOFTCAP: Option<f32>,
+    A: Float, NW: Float,
+>(
+    hidden:   &[M, PT, D] f32,
+    norm:     Option<&[D] NW>,
+    top:      &[V, (D + 31) / 32, P + 1] u32,
+    bit3:     &[V, (D + 31) / 32] u32,
+    rest:     &[V, (D + 31) / 32, P] u32,
+    scales:   &[V, (D + 31) / 32] f16,
+    out_rows: &[O] Index<M>,
+    eps:      f32,
+    logits:   &mut [O, V] f32,
+) where D % 32 == 0,
+        P >= 1,
+        P <= 3,
+        P % 2 == 1,
+        (norm.is_some() && PT == 1) || (norm.is_none() && PT >= 1) {
+    let features: [O, D] A = par for (row, col) in (0..O, 0..D) {
+        if let Some(n) = norm {
+            let sq: f32 = reduce(Sum) for k in 0..D {
+                let v = hidden[out_rows[row], 0, k];
+                v * v
+            };
+            A(hidden[out_rows[row], 0, col] * rsqrt(sq / f32(D) + eps) * f32(n[col]))
+        } else {
+            let summed: f32 = reduce(Sum) for part in 0..PT {
+                hidden[out_rows[row], part, col]
+            };
+            A(summed)
+        }
+    };
+
+    par for (row, token) in (0..O, 0..V) {
+        let z: f32 = contract for k in 0..D {
+            (features[row, k], progressive_exact_weight(top, bit3, rest, scales, token, k, P))
+        };
+        logits[row, token] = if let Some(sc) = SOFTCAP {
+            sc * (2.0 / (1.0 + exp(-2.0 * (z / sc))) - 1.0)
+        } else {
+            z
+        };
+    }
+}

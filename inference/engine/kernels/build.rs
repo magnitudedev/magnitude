@@ -16,6 +16,13 @@ fn main() {
             panic!("checking engine Seismic sources and generating facade bindings failed: {error}")
         });
 
+    let _v2_artifacts = seismic_build::v2::BuildV2::new("kernels_v2")
+        .source("kernels_v2")
+        .run()
+        .unwrap_or_else(|error| {
+            panic!("checking Seismic v2 kernel sources and generating v2 bindings failed: {error}")
+        });
+
     gguf_format_tests(&PathBuf::from(
         std::env::var_os("OUT_DIR").expect("cargo sets OUT_DIR"),
     ));

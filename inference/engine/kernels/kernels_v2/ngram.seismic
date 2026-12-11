@@ -1,0 +1,229 @@
+// N-gram input (Engram / Qwen4 per-layer input): hashed n-gram table row
+// lookup with sliding window state, per-stream gating, residual add, and
+// causal depthwise convolution injection.
+
+// Compute hashed n-gram table rows for each launch row and publish each slot's
+// successor token window.
+exact fn ngram_rows<dim M, dim B, dim N, dim C, dim P, dim T, dim V>(
+    tokens:         &[M] Option<Index<V>>,
+    multipliers:    &[C + 1] u64,
+    sizes:          &[C * P] u64,
+    offsets:        &[C * P] u64,
+    map:            Option<&[V] u32>,
+    boundary:       Option<Index<V>>,
+    segments:       &[B] Range<M>,
+    stop:           &[B] Index<M + 1>,
+    previous_bank:  &[B] Index<N>,
+    previous_tape:  &[B] Index<T + 1>,
+    following_bank: &[B] Index<N>,
+    window:         &mut [N, C + T] Option<Index<V>> @ Slab(slab_banks),
+    fill:           u32,
+    slab_banks:     u32,
+    rows:           &mut [M, C * P] Option<Index<V>>,
+) where C >= 1,
+        P >= 1,
+        disjoint_segments(segments),
+        unique_present(following_bank),
+        disjoint_values(previous_bank, following_bank) {
+    par for (row, head) in (0..M, 0..(C * P)) {
+        rows[row, head] = None;
+    }
+
+    publish(rows);
+
+    par for slot in 0..B {
+        let seg = segments[slot];
+        let lo = seg.start;
+        let hi = seg.end;
+        let src = previous_bank[slot];
+        let taped = previous_tape[slot];
+        let dst = following_bank[slot];
+        let publish_row = lo + stop[slot];
+
+        for row in seg {
+            let local = row - lo;
+            let hashed = if let Some(tok) = tokens[row] {
+                if let Some(m) = map { u64(m[tok]) } else { u64(tok) }
+            } else {
+                u64(fill)
+            };
+            let mixed = hashed * multipliers[0];
+            let cut = false;
+            for d_idx in 0..C {
+                let distance = d_idx + 1;
+                let prev_opt = if local >= distance {
+                    tokens[row - distance]
+                } else {
+                    window[src, taped + C + local - distance]
+                };
+                if prev_opt.is_none() {
+                    cut = true;
+                }
+                if let (Some(b), Some(p)) = (boundary, prev_opt) {
+                    if p == b {
+                        cut = true;
+                    }
+                }
+                let pred_val = if !cut {
+                    if let Some(p) = prev_opt {
+                        if let Some(m) = map { u64(m[p]) } else { u64(p) }
+                    } else {
+                        u64(fill)
+                    }
+                } else {
+                    u64(fill)
+                };
+                mixed = mixed ^ (pred_val * multipliers[distance]);
+                for p in 0..P {
+                    let head = d_idx * P + p;
+                    let idx = offsets[head] + (mixed % sizes[head]);
+                    rows[row, head] = if tokens[row].is_some() { Some(idx) } else { None };
+                }
+            }
+        }
+
+        if lo < hi {
+            for tap in 0..(C + T) {
+                if tap < C || publish_row + tap - C < hi {
+                    if stop[slot] + tap < C {
+                        window[dst, tap] = window[src, taped + stop[slot] + tap];
+                    } else {
+                        window[dst, tap] = tokens[publish_row + tap - C];
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Per-stream gate sigmoid(g[s]) and inverse RMS of v[s] = sigmoid(g[s]) * value.
+// When `query_norm` is absent, `key_norm` holds the pre-multiplied product.
+fn ngram_gate<dim M, dim H, dim S, NW: Float>(
+    hidden:     &[M, S, H] f32,
+    key:        &[M, S, H] f32,
+    value:      &[M, H] f32,
+    key_norm:   &[S, H] NW,
+    query_norm: Option<&[S, H] NW>,
+    eps:        f32,
+    scales:     &mut [M, 2 * S] f32,
+) where S >= 1 {
+    par for row in 0..M {
+        let v_sq: f32 = reduce(Sum) for col in 0..H {
+            let v = value[row, col];
+            v * v
+        };
+        let values = v_sq / f32(H);
+        par for st in 0..S {
+            let k_sq: f32 = reduce(Sum) for col in 0..H {
+                let k = key[row, st, col];
+                k * k
+            };
+            let q_sq: f32 = reduce(Sum) for col in 0..H {
+                let x = hidden[row, st, col];
+                x * x
+            };
+            let dot: f32 = reduce(Sum) for col in 0..H {
+                let base = key[row, st, col] * f32(key_norm[st, col]) * hidden[row, st, col];
+                if let Some(qn) = query_norm { base * f32(qn[st, col]) } else { base }
+            };
+            let key_inv = rsqrt(k_sq / f32(H) + eps);
+            let query_inv = rsqrt(q_sq / f32(H) + eps);
+            let g = dot * key_inv * query_inv / sqrt(f32(H));
+            let root = sqrt(max(abs(g), 1e-6));
+            let signed = if g > 0.0 { root } else if g < 0.0 { -root } else { 0.0 };
+            let gate = 1.0 / (1.0 + exp(-signed));
+            scales[row, st] = gate;
+            scales[row, S + st] = rsqrt(gate * gate * values + eps);
+        }
+    }
+}
+
+// Add gated value to each hyper-connection stream (no convolution).
+fn ngram_add<dim M, dim S, dim H>(
+    hidden: &[M, S, H] f32,
+    scales: &[M, 2 * S] f32,
+    value:  &[M, H] f32,
+    out:    &mut [M, S, H] f32,
+) where S >= 1 {
+    par for (row, st, col) in (0..M, 0..S, 0..H) {
+        out[row, st, col] = hidden[row, st, col] + scales[row, st] * value[row, col];
+    }
+}
+
+// Depthwise causal dilated convolution over normed gated values, added to residual,
+// with per-slot sliding window state publication.
+fn ngram_inject<dim M, dim B, dim N, dim R, dim S, dim H, dim K, NW: Float>(
+    hidden:         &[M, S, H] f32,
+    scales:         &[M, 2 * S] f32,
+    value:          &[M, H] f32,
+    norm:           &[S, H] NW,
+    convolution:    &[S, H, K] f32,
+    segments:       &[B] Range<M>,
+    stop:           &[B] Index<M + 1>,
+    previous_bank:  &[B] Index<N>,
+    previous_tape:  &[B] Index<R + 1>,
+    following_bank: &[B] Index<N>,
+    window:         &mut [N, R, S, H] f32 @ Slab(slab_banks),
+    dilation:       u32,
+    slab_banks:     u32,
+    out:            &mut [M, S, H] f32,
+) where S >= 1,
+        K >= 2,
+        disjoint_segments(segments),
+        unique_present(following_bank),
+        disjoint_values(previous_bank, following_bank) {
+    let reach = dilation * (K - 1);
+    let u: [M, S, H] f32 = par for (row, st, col) in (0..M, 0..S, 0..H) {
+        let gated = scales[row, st] * value[row, col];
+        gated * scales[row, S + st] * f32(norm[st, col])
+    };
+
+    par for (row, st, col) in (0..M, 0..S, 0..H) {
+        out[row, st, col] = hidden[row, st, col];
+    }
+
+    publish(out);
+
+    par for slot in 0..B {
+        let seg = segments[slot];
+        let lo = seg.start;
+        let hi = seg.end;
+        let src = previous_bank[slot];
+        let taped = previous_tape[slot];
+        let dst = following_bank[slot];
+        let publish_row = lo + stop[slot];
+
+        for row in seg {
+            let local = row - lo;
+            par for (st, col) in (0..S, 0..H) {
+                let conv_sum: f32 = reduce(Sum) for tap in 0..K {
+                    let inp = if local + dilation * tap < reach {
+                        window[src, taped + local + dilation * tap, st, col]
+                    } else {
+                        u[lo + local + dilation * tap - reach, st, col]
+                    };
+                    convolution[st, col, tap] * inp
+                };
+                let added = scales[row, st] * value[row, col]
+                    + conv_sum / (1.0 + exp(-conv_sum));
+                out[row, st, col] = hidden[row, st, col] + added;
+            }
+        }
+
+        if lo < hi {
+            for tap in 0..R {
+                if tap < reach || publish_row + tap - reach < hi {
+                    par for (st, col) in (0..S, 0..H) {
+                        if stop[slot] + tap < reach {
+                            window[dst, tap, st, col] =
+                                window[src, taped + stop[slot] + tap, st, col];
+                        } else {
+                            window[dst, tap, st, col] =
+                                u[publish_row + tap - reach, st, col];
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
