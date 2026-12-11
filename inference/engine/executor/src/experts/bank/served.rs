@@ -399,18 +399,7 @@ impl ElasticBank for ServedBank {
     }
 
     fn price(&self, lines: Option<std::sync::Arc<[magnitude_cost_model::ExpertLines]>>, pass: Option<magnitude_cost_model::ExpertPass>, prices: Option<magnitude_cost_model::LaunchPrices>) {
-        let shared = self.bank.watcher.shared();
-        if let (Some(copy), Some(priced)) = (shared.copy(), lines.as_deref()) {
-            let launch = prices.clone().or_else(|| shared.launch_prices());
-            self.bank.transport.update_tier_service_prices(
-                &copy,
-                priced,
-                launch.as_ref(),
-                self.bank.slots(),
-                self.bank.plan.selected(),
-            );
-        }
-        shared.price(lines, pass, prices);
+        self.bank.apply_price(lines, pass, prices);
     }
 
     fn value(&self, value: crate::memory::ledger::Value) {
@@ -430,11 +419,11 @@ impl ElasticBank for ServedBank {
     }
 
     fn draft_window(&self, estimated_seconds: f64) {
-        self.bank.watcher.shared().draft_window(estimated_seconds);
+        self.bank.draft_window(estimated_seconds);
     }
 
     fn draft_tokens(&self, request: crate::operation::RequestId, tokens: &[crate::operation::TokenId]) {
-        self.bank.watcher.shared().draft_tokens(request, tokens.to_vec());
+        self.bank.draft_tokens(request, tokens);
     }
 
     fn stop_growths(&self) {
@@ -460,24 +449,9 @@ impl ElasticBank for ServedBank {
     }
 
     fn tier_copy(&self, costs: &crate::assessment::TierCopyCosts) -> Result<(), DomainError> {
-        // The grid first: a copy is priced only by the blocks the device
-        // launches it with.
         self.bank
-            .tier_copy_blocks(costs.blocks)
-            .map_err(|error| DomainError::from_tensor("a list grid's blocks", error))?;
-        let shared = self.bank.watcher.shared();
-        if let Some(priced) = shared.priced() {
-            let launch = shared.launch_prices();
-            self.bank.transport.update_tier_service_prices(
-                costs,
-                &priced,
-                launch.as_ref(),
-                self.bank.slots(),
-                self.bank.plan.selected(),
-            );
-        }
-        shared.price_copy(costs);
-        Ok(())
+            .apply_tier_copy(costs)
+            .map_err(|error| DomainError::from_tensor("a list grid's blocks", error))
     }
 
     fn device_convert(&self, lines: &[magnitude_cost_model::RecordLine]) {

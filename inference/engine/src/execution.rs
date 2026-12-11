@@ -194,6 +194,7 @@ pub struct MeshLoadedDomain {
     pub interconnect: Option<seismic::InterconnectKind>,
     pub backend: seismic::BackendName,
     pub(crate) pricing: Option<LoadPricing>,
+    pub(crate) sharded_pricings: Vec<Option<LoadPricing>>,
 }
 
 /// Single-owner admitted history capacity for multi-GPU serving:
@@ -742,6 +743,7 @@ type StagedRankEntry = (
     seismic::Device,
     Box<magnitude_executor::platform::SelectedDevice>,
     Box<magnitude_executor::ExecutionPlanDraft>,
+    Box<magnitude_executor::ExecutionPlanDraft>,
     Box<magnitude_family_contracts::ModelDefinition>,
     Box<ModelLoadPlan>,
 );
@@ -985,13 +987,14 @@ fn stage_sharded_mesh_ranks(
                 .sliced_for_rank(&shard_plan, rank, &resolve_encoding)
                 .map_err(|e| plan_load_error(e, &selected))?,
         );
-        let (planned_draft, planned_load) = if needs_bank_planning {
+        let (resident_draft, planned_draft, planned_load) = if needs_bank_planning {
             let mut rank_manifest = manifest.clone();
             rank_manifest.definition = (*sharded_def).clone();
             let sharded_resident_draft = (*base_draft)
                 .clone()
                 .with_sharded_load(&sharded_def, (*sharded_load).clone())
                 .map_err(|e| plan_load_error(e, &selected))?;
+            let resident_copy = Box::new(sharded_resident_draft.clone());
             let (charged, _) = crate::planning::plan_banked::<
                 magnitude_executor::AssessmentMemoryCharge,
             >(
@@ -1004,9 +1007,10 @@ fn stage_sharded_mesh_ranks(
             .map_err(|e| planning_load_error(e, &selected))?;
             let planned = Box::new(charged.into_draft());
             let load = Box::new(planned.load().clone());
-            (planned, load)
+            (resident_copy, planned, load)
         } else {
-            (Box::new((*base_draft).clone()), sharded_load)
+            let unbanked = Box::new((*base_draft).clone());
+            (Box::new((*unbanked).clone()), unbanked, sharded_load)
         };
         pre_reconcile.push((
             rank,
@@ -1014,6 +1018,7 @@ fn stage_sharded_mesh_ranks(
             selected,
             rank_budget,
             base_draft,
+            resident_draft,
             planned_draft,
             sharded_def,
             planned_load,
@@ -1022,7 +1027,7 @@ fn stage_sharded_mesh_ranks(
 
     let rank_has_bank: Vec<bool> = pre_reconcile
         .iter()
-        .map(|(_, _, _, _, _, _, _, planned_load)| planned_load.expert_bank().is_some())
+        .map(|(_, _, _, _, _, _, _, _, planned_load)| planned_load.expert_bank().is_some())
         .collect();
     shard_plan
         .reconcile_streamed_bank(placement, &rank_has_bank)
@@ -1036,6 +1041,7 @@ fn stage_sharded_mesh_ranks(
         selected,
         rank_budget,
         unbanked_base_draft,
+        mut resident_draft,
         mut planned_draft,
         mut sharded_def,
         mut sharded_load,
@@ -1071,6 +1077,7 @@ fn stage_sharded_mesh_ranks(
             let sharded_resident_draft = unbanked_base_draft
                 .with_sharded_load(&sharded_def, reconciled_load)
                 .map_err(|e| plan_load_error(e, &selected))?;
+            resident_draft = Box::new(sharded_resident_draft.clone());
             let (re_charged, _) = crate::planning::plan_banked::<
                 magnitude_executor::AssessmentMemoryCharge,
             >(
@@ -1089,6 +1096,7 @@ fn stage_sharded_mesh_ranks(
             rank,
             device,
             selected,
+            resident_draft,
             planned_draft,
             sharded_def,
             sharded_load,
@@ -1097,7 +1105,7 @@ fn stage_sharded_mesh_ranks(
 
     let output_plan_refs: Vec<&magnitude_executor::WeightPlan> = staged_ranks
         .iter()
-        .map(|(rank, _, _, _, _, sharded_load)| {
+        .map(|(rank, _, _, _, _, _, sharded_load)| {
             sharded_load
                 .weights()
                 .find(|w| w.role == output_role)
@@ -1183,7 +1191,7 @@ pub fn search_sharded_mesh(
     let mut total_searched = 0usize;
     let mut total_stored = 0usize;
     for (
-        (rank, device, selected, base_draft, sharded_def, sharded_load),
+        (rank, device, selected, _resident_draft, base_draft, sharded_def, sharded_load),
         readout_vocab,
     ) in staged_ranks.into_iter().zip(readout_vocabs)
     {
@@ -1277,7 +1285,7 @@ pub fn load_sharded_mesh_executor(
         unprepared,
         max_seq_len,
     )? {
-        LoadAttempt::Loaded(exec) => Ok(*exec),
+        LoadAttempt::Loaded(loaded) => Ok(loaded.0),
         LoadAttempt::Unprepared => Err(internal(
             "a sharded load reporting unprepared units stopped without a stored tuning record",
         )),
@@ -1292,7 +1300,7 @@ pub(crate) fn load_sharded_mesh_executor_in(
     devices: Vec<seismic::Device>,
     unprepared: UnpreparedUnits,
     max_seq_len: usize,
-) -> Result<LoadAttempt<magnitude_executor::ShardedMeshExecutor>, LoadError> {
+) -> Result<LoadAttempt<(magnitude_executor::ShardedMeshExecutor, Vec<Option<LoadPricing>>)>, LoadError> {
     let planning = seismic::PlanningSession::begin();
     let p = devices.len();
     if p < 2 {
@@ -1330,8 +1338,9 @@ pub(crate) fn load_sharded_mesh_executor_in(
     let _unstaff = UnstaffOnDrop(staffed_devices);
 
     let mut rank_inits = Vec::with_capacity(p);
+    let mut rank_pricings = Vec::with_capacity(p);
     for (
-        (rank, device, selected, base_draft, sharded_def, sharded_load),
+        (rank, device, selected, resident_draft, base_draft, sharded_def, sharded_load),
         readout_vocab,
     ) in staged_ranks.into_iter().zip(readout_vocabs)
     {
@@ -1346,13 +1355,14 @@ pub(crate) fn load_sharded_mesh_executor_in(
                     "sharded rank {rank} missing positive KV budget in placement.device_kv_bytes"
                 ))
             })?;
-        let init = match load_sharded_rank(
+        let (init, pricing) = match load_sharded_rank(
             catalog,
             manifest,
             &package,
             &selected,
             readout_vocab,
             owned_experts,
+            resident_draft,
             base_draft,
             sharded_def,
             sharded_load,
@@ -1365,10 +1375,11 @@ pub(crate) fn load_sharded_mesh_executor_in(
             rank,
             device,
         )? {
-            LoadAttempt::Loaded(init) => init,
+            LoadAttempt::Loaded(loaded) => *loaded,
             LoadAttempt::Unprepared => return Ok(LoadAttempt::Unprepared),
         };
-        rank_inits.push(*init);
+        rank_inits.push(init);
+        rank_pricings.push(pricing);
     }
 
     let executor = magnitude_executor::ShardedMeshExecutor::load(
@@ -1382,7 +1393,7 @@ pub(crate) fn load_sharded_mesh_executor_in(
         dev.release_formation_cache();
     }
     let _ = planning.finish();
-    Ok(LoadAttempt::Loaded(Box::new(executor)))
+    Ok(LoadAttempt::Loaded(Box::new((executor, rank_pricings))))
 }
 
 #[inline(never)]
@@ -1394,6 +1405,7 @@ fn load_sharded_rank(
     selected: &platform::SelectedDevice,
     readout_vocab: magnitude_executor::RankReadoutVocab,
     owned_experts: Option<u64>,
+    resident_draft: Box<magnitude_executor::ExecutionPlanDraft>,
     base_draft: Box<magnitude_executor::ExecutionPlanDraft>,
     sharded_def: Box<magnitude_family_contracts::ModelDefinition>,
     sharded_load: Box<ModelLoadPlan>,
@@ -1405,7 +1417,7 @@ fn load_sharded_rank(
     unprepared: UnpreparedUnits,
     rank: usize,
     device: seismic::Device,
-) -> Result<LoadAttempt<magnitude_executor::ShardedRankInit>, LoadError> {
+) -> Result<LoadAttempt<(magnitude_executor::ShardedRankInit, Option<LoadPricing>)>, LoadError> {
     // All ranks share the mesh's admitted speculative method when planning
     // target state so every rank sizes target recurrent banks (`ConvWindow`
     // and `DeltaTape`/`SsmTape`) with identical `tape_rows = method.draft_rows()`.
@@ -1486,6 +1498,13 @@ fn load_sharded_rank(
     tracing::info!(
         "sharded rank {rank} kernel tuning: stored={stored} searched={searched} unprepared={unprep}"
     );
+    let draft = Box::new(
+        draft
+            .finalize_sites(|bank| attested.sited_layers(bank))
+            .map_err(|e| plan_load_error(e, selected))?,
+    );
+    let site_requests = draft.site_requests(numerical_profile).map_err(internal)?;
+    let mut planned_draft = Box::new((*draft).clone());
 
     let resources = ResourcePlanner::plan_sharded((*state_plan).clone()).map_err(internal)?;
     let mut execution_plan = draft.admit(resources).map_err(|e| plan_load_error(e, selected))?;
@@ -1497,12 +1516,29 @@ fn load_sharded_rank(
         Rc::new(device.clone()),
     )
     .map_err(|e| platform_error(PlatformError::Memory(e)))?;
-    let (ledgers, reading) = reader.read_opened(DeviceLedgers::open_for_rank(
+    let (ledgers, mut reading) = reader.read_opened(DeviceLedgers::open_for_rank(
         &device,
         Arc::new(LoadShape { stores: Vec::new() }),
         rank as u32,
     ));
+    // Measure `TierCopyCosts` BEFORE acquiring `ledgers.changes().own()` and
+    // before opening pools / filling VRAM with the expert bank (matching
+    // `load_native_domain`): `measure_in_process` allocates and releases
+    // temporary probe tensors through `claim_measurement` while `changes` is
+    // unowned (`changes.alone()`).
+    if execution_plan
+        .load()
+        .expert_bank()
+        .is_some_and(magnitude_executor::ExpertBankPlan::tiered)
+    {
+        measure_tier_copy(manifest.kernel_cache.as_deref(), &device, &ledgers)?;
+        reading = reader.settled_read(&ledgers);
+    }
     let _ledger_owner = ledgers.changes().own();
+    if let Some(root) = &manifest.kernel_cache {
+        adopt_volumes(root, &device, package.target(), execution_plan.load().expert_bank())
+            .map_err(internal)?;
+    }
     let pools = LoadPools::open_at(&device, &ledgers, Some(&reading), &execution_plan)
         .map_err(open_pool_error)?;
     let domain_id = ResourceDomainId::new(format!("sharded-rank-{rank}")).map_err(internal)?;
@@ -1725,6 +1761,11 @@ fn load_sharded_rank(
         execution_plan = execution_plan
             .with_load_slots(admitted_slots, planned_host)
             .map_err(|e| plan_load_error(e, selected))?;
+        planned_draft = Box::new(
+            planned_draft
+                .with_load_slots(admitted_slots, planned_host)
+                .map_err(|e| plan_load_error(e, selected))?,
+        );
         let mut store = ResidencyStore::for_target(
             Rc::new(device.clone()),
             Rc::clone(&attested_rc),
@@ -1735,6 +1776,10 @@ fn load_sharded_rank(
             pools,
         )
         .map_err(|e| import_refused(&e.into(), &device, &ledgers))?;
+        if let Some(cache) = &manifest.kernel_cache {
+            store.keep_table_rows(cache.join("table-rows"));
+            store.keep_cpu_site(stored_cpu_site(cache, &device, &site_requests).map_err(internal)?);
+        }
         weights
             .allocate(&device, |bank_charges| {
                 store.load_target_with_placement(
@@ -1768,9 +1813,42 @@ fn load_sharded_rank(
             )
             .map_err(|e| import_refused(&e, &device, &ledgers))?
     };
+    let rank_pricing = if let Some(bank_lines) = resident.expert_bank_lines() {
+        let mut rank_manifest = manifest.clone();
+        rank_manifest.definition = (*sharded_def).clone();
+        let bank_plan = execution_plan
+            .load()
+            .expert_bank()
+            .ok_or_else(|| internal("a streamed sharded rank opened a bank without a bank plan"))?;
+        let bank_pricing = BankPricing::new(&rank_manifest, bank_plan, bank_lines, site_requests)?;
+        let pricing = LoadPricing::new(
+            &rank_manifest,
+            *resident_draft,
+            *planned_draft,
+            device.clone(),
+            Some(bank_pricing),
+        )?;
+        match load_measures(&pricing) {
+            Ok(measures) => {
+                resident
+                    .apply_expert_bank_measures(&measures)
+                    .map_err(internal)?;
+            }
+            Err(err) => {
+                tracing::warn!(
+                    rank,
+                    error = %err,
+                    "sharded rank bank pricing deferred until executor costs are stored"
+                );
+            }
+        }
+        Some(pricing)
+    } else {
+        None
+    };
     let final_load_plan = execution_plan.load().clone();
 
-    Ok(LoadAttempt::Loaded(Box::new(
+    Ok(LoadAttempt::Loaded(Box::new((
         magnitude_executor::ShardedRankInit {
             rank,
             device,
@@ -1783,7 +1861,8 @@ fn load_sharded_rank(
             vision,
             drafter,
         },
-    )))
+        rank_pricing,
+    ))))
 }
 
 /// Unified `P >= 1` loader wiring `select_mesh_devices` → `plan_mesh_execution`
@@ -1929,6 +2008,7 @@ pub(crate) fn load_mesh_domain_in(
             interconnect: measured_interconnect,
             backend,
             pricing: Some(pricing),
+            sharded_pricings: Vec::new(),
         })));
     }
 
@@ -1958,7 +2038,7 @@ pub(crate) fn load_mesh_domain_in(
         manifest.definition.decoder.context_limit,
         Some(planned_history_rows),
     );
-    let sharded = match load_sharded_mesh_executor_in(
+    let (sharded, sharded_pricings) = match load_sharded_mesh_executor_in(
         catalog,
         manifest,
         package,
@@ -1967,7 +2047,7 @@ pub(crate) fn load_mesh_domain_in(
         unprepared,
         admitted_history_rows,
     )? {
-        LoadAttempt::Loaded(exec) => exec,
+        LoadAttempt::Loaded(loaded) => *loaded,
         LoadAttempt::Unprepared => return Ok(LoadAttempt::Unprepared),
     };
     if planning.finish().is_some() {
@@ -1975,7 +2055,7 @@ pub(crate) fn load_mesh_domain_in(
     }
 
     Ok(LoadAttempt::Loaded(Box::new(MeshLoadedDomain {
-        runtime: MeshRuntime::Sharded(sharded),
+        runtime: MeshRuntime::Sharded(Box::new(sharded)),
         shard_plan: mesh_plan.shards,
         placement: mesh_plan.placement,
         budget: mesh_plan.budget,
@@ -1988,6 +2068,7 @@ pub(crate) fn load_mesh_domain_in(
         interconnect: measured_interconnect,
         backend,
         pricing: None,
+        sharded_pricings,
     })))
 }
 
@@ -3886,11 +3967,16 @@ fn measure_tier_copy(
     }
     let demand = PointRequest::measure_demand(device, &requests)
         .map_err(|error| internal(format!("the transfer queue's line: {error}")))?;
-    let measurement = ledgers
-        .claim_measurement(device, demand)
-        .map_err(|short| refused("the transfer queue's line", short))?;
-    crate::worker::measure::measure_in_process(measurement.charges(), &store, &requests)
-        .map_err(|error| internal(format!("the transfer queue's line: {error}")))
+    // Run `claim_measurement`, `measure_in_process`, and the measurement
+    // claim's drop inside one ledger change so every temporary probe tensor
+    // allocation/release is journaled (`Changes::back` is re-entrant).
+    ledgers.changes().back(|_| {
+        let measurement = ledgers
+            .claim_measurement(device, demand)
+            .map_err(|short| refused("the transfer queue's line", short))?;
+        crate::worker::measure::measure_in_process(measurement.charges(), &store, &requests)
+            .map_err(|error| internal(format!("the transfer queue's line: {error}")))
+    })
 }
 
 /// What a load unpriced without a kernel cache lacks: where the executor's
@@ -7056,7 +7142,7 @@ mod tests {
         let max_rank_sliced_bytes = baseline
             .staged_ranks
             .iter()
-            .map(|(_, _, _, _, _, load)| load.weight_bytes().unwrap())
+            .map(|(_, _, _, _, _, _, load)| load.weight_bytes().unwrap())
             .max()
             .unwrap();
         assert!(
@@ -7091,7 +7177,7 @@ mod tests {
         let staged = stage_sharded_mesh_ranks(&catalog, &manifest, &package, &placement, vec![d0, d1])
             .expect("rank-local sliced bounded Whole must succeed when each rank fits mid_bound");
         assert_eq!(staged.staged_ranks.len(), 2);
-        for (_, _, _, _, _, load) in &staged.staged_ranks {
+        for (_, _, _, _, _, _, load) in &staged.staged_ranks {
             assert!(load.expert_bank().is_none(), "bounded Whole must remain unbanked");
             assert!(load.weight_bytes().unwrap() <= mid_bound);
         }

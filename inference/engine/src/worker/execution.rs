@@ -394,6 +394,7 @@ impl FeatureReader for HostFeatureReader<'_> {
 /// `head_seq` and reconcile each outcome into `generation`.
 fn run_sharded_head_operations<E: ShardedExecutorOps>(
     executor: &mut E,
+    request_id: RequestId,
     head_seq_slot: &mut Option<magnitude_state::SequenceState>,
     generation: &mut Generation,
     operations: Vec<Operation>,
@@ -409,6 +410,18 @@ fn run_sharded_head_operations<E: ShardedExecutorOps>(
                 return Err(err);
             }
         };
+        if let magnitude_executor::Outcome::Head { proposals, .. } = &outcome {
+            let drafted: Vec<TokenId> = proposals
+                .iter()
+                .filter_map(|sel| match sel {
+                    magnitude_executor::Selected::Token(tok) => Some(*tok),
+                    _ => None,
+                })
+                .collect();
+            if !drafted.is_empty() {
+                executor.notify_draft_tokens(request_id, &drafted);
+            }
+        }
         let transition = match generation.prepare_method_transition(&op, &outcome) {
             Ok(t) => t,
             Err(err) => {
@@ -1116,6 +1129,20 @@ pub(crate) trait ShardedExecutorOps {
     ) -> magnitude_executor::MemoryStanding {
         magnitude_executor::MemoryStanding::Settled
     }
+    fn apply_rank_measures(
+        &self,
+        _rank: usize,
+        _measures: &magnitude_executor::LoadMeasures,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+    fn notify_draft_window(&self, _estimated_seconds: f64) {}
+    fn notify_draft_tokens(
+        &self,
+        _request: magnitude_executor::RequestId,
+        _tokens: &[magnitude_executor::TokenId],
+    ) {
+    }
     fn create_sequence(&mut self) -> Result<MeshSequenceState, String>;
     fn create_head_sequence(&self) -> Result<magnitude_state::SequenceState, String>;
     fn step_drafter(
@@ -1225,6 +1252,26 @@ impl ShardedExecutorOps for ShardedMeshExecutor {
         make_wake: &dyn Fn() -> magnitude_executor::CompletionWake,
     ) -> magnitude_executor::MemoryStanding {
         ShardedMeshExecutor::poll_streamed_banks(self, make_wake)
+    }
+
+    fn apply_rank_measures(
+        &self,
+        rank: usize,
+        measures: &magnitude_executor::LoadMeasures,
+    ) -> Result<(), String> {
+        ShardedMeshExecutor::apply_rank_measures(self, rank, measures)
+    }
+
+    fn notify_draft_window(&self, estimated_seconds: f64) {
+        ShardedMeshExecutor::notify_draft_window(self, estimated_seconds)
+    }
+
+    fn notify_draft_tokens(
+        &self,
+        request: magnitude_executor::RequestId,
+        tokens: &[magnitude_executor::TokenId],
+    ) {
+        ShardedMeshExecutor::notify_draft_tokens(self, request, tokens)
     }
 
     fn create_sequence(&mut self) -> Result<MeshSequenceState, String> {
@@ -1352,6 +1399,11 @@ pub(crate) struct ShardedExecutionOwner<E: ShardedExecutorOps = ShardedMeshExecu
     bank_poll_owed: bool,
     /// Standing returned by the latest per-rank streamed bank poll.
     bank_standing: magnitude_executor::MemoryStanding,
+    /// Per-rank pricing handles for `WorkerCommand::Reprice` on streamed ranks.
+    pricings: Vec<Option<crate::execution::LoadPricing>>,
+    /// EMA of rank-0 head/drafter round duration (seconds) so streamed banks
+    /// across all ranks open idle `DraftWindow` carryover during drafting.
+    mean_head_round_s: Option<f64>,
 }
 
 fn sharded_request_timings(req: &ShardedRequest) -> RequestTimings {
@@ -1396,7 +1448,20 @@ impl<E: ShardedExecutorOps> ShardedExecutionOwner<E> {
             last_bank_poll: None,
             bank_poll_owed: true,
             bank_standing: magnitude_executor::MemoryStanding::Settled,
+            pricings: Vec::new(),
+            mean_head_round_s: None,
         }
+    }
+
+    /// Attach per-rank [`crate::execution::LoadPricing`] handles so
+    /// `WorkerCommand::Reprice` refreshes streamed expert banks when new
+    /// hardware measurements are stored.
+    pub(crate) fn with_pricings(
+        mut self,
+        pricings: Vec<Option<crate::execution::LoadPricing>>,
+    ) -> Self {
+        self.pricings = pricings;
+        self
     }
 
     /// Convert the latest per-rank streamed-bank [`MemoryStanding`] into the
@@ -1421,14 +1486,22 @@ impl<E: ShardedExecutorOps> ShardedExecutionOwner<E> {
     }
 
     /// Poll live per-rank device & shared `HostRam` memory and follow each
-    /// rank's derived shrink/growth target when owed or past the 250 ms
-    /// steady-state polling interval.
+    /// rank's derived shrink/growth target when owed or on the standing-matched
+    /// polling interval (`Active`: 250 ms, `Opportunity`: 2 s, `Settled`: only
+    /// on startup or explicit `Event::Reread` / `Event::MemoryPressure`).
     fn maybe_poll_streamed_banks(&mut self) {
-        const STEADY_INTERVAL: std::time::Duration = std::time::Duration::from_millis(250);
+        const ACTIVE_INTERVAL: std::time::Duration = std::time::Duration::from_millis(250);
+        const OPPORTUNITY_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
         let due = self.bank_poll_owed
-            || self
-                .last_bank_poll
-                .is_none_or(|at| at.elapsed() >= STEADY_INTERVAL);
+            || match self.bank_standing {
+                magnitude_executor::MemoryStanding::Active => self
+                    .last_bank_poll
+                    .is_none_or(|at| at.elapsed() >= ACTIVE_INTERVAL),
+                magnitude_executor::MemoryStanding::Opportunity => self
+                    .last_bank_poll
+                    .is_none_or(|at| at.elapsed() >= OPPORTUNITY_INTERVAL),
+                magnitude_executor::MemoryStanding::Settled => self.last_bank_poll.is_none(),
+            };
         if !due {
             return;
         }
@@ -1826,12 +1899,25 @@ impl<E: ShardedExecutorOps> ShardedExecutionOwner<E> {
             return Err(UnloadCause::Shutdown);
         };
         if !effects.operations.is_empty() {
-            if let Err(err) = run_sharded_head_operations(
+            if let Some(est_s) = self.mean_head_round_s.filter(|&s| s > 0.0) {
+                executor.notify_draft_window(est_s);
+            }
+            let head_started = Instant::now();
+            let head_res = run_sharded_head_operations(
                 &mut **executor,
+                req.id,
                 &mut req.head_seq,
                 &mut req.generation,
                 effects.operations,
-            ) {
+            );
+            let elapsed_s = head_started.elapsed().as_secs_f64();
+            if elapsed_s > 0.0 {
+                self.mean_head_round_s = Some(match self.mean_head_round_s {
+                    Some(prev) => 0.75 * prev + 0.25 * elapsed_s,
+                    None => elapsed_s,
+                });
+            }
+            if let Err(err) = head_res {
                 return self.fail_active_request(req, err);
             }
         }
@@ -2192,7 +2278,33 @@ impl<E: ShardedExecutorOps> Driven for ShardedExecutionOwner<E> {
                     )))
                 }
             }
-            WorkerCommand::AttachMeasurementProcess { .. } | WorkerCommand::Reprice => {
+            WorkerCommand::AttachMeasurementProcess { .. } => Ok(WorkerReply::Acknowledged),
+            WorkerCommand::Reprice => {
+                if let Some(executor) = self.executor.as_ref() {
+                    for (rank, pricing) in self.pricings.iter().enumerate() {
+                        let Some(pricing) = pricing.as_ref() else {
+                            continue;
+                        };
+                        match crate::execution::load_measures(pricing) {
+                            Ok(measures) => {
+                                if let Err(err) = executor.apply_rank_measures(rank, &measures) {
+                                    tracing::warn!(
+                                        rank,
+                                        error = %err,
+                                        "sharded rank bank reprice application failed"
+                                    );
+                                }
+                            }
+                            Err(err) => {
+                                tracing::warn!(
+                                    rank,
+                                    error = %err,
+                                    "sharded rank bank reprice load_measures failed"
+                                );
+                            }
+                        }
+                    }
+                }
                 Ok(WorkerReply::Acknowledged)
             }
         }
@@ -2340,12 +2452,24 @@ impl<E: ShardedExecutorOps> Driven for ShardedExecutionOwner<E> {
         {
             Ok(RoundStart::Target(started)) => started,
             Ok(RoundStart::Method(mut generation, operations)) => {
+                if let Some(est_s) = self.mean_head_round_s.filter(|&s| s > 0.0) {
+                    executor.notify_draft_window(est_s);
+                }
+                let head_started = Instant::now();
                 let head_res = run_sharded_head_operations(
                     &mut **executor,
+                    req.id,
                     &mut req.head_seq,
                     &mut generation,
                     operations,
                 );
+                let elapsed_s = head_started.elapsed().as_secs_f64();
+                if elapsed_s > 0.0 {
+                    self.mean_head_round_s = Some(match self.mean_head_round_s {
+                        Some(prev) => 0.75 * prev + 0.25 * elapsed_s,
+                        None => elapsed_s,
+                    });
+                }
                 req.generation = generation;
                 if let Err(err) = head_res {
                     return self.fail_active_request(req, err);
@@ -6012,6 +6136,16 @@ mod tests {
         owner.event(Event::MemoryPressure, 3);
         assert_eq!(owner.run(3).unwrap(), Reread::Settled);
         assert_eq!(owner.executor.as_ref().unwrap().poll_calls, 3);
+
+        // Once `Settled`, elapsed wall time alone must NOT trigger redundant
+        // `poll_streamed_banks` calls (matches single-GPU `Owner` cadence).
+        owner.last_bank_poll = Some(Instant::now() - std::time::Duration::from_secs(10));
+        assert_eq!(owner.run(4).unwrap(), Reread::Settled);
+        assert_eq!(
+            owner.executor.as_ref().unwrap().poll_calls,
+            3,
+            "settled sharded owner must not poll streamed banks on wall-clock timer"
+        );
     }
 
     #[test]

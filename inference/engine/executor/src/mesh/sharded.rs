@@ -13548,6 +13548,51 @@ impl ShardedMeshExecutor {
             .as_ref()
     }
 
+    /// Apply freshly loaded [`crate::LoadMeasures`] (`tier_copy`, `price`,
+    /// `device_convert`) to rank `rank`'s streamed `ExpertBank`, if any.
+    pub fn apply_rank_measures(
+        &self,
+        rank: usize,
+        measures: &crate::LoadMeasures,
+    ) -> Result<(), String> {
+        if let Some(bank) = self.ranks.get(rank).and_then(|r| r.bank.as_ref()) {
+            bank.apply_measures(measures)?;
+        }
+        Ok(())
+    }
+
+    /// Notify every rank's streamed `ExpertBank` that a rank-0 drafter pass is
+    /// running for approximately `estimated_seconds`, opening the idle drive
+    /// and link carryover window across all ranks.
+    pub fn notify_draft_window(&self, estimated_seconds: f64) {
+        if !self.has_any_streamed_bank || !(estimated_seconds.is_finite() && estimated_seconds > 0.0) {
+            return;
+        }
+        for rank in self.ranks.iter() {
+            if let Some(bank) = &rank.bank {
+                bank.draft_window(estimated_seconds);
+            }
+        }
+    }
+
+    /// Publish drafted or anchor tokens for `request` to every rank's streamed
+    /// `ExpertBank` so token-conditioned cross-burst foresight (`Source::Token`)
+    /// prefetches owned experts on every rank ahead of the next verify step.
+    pub fn notify_draft_tokens(
+        &self,
+        request: crate::operation::RequestId,
+        tokens: &[crate::operation::TokenId],
+    ) {
+        if !self.has_any_streamed_bank || tokens.is_empty() {
+            return;
+        }
+        for rank in self.ranks.iter() {
+            if let Some(bank) = &rank.bank {
+                bank.draft_tokens(request, tokens);
+            }
+        }
+    }
+
     /// Read live device & shared `HostRam` status across every rank holding a
     /// streamed `ExpertBank`, follow each rank's derived shrink/growth target
     /// through the single-owner [`crate::experts::derived::derive_with_device_reserve`]

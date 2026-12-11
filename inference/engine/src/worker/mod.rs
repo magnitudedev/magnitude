@@ -534,7 +534,8 @@ fn load_mesh_worker(
                 Arc::new(wakes) as Arc<dyn Wakes>,
                 state_bytes,
                 retention_entries,
-            );
+            )
+            .with_pricings(loaded.sharded_pricings);
             Ok(Some((
                 Box::new(owner) as Box<dyn Driven<Stopped = UnloadCause>>,
                 ready,

@@ -798,6 +798,98 @@ impl ExpertBank {
         self.watcher.shared().device_convert(lines);
     }
 
+    /// Install measured tier-copy launch blocks and copy costs (`TierCopyCosts`)
+    /// into this bank, updating both GPU copy-grid block counts and
+    /// `ExpertTransport`'s tier-service prices. Single owner shared by
+    /// `ServedBank` (`P = 1`) and `ShardedMeshExecutor` (`P >= 2`).
+    pub(crate) fn apply_tier_copy(&self, costs: &crate::assessment::TierCopyCosts) -> Result<(), seismic::TensorError> {
+        // The grid first: a copy is priced only by the blocks the device
+        // launches it with.
+        self.tier_copy_blocks(costs.blocks)?;
+        let shared = self.watcher.shared();
+        if let Some(priced) = shared.priced() {
+            let launch = shared.launch_prices();
+            self.transport.update_tier_service_prices(
+                costs,
+                &priced,
+                launch.as_ref(),
+                self.slots(),
+                self.plan.selected(),
+            );
+        }
+        shared.price_copy(costs);
+        Ok(())
+    }
+
+    /// Install measured per-layer expert lines, pass timings, and launch prices
+    /// into this bank. Single owner shared by `ServedBank` (`P = 1`) and
+    /// `ShardedMeshExecutor` (`P >= 2`).
+    pub(crate) fn apply_price(
+        &self,
+        lines: Option<std::sync::Arc<[magnitude_cost_model::ExpertLines]>>,
+        pass: Option<magnitude_cost_model::ExpertPass>,
+        prices: Option<magnitude_cost_model::LaunchPrices>,
+    ) {
+        let shared = self.watcher.shared();
+        if let (Some(copy), Some(priced)) = (shared.copy(), lines.as_deref()) {
+            let launch = prices.clone().or_else(|| shared.launch_prices());
+            self.transport.update_tier_service_prices(
+                &copy,
+                priced,
+                launch.as_ref(),
+                self.slots(),
+                self.plan.selected(),
+            );
+        }
+        shared.price(lines, pass, prices);
+    }
+
+    /// Apply a complete [`crate::LoadMeasures`] snapshot (`tier_copy`, `price`,
+    /// `device_convert`) to this bank.
+    pub fn apply_measures(&self, measures: &crate::LoadMeasures) -> Result<(), String> {
+        let Some(experts) = measures.experts.as_ref() else {
+            return Ok(());
+        };
+        tracing::info!(
+            read = experts.read.why().as_deref().unwrap_or("measured"),
+            lines = experts.lines.why().as_deref().unwrap_or("measured"),
+            pass = experts.pass.why().as_deref().unwrap_or("measured"),
+            tier_copy = experts.tier_copy.why().as_deref().unwrap_or("measured"),
+            convert = experts.convert.why().as_deref().unwrap_or("measured"),
+            "the experts are priced"
+        );
+        if let Some(Some(costs)) = experts.tier_copy.measured() {
+            self.apply_tier_copy(costs)
+                .map_err(|error| format!("a list grid's blocks: {error}"))?;
+        }
+        let prices = measures.costs.as_ref().ok().map(|costs| costs.prices.clone());
+        self.apply_price(
+            experts.lines.measured().cloned(),
+            experts.pass.measured().cloned(),
+            prices,
+        );
+        if let Some(Some(lines)) = experts.convert.measured() {
+            self.device_convert(lines);
+        }
+        Ok(())
+    }
+
+    /// Notify this bank's watcher that a drafter pass is running for
+    /// approximately `estimated_seconds`, opening idle carryover prefetching.
+    pub(crate) fn draft_window(&self, estimated_seconds: f64) {
+        self.watcher.shared().draft_window(estimated_seconds);
+    }
+
+    /// Notify this bank's watcher of drafted/anchor tokens for `request` so
+    /// token-conditioned cross-burst foresight prefetches ahead of verify.
+    pub(crate) fn draft_tokens(
+        &self,
+        request: crate::operation::RequestId,
+        tokens: &[crate::operation::TokenId],
+    ) {
+        self.watcher.shared().draft_tokens(request, tokens.to_vec());
+    }
+
     /// Each streamed layer's host lines as the load measured them: what the
     /// load's misses are priced along, with the GPU's.
     pub fn lines(&self) -> std::sync::Arc<[crate::assessment::BankLines]> {
