@@ -77,6 +77,17 @@ impl CallError {
             Self::Output(_) => None,
         }
     }
+
+    /// Whether this call failure came from a terminal logical-device loss
+    /// (`ExecutionError::DeviceLost`).
+    pub fn is_device_lost(&self) -> bool {
+        match self {
+            Self::Execution(error) => error.is_device_lost(),
+            Self::Workflow(error) => error.is_device_lost(),
+            Self::Unfenced { issue, fence } => issue.is_device_lost() || fence.is_device_lost(),
+            Self::Invocation(_) | Self::Output(_) => false,
+        }
+    }
 }
 
 /// A caller-supplied native result does not match the checked entry contract.
@@ -571,6 +582,14 @@ impl TensorError {
             _ => None,
         }
     }
+
+    /// Whether this tensor error came from a terminal logical-device loss.
+    pub fn is_device_lost(&self) -> bool {
+        match self {
+            Self::Execution(error) => error.is_device_lost(),
+            _ => false,
+        }
+    }
 }
 
 impl WorkflowError {
@@ -580,6 +599,14 @@ impl WorkflowError {
         match self {
             Self::TensorView(error) => error.capacity_refusal(),
             _ => None,
+        }
+    }
+
+    /// Whether this workflow error came from a terminal logical-device loss.
+    pub fn is_device_lost(&self) -> bool {
+        match self {
+            Self::TensorView(error) => error.is_device_lost(),
+            _ => false,
         }
     }
 }

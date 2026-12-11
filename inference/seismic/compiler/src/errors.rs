@@ -293,6 +293,18 @@ impl ExecutionError {
             _ => None,
         }
     }
+
+    /// Whether this failure is a terminal logical-device loss
+    /// (`Self::DeviceLost`), either directly or inside a compound failure.
+    pub fn is_device_lost(&self) -> bool {
+        match self {
+            Self::DeviceLost(_) => true,
+            Self::IssueAndCompletionFailed { issue, completion } => {
+                issue.is_device_lost() || completion.is_device_lost()
+            }
+            _ => false,
+        }
+    }
 }
 
 impl fmt::Display for RefusalReading {

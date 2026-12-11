@@ -36,8 +36,9 @@ use crate::device_lock::{DeviceLock, DeviceShare};
 /// Bounds one target's whole attempt: material resolution and the engine's arithmetic.
 const MODEL_ASSESSMENT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 const MODEL_ASSESSMENT_SOURCE_RETRY_DELAY: std::time::Duration = std::time::Duration::from_secs(1);
-/// Concurrent targets, each holding at most one blocking-pool task of header arithmetic.
-const MAX_ASSESSMENT_CONCURRENCY: usize = 8;
+/// Maximum concurrent background assessment tasks across catalog assessment, refinish,
+/// Explore drafter fits, and custom-model enrichment.
+const MAX_BACKGROUND_ASSESSMENT_CONCURRENCY: usize = 4;
 
 /// Serializes concurrent async work per key, dropping idle gates as soon as their last holder
 /// finishes.
@@ -541,7 +542,6 @@ pub struct ManagedModelAssessments {
     changes: tokio::sync::watch::Sender<u64>,
     active: Mutex<ActiveAssessments>,
     owner_task: Mutex<Option<magnitude_service_utils::owner::Owner>>,
-    concurrency: Arc<tokio::sync::Semaphore>,
     host: HostDevice,
 }
 
@@ -673,7 +673,6 @@ impl ManagedModelAssessments {
         host: HostDevice,
     ) -> Arc<Self> {
         let (changes, _) = tokio::sync::watch::channel(0);
-        let concurrency = assessment_concurrency();
         let environment_id = assessor.environment().id.clone();
         let state = measurement.borrow().state.clone();
         let service = Arc::new(Self {
@@ -697,7 +696,6 @@ impl ManagedModelAssessments {
             changes,
             active: Mutex::new(ActiveAssessments::new()),
             owner_task: Mutex::new(None),
-            concurrency: Arc::new(tokio::sync::Semaphore::new(concurrency)),
             host,
         });
         let owner = Arc::clone(&service);
@@ -922,10 +920,10 @@ impl ManagedModelAssessments {
         }
     }
 
-    /// One attempt at `item` within the pool's concurrency and the target deadline, sharing the
-    /// host's device where it is measured; `None` when the pool is closing.
+    /// One attempt at `item` within the shared background concurrency cap and the target
+    /// deadline, sharing the host's device where it is measured; `None` when the pool is closing.
     async fn attempt(&self, item: AssessmentWork) -> Option<AssessmentOutcome> {
-        let _permit = Arc::clone(&self.concurrency).acquire_owned().await.ok()?;
+        let _permit = self.assessor.acquire_background_permit().await?;
         self.run_attempt(item).await
     }
 
@@ -1026,15 +1024,15 @@ impl ManagedModelAssessments {
     ) {
         let service = Arc::clone(self);
         let handle = magnitude_service_utils::owner::spawn("an assessment refinish", async move {
-            // Refinish runs over already-prepared bundles (pure CPU arithmetic), so it uses its
-            // own bounded concurrency rather than queueing behind unassessed preparations on
-            // `self.concurrency`.
+            // Share the assessor's bounded background permit pool with unassessed preparations
+            // and Explore drafter fits so environment adoption never fans out across >cap tasks.
+            let concurrency = service.assessor.background_concurrency();
             let outcomes = futures_util::stream::iter(refinished.values().cloned())
                 .map(|work| {
                     let service = Arc::clone(&service);
-                    async move { service.run_attempt(work).await }
+                    async move { service.attempt(work).await }
                 })
-                .buffer_unordered(assessment_concurrency())
+                .buffer_unordered(concurrency)
                 .collect::<Vec<_>>()
                 .await;
             let Some(outcomes) = outcomes.into_iter().collect::<Option<Vec<_>>>() else {
@@ -1192,8 +1190,20 @@ fn log_dropped_models(dropped: Vec<(ModelId, DomainModelFailure)>) {
     }
 }
 
-fn assessment_concurrency() -> usize {
-    crate::machine_budget::MachineBudget::host().share(crate::machine_budget::Duty::Background).get().get().min(MAX_ASSESSMENT_CONCURRENCY)
+/// Bounded concurrency for background model assessment and candidate/drafter fit loops:
+/// `(quota / 2).clamp(1, 4)`, leaving at least half of the machine's logical CPUs free for
+/// desktop responsiveness and foreground serving.
+pub(crate) fn background_assessment_concurrency_for(quota: usize) -> usize {
+    (quota / 2).clamp(1, MAX_BACKGROUND_ASSESSMENT_CONCURRENCY)
+}
+
+pub(crate) fn background_assessment_concurrency() -> usize {
+    background_assessment_concurrency_for(
+        crate::machine_budget::MachineBudget::host()
+            .share(crate::machine_budget::Duty::Serving)
+            .get()
+            .get(),
+    )
 }
 
 #[cfg(test)]
@@ -1895,5 +1905,25 @@ mod tests {
                 entry.state
             );
         }
+    }
+
+    /// Issue #507: background assessment concurrency must be tightly bounded to
+    /// `(quota / 2).clamp(1, 4)` rather than fanning `quota - 2` across unshared pools and
+    /// pegging desktop CPUs at 950%+.
+    #[test]
+    fn background_assessment_concurrency_is_bounded_to_prevent_cpu_saturation() {
+        assert_eq!(background_assessment_concurrency_for(1), 1);
+        assert_eq!(background_assessment_concurrency_for(2), 1);
+        assert_eq!(background_assessment_concurrency_for(4), 2);
+        assert_eq!(background_assessment_concurrency_for(6), 3);
+        assert_eq!(background_assessment_concurrency_for(8), 4);
+        assert_eq!(background_assessment_concurrency_for(12), 4);
+        assert_eq!(background_assessment_concurrency_for(16), 4);
+        assert_eq!(background_assessment_concurrency_for(64), 4);
+        assert!(
+            background_assessment_concurrency() <= 4,
+            "background assessment concurrency ({}) must be <= 4 to avoid pegging desktop CPUs",
+            background_assessment_concurrency()
+        );
     }
 }

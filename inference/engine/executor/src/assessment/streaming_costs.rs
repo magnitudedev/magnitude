@@ -1959,7 +1959,7 @@ impl StorageCosts {
         });
         let full_bytes = seismic_io::disk::FULL_DEPTH * seismic_io::disk::FULL_READ;
         let full_s = full?;
-        tracing::info!("storage[full] probe: bytes={full_bytes} median_s={full_s:.9}");
+        tracing::debug!("storage[full] probe: bytes={full_bytes} median_s={full_s:.9}");
         let byte_seconds = full_s / full_bytes as f64;
         let latency = (lone? - seismic_io::disk::LONE_READ as f64 * byte_seconds).max(0.);
         ReadLine::new(latency, byte_seconds).map_err(StorageError::Line)
@@ -1991,7 +1991,8 @@ impl StorageCosts {
         let probe = OnceCell::new();
         for point in STORAGE_POINTS {
             let probe = &probe;
-            walks.time_host(Self::key(&topology, directory, point)?, move || {
+            let key = Self::key(&topology, directory, point)?;
+            let fresh = walks.time_host(key.clone(), move || {
                 let probe = match probe.get() {
                     Some(probe) => probe,
                     None => {
@@ -2002,6 +2003,15 @@ impl StorageCosts {
                 };
                 Ok(StorageReads { probe, full: point == "full" })
             });
+            if fresh && point == "full" {
+                if let Ok(Some(Record::Measured(timing))) = walks.store().load(&key) {
+                    let full_bytes = seismic_io::disk::FULL_DEPTH * seismic_io::disk::FULL_READ;
+                    tracing::info!(
+                        "storage[full] probe: bytes={full_bytes} median_s={:.9}",
+                        timing.median
+                    );
+                }
+            }
         }
         Ok(())
     }

@@ -66,9 +66,6 @@ use super::inspection_progress::InspectionProgress;
 const HEADER_CONCURRENCY: usize = 12;
 /// Versions a search recommendation assesses at once.
 const SEARCH_RECOMMENDATION_BATCH: usize = 4;
-/// The most concurrent engine assessments of one request's versions or drafters; fewer on
-/// machines with fewer cores.
-const MAX_ASSESSMENT_CONCURRENCY: usize = 6;
 const MAX_LOCAL_SCAN_DEPTH: usize = 2;
 /// Drafters "in this folder" are the folder's own files, never a subfolder's.
 const DRAFTER_SCAN_DEPTH: usize = 1;
@@ -1561,7 +1558,13 @@ impl ManagedModelCandidates {
                 {
                     continue;
                 }
-                match self.enrich_model_in(&environment, &key.0, reach).await {
+                let result = {
+                    let Some(_permit) = self.assessor.acquire_background_permit().await else {
+                        return;
+                    };
+                    self.enrich_model_in(&environment, &key.0, reach).await
+                };
+                match result {
                     Ok(result) => {
                         failed.remove(&key);
                         if enrichment.record_in(
@@ -1686,12 +1689,14 @@ impl ManagedModelCandidates {
                 })
                 .collect::<Vec<_>>();
             let mut complete = true;
+            let concurrency = self.assessor.background_concurrency();
             let mut results = futures_util::stream::iter(pending)
                 .map(|(model_id, context_choice)| async move {
+                    let _permit = self.assessor.acquire_background_permit().await;
                     let result = self.explore_drafter_withheld_in(environment, &model_id).await;
                     (model_id, context_choice, result)
                 })
-                .buffer_unordered(assessment_concurrency());
+                .buffer_unordered(concurrency);
             while let Some((model_id, context_choice, result)) = results.next().await {
                 match result {
                     Ok(withheld) => {
@@ -2840,7 +2845,7 @@ impl ManagedModelCandidates {
                 }
             }
         }))
-        .buffer_unordered(assessment_concurrency())
+        .buffer_unordered(super::background_assessment_concurrency())
         .collect::<Vec<_>>()
         .await;
         for (index, assessed) in results {
@@ -3554,7 +3559,7 @@ impl ManagedModelCandidates {
                     })
                     .await
                 }))
-                .buffered(assessment_concurrency())
+                .buffered(super::background_assessment_concurrency())
                 .filter_map(std::future::ready)
                 .collect::<Vec<_>>()
                 .await;
@@ -5428,7 +5433,7 @@ async fn collect_candidates(
         progress.drafter_checked();
         candidate
     }))
-    .buffered(assessment_concurrency())
+    .buffered(super::background_assessment_concurrency())
     .collect::<Vec<_>>()
     .await;
     checked
@@ -5451,7 +5456,7 @@ async fn checked_versions(
         );
         assessment
     }))
-    .buffered(assessment_concurrency())
+    .buffered(super::background_assessment_concurrency())
     .collect()
     .await
 }
@@ -5475,10 +5480,6 @@ fn version_rows(targets: &[&ClassifiedGroup]) -> Vec<(String, u64)> {
 /// is read.
 fn is_projector_name(path: &Path) -> bool {
     path_string(path).to_lowercase().contains("mmproj")
-}
-
-fn assessment_concurrency() -> usize {
-    crate::machine_budget::MachineBudget::host().share(crate::machine_budget::Duty::Background).get().get().min(MAX_ASSESSMENT_CONCURRENCY)
 }
 
 fn is_commit(revision: &str) -> bool {

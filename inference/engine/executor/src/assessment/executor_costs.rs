@@ -141,6 +141,18 @@ const CHAIN_FORMAT: Encoding = Encoding::Q4K;
 /// × 16384 figure), and F 4096, the reference H, is as far from its 46 ns
 /// launch: a one-row call reads 19 MB, at least 2.4 ms. Every projection
 /// point is then a quarter as long, and a throughput's a 256th.
+/// Vulkan integrated GPUs (e.g., Intel UHD/Iris/Arc iGPUs and AMD APUs)
+/// share a render engine with the desktop compositor under strict kernel
+/// preemption/TDR limits (Linux `i915` 640 ms `preempt_timeout_ms`, Windows
+/// WDDM 2 s TDR). A discrete-sized `16384 × 512` `dense_expand` dispatch
+/// performs 137.44 GFLOPs (1–3+ s on a 24-EU UHD 730), triggering GPU hangs
+/// and `VK_ERROR_DEVICE_LOST`. Sizing Vulkan `IntegratedGpu` to `F = 4096`
+/// and `matrix_rows = 64` reduces a dispatch to 4.29 GFLOPs (~10–40 ms on
+/// low-EU iGPUs) while still saturating GPU GEMM tiles and preserving
+/// `rows > VERIFY_ROWS` for `PromptProcessing`. Apple Metal `IntegratedGpu`
+/// (unified Apple Silicon) and discrete GPUs retain `(16384, 512)`.
+const VULKAN_IGPU_MATRIX_ROWS: u64 = 64;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Sizes {
     features: u64,
@@ -148,12 +160,21 @@ struct Sizes {
 }
 
 impl Sizes {
-    /// The sizes of `backend`'s points.
-    fn of(backend: seismic::BackendName) -> Self {
-        match backend {
-            seismic::BackendName::Cpu => Self {
+    /// The sizes of `executor`'s points: deterministic from static backend and
+    /// executor kind so `Retraced` and `Measured` always agree on `PointKey`s.
+    fn of(executor: &Executor) -> Self {
+        Self::for_kind(executor.backend(), executor.kind())
+    }
+
+    fn for_kind(backend: seismic::BackendName, kind: seismic::ExecutorKind) -> Self {
+        match (backend, kind) {
+            (seismic::BackendName::Cpu, _) => Self {
                 features: HIDDEN,
                 matrix_rows: magnitude_kernels::constants::VERIFY_ROWS,
+            },
+            (seismic::BackendName::Vulkan, seismic::ExecutorKind::IntegratedGpu) => Self {
+                features: HIDDEN,
+                matrix_rows: VULKAN_IGPU_MATRIX_ROWS,
             },
             _ => Self {
                 features: 16384,
@@ -875,6 +896,10 @@ pub struct ExecutorCostsError {
     /// or `seismic::ExecutionError`, when the failure came from an allocation
     /// refusal rather than a permanent hardware or kernel incompatibility.
     pub capacity_refusal: Option<(u64, u64)>,
+    /// Whether this failure came from a terminal logical-device loss
+    /// (`seismic::ExecutionError::DeviceLost`), meaning the logical device is
+    /// dead and no further measurement points in this job may be attempted.
+    pub device_lost: bool,
 }
 
 impl ExecutorCostsError {
@@ -882,6 +907,7 @@ impl ExecutorCostsError {
         Self {
             message: message.into(),
             capacity_refusal: None,
+            device_lost: false,
         }
     }
 
@@ -892,11 +918,36 @@ impl ExecutorCostsError {
         Self {
             message: message.into(),
             capacity_refusal,
+            device_lost: false,
+        }
+    }
+
+    pub fn with_device_lost(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            capacity_refusal: None,
+            device_lost: true,
+        }
+    }
+
+    pub fn with_failure_metadata(
+        message: impl Into<String>,
+        capacity_refusal: Option<(u64, u64)>,
+        device_lost: bool,
+    ) -> Self {
+        Self {
+            message: message.into(),
+            capacity_refusal,
+            device_lost,
         }
     }
 
     pub fn capacity_refusal(&self) -> Option<(u64, u64)> {
         self.capacity_refusal
+    }
+
+    pub fn is_device_lost(&self) -> bool {
+        self.device_lost
     }
 }
 
@@ -909,11 +960,16 @@ impl fmt::Display for ExecutorCostsError {
 impl std::error::Error for ExecutorCostsError {}
 
 /// Cause wrapped into an [`ExecutorCostsError`] by [`failed`] or [`told`],
-/// preserving structured [`seismic::ExecutionError::capacity_refusal`] across
-/// point construction and timing boundaries instead of erasing to `String`.
+/// preserving structured [`seismic::ExecutionError::capacity_refusal`] and
+/// [`seismic::ExecutionError::is_device_lost`] across point construction and
+/// timing boundaries instead of erasing to `String`.
 pub(super) trait FailureCause: fmt::Display {
     fn capacity_refusal(&self) -> Option<(u64, u64)> {
         None
+    }
+
+    fn is_device_lost(&self) -> bool {
+        false
     }
 }
 
@@ -921,11 +977,19 @@ impl FailureCause for seismic::TensorError {
     fn capacity_refusal(&self) -> Option<(u64, u64)> {
         self.capacity_refusal()
     }
+
+    fn is_device_lost(&self) -> bool {
+        self.is_device_lost()
+    }
 }
 
 impl FailureCause for CallError {
     fn capacity_refusal(&self) -> Option<(u64, u64)> {
         self.capacity_refusal()
+    }
+
+    fn is_device_lost(&self) -> bool {
+        self.is_device_lost()
     }
 }
 
@@ -933,17 +997,29 @@ impl FailureCause for seismic::ExecutionError {
     fn capacity_refusal(&self) -> Option<(u64, u64)> {
         self.capacity_refusal()
     }
+
+    fn is_device_lost(&self) -> bool {
+        self.is_device_lost()
+    }
 }
 
 impl FailureCause for seismic::WorkflowError {
     fn capacity_refusal(&self) -> Option<(u64, u64)> {
         self.capacity_refusal()
     }
+
+    fn is_device_lost(&self) -> bool {
+        self.is_device_lost()
+    }
 }
 
 impl FailureCause for ExecutorCostsError {
     fn capacity_refusal(&self) -> Option<(u64, u64)> {
         self.capacity_refusal()
+    }
+
+    fn is_device_lost(&self) -> bool {
+        self.is_device_lost()
     }
 }
 
@@ -956,6 +1032,13 @@ impl FailureCause for seismic::TransferError {
         match self {
             Self::Execution(error) => error.capacity_refusal(),
             _ => None,
+        }
+    }
+
+    fn is_device_lost(&self) -> bool {
+        match self {
+            Self::Execution(error) => error.is_device_lost(),
+            _ => false,
         }
     }
 }
@@ -971,7 +1054,13 @@ impl FailureCause for String {}
 impl FailureCause for &str {}
 
 pub(super) fn failed(what: &str) -> impl Fn(&dyn FailureCause) -> ExecutorCostsError + '_ {
-    move |error| ExecutorCostsError::with_capacity_refusal(format!("{what}: {error}"), error.capacity_refusal())
+    move |error| {
+        ExecutorCostsError::with_failure_metadata(
+            format!("{what}: {error}"),
+            error.capacity_refusal(),
+            error.is_device_lost(),
+        )
+    }
 }
 
 /// What the stored records give of an executor's costs.
@@ -1103,6 +1192,10 @@ enum Stop<M> {
     /// recorded, and the next job measures it ([`Measured::ends`]). Never
     /// where times come from records alone.
     Expired,
+    /// The logical device was lost (`ExecutionError::DeviceLost`) while
+    /// building or timing a point: the walk aborts immediately without
+    /// attempting any further points on the dead device.
+    DeviceLost(ExecutorCostsError),
 }
 
 impl<M> From<ExecutorCostsError> for Stop<M> {
@@ -1423,7 +1516,7 @@ impl ProgramSet {
         Self::new(
             backend,
             tensor_ops,
-            Sizes::of(backend),
+            Sizes::of(executor),
             &measured_formats(backend),
             chain,
             largest,
@@ -2055,7 +2148,11 @@ fn told<E: FailureCause, G: FailureCause>(
     outcome: Outcome<E, G>,
 ) -> Outcome<ExecutorCostsError, ExecutorCostsError> {
     let wrap = |error: &dyn FailureCause| {
-        ExecutorCostsError::with_capacity_refusal(error.to_string(), error.capacity_refusal())
+        ExecutorCostsError::with_failure_metadata(
+            error.to_string(),
+            error.capacity_refusal(),
+            error.is_device_lost(),
+        )
     };
     match outcome {
         Outcome::Loaded(record) => Outcome::Loaded(record),
@@ -2075,8 +2172,21 @@ fn timed<M>(outcome: &Outcome<CallError, ExecutorCostsError>) -> Result<Timing, 
         Outcome::Loaded(record) => self::outcome(record),
         Outcome::Measured(timing) => Ok(*timing),
         Outcome::Skipped(reason) => Err(unobtainable(reason)),
-        Outcome::Unformed(error) | Outcome::Unmade(error) => Err(Stop::Point(error.clone())),
-        Outcome::Failed(error) => Err(Stop::Point(failed("timing a point")(error))),
+        Outcome::Unformed(error) | Outcome::Unmade(error) => {
+            if error.is_device_lost() {
+                Err(Stop::DeviceLost(error.clone()))
+            } else {
+                Err(Stop::Point(error.clone()))
+            }
+        }
+        Outcome::Failed(error) => {
+            let wrapped = failed("timing a point")(error);
+            if error.is_device_lost() {
+                Err(Stop::DeviceLost(wrapped))
+            } else {
+                Err(Stop::Point(wrapped))
+            }
+        }
         Outcome::Expired => Err(Stop::Expired),
         Outcome::Store(error) => Err(Stop::Point(failed("a measurement record")(error))),
     }
@@ -2210,6 +2320,9 @@ struct Measured<'a, 'd> {
     /// no walk forecasts, keeps the latest, as the walk's later points
     /// still follow it.
     ahead: Forecast,
+    /// Whether any point in this job observed a terminal `ExecutionError::DeviceLost`:
+    /// once set, no further points or requests in this job are attempted on the dead device.
+    device_lost: bool,
 }
 
 /// Whose points a job visits ([`super::requests::measure`]): assessment's
@@ -2321,6 +2434,13 @@ impl Measured<'_, '_> {
                 "measurement point"
             );
         }
+        if matches!(
+            &outcome,
+            Outcome::Unformed(error) | Outcome::Unmade(error) if error.is_device_lost()
+        ) || matches!(&outcome, Outcome::Failed(error) if error.is_device_lost())
+        {
+            self.device_lost = true;
+        }
         (self.visit)(key, told(outcome));
     }
 }
@@ -2391,8 +2511,17 @@ impl Times for Measured<'_, '_> {
         let (key, outcome) = outcomes.pop().expect("one point is measured");
         let result = timed(&outcome);
         self.tell(key, outcome, began, made);
+        if matches!(result, Err(Stop::DeviceLost(_))) {
+            return result;
+        }
         // The next point reads zeros where this one wrote.
-        self.backings.restore().map_err(Stop::Failed)?;
+        if let Err(error) = self.backings.restore() {
+            if error.is_device_lost() {
+                self.device_lost = true;
+                return Err(Stop::DeviceLost(error));
+            }
+            return Err(Stop::Failed(error));
+        }
         result
     }
 
@@ -4146,7 +4275,7 @@ fn walk<T: Times>(
     let programs = ProgramSet::new(
         backend,
         executor.forms_tensor_operations(),
-        Sizes::of(backend),
+        Sizes::of(executor),
         formats,
         chain,
         largest,
@@ -4224,6 +4353,9 @@ fn walk<T: Times>(
                     // The point's own outcome reports it.
                     Stop::Point(error) => read.unobtainable.extend(step.unobtainable(&walk, Cannot::Point, &error)),
                     Stop::Expired => {}
+                    // Logical device is dead: abort the walk immediately so no subsequent
+                    // points are attempted or have their AttemptMarkers poisoned.
+                    Stop::DeviceLost(error) => return Err(Stop::DeviceLost(error)),
                 }
             }
         }
@@ -5252,8 +5384,15 @@ impl<'a, 'd> Walks<'a, 'd> {
             bounded: false,
             left: 0,
             ahead: Forecast::NONE,
+            device_lost: false,
         };
         Ok(Self { topology, executor, measured })
+    }
+
+    /// Whether a point in this job observed a terminal `ExecutionError::DeviceLost`,
+    /// requiring the job to abort without attempting any further points on the dead device.
+    pub(super) fn device_lost(&self) -> bool {
+        self.measured.device_lost
     }
 
     /// Begin a request's points: `whose` they are, and `left` of theirs
@@ -5283,12 +5422,23 @@ impl<'a, 'd> Walks<'a, 'd> {
     /// the probe could not be read outside its points' timings (its figure
     /// stays priced).
     pub(super) fn walk(&mut self, part: CostWalk) -> (Option<ExecutorCostsError>, Vec<ExecutorCostsError>) {
+        if self.measured.device_lost {
+            return (None, Vec::new());
+        }
         let walked = walk(&self.topology, &self.executor, &mut self.measured, part);
         // No point after the walk is timed beside a release it began.
         self.measured.backings.settle();
         match walked {
             Ok(walked) => (None, walked.failures),
             Err(Stop::Point(_) | Stop::Expired) => (None, Vec::new()),
+            Err(Stop::DeviceLost(error)) => {
+                // If `DeviceLost` was observed inside `Measured::tell`, the failing point's
+                // `Visit` callback already reported `MeasureFailure::Point`. Only surface an
+                // ended-walk error if it originated outside any visited point (e.g. restore).
+                let ended = (!self.measured.device_lost).then_some(error);
+                self.measured.device_lost = true;
+                (ended, Vec::new())
+            }
             Err(Stop::Failed(error)) => (Some(error), Vec::new()),
             Err(Stop::Missing(never)) => match never {},
         }
@@ -5309,6 +5459,9 @@ impl<'a, 'd> Walks<'a, 'd> {
     /// returns is stored and told as the walks' records are; why it fails
     /// is told, nothing stored, and the next job attempts it again.
     pub(super) fn record(&mut self, key: PointKey, make: impl FnOnce(&seismic::Charges) -> Result<Record, String>) {
+        if self.measured.device_lost {
+            return;
+        }
         let began = std::time::Instant::now();
         let _ = self.measured.next(0., false);
         let measured = &mut self.measured;
@@ -5355,6 +5508,9 @@ impl<'a, 'd> Walks<'a, 'd> {
     where
         F: FnOnce(&NativeKernel<routed_land::Entry>) -> Result<Point, ExecutorCostsError>,
     {
+        if self.measured.device_lost {
+            return false;
+        }
         let began = std::time::Instant::now();
         let (how, ends) = self.measured.next(0., false);
         let measured = &mut self.measured;
@@ -5415,6 +5571,9 @@ impl<'a, 'd> Walks<'a, 'd> {
     where
         F: FnOnce() -> Result<Point, Unformed<ExecutorCostsError>>,
     {
+        if self.measured.device_lost {
+            return false;
+        }
         let began = std::time::Instant::now();
         let (how, ends) = self.measured.next(0., false);
         let measured = &mut self.measured;
@@ -5447,14 +5606,15 @@ impl<'a, 'd> Walks<'a, 'd> {
 
     /// Time the host point `build` makes under `key` (work on the host's
     /// CPUs, which holds no clock), as [`Self::time`] times a device's,
-    /// with no program of the walks forming beside it.
-    pub(super) fn time_host<W, F>(&mut self, key: PointKey, build: F)
+    /// with no program of the walks forming beside it. Returns whether the
+    /// point was freshly measured.
+    pub(super) fn time_host<W, F>(&mut self, key: PointKey, build: F) -> bool
     where
         W: seismic::measure::Work<Error = String, Clock = ()>,
         F: FnOnce() -> Result<W, Unformed<ExecutorCostsError>>,
     {
         let store = self.measured.records.store;
-        let _ = self.time_host_in(key, store, build);
+        self.time_host_in(key, store, build)
     }
 
     /// [`Self::time_host`], its record kept in `store`. Returns whether the
@@ -5542,6 +5702,7 @@ pub(super) fn retraced(
         Err(Stop::Missing(key)) => Ok(StoredCosts::Missing(key)),
         Err(Stop::Point(error) | Stop::Failed(error)) => Err(error),
         Err(Stop::Expired) => unreachable!("timings from records alone have no deadline"),
+        Err(Stop::DeviceLost(_)) => unreachable!("timings from records alone never lose a device"),
     }
 }
 
@@ -5607,7 +5768,7 @@ impl ExecutorCosts {
         let programs = ProgramSet::new(
             backend,
             executor.forms_tensor_operations(),
-            Sizes::of(backend),
+            Sizes::of(executor),
             &measured_formats(backend),
             chain,
             largest,
@@ -5873,9 +6034,16 @@ mod tests {
         let costs = crate::assessment::fixtures::costs();
         let backend = seismic::BackendName::Cpu;
         let chain = chain_element(backend).unwrap();
-        let programs =
-            ProgramSet::new(backend, false, Sizes::of(backend), &measured_formats(backend), chain, 1 << 34, &[])
-                .unwrap();
+        let programs = ProgramSet::new(
+            backend,
+            false,
+            Sizes::for_kind(backend, seismic::ExecutorKind::Cpu),
+            &measured_formats(backend),
+            chain,
+            1 << 34,
+            &[],
+        )
+        .unwrap();
         let (features, _) = programs.expand(chain);
         let depth = HISTORY_DEPTHS[0] as f64;
         let launch = 5e-6;
@@ -5994,22 +6162,34 @@ mod tests {
         }
     }
 
-    /// A CPU's projections are sized to its arithmetic, every other
-    /// backend's to a GPU's: a CPU measures F 4096 and its throughput at the
-    /// 8 rows a decode step is priced at most, so no point's call takes
-    /// seconds.
+    /// A CPU's projections are sized to its arithmetic, Vulkan integrated GPUs
+    /// to bounded desktop-safe matrix dimensions, and discrete GPUs / Apple
+    /// Metal to full GPU sizes.
     #[test]
     fn a_cpus_projections_are_sized_to_its_arithmetic() {
         for backend in seismic::BackendName::ALL {
-            let sizes = Sizes::of(backend);
-            if backend == seismic::BackendName::Cpu {
-                assert_eq!(sizes.features, HIDDEN);
-                assert_eq!(
-                    sizes.matrix_rows,
-                    magnitude_kernels::constants::VERIFY_ROWS
-                );
-            } else {
-                assert_eq!((sizes.features, sizes.matrix_rows), (16384, 512));
+            for kind in [
+                seismic::ExecutorKind::Cpu,
+                seismic::ExecutorKind::IntegratedGpu,
+                seismic::ExecutorKind::DiscreteGpu,
+            ] {
+                let sizes = Sizes::for_kind(backend, kind);
+                if backend == seismic::BackendName::Cpu {
+                    assert_eq!(sizes.features, HIDDEN);
+                    assert_eq!(
+                        sizes.matrix_rows,
+                        magnitude_kernels::constants::VERIFY_ROWS
+                    );
+                } else if backend == seismic::BackendName::Vulkan
+                    && kind == seismic::ExecutorKind::IntegratedGpu
+                {
+                    assert_eq!(
+                        (sizes.features, sizes.matrix_rows),
+                        (HIDDEN, VULKAN_IGPU_MATRIX_ROWS)
+                    );
+                } else {
+                    assert_eq!((sizes.features, sizes.matrix_rows), (16384, 512));
+                }
             }
         }
     }
@@ -6019,26 +6199,36 @@ mod tests {
     #[test]
     fn every_walk_program_gives_its_statics_on_every_backend() {
         for backend in seismic::BackendName::ALL {
-            let programs = ProgramSet::new(
-                backend,
-                false,
-                Sizes::of(backend),
-                &measured_formats(backend),
-                chain_element(backend).unwrap(),
-                1 << 34,
-                &[],
-            )
-            .unwrap();
-            let walk = programs.walk();
-            let mut statics = vec![
-                walk.output.formation.statics(backend),
-                walk.dense.formation.statics(backend),
-                walk.affine.formation.statics(backend),
-                walk.copy.formation.statics(backend),
-            ];
-            statics.extend(walk.expands.iter().map(|(_, _, expand)| expand.formation.statics(backend)));
-            for given in statics {
-                given.unwrap_or_else(|error| panic!("{backend:?}: {}", error.message));
+            let kinds: &[seismic::ExecutorKind] = if backend == seismic::BackendName::Vulkan {
+                &[
+                    seismic::ExecutorKind::DiscreteGpu,
+                    seismic::ExecutorKind::IntegratedGpu,
+                ]
+            } else {
+                &[seismic::ExecutorKind::DiscreteGpu]
+            };
+            for &kind in kinds {
+                let programs = ProgramSet::new(
+                    backend,
+                    false,
+                    Sizes::for_kind(backend, kind),
+                    &measured_formats(backend),
+                    chain_element(backend).unwrap(),
+                    1 << 34,
+                    &[],
+                )
+                .unwrap();
+                let walk = programs.walk();
+                let mut statics = vec![
+                    walk.output.formation.statics(backend),
+                    walk.dense.formation.statics(backend),
+                    walk.affine.formation.statics(backend),
+                    walk.copy.formation.statics(backend),
+                ];
+                statics.extend(walk.expands.iter().map(|(_, _, expand)| expand.formation.statics(backend)));
+                for given in statics {
+                    given.unwrap_or_else(|error| panic!("{backend:?} ({kind:?}): {}", error.message));
+                }
             }
         }
     }
@@ -6053,7 +6243,16 @@ mod tests {
         }
         for backend in seismic::BackendName::ALL {
             let chain = chain_element(backend).unwrap();
-            let programs = ProgramSet::new(backend, false, Sizes::of(backend), &measured_formats(backend), chain, 1 << 34, &[]).unwrap();
+            let programs = ProgramSet::new(
+                backend,
+                false,
+                Sizes::for_kind(backend, seismic::ExecutorKind::DiscreteGpu),
+                &measured_formats(backend),
+                chain,
+                1 << 34,
+                &[],
+            )
+            .unwrap();
             let walk = programs.walk();
             same(&walk.output, backend, false);
             same(&walk.dense, backend, false);
@@ -6557,5 +6756,145 @@ mod tests {
         drop(probe_hold);
         thread.join().unwrap();
         assert_eq!(background_started.load(Ordering::SeqCst), 4);
+    }
+
+    /// Issue #507: Vulkan `IntegratedGpu` executors (e.g., Intel UHD/Arc iGPU, AMD APU)
+    /// must use bounded matrix probe sizes well under desktop preemption/TDR limits
+    /// instead of the 137-GFLOP `(16384, 512)` discrete-GPU dispatch, while discrete GPUs
+    /// and Apple Metal `IntegratedGpu` retain `(16384, 512)`.
+    #[test]
+    fn vulkan_integrated_gpu_uses_bounded_matrix_probe_sizes() {
+        let igpu_topology = seismic::fixtures::recorded::arrow_lake_linux();
+        let igpu = igpu_topology
+            .executors()
+            .iter()
+            .find(|e| {
+                e.backend() == seismic::BackendName::Vulkan
+                    && e.kind() == seismic::ExecutorKind::IntegratedGpu
+            })
+            .expect("arrow_lake_linux fixture has a Vulkan IntegratedGpu");
+        let igpu_programs = ProgramSet::with_walk(igpu, &[]).unwrap();
+        let igpu_sizes = igpu_programs.walk().sizes;
+        let igpu_flops = 4.0 * (igpu_sizes.matrix_rows * igpu_sizes.features * HIDDEN) as f64;
+        assert!(
+            igpu_sizes.features <= HIDDEN
+                && igpu_sizes.matrix_rows > magnitude_kernels::constants::VERIFY_ROWS
+                && igpu_sizes.matrix_rows <= 128
+                && igpu_flops < 10e9,
+            "Vulkan IntegratedGpu matrix probe must be bounded (<=4096 features, 9..=128 rows, <10 GFLOPs), got {igpu_sizes:?} ({:.2} GFLOPs)",
+            igpu_flops / 1e9,
+        );
+
+        let discrete_topology = seismic::fixtures::recorded::rtx3090();
+        let discrete = discrete_topology
+            .executors()
+            .iter()
+            .find(|e| {
+                e.backend() == seismic::BackendName::Vulkan
+                    && e.kind() == seismic::ExecutorKind::DiscreteGpu
+            })
+            .expect("rtx3090 fixture has a Vulkan DiscreteGpu");
+        let discrete_programs = ProgramSet::with_walk(discrete, &[]).unwrap();
+        assert_eq!(
+            (discrete_programs.walk().sizes.features, discrete_programs.walk().sizes.matrix_rows),
+            (16384, 512),
+            "Vulkan DiscreteGpu keeps full matrix probe sizes",
+        );
+
+        let metal_topology = seismic::fixtures::recorded::m4_pro();
+        let metal = metal_topology
+            .executors()
+            .iter()
+            .find(|e| e.backend() == seismic::BackendName::Metal)
+            .expect("m4_pro fixture has a Metal executor");
+        let metal_programs = ProgramSet::with_walk(metal, &[]).unwrap();
+        assert_eq!(
+            (metal_programs.walk().sizes.features, metal_programs.walk().sizes.matrix_rows),
+            (16384, 512),
+            "Apple Metal IntegratedGpu keeps full matrix probe sizes",
+        );
+
+        // Retraced (`ExecutorCosts::stored`) and Measured (`ProgramSet::with_walk`) derive
+        // identical bounded `features` for the Vulkan IntegratedGpu probe point.
+        let empty = Held::default();
+        let StoredCosts::Missing(probe_key) = ExecutorCosts::stored(&igpu_topology, igpu, &empty).unwrap() else {
+            panic!("empty store must request the probe point");
+        };
+        assert_eq!(
+            probe_key.point.get("features").copied(),
+            Some(igpu_sizes.features),
+            "Retraced and Measured must agree on bounded iGPU features"
+        );
+    }
+
+    /// Issue #507: injecting `ExecutionError::DeviceLost` on a point must abort `walk()`
+    /// immediately so subsequent points are never attempted on the dead logical device.
+    #[test]
+    fn device_lost_aborts_walk_immediately_without_attempting_later_points() {
+        struct DeviceLostTimes {
+            calls: usize,
+        }
+
+        impl Times for DeviceLostTimes {
+            type Missing = std::convert::Infallible;
+            const MEASURES: bool = true;
+
+            fn time(
+                &mut self,
+                _spec: PointSpec,
+                _programs: &ProgramSet,
+                _build: &mut Build<'_>,
+                _share: Share,
+            ) -> Result<Timing, Stop<Self::Missing>> {
+                self.calls += 1;
+                if self.calls == 1 {
+                    // Probe succeeds so the walk enters the multi-step loop.
+                    return Ok(Timing {
+                        median: 1e-3,
+                        interval: None,
+                        samples: 3,
+                    });
+                }
+                // First step after probe hits ExecutionError::DeviceLost.
+                let outcome: Outcome<CallError, ExecutorCostsError> = Outcome::Failed(
+                    CallError::Execution(seismic::ExecutionError::DeviceLost(
+                        "vkGetQueryPoolResults: The logical device has been lost".into(),
+                    )),
+                );
+                timed(&outcome)
+            }
+
+            fn time_apart(
+                &mut self,
+                spec: PointSpec,
+                programs: &ProgramSet,
+                build: &mut Build<'_>,
+                share: Share,
+            ) -> Result<Timing, Stop<Self::Missing>> {
+                self.time(spec, programs, build, share)
+            }
+
+            fn done_with(&mut self, _route: NativeKind) {}
+        }
+
+        let catalog = seismic::Devices::discover(&[]).unwrap();
+        let topology = catalog.topology();
+        let executor = topology
+            .executors()
+            .iter()
+            .find(|e| e.backend() == seismic::BackendName::Cpu)
+            .unwrap()
+            .clone();
+        let mut mock = DeviceLostTimes { calls: 0 };
+        let result = walk(&topology, &executor, &mut mock, CostWalk::Whole);
+        assert!(
+            result.is_err(),
+            "walk must abort immediately on ExecutionError::DeviceLost"
+        );
+        assert_eq!(
+            mock.calls, 2,
+            "walk must not attempt any point after DeviceLost (attempted {} calls instead of 2)",
+            mock.calls
+        );
     }
 }

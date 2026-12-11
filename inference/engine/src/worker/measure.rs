@@ -850,6 +850,14 @@ fn handle_point_failure(
         failures.push(MeasureFailure::Busy { reason });
         return;
     }
+    if error.is_device_lost() {
+        tracing::warn!(
+            point = ?key.point,
+            configuration = ?key.configuration,
+            %reason,
+            "logical device lost on measurement point; remaining job points will be aborted"
+        );
+    }
     if let Err(err) = markers.note_failure(&key, job, &reason) {
         unrecorded.borrow_mut().push(err);
     }
@@ -1489,6 +1497,63 @@ mod tests {
             .unwrap()
             .expect("oversized allocation becomes unobtainable after ENDED_JOBS");
         assert!(reason.contains("ended 2 measurement jobs"), "{reason}");
+    }
+
+    /// Issue #507: `ExecutionError::DeviceLost` on point #1 records failure on point #1
+    /// (so a genuinely hanging point is still accounted for) without touching point #2's
+    /// attempt markers.
+    #[test]
+    fn device_lost_records_only_the_triggering_point_and_leaves_other_points_untouched() {
+        use magnitude_executor::assessment::ExecutorCostsError;
+
+        let kernels = tempfile::tempdir().unwrap();
+        let markers = AttemptMarkers::new(kernels.path());
+        let subject = seismic::PointSubject::executor(&seismic::Identity {
+            physical: seismic::PhysicalIdentity::Uuid([0x57; 16]),
+            backend: seismic::BackendName::Vulkan,
+            driver: "25.2.8".into(),
+        });
+        let key1 = PointKey {
+            subject: subject.clone(),
+            kernels: Vec::new(),
+            configuration: [("rows".to_owned(), 64)].into(),
+            point: [("features".to_owned(), 4096)].into(),
+        };
+        let key2 = PointKey {
+            subject,
+            kernels: Vec::new(),
+            configuration: [("rows".to_owned(), 64)].into(),
+            point: [("features".to_owned(), 8192)].into(),
+        };
+
+        let lost = ExecutorCostsError::with_device_lost(
+            "timing a point: device lost: vkGetQueryPoolResults: The logical device has been lost",
+        );
+        assert!(lost.is_device_lost());
+        let job = MeasureJob(1);
+        markers.attempting(&key1, job).unwrap();
+        let mut failures = Vec::new();
+        let unrecorded = RefCell::new(Vec::new());
+        handle_point_failure(
+            &markers,
+            job,
+            key1.clone(),
+            &lost,
+            16 << 30,
+            &mut failures,
+            &unrecorded,
+        );
+        assert!(unrecorded.borrow().is_empty());
+        assert_eq!(markers.record(&key1).unwrap().ended_jobs, 1);
+        assert_eq!(
+            markers.record(&key2).unwrap().ended_jobs,
+            0,
+            "subsequent point must never have its AttemptMarkers touched when walk aborts on DeviceLost"
+        );
+        assert!(matches!(
+            failures.as_slice(),
+            [MeasureFailure::Point { key, .. }] if *key == key1
+        ));
     }
 
     /// Requests and outcomes cross the process encoding.

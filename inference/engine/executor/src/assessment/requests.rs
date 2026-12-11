@@ -802,6 +802,13 @@ pub fn measure_observed(
         let (end, failed) = request.measure(&mut walks);
         ended.extend(end);
         failures.extend(failed);
+        if walks.device_lost() {
+            tracing::warn!(
+                request = ?request,
+                "logical device lost during measurement; aborting remaining requests in job"
+            );
+            break;
+        }
     }
     tracing::info!(seconds = deadlines.started.elapsed().as_secs_f64(), "measurement job measured its requests");
     Ok(Measurement { ended, failures, held: walks.held() })

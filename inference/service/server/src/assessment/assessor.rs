@@ -128,6 +128,11 @@ pub struct ModelAssessor {
             Arc<tokio::sync::OnceCell<Arc<PreparedModelAssessment>>>,
         >,
     >,
+    /// Shared concurrency cap across all background assessment loops (catalog assessment,
+    /// post-measurement refinish, Explore drafter fits, and custom-model enrichment) so
+    /// concurrent subscribers cannot fan out and saturate desktop CPUs.
+    background_concurrency: usize,
+    background_permits: Arc<tokio::sync::Semaphore>,
 }
 
 impl ModelAssessor {
@@ -139,6 +144,7 @@ impl ModelAssessor {
         environment: Arc<AssessmentEnvironment>,
     ) -> Self {
         let (environment, _) = tokio::sync::watch::channel(environment);
+        let background_concurrency = super::background_assessment_concurrency();
         Self {
             models,
             model_domains,
@@ -148,7 +154,20 @@ impl ModelAssessor {
             preparations: std::sync::Mutex::new(super::BoundedMap::new(
                 MAX_PREPARATION_CACHE_ENTRIES,
             )),
+            background_concurrency,
+            background_permits: Arc::new(tokio::sync::Semaphore::new(background_concurrency)),
         }
+    }
+
+    /// Maximum concurrent background assessment tasks allowed across all pools sharing this
+    /// assessor.
+    pub(crate) fn background_concurrency(&self) -> usize {
+        self.background_concurrency
+    }
+
+    /// Acquire one permit from the shared background assessment semaphore.
+    pub(crate) async fn acquire_background_permit(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        Arc::clone(&self.background_permits).acquire_owned().await.ok()
     }
 
     /// The environment new work is assessed in.

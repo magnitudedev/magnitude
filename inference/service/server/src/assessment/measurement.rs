@@ -105,6 +105,11 @@ pub trait StoredRecords: Clone + Send + Sync + 'static {
     fn unavailable(&self, reason: String) -> Self;
     /// When costs are permanently unavailable, the refusal reason.
     fn unavailable_reason(&self) -> Option<&str>;
+    /// Whether `other` has different graph memory pricing from `self` (for example,
+    /// `PointRequest::GraphCost` landed for the selected device or a secondary mesh device).
+    fn graph_cost_changed(&self, _other: &Self) -> bool {
+        false
+    }
 }
 
 impl StoredRecords for AssessmentSetup {
@@ -129,6 +134,53 @@ impl StoredRecords for AssessmentSetup {
             Measurements::Pending(_) | Measurements::Measured { .. } => None,
         }
     }
+
+    fn graph_cost_changed(&self, other: &Self) -> bool {
+        self.structure.selected.graph_cost != other.structure.selected.graph_cost
+            || self.structure.devices.len() != other.structure.devices.len()
+            || self
+                .structure
+                .devices
+                .iter()
+                .zip(&other.structure.devices)
+                .any(|(a, b)| a.graph_cost != b.graph_cost)
+    }
+}
+
+/// Publish `next` onto `status` only when the observable `MeasurementState` changes or `next`
+/// crosses a semantic measurement boundary:
+/// - stage transition (`Unmeasured -> Refining`, `Unmeasured -> Settled`, `Refining -> Settled`),
+/// - availability transition (`Unavailable` <-> measured/unmeasured),
+/// - `graph_cost` change (`PointRequest::GraphCost`), or
+/// - `just_settled` (a post-`Settled` refinement pass requested by a load returned to `Settled`).
+///
+/// Intermediate `Refining -> Refining` jobs with unchanged availability and `graph_cost` do NOT
+/// update `status`, avoiding redundant throwaway `AssessmentEnvironmentId` churn and full catalog
+/// re-assessment storms while live resident loads still reprice directly from disk via
+/// `resident.reprice()` after every job.
+fn publish_status<S: StoredRecords>(
+    status: &watch::Sender<MeasurementStatus<S>>,
+    state: MeasurementState,
+    next: S,
+    just_settled: bool,
+) -> bool {
+    status.send_if_modified(|current| {
+        let semantic_change = just_settled
+            || current.measurements.stage() != next.stage()
+            || current.measurements.unavailable_reason().is_some()
+                != next.unavailable_reason().is_some()
+            || current.measurements.graph_cost_changed(&next);
+        if semantic_change {
+            current.state = state;
+            current.measurements = next;
+            true
+        } else if current.state != state {
+            current.state = state;
+            true
+        } else {
+            false
+        }
+    })
 }
 
 /// The jobs in a row, of this service's run, that could not open the device, and why the last
@@ -443,13 +495,13 @@ async fn run<M: MeasuredMachine>(
     let mut changes = device.changes();
     let mut requests = device.requests();
     let mut backoff = FIRST_RETRY;
+    // What is stored, as the jobs read it: what is published may be unavailable instead
+    // (`published`), and intermediate `Refining` updates are coalesced until `Settled`.
+    let mut stage = status.borrow().measurements.stage();
     loop {
         if *shutdown.borrow() {
             return;
         }
-        // What is stored, as the jobs read it: what is published may be unavailable instead
-        // (`published`).
-        let mut stage = status.borrow().measurements.stage();
         // The jobs in a row that could not open the device, since one last did.
         let mut unopened: Option<Unopened> = None;
         while stage != Stage::Settled {
@@ -597,9 +649,13 @@ async fn run<M: MeasuredMachine>(
                 // stored before it was killed among it, as they already price the model it ran
                 // beside.
                 JobOutcome::Preempted => {
+                    let prev_stage = stage;
                     let stored = read_stored(&machine).await;
                     stage = stored.stage();
-                    status.send_replace(MeasurementStatus::stored(published(stored, unopened.as_ref())));
+                    let next = published(stored, unopened.as_ref());
+                    let state = MeasurementStatus::stored(next.clone()).state;
+                    let just_settled = prev_stage != Stage::Settled && stage == Stage::Settled;
+                    publish_status(&status, state, next, just_settled);
                     // Give a simultaneous process-group shutdown signal a turn before starting a
                     // replacement job.
                     tokio::task::yield_now().await;
@@ -649,19 +705,18 @@ async fn run<M: MeasuredMachine>(
                 }
             };
             let progressed = recorded > 0 && !failed;
-            let measurements = read_stored(&machine).await;
-            stage = measurements.stage();
-            let measurements = published(measurements, unopened.as_ref());
+            let prev_stage = stage;
+            let stored = read_stored(&machine).await;
+            stage = stored.stage();
+            let measurements = published(stored, unopened.as_ref());
             let state = match measurements.stage() {
                 Stage::Unmeasured => MeasurementState::Measuring {
                     progress: last_published.map(|(progress, _)| progress),
                 },
                 Stage::Refining | Stage::Settled => MeasurementState::Measured,
             };
-            status.send_replace(MeasurementStatus {
-                state,
-                measurements,
-            });
+            let just_settled = prev_stage != Stage::Settled && stage == Stage::Settled;
+            publish_status(&status, state, measurements, just_settled);
             // It ended with what it measured stored: the next job takes the rest. One that stored
             // nothing, failed or hung otherwise fails: the next one, after the backoff, takes it.
             if stage == Stage::Settled || progressed {
@@ -677,8 +732,13 @@ async fn run<M: MeasuredMachine>(
             () = wait_shutdown(&mut shutdown) => return,
             () = changes.changed() => {}
         }
-        let measurements = read_stored(&machine).await;
-        status.send_modify(|status| status.measurements = measurements);
+        let stored = read_stored(&machine).await;
+        stage = stored.stage();
+        if stage == Stage::Settled {
+            status.send_modify(|status| status.measurements = stored);
+        } else if stage == Stage::Unmeasured {
+            publish_status(&status, MeasurementState::Unmeasured, stored, false);
+        }
     }
 }
 
@@ -2244,5 +2304,202 @@ mod tests {
         );
         shutdown_tx.send_replace(true);
         owner.ended().await;
+    }
+
+    /// Issue #507: multi-job `Unmeasured -> Refining_1 -> Refining_2 -> Refining_3 -> Settled`
+    /// must publish to assessment only on semantic boundaries (`Unmeasured -> Measured` and
+    /// `Refining -> Settled`) rather than churning intermediate `Refining` environments, while
+    /// `resident.reprice()` still fires after every job that records new measurements.
+    #[tokio::test(start_paused = true)]
+    async fn multi_job_refining_publishes_only_measured_and_settled_while_repricing_resident() {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        struct VersionedStored {
+            stage: Stage,
+            version: u64,
+            unavailable: bool,
+            graph_cost: u64,
+        }
+
+        impl StoredRecords for VersionedStored {
+            fn stage(&self) -> Stage {
+                if self.unavailable {
+                    Stage::Settled
+                } else {
+                    self.stage
+                }
+            }
+
+            fn unavailable(&self, _: String) -> Self {
+                Self {
+                    stage: Stage::Settled,
+                    version: self.version,
+                    unavailable: true,
+                    graph_cost: self.graph_cost,
+                }
+            }
+
+            fn unavailable_reason(&self) -> Option<&str> {
+                self.unavailable.then_some("unavailable")
+            }
+
+            fn graph_cost_changed(&self, other: &Self) -> bool {
+                self.graph_cost != other.graph_cost
+            }
+        }
+
+        struct VersionedMachine {
+            jobs: Mutex<Vec<StartedJob>>,
+            stored: Mutex<VersionedStored>,
+            reads: Mutex<std::collections::VecDeque<VersionedStored>>,
+            started: AtomicUsize,
+        }
+
+        impl MeasuredMachine for VersionedMachine {
+            type Stored = VersionedStored;
+
+            fn stored(&self) -> VersionedStored {
+                if let Some(read) = self.reads.lock().unwrap().pop_front() {
+                    *self.stored.lock().unwrap() = read;
+                }
+                *self.stored.lock().unwrap()
+            }
+
+            fn start(&self, _time: Duration) -> anyhow::Result<StartedJob> {
+                self.started.fetch_add(1, Ordering::SeqCst);
+                let mut jobs = self.jobs.lock().unwrap();
+                anyhow::ensure!(!jobs.is_empty(), "no job is scripted");
+                Ok(jobs.remove(0))
+            }
+
+            fn release_killed(&self, _job: MeasureJob, _keys: &[PointKey]) -> anyhow::Result<()> {
+                Ok(())
+            }
+
+            fn room(&self) -> anyhow::Result<u64> {
+                Ok(SCRATCH)
+            }
+        }
+
+        let record = || {
+            Record::Measured(seismic::measure::Timing {
+                median: 1e-3,
+                interval: None,
+                samples: 3,
+            })
+        };
+        let (j1, _, _s1) = job(vec![
+            JobFrame::Recorded(key("required"), record()),
+            JobFrame::Finished(Ok(Vec::new())),
+        ]);
+        let (j2, _, _s2) = job(vec![
+            JobFrame::Recorded(key("format_a"), record()),
+            JobFrame::Finished(Ok(Vec::new())),
+        ]);
+        let (j3, _, _s3) = job(vec![
+            JobFrame::Recorded(key("format_b"), record()),
+            JobFrame::Finished(Ok(Vec::new())),
+        ]);
+        let (j4, _, _s4) = job(vec![
+            JobFrame::Recorded(key("final"), record()),
+            JobFrame::Finished(Ok(Vec::new())),
+        ]);
+        let initial = VersionedStored {
+            stage: Stage::Unmeasured,
+            version: 0,
+            unavailable: false,
+            graph_cost: 0,
+        };
+        let reads = vec![
+            VersionedStored { stage: Stage::Refining, version: 1, unavailable: false, graph_cost: 1 },
+            VersionedStored { stage: Stage::Refining, version: 2, unavailable: false, graph_cost: 1 },
+            VersionedStored { stage: Stage::Refining, version: 3, unavailable: false, graph_cost: 1 },
+            VersionedStored { stage: Stage::Settled, version: 4, unavailable: false, graph_cost: 1 },
+        ];
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let machine = Arc::new(VersionedMachine {
+            jobs: Mutex::new(vec![j1, j2, j3, j4]),
+            stored: Mutex::new(initial),
+            reads: Mutex::new(reads.into()),
+            started: AtomicUsize::new(0),
+        });
+
+        let device = DeviceLock::default();
+        let _resident = device.try_share().unwrap();
+        device.resident_idle(Some(IdleResident {
+            instance: ModelInstanceId("resident".to_owned()),
+            room: Arc::new(ScriptedRoom {
+                answer: RoomAnswer::Made,
+                log: Arc::clone(&log),
+            }),
+        }));
+
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (status, owner) = start(machine.clone(), initial, device, settled(), shutdown_rx);
+        let mut seen = status.clone();
+        let published_versions = tokio::spawn(async move {
+            let mut versions = Vec::new();
+            while seen.changed().await.is_ok() {
+                let s = seen.borrow_and_update().clone();
+                if s.state == MeasurementState::Measured {
+                    versions.push(s.measurements.version);
+                    if s.measurements.stage == Stage::Settled {
+                        break;
+                    }
+                }
+            }
+            versions
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(machine.started.load(Ordering::SeqCst), 4);
+        let reprices = log.lock().unwrap().iter().filter(|entry| *entry == "reprice").count();
+        assert_eq!(reprices, 4, "resident.reprice() must still fire after every job");
+        assert_eq!(
+            published_versions,
+            vec![1, 4],
+            "must publish only Unmeasured->Measured (v1) and Refining->Settled (v4), not intermediate Refining jobs: {published_versions:?}"
+        );
+        shutdown_tx.send_replace(true);
+        owner.ended().await;
+
+        // Also verify that a `graph_cost` change during `Refining` IS a semantic boundary
+        // and publishes immediately.
+        let (gc_status, mut gc_rx) = watch::channel(MeasurementStatus::stored(VersionedStored {
+            stage: Stage::Refining,
+            version: 1,
+            unavailable: false,
+            graph_cost: 1,
+        }));
+        assert!(
+            !publish_status(
+                &gc_status,
+                MeasurementState::Measured,
+                VersionedStored {
+                    stage: Stage::Refining,
+                    version: 2,
+                    unavailable: false,
+                    graph_cost: 1,
+                },
+                false,
+            ),
+            "unchanged graph_cost during Refining must not publish"
+        );
+        assert!(
+            publish_status(
+                &gc_status,
+                MeasurementState::Measured,
+                VersionedStored {
+                    stage: Stage::Refining,
+                    version: 3,
+                    unavailable: false,
+                    graph_cost: 2,
+                },
+                false,
+            ),
+            "graph_cost change during Refining must publish immediately"
+        );
+        assert!(gc_rx.has_changed().unwrap());
+        assert_eq!(gc_rx.borrow_and_update().measurements.version, 3);
     }
 }
