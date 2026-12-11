@@ -1014,8 +1014,10 @@ impl PreparedRnnDraft {
             }
         };
 
-        let top_k_kernel = prepare_kernel(&self.device, draft_top_k::native_entry(), &[]).ok();
-        let conf_kernel = prepare_kernel(&self.device, token_confidence::native_entry(), &[]).ok();
+        let top_k_kernel =
+            prepare_kernel(&self.device, draft_top_k::native_entry(), &[]).ok();
+        let conf_kernel =
+            prepare_kernel(&self.device, token_confidence::native_entry(), &[]).ok();
         let readout_project = match lm_head.tensor.extents() {
             &[v, d] if lm_head.bound_extent() == 0 => prepare_kernel(
                 &self.device,
@@ -1057,7 +1059,7 @@ impl PreparedRnnDraft {
             markov_chain_graphs: Mutex::new(HashMap::new()),
             inject_graphs: Mutex::new(HashMap::new()),
             block_graphs: Mutex::new(HashMap::new()),
-            kernels: DraftKernels::default(),
+            kernels: DraftKernels::new(),
             empty_f32,
             projects,
             mask_emb,
@@ -1112,7 +1114,6 @@ struct MarkovWeights {
 /// are the model's dimensions, never a graph key's rows or spans, so a graph for a new key
 /// (`spans` grows with the context) launches kernels already prepared instead of decoding and
 /// specializing every kernel of every layer again on the request's path.
-#[derive(Default)]
 struct DraftKernels {
     prepared: Mutex<HashMap<DraftKernelKey, Box<dyn std::any::Any + Send + Sync>>>,
 }
@@ -1121,6 +1122,12 @@ struct DraftKernels {
 type DraftKernelKey = (&'static str, Vec<(&'static str, Element)>, Vec<(&'static str, u64)>);
 
 impl DraftKernels {
+    fn new() -> Self {
+        Self {
+            prepared: Mutex::new(HashMap::new()),
+        }
+    }
+
     fn prepare<E: seismic::Entry + 'static>(
         &self,
         device: &Device,
@@ -4640,8 +4647,10 @@ mod tests {
         ) {
             projects.insert((Element::bf16(), Element::bf16(), Element::f32(), hu, vu, 0, 0), pk);
         }
-        let top_k_kernel = prepare_kernel(&device, draft_top_k::native_entry(), &[]).unwrap();
-        let conf_kernel = prepare_kernel(&device, token_confidence::native_entry(), &[]).unwrap();
+        let top_k_kernel =
+            prepare_kernel(&device, draft_top_k::native_entry(), &[]).unwrap();
+        let conf_kernel =
+            prepare_kernel(&device, token_confidence::native_entry(), &[]).unwrap();
 
         let wd = |name: &str, shape: &[u64]| {
             magnitude_family_contracts::WeightDescriptor::stored(name, shape)
@@ -4712,7 +4721,7 @@ mod tests {
             markov_chain_graphs: Mutex::new(HashMap::new()),
             inject_graphs: Mutex::new(HashMap::new()),
             block_graphs: Mutex::new(HashMap::new()),
-            kernels: DraftKernels::default(),
+            kernels: DraftKernels::new(),
             empty_f32: f32_tensor(&charges, &[0], &[]).unwrap(),
             projects,
             mask_emb: Vec::new(),

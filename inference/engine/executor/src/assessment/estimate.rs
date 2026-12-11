@@ -149,11 +149,11 @@ mod tests {
     use crate::assessment::executor_costs::{
         HistoryCosts, MeasuredCost, Placement, RouteCosts, WeightRate,
     };
-    use crate::assessment::launches::{Declarations, Kernel};
+    use crate::assessment::launches::Launches;
     use magnitude_state::KvCodec;
     use crate::assessment::fixtures::kind;
     use crate::assessment::DecodeDemand;
-    use seismic::measure::pricing::{CallSeconds, Experts, HistoryRead, LaunchSeconds, PriceError, Work};
+    use seismic::measure::pricing::{CallSeconds, HistoryRead, LaunchSeconds, PriceError, RoutedSlabs, Work};
     use seismic::Element;
 
     /// `demand`'s decode step of `sequences` sequences at `depth` on
@@ -191,36 +191,29 @@ mod tests {
 
     /// One call of the CPU backend's dense expansion doing `work`.
     fn call(work: Work) -> DecodeDemand {
-        let definition = crate::planning::fixtures::fixture_definition();
-        let manifest = crate::planning::fixtures::fixture_manifest(&definition);
-        let load = crate::ModelLoadPlan::derive(
-            &manifest,
-            &definition,
-            crate::ComponentSelection {
-                head: false,
-                vision: false,
-            },
-            seismic::Layout::Rows8,
-            crate::PlannedMethod::Plain,
-            crate::planning::fixtures::LIMITS,
-        )
-        .unwrap();
-        let declarations: Declarations = crate::assessment::demand::tests::declarations(
-            &definition,
-            &load,
-            KvCodec::Dense,
+        let launches = Launches::from_contract::<magnitude_kernels::dense_expand::Entry>(
             seismic::BackendName::Cpu,
-        )
-        .unwrap();
-        let launches = declarations
-            .launches(
-                Kernel::of::<magnitude_kernels::dense_expand::Entry>(),
-                seismic::OperandRecipe::Rounded,
-                &[],
-                &[],
-                &[],
-            )
-            .unwrap();
+            vec![
+                ("NW".into(), Element::f32()),
+                ("GW".into(), Element::bf16()),
+                ("UW".into(), Element::bf16()),
+                ("A".into(), Element::bf16()),
+            ],
+            vec![
+                ("M".into(), 1),
+                ("O".into(), 1),
+                ("H".into(), 256),
+                ("PT".into(), 1),
+                ("NM".into(), 256),
+                ("F".into(), 512),
+                ("GS".into(), 0),
+                ("US".into(), 0),
+                ("GB".into(), 0),
+                ("UB".into(), 0),
+                ("LB".into(), 0),
+            ],
+            &[],
+        );
         DecodeDemand {
             calls: vec![Call { launches, work, layer: None }],
             boundaries: 0,
@@ -401,7 +394,7 @@ mod tests {
     fn routed_calls_read_the_union_of_their_rows_choices() {
         let costs = crate::assessment::fixtures::costs();
         let demand = call(Work {
-            experts: Some(Experts {
+            experts: Some(RoutedSlabs {
                 experts: 256,
                 selected: 8,
                 slab_bytes: vec![Bytes {

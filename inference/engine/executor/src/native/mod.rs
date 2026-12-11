@@ -31,7 +31,7 @@ use head::HeadKernels;
 pub(crate) use head::ShortlistReadoutKernels;
 pub(crate) use import::ImportKernels;
 use preparation::{NativePreparationCache, PreparedDrafter};
-pub(crate) use specialization::entry_statics;
+pub(crate) use specialization::{entry_statics, logical_statics, prepare_entry, prepare_entry_for_rows};
 pub(crate) use preparation::kernel_requests;
 pub(crate) use qualification::admit_site;
 use qualification::QualificationView;

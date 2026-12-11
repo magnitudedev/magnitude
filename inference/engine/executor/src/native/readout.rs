@@ -19,7 +19,9 @@
 //!   Nemotron 3.5 Lightning 30B-A3B Q4  prose-repeat 0.67, prose-continue 0.89
 //!     (run 20261010T124501Z-a3b.diag-96f42c)
 
-use super::specialization::{entry_statics, prepare_program};
+use super::specialization::{
+    entry_statics, logical_statics, prepare_error_detail, prepare_program_for_rows,
+};
 use super::{CatalogFailure, ProgressiveReadoutKernels};
 use magnitude_family_contracts::ProgressiveCodeDepth;
 use magnitude_kernels::{
@@ -27,7 +29,7 @@ use magnitude_kernels::{
     readout_refine_rows, readout_top_rows,
 };
 use seismic::{BackendName, BoundEntry, Element, Entry, NativeKernel, NativeSpecialization};
-use std::{cell::RefCell, rc::Rc};
+use std::{cell::RefCell, ops::Range, rc::Rc};
 
 /// The chosen implementation of a scope-owned vocabulary projection.
 #[derive(Clone, Debug)]
@@ -119,7 +121,10 @@ impl ReadoutRecipe {
     /// Whether every level admits the recipe's statics on `backend`. A
     /// static outside a level's domain leaves the scope packed; any other
     /// failure is a fault.
-    pub(crate) fn admitted(self, backend: BackendName) -> Result<bool, CatalogFailure> {
+    pub(crate) fn admitted(
+        self,
+        backend: BackendName,
+    ) -> Result<bool, CatalogFailure> {
         let admitted = (|| {
             self.statics(backend, &self.top_entry())?;
             self.statics(backend, &self.refine_entry())?;
@@ -147,7 +152,10 @@ impl ReadoutRecipe {
 
     /// The identity of the recipe's levels on `device`: readers whose
     /// recipes digest alike share one formation.
-    pub(crate) fn digests(self, device: &seismic::Device) -> Result<[String; 4], CatalogFailure> {
+    pub(crate) fn digests(
+        self,
+        device: &seismic::Device,
+    ) -> Result<[String; 4], CatalogFailure> {
         Ok([
             self.digest(device, &self.top_entry())?,
             self.digest(device, &self.refine_entry())?,
@@ -156,41 +164,92 @@ impl ReadoutRecipe {
         ])
     }
 
+    /// The recipe's levels, routed through `spec` (collected in Pass 1,
+    /// compiled in parallel in Pass 2, and served with zero new formations in
+    /// Pass 3) and cached once per `preparation`.
+    pub(crate) fn prepare_shared(
+        self,
+        spec: &mut super::specialization::Specializer<'_>,
+        device: &seismic::Device,
+        preparation: &RecipePreparation,
+        certified_rows: &Range<u64>,
+        planes_rows: &Range<u64>,
+    ) -> Result<Option<ProgressiveReadoutKernels>, CatalogFailure> {
+        if let Some(progressive) = preparation.borrow().clone() {
+            return Ok(Some(progressive));
+        }
+        let top = self.through_spec(spec, device, self.top_entry(), certified_rows)?;
+        let refine = self.through_spec(spec, device, self.refine_entry(), certified_rows)?;
+        let exact = self.through_spec(spec, device, self.exact_entry(), certified_rows)?;
+        let planes = self.through_spec(spec, device, self.planes_entry(), planes_rows)?;
+        match (top, refine, exact, planes) {
+            (Some(top), Some(refine), Some(exact), Some(planes)) => {
+                let formed = ProgressiveReadoutKernels {
+                    depth: self.depth,
+                    top,
+                    refine,
+                    exact,
+                    planes,
+                };
+                *preparation.borrow_mut() = Some(formed.clone());
+                Ok(Some(formed))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    fn through_spec<E: Entry>(
+        self,
+        spec: &mut super::specialization::Specializer<'_>,
+        device: &seismic::Device,
+        entry: BoundEntry<E>,
+        rows: &Range<u64>,
+    ) -> Result<Option<NativeKernel<E>>, CatalogFailure> {
+        let statics = self.statics(device.backend(), &entry)?;
+        spec.form_with_specialization(entry, "progressive-readout", &statics, false, Some(rows))
+    }
+
     /// The recipe's levels, formed once per `preparation`.
     pub(crate) fn form_shared(
         self,
         device: &seismic::Device,
         preparation: &RecipePreparation,
+        certified_rows: &Range<u64>,
+        planes_rows: &Range<u64>,
     ) -> Result<ProgressiveReadoutKernels, CatalogFailure> {
         if let Some(progressive) = preparation.borrow().clone() {
             return Ok(progressive);
         }
-        let formed = self.form(device)?;
+        let formed = self.form(device, certified_rows, planes_rows)?;
         *preparation.borrow_mut() = Some(formed.clone());
         Ok(formed)
     }
 
-    /// `entry` prepared at its declared defaults at this recipe's statics.
+    /// `entry` prepared at this recipe's statics, forwarding `rows` to the
+    /// Seismic compiler's scheduler.
     fn at_defaults<E: Entry>(
         self,
         device: &seismic::Device,
         entry: BoundEntry<E>,
+        rows: &Range<u64>,
     ) -> Result<NativeKernel<E>, CatalogFailure> {
-        let statics = self.statics(device.backend(), &entry)?;
-        let defaults = entry
-            .default_specialization(device, &statics)
-            .map_err(fail)?
-            .ok_or_else(|| fail("readout recipe kernel admits no default at its statics"))?;
-        prepare_program(device, entry, &defaults).map_err(fail)
+        let specialization = logical_statics(&entry, "readout_recipe", &self.values())?;
+        prepare_program_for_rows(device, entry, &specialization, Some(rows))
+            .map_err(|error| fail(prepare_error_detail(E::NAME, error)))
     }
 
-    fn form(self, device: &seismic::Device) -> Result<ProgressiveReadoutKernels, CatalogFailure> {
+    fn form(
+        self,
+        device: &seismic::Device,
+        certified_rows: &Range<u64>,
+        planes_rows: &Range<u64>,
+    ) -> Result<ProgressiveReadoutKernels, CatalogFailure> {
         Ok(ProgressiveReadoutKernels {
             depth: self.depth,
-            top: self.at_defaults(device, self.top_entry())?,
-            refine: self.at_defaults(device, self.refine_entry())?,
-            exact: self.at_defaults(device, self.exact_entry())?,
-            planes: self.at_defaults(device, self.planes_entry())?,
+            top: self.at_defaults(device, self.top_entry(), certified_rows)?,
+            refine: self.at_defaults(device, self.refine_entry(), certified_rows)?,
+            exact: self.at_defaults(device, self.exact_entry(), certified_rows)?,
+            planes: self.at_defaults(device, self.planes_entry(), planes_rows)?,
         })
     }
 }
@@ -231,7 +290,7 @@ mod tests {
                     .digests(&device)
                     .unwrap_or_else(|error| panic!("{form}: {error:?}"));
                 recipe
-                    .form(&device)
+                    .form(&device, &(1..2), &(1..2))
                     .unwrap_or_else(|error| panic!("{form}: {error:?}"));
             }
         }

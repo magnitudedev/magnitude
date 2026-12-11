@@ -25,7 +25,7 @@ use magnitude_cost_model::{
 use magnitude_family_contracts::ModelDefinition;
 use magnitude_kernels as kernels;
 use magnitude_state::{HistoryDomainLayout, KvCodec, LayerRef, ModelStateLayout};
-use seismic::measure::pricing::{Bytes, Experts, Flops, Format, HistoryRead, Layout, Work};
+use seismic::measure::pricing::{Bytes, Flops, Format, HistoryRead, Layout, RoutedSlabs, Work};
 use seismic::{BackendName, Element};
 
 /// The words a banked plan's decode is encoded under, its streamed form:
@@ -478,7 +478,7 @@ fn call_from_sized(
                     sized.entry
                 ))
             })?;
-        work.experts = Some(Experts {
+        work.experts = Some(RoutedSlabs {
             experts,
             selected,
             slab_bytes: expert_slab_bytes,
@@ -1070,28 +1070,6 @@ pub(crate) fn decode_demand_direct(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::assessment::launches::Declarations;
-
-    /// The declarations of a load of `definition` under `codec` on
-    /// `backend`, from its kernel inventory (kept for synthetic unit tests in
-    /// `estimate::tests`).
-    pub(crate) fn declarations(
-        definition: &ModelDefinition,
-        load: &ModelLoadPlan,
-        codec: KvCodec,
-        backend: BackendName,
-    ) -> Result<Declarations, AssessmentError> {
-        let program = load
-            .program_plan(definition, codec)
-            .map_err(|error| demand_error(error.to_string()))?;
-        Declarations::of_load(
-            backend,
-            &program,
-            definition,
-            load,
-            crate::native::TuningLimits::of(crate::assessment::assess::tests::LIMITS, load, definition),
-        )
-    }
 
     /// The decode demand of `definition` under `codec` on `backend`, derived
     /// directly via `SizingDraft`.
@@ -1548,7 +1526,13 @@ pub(crate) mod tests {
                 eval_launches: one_launch,
             };
             let mut seen = SeenTwoPass::default();
-            let call = call_from_sized(&sized, &[], definition.decoder.vocabulary, Some(&ctx), &mut seen)
+            let call = call_from_sized(
+                &sized,
+                &[],
+                definition.decoder.vocabulary,
+                Some(&ctx),
+                &mut seen,
+            )
                 .unwrap();
 
             assert!(

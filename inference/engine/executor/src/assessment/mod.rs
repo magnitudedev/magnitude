@@ -35,6 +35,7 @@ mod parity;
 mod target_outlines;
 pub mod pool;
 pub mod priced;
+pub mod quote;
 pub mod requests;
 pub mod stage_timer;
 pub mod streamed;
@@ -64,11 +65,16 @@ pub use executor_costs::{
     MatrixCosts, MeasuredCost, Measurement, Placement, Placements, Required, RouteCosts, StoredCosts,
     WeightRate, Whose, HISTORY_LAYOUTS, MEASUREMENT_SECONDS,
 };
-pub use launches::{Declarations, Kernel, Launches, Words};
+pub use launches::{Kernel, Launches, Words};
 #[cfg(feature = "machine-line")]
 pub use line::{Line, MachineLine, MachineLineError, Operand, Peak, Rate, Rows, Stream, Sweep};
 pub use cost::{copy_hits, copy_nanoseconds, expert_lines, host_lines, BankLines, Beside, HostLinesError, StoredCpuSite, POLICY_LAYOUT};
 pub use priced::Priced;
+pub use quote::{
+    ComposedStepGraph, DeviceId, HardwareProfile, LinkCurve, MultiDeviceReserveOutcome,
+    ReserveOutcome, StepMemoryFootprint, StepQuote, StepQuoteError, VramLedger, VramReservation,
+    device_vram_ledger, quote_step, reserve_multi_device, reserve_step,
+};
 pub(crate) use streaming_costs::CpuForm;
 #[cfg(feature = "machine-line")]
 pub use requests::line_outstanding;

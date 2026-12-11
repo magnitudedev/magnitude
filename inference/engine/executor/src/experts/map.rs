@@ -34,9 +34,15 @@ use super::watcher::{MapStep, Step, Steps, Unbegun, UnmapStep};
 use magnitude_kernels::constants::{MAP_FROM, MAP_RECORD, MAP_STAGE, MAP_UNTIL, MAP_WORDS};
 use std::sync::Mutex;
 
+/// Sentinel `MAP_STAGE` word meaning unstaged (no valid staged slot).
+/// Written at initialization and explicitly restored by `LinkMover` once a
+/// staged `(step, layer)` is served so a stale 16-bit step tag can never
+/// collide after 65,536 steps (ABA wraparound).
+pub(in crate::experts) const STAGE_UNSTAGED: i32 = 0;
+
 /// Encode an opportunistic DMA staging publication for `(step, record)` into
 /// the 32-bit `MAP_STAGE` word: high 16 bits = `step & 0xFFFF`, low 16 bits =
-/// `record + 1` (so `0` is always unstaged).
+/// `record + 1` (so `STAGE_UNSTAGED` / `0` is always unstaged).
 pub(in crate::experts) fn stage_word(step: Step, record: usize) -> i32 {
     assert!(record < u16::MAX as usize, "staged bank record {record} exceeds 16-bit MAP_STAGE slot");
     ((((step as u32) & 0xFFFF) << 16) | ((record as u32) + 1)) as i32
@@ -79,6 +85,22 @@ impl MapView {
     /// else the host-shared map tensor.
     pub fn signal_tensor(&self) -> &seismic::Tensor {
         self.signal_tensor.as_ref().unwrap_or_else(|| self.words.tensor())
+    }
+
+    /// Whether `MAP_STAGE` lives in a device-VRAM mirror tensor (requiring a
+    /// Copy-Engine `Signal` write) rather than the host-shared `Words` tensor.
+    pub fn has_device_mirror(&self) -> bool {
+        self.signal_tensor.is_some()
+    }
+
+    /// Clear `expert`'s `MAP_STAGE` word to [`STAGE_UNSTAGED`] directly in
+    /// host-shared memory (only valid when `!self.has_device_mirror()`).
+    pub fn clear_stage_host(&self, expert: usize) {
+        assert!(
+            !self.has_device_mirror(),
+            "mirrored MAP_STAGE must be cleared via Copy-Engine TransferItem::Signal"
+        );
+        self.words.store(Self::word(expert, MAP_STAGE), STAGE_UNSTAGED);
     }
 
     fn word(expert: usize, word: u64) -> usize {

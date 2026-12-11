@@ -5420,12 +5420,10 @@ pub fn streamed_layout(layout: Layout) -> Layout {
 
 /// The layout resident packed weights use for an execution path on a device
 /// backend (spec S1/E7): native kernels read the backend's own
-/// (`BackendName::resident_layout`), every planned (compiled) kernel the
-/// `packet` layout.
+/// (`BackendName::resident_layout`).
 pub fn resident_layout(path: ExecutionPath, backend: BackendName) -> Layout {
     match path {
         ExecutionPath::Native => backend.resident_layout(),
-        ExecutionPath::Planned => Layout::Packet,
     }
 }
 

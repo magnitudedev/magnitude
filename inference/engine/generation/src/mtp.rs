@@ -971,11 +971,18 @@ impl MethodState for DrafterState {
                             .cloned()
                             .ok_or("MTP priming requires an independently owned boundary feature")?;
                         if let Some(next) = next {
-                            OwnHistoryTail::Anchored(PendingRows::joined(
-                                None,
-                                vec![next],
-                                Self::read(reader, boundary, 0, 1)?,
-                            )?)
+                            if boundary.is_device_backed() {
+                                OwnHistoryTail::AnchoredDevice {
+                                    tokens: vec![next],
+                                    features: boundary,
+                                }
+                            } else {
+                                OwnHistoryTail::Anchored(PendingRows::joined(
+                                    None,
+                                    vec![next],
+                                    Self::read(reader, boundary, 0, 1)?,
+                                )?)
+                            }
                         } else {
                             OwnHistoryTail::Open {
                                 pending: None,

@@ -9,6 +9,7 @@ license.workspace = true
 # formula is Seismic's (`seismic_measure::pricing`), as are the lines its
 # reads take; serde keeps the lines the measurement records store.
 [dependencies]
+seismic-collectives.workspace = true
 seismic-measure.workspace = true
 serde.workspace = true
 

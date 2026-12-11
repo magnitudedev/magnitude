@@ -2,6 +2,7 @@ mod bank;
 mod glue;
 mod head;
 mod helpers;
+mod manifest;
 mod site;
 
 pub(crate) use site::admit_site;
@@ -69,10 +70,124 @@ impl<'a> QualificationView<'a> {
             })
     }
 
+    /// Ordered list of qualification fixture identities and versions active for
+    /// this `QualificationView`. Changing any fixture version or active fixture
+    /// set deterministically invalidates [`crate::kernel_cache::QualificationReceipt`].
+    fn active_fixture_manifest(&self) -> Vec<String> {
+        const FIXTURE_SUITE_VERSION: &str = "v2";
+        let mut fixtures = vec![
+            format!("fixture:{FIXTURE_SUITE_VERSION}:imports"),
+            format!("fixture:{FIXTURE_SUITE_VERSION}:glue"),
+            format!(
+                "fixture:{FIXTURE_SUITE_VERSION}:target:blocks={}",
+                self.programs.target.blocks.len()
+            ),
+            format!("fixture:{FIXTURE_SUITE_VERSION}:streams"),
+            format!("fixture:{FIXTURE_SUITE_VERSION}:ngram"),
+            format!(
+                "fixture:{FIXTURE_SUITE_VERSION}:drafter:{}",
+                match &self.programs.drafter {
+                    None => "none",
+                    Some(AttestedDrafter::Head(_)) => "head",
+                    Some(AttestedDrafter::SharedHead(_)) => "shared_head",
+                    Some(AttestedDrafter::Draft(_)) => "draft",
+                }
+            ),
+            format!(
+                "fixture:{FIXTURE_SUITE_VERSION}:vision:{}",
+                self.programs.vision.is_some()
+            ),
+        ];
+        for element in self.plan.state().copies() {
+            fixtures.push(format!(
+                "fixture:{FIXTURE_SUITE_VERSION}:state_copy:{}",
+                element.name()
+            ));
+        }
+        fixtures
+    }
+
+    /// Build the deterministic qualification receipt for the current device,
+    /// compiler build, complete ordered executable & fixture manifest,
+    /// numerical profile, and model geometry.
+    fn qualification_receipt(
+        &self,
+        charges: &seismic::Charges,
+    ) -> (
+        crate::kernel_cache::QualificationReceipt,
+        Vec<crate::kernel_cache::QualificationManifestEntry>,
+    ) {
+        use sha2::{Digest, Sha256};
+
+        fn sha256_hex(bytes: &[u8]) -> String {
+            Sha256::digest(bytes)
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect()
+        }
+
+        let device_fingerprint = charges.device().tuning_identity();
+        let compiler_version = format!(
+            "{};{}",
+            env!("CARGO_PKG_VERSION"),
+            seismic::FOUR_LAYER_COMPILER_BUILD_ID,
+        );
+
+        let executables = manifest::collect_executable_manifest(self.programs);
+        let fixtures = self.active_fixture_manifest();
+        let binary_cache_digest =
+            crate::kernel_cache::QualificationReceipt::digest_manifest(&executables, &fixtures);
+
+        let profile_digest = sha256_hex(format!("{:?}", self.profile).as_bytes());
+        let geometry_digest = sha256_hex(
+            format!("{:?}\0{:?}\0{:?}", self.geometry, self.vision, self.plan).as_bytes(),
+        );
+
+        let receipt = crate::kernel_cache::QualificationReceipt::new(
+            device_fingerprint,
+            compiler_version,
+            binary_cache_digest,
+            profile_digest,
+            geometry_digest,
+        );
+        (receipt, executables)
+    }
+
     /// Qualify every entry; each sited streamed block's stored site verdict,
     /// by target block index (`BankSite::admitted`).
     pub(super) fn qualify(&self, charges: &seismic::Charges) -> Result<Vec<(usize, crate::assessment::Priced<()>)>, CatalogFailure> {
         let began = std::time::Instant::now();
+        let receipt_and_manifest = self.cache.map(|_| self.qualification_receipt(charges));
+        if let (Some(cache), Some((receipt, executables))) =
+            (self.cache, receipt_and_manifest.as_ref())
+        {
+            let formed = charges.device().programs_formed();
+            let all_manifest_hydrated = !executables.is_empty()
+                && executables.iter().all(|entry| !entry.artifact.is_empty())
+                && formed.compiles == 0
+                && formed.load_misses == 0
+                && self.programs.unprepared() == 0;
+            if all_manifest_hydrated {
+                match cache.has_qualification_receipt(receipt) {
+                    Ok(true) => {
+                        let admitted = self.collect_bank_site_verdicts(charges)?;
+                        tracing::info!(
+                            "programs qualified from verified receipt {} ({} executables) in {:.3} ms (skipped synthetic fixtures)",
+                            &receipt.digest[..16],
+                            executables.len(),
+                            began.elapsed().as_secs_f64() * 1000.0,
+                        );
+                        return Ok(admitted);
+                    }
+                    Ok(false) => {}
+                    Err(error) => {
+                        tracing::warn!(
+                            "qualification receipt lookup failed ({error}); running full qualification"
+                        );
+                    }
+                }
+            }
+        }
         let mut lap = began;
         let mut laps = Vec::new();
         let mut timed = |part: &'static str| {
@@ -199,6 +314,11 @@ impl<'a> QualificationView<'a> {
             began.elapsed().as_secs_f64(),
             laps.join(", ")
         );
+        if let (Some(cache), Some((receipt, _))) = (self.cache, receipt_and_manifest.as_ref()) {
+            if let Err(error) = cache.store_qualification_receipt(receipt) {
+                tracing::warn!("qualification receipt store failed: {error}");
+            }
+        }
         Ok(admitted)
     }
 }

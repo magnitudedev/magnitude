@@ -34,7 +34,7 @@ use crate::decode_pass_plan::{
     FrontCreditModel, HorizonLimits, PassCostModel, PassId, PassShape, RowMissPricing,
     TargetTimingKey, seal_batch_plans,
 };
-use magnitude_cost_model::LaunchPrices;
+use magnitude_cost_model::{DraftMethod, LaunchPrices};
 use magnitude_executor::{draft_ladder, LaunchDuration, RequestId, StreamedVerifyPrior, TokenId};
 use std::{
     collections::BTreeMap,
@@ -2185,19 +2185,36 @@ impl DraftController {
     /// How often a block is expected to be right through each depth, from
     /// depth 1 (see [`DepthMeans`]). A block right through a depth is right
     /// through every shallower one, so no depth is rated above a shallower
-    /// one. Unscored depths keep optimistic [`UNSCORED`] (`1.0`), carrying
-    /// the deepest measured depth's live acceptance forward so high-acceptance
-    /// workloads explore deeper widths instead of getting trapped by a
-    /// pessimistic offline prior.
+    /// one. Unscored depths use the structural `sigma_prior(method, depth)`
+    /// survival curve when [`LaunchPrices`] provides a [`DraftMethod`], and
+    /// fall back to [`UNSCORED`] (`1.0`) when no cost model is attached.
     pub fn right(&self) -> Vec<f64> {
+        let draft_method = self
+            .load
+            .lock()
+            .launch_prices
+            .as_ref()
+            .and_then(LaunchPrices::draft_method);
+        self.right_with_method(draft_method)
+    }
+
+    fn right_with_method(&self, draft_method: Option<DraftMethod>) -> Vec<f64> {
         let mut bound = 1.0f64;
+        let mut prior_survival = 1.0f64;
         let mut active: Option<(usize, f64, f64, f64)> = None;
         self.depths
             .iter()
             .enumerate()
             .map(|(idx, slot)| {
                 let depth = idx + 1;
-                let mut est = slot.means.estimate();
+                if let Some(method) = draft_method {
+                    prior_survival *= magnitude_cost_model::sigma_prior(method, depth);
+                }
+                let mut est = if slot.means.blocks == 0 && draft_method.is_some() {
+                    prior_survival
+                } else {
+                    slot.means.estimate()
+                };
                 if slot.means.blocks > 0 && slot.means.unscored_rounds == 0 {
                     bound = bound.min(est);
                     active = Some((depth, bound, slot.means.usual, slot.means.text()));
@@ -2493,7 +2510,12 @@ impl DraftController {
             self.chosen,
         )
         .sharing_switches(self.depths.first().map_or(MEMORY, |slot| slot.means.weight()));
-        let right = self.right();
+        let right = self.right_with_method(
+            state
+                .launch_prices
+                .as_ref()
+                .and_then(LaunchPrices::draft_method),
+        );
         // Decision Time 1 (Pre-Draft): choose the fastest legal generation
         // budget `G` on the drafter's discrete ladder using the full
         // `(K, F)`-aware rate from `DecodePassScorer`. Of equal rates the narrowest.
@@ -2563,12 +2585,15 @@ impl DraftController {
         let round = state.rounds;
         let plain = costs.own_target().and_then(|own| own.pure_verify(costs.sequences));
         // On streamed/banked MoE (`verify_prior.is_some()` or `launch_prices.is_banked()`),
-        // `derived_plain_prior()` already prices `V(1)` in the current regime: do not
-        // hijack active drafting rounds into back-to-back M = 1 plain decode bursts.
+        // `derived_plain_prior()` prices `V(1)` in the current regime; when any
+        // `launch_prices` is present, analytical plain pricing is also available so
+        // do not hijack active drafting rounds into back-to-back M = 1 bursts
+        // (periodic `plain_look` still confirms live plain speed).
         let streamed_target = costs.verify_prior.is_some()
             || costs.launch_prices.is_some_and(LaunchPrices::is_banked);
+        let has_plain_prior = streamed_target || costs.launch_prices.is_some();
         let plain_unsettled = fastest > 0
-            && !streamed_target
+            && !has_plain_prior
             && plain.is_some_and(|plain| !plain.proven());
         // How much faster than the fastest pair a width could be at best:
         // its rate if every proposal it drafts were right, over the fastest

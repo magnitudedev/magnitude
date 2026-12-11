@@ -3965,6 +3965,10 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
     pub fn execution_backend(&self) -> seismic::BackendName {
         self.execution.device().backend()
     }
+    /// Empirically measured [`seismic::HardwareProfile`] of this domain's opened device.
+    pub fn hardware_profile(&self) -> seismic::HardwareProfile {
+        *self.domain.device().hardware_profile()
+    }
     pub fn resources(&self) -> &ResourceDomain {
         &self.domain
     }

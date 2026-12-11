@@ -112,12 +112,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "arbitrary"
-version = "1.4.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c3d036a3c4ab069c7b410a2ce876bd74808d2d0888a82667669f8e783a898bf1"
-
-[[package]]
 name = "arrayvec"
 version = "0.7.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -357,9 +351,6 @@ name = "bumpalo"
 version = "3.20.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "72f5acc6cb2ba439de613abc23857ec3d78374d8ed5ac84e9d11336e87da8649"
-dependencies = [
- "allocator-api2",
-]
 
 [[package]]
 name = "bytecount"
@@ -650,159 +641,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "cranelift-assembler-x64"
-version = "0.125.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c088d3406f0c0252efa7445adfd2d05736bfb5218838f64eaf79d567077aed14"
-dependencies = [
- "cranelift-assembler-x64-meta",
-]
-
-[[package]]
-name = "cranelift-assembler-x64-meta"
-version = "0.125.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5c03f887a763abb9c1dc08f722aa82b69067fda623b6f0273050f45f8b1a6776"
-dependencies = [
- "cranelift-srcgen",
-]
-
-[[package]]
-name = "cranelift-bforest"
-version = "0.125.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0206887a11a43f507fee320a218dc365980bfc42ec2696792079a9f8c9369e90"
-dependencies = [
- "cranelift-entity",
-]
-
-[[package]]
-name = "cranelift-bitset"
-version = "0.125.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ac0790c83cfdab95709c5d0105fd888221e3af9049a7d7ec376ec901ab4e4dba"
-
-[[package]]
-name = "cranelift-codegen"
-version = "0.125.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9a98aed2d262eda69310e84bae8e053ee4f17dbdd3347b8d9156aa618ba2de0a"
-dependencies = [
- "bumpalo",
- "cranelift-assembler-x64",
- "cranelift-bforest",
- "cranelift-bitset",
- "cranelift-codegen-meta",
- "cranelift-codegen-shared",
- "cranelift-control",
- "cranelift-entity",
- "cranelift-isle",
- "gimli",
- "hashbrown 0.15.5",
- "log",
- "regalloc2",
- "rustc-hash",
- "serde",
- "smallvec",
- "target-lexicon",
- "wasmtime-internal-math",
-]
-
-[[package]]
-name = "cranelift-codegen-meta"
-version = "0.125.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6906852826988563e9b0a9232ad951f53a47aa41ffd02f8ac852d3f41aae836a"
-dependencies = [
- "cranelift-assembler-x64-meta",
- "cranelift-codegen-shared",
- "cranelift-srcgen",
- "heck",
-]
-
-[[package]]
-name = "cranelift-codegen-shared"
-version = "0.125.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3a50105aab667b5cc845f2be37c78475d7cc127cd8ec0a31f7b2b71d526099a7"
-
-[[package]]
-name = "cranelift-control"
-version = "0.125.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6adcc7aa7c0bc1727176a6f2d99c28a9e79a541ccd5ca911a0cb352da8befa36"
-dependencies = [
- "arbitrary",
-]
-
-[[package]]
-name = "cranelift-entity"
-version = "0.125.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "981b56af777f9a34ea6dcce93255125776d391410c2a68b75bed5941b714fa15"
-dependencies = [
- "cranelift-bitset",
-]
-
-[[package]]
-name = "cranelift-frontend"
-version = "0.125.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dea982589684dfb71afecb9fc09555c3a266300a1162a60d7fa39d41a5705b1c"
-dependencies = [
- "cranelift-codegen",
- "log",
- "smallvec",
- "target-lexicon",
-]
-
-[[package]]
-name = "cranelift-isle"
-version = "0.125.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a0422686b22ed6a1f33cc40e3c43eb84b67155788568d1a5cac8439d3dca1783"
-
-[[package]]
-name = "cranelift-module"
-version = "0.125.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "36ffd7454a844814b2a49632a5d74a006ad1b01d9983a9697ae070dea4b878a5"
-dependencies = [
- "anyhow",
- "cranelift-codegen",
- "cranelift-control",
-]
-
-[[package]]
-name = "cranelift-native"
-version = "0.125.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "56f697bbbe135c655ea1deb7af0bae4a5c4fae2c88fdfc0fa57b34ae58c91040"
-dependencies = [
- "cranelift-codegen",
- "libc",
- "target-lexicon",
-]
-
-[[package]]
-name = "cranelift-reader"
-version = "0.125.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c6f504665b29d22c292e7e13900f3f36f849d1d4f4acdfba79016322d1c8d105"
-dependencies = [
- "anyhow",
- "cranelift-codegen",
- "smallvec",
- "target-lexicon",
-]
-
-[[package]]
-name = "cranelift-srcgen"
-version = "0.125.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "718efe674f3df645462677e22a3128e890d88ba55821bb091083d257707be76c"
-
-[[package]]
 name = "crc32fast"
 version = "1.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1005,7 +843,7 @@ dependencies = [
  "anyhow",
  "bytemuck",
  "bytemuck_derive",
- "hashbrown 0.17.1",
+ "hashbrown",
  "regex-syntax",
  "strum",
 ]
@@ -1141,12 +979,6 @@ name = "esaxx-rs"
 version = "0.1.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d817e038c30374a4bcb22f94d0a8a0e216958d4c3dcde369b1439fec4bdda6e6"
-
-[[package]]
-name = "fallible-iterator"
-version = "0.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2acce4a10f12dc2fb14a218589d4f1f62ef011b2d0cc4b3cb1bba8e94da14649"
 
 [[package]]
 name = "fancy-regex"
@@ -1398,11 +1230,6 @@ name = "gimli"
 version = "0.32.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e629b9b98ef3dd8afe6ca2bd0f89306cec16d43d907889945bc5d6687f2f13c7"
-dependencies = [
- "fallible-iterator",
- "indexmap",
- "stable_deref_trait",
-]
 
 [[package]]
 name = "git-version"
@@ -1425,12 +1252,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "glob"
-version = "0.3.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e4eba85ea1d0a966a983acd07deee566e67395d2d96b6fb39e62b5a833f1eb0b"
-
-[[package]]
 name = "globset"
 version = "0.4.20"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1441,29 +1262,6 @@ dependencies = [
  "log",
  "regex-automata",
  "regex-syntax",
-]
-
-[[package]]
-name = "glslang"
-version = "0.8.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0db73ac0e8bd6f9c253b70205f2bb1c63845b6e263665ac8063316ce16f408c8"
-dependencies = [
- "bitflags",
- "glslang-sys",
- "rustc-hash",
- "smartstring",
- "thiserror",
-]
-
-[[package]]
-name = "glslang-sys"
-version = "0.8.1+275822a"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ec80baca8831e8414db40c562fd76ca6a32a792c1db990451d4e7d3cb246e1ed"
-dependencies = [
- "cc",
- "glob",
 ]
 
 [[package]]
@@ -1484,12 +1282,6 @@ dependencies = [
  "tokio-util",
  "tracing",
 ]
-
-[[package]]
-name = "hashbrown"
-version = "0.15.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9229cfe53dfd69f0609a49f65461bd93001ea1ef889cd5529dd176593f5338a1"
 
 [[package]]
 name = "hashbrown"
@@ -1858,7 +1650,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cc4e190f5d26ca7051642629da2c52fc03bde85a03197c99408dcd291734c855"
 dependencies = [
  "equivalent",
- "hashbrown 0.17.1",
+ "hashbrown",
  "serde",
  "serde_core",
 ]
@@ -2102,12 +1894,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "libm"
-version = "0.2.16"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981"
-
-[[package]]
 name = "libredox"
 version = "0.1.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2246,6 +2032,7 @@ dependencies = [
 name = "magnitude-cost-model"
 version = "0.1.0"
 dependencies = [
+ "seismic-collectives",
  "seismic-measure",
  "serde",
  "serde_json",
@@ -2342,8 +2129,11 @@ dependencies = [
  "seismic-io",
  "seismic-lang",
  "seismic-native-library",
+ "seismic-runtime",
+ "seismic-schedule",
  "seismic-std",
  "seismic-threads",
+ "seismic-topology",
  "serde",
  "serde_json",
  "sha2 0.11.0",
@@ -3946,26 +3736,12 @@ dependencies = [
  "ahash",
  "fluent-uri",
  "getrandom 0.3.4",
- "hashbrown 0.17.1",
+ "hashbrown",
  "itoa",
  "micromap",
  "parking_lot",
  "percent-encoding",
  "serde_json",
-]
-
-[[package]]
-name = "regalloc2"
-version = "0.13.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "08effbc1fa53aaebff69521a5c05640523fab037b34a4a2c109506bc938246fa"
-dependencies = [
- "allocator-api2",
- "bumpalo",
- "hashbrown 0.15.5",
- "log",
- "rustc-hash",
- "smallvec",
 ]
 
 [[package]]
@@ -4244,15 +4020,18 @@ name = "seismic"
 version = "0.1.0"
 dependencies = [
  "magnitude-ggml",
+ "seismic-codegen",
  "seismic-collectives",
- "seismic-compiler",
  "seismic-discovery",
  "seismic-lang",
+ "seismic-loop-ir",
  "seismic-measure",
  "seismic-memory",
  "seismic-native-cpu",
  "seismic-native-library",
+ "seismic-native-target",
  "seismic-runtime",
+ "seismic-schedule",
  "seismic-std",
  "seismic-threads",
  "seismic-topology",
@@ -4275,10 +4054,34 @@ dependencies = [
 name = "seismic-cli"
 version = "0.1.0"
 dependencies = [
+ "seismic-codegen",
  "seismic-lang",
+ "seismic-loop-ir",
  "seismic-native-library",
+ "seismic-operand",
+ "seismic-runtime",
+ "seismic-schedule",
  "seismic-std",
  "seismic-threads",
+ "seismic-topology",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "seismic-codegen"
+version = "0.1.0"
+dependencies = [
+ "magnitude-ggml",
+ "seismic-build",
+ "seismic-lang",
+ "seismic-loop-ir",
+ "seismic-operand",
+ "seismic-schedule",
+ "seismic-threads",
+ "seismic-topology",
+ "serde",
+ "sha2 0.10.9",
 ]
 
 [[package]]
@@ -4295,21 +4098,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "seismic-compiler"
-version = "0.1.0"
-dependencies = [
- "magnitude-solver",
- "seismic-estimator",
- "seismic-ir",
- "seismic-lang",
- "seismic-memory",
- "seismic-native-target",
- "seismic-topology",
- "serde",
- "sha2 0.11.0",
-]
-
-[[package]]
 name = "seismic-corpus"
 version = "0.1.0"
 dependencies = [
@@ -4322,22 +4110,12 @@ dependencies = [
 name = "seismic-cpu"
 version = "0.1.0"
 dependencies = [
- "cranelift-codegen",
- "cranelift-frontend",
- "cranelift-module",
- "cranelift-native",
- "cranelift-reader",
  "libc",
- "magnitude-source-identity",
- "seismic-compiler",
- "seismic-estimator",
- "seismic-ir",
  "seismic-lang",
  "seismic-memory",
  "seismic-native-target",
  "seismic-threads",
  "seismic-topology",
- "sha2 0.11.0",
  "windows-sys 0.61.2",
 ]
 
@@ -4351,9 +4129,6 @@ version = "0.1.0"
 dependencies = [
  "libloading",
  "magnitude-source-identity",
- "seismic-compiler",
- "seismic-estimator",
- "seismic-ir",
  "seismic-lang",
  "seismic-memory",
  "seismic-native-target",
@@ -4385,21 +4160,21 @@ dependencies = [
 ]
 
 [[package]]
-name = "seismic-estimator"
+name = "seismic-exec"
 version = "0.1.0"
 dependencies = [
- "seismic-ir",
+ "block2",
+ "libc",
+ "libloading",
+ "objc2",
+ "objc2-foundation",
+ "objc2-metal",
+ "seismic-codegen",
  "seismic-lang",
- "sha2 0.11.0",
-]
-
-[[package]]
-name = "seismic-estimator-metal"
-version = "0.1.0"
-dependencies = [
- "seismic-estimator",
- "seismic-ir",
- "seismic-lang",
+ "seismic-loop-ir",
+ "seismic-operand",
+ "seismic-schedule",
+ "seismic-std",
 ]
 
 [[package]]
@@ -4411,14 +4186,6 @@ dependencies = [
  "serde_json",
  "tracing",
  "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "seismic-ir"
-version = "0.1.0"
-dependencies = [
- "seismic-lang",
- "sha2 0.11.0",
 ]
 
 [[package]]
@@ -4434,6 +4201,14 @@ dependencies = [
  "seismic-threads",
  "serde",
  "sha2 0.11.0",
+]
+
+[[package]]
+name = "seismic-loop-ir"
+version = "0.1.0"
+dependencies = [
+ "seismic-lang",
+ "serde",
 ]
 
 [[package]]
@@ -4467,10 +4242,6 @@ dependencies = [
  "objc2",
  "objc2-foundation",
  "objc2-metal",
- "seismic-compiler",
- "seismic-estimator",
- "seismic-estimator-metal",
- "seismic-ir",
  "seismic-lang",
  "seismic-memory",
  "seismic-native-library",
@@ -4505,9 +4276,10 @@ dependencies = [
 name = "seismic-native-target"
 version = "0.1.0"
 dependencies = [
- "seismic-ir",
  "seismic-lang",
+ "seismic-memory",
  "seismic-threads",
+ "seismic-topology",
  "serde",
  "sha2 0.10.9",
  "windows-sys 0.61.2",
@@ -4521,6 +4293,16 @@ dependencies = [
  "seismic-build",
  "seismic-lang",
  "seismic-native-library",
+]
+
+[[package]]
+name = "seismic-operand"
+version = "0.1.0"
+dependencies = [
+ "magnitude-ggml",
+ "seismic-lang",
+ "seismic-topology",
+ "serde",
 ]
 
 [[package]]
@@ -4538,21 +4320,24 @@ version = "0.1.0"
 dependencies = [
  "flate2",
  "libc",
+ "magnitude-source-identity",
  "opentelemetry 0.33.0",
  "postcard",
- "seismic-compiler",
+ "seismic-codegen",
  "seismic-cpu",
  "seismic-cuda",
  "seismic-discovery",
  "seismic-io",
- "seismic-ir",
  "seismic-lang",
+ "seismic-loop-ir",
  "seismic-measure",
  "seismic-memory",
  "seismic-metal",
  "seismic-native-cpu",
  "seismic-native-library",
  "seismic-native-target",
+ "seismic-operand",
+ "seismic-schedule",
  "seismic-std",
  "seismic-threads",
  "seismic-topology",
@@ -4562,6 +4347,21 @@ dependencies = [
  "sha2 0.11.0",
  "tracing",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "seismic-schedule"
+version = "0.1.0"
+dependencies = [
+ "seismic-collectives",
+ "seismic-lang",
+ "seismic-loop-ir",
+ "seismic-measure",
+ "seismic-memory",
+ "seismic-operand",
+ "seismic-std",
+ "seismic-topology",
+ "serde",
 ]
 
 [[package]]
@@ -4600,9 +4400,7 @@ name = "seismic-vulkan"
 version = "0.1.0"
 dependencies = [
  "ash",
- "glslang",
  "magnitude-source-identity",
- "seismic-compiler",
  "seismic-lang",
  "seismic-memory",
  "seismic-native-library",
@@ -4804,17 +4602,6 @@ name = "smallvec"
 version = "1.16.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ba467056f1b547ed52077911161fc86985becbc60e8e1857c8a144dab0def891"
-
-[[package]]
-name = "smartstring"
-version = "1.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3fb72c633efbaa2dd666986505016c32c3044395ceaf881518399d2f4127ee29"
-dependencies = [
- "autocfg",
- "static_assertions",
- "version_check",
-]
 
 [[package]]
 name = "socket2"
@@ -5709,15 +5496,6 @@ dependencies = [
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",
-]
-
-[[package]]
-name = "wasmtime-internal-math"
-version = "38.0.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3c1f0674f38cd7d014eb1a49ea1d1766cca1a64459e8856ee118a10005302e16"
-dependencies = [
- "libm",
 ]
 
 [[package]]

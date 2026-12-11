@@ -3,6 +3,7 @@
 
 use super::{ImportProgram, ReadySubmission};
 use crate::{
+    mesh::{NoSourceReaders, SourceReaders},
     DeviceError, ImportLaunchCore, ImportWorkspaceLease, ResidentWeightSlot, Stored, SubmitError,
     ValidatedImportLaunch, WeightStorageIdentity, native::AttestedImport,
 };
@@ -20,13 +21,17 @@ impl NativeImportProgram {
         Self { identity, handle }
     }
 
-    /// Add a validated import to a device batch. The returned launch keeps
-    /// its mapped or staged source and resident destination owned until the
-    /// batch has completed.
-    pub(crate) fn enqueue(
+    /// Add a validated import to a device batch, resolving staged source reads
+    /// through `readers` (e.g. `CachePolicy::Cached` readers for warm shards)
+    /// instead of the artifact's default uncached reader. Zero-copy mapped
+    /// sources (`workspace.upload_mut().is_none()`) skip host I/O completely.
+    /// The returned launch keeps its mapped or staged source and resident
+    /// destination owned until the batch completes.
+    pub(crate) fn enqueue_with_readers(
         &self,
         batch: &mut NativeTensorBatch,
         mut launch: ValidatedImportLaunch,
+        readers: &dyn SourceReaders,
     ) -> Result<ValidatedImportLaunch, (SubmitError, ValidatedImportLaunch)> {
         let result = (|| -> Result<(), SubmitError> {
             let (core, workspace, destination) = launch.submission_parts_mut();
@@ -36,7 +41,14 @@ impl NativeImportProgram {
                     detail: "launch destination differs from the attested weight slot".into(),
                 }));
             }
-            fill_staged_source(core.source().stored(), core.plan(), workspace.upload_mut())?;
+            if let Some(upload) = workspace.upload_mut() {
+                fill_staged_source_with_readers(
+                    core.source().stored(),
+                    core.plan(),
+                    upload,
+                    readers,
+                )?;
+            }
             let (resident, bound) = destination.parts_mut();
             enqueue_into(&self.handle, batch, workspace.source(), resident, bound)
         })();
@@ -63,7 +75,9 @@ impl ImportProgram for NativeImportProgram {
                     detail: "launch destination differs from the attested weight slot".into(),
                 }));
             }
-            fill_staged_source(core.source().stored(), core.plan(), workspace.upload_mut())?;
+            if let Some(upload) = workspace.upload_mut() {
+                fill_staged_source(core.source().stored(), core.plan(), upload)?;
+            }
             let (resident, bound) = destination.parts_mut();
             import_into(&self.handle, charges, workspace.source(), resident, bound)
         })();
@@ -76,35 +90,54 @@ impl ImportProgram for NativeImportProgram {
 }
 
 /// Stream `stored`'s range of its artifact, each chunk to `sink` with its
-/// offset in the range as it lands: one stream on its volume's link, around
-/// the file cache (`FileSource::stream`, a load's: no deadline).
-fn stream_stored(
+/// offset in the range as it lands: one stream on its volume's link, through
+/// the source-keyed reader from `readers` when present or around the file
+/// cache (`FileSource::stream`) otherwise.
+fn stream_stored_with_readers(
     stored: &Stored,
+    readers: &dyn SourceReaders,
     sink: &mut dyn FnMut(u64, &[u8]) -> std::io::Result<()>,
 ) -> std::io::Result<()> {
     let (source, offset, length) = stored.file_range();
-    source.stream(offset, length, Want::undated(0.), sink)
+    match crate::mesh::resolve_reader_for(readers, source) {
+        Some(reader) => reader.stream(offset, length, Want::undated(0.), sink),
+        None => source.stream(offset, length, Want::undated(0.), sink),
+    }
 }
 
 /// Write a staged upload from its stored source, the one way every import
 /// does: where the host addresses the upload in place (host memory, unified
 /// memory), the stored range read straight into it; otherwise each chunk of
-/// the range written into it as it lands ([`stream_stored`]); or, where the
-/// host prepares the bytes, the range gathered whole and transformed.
+/// the range written into it as it lands ([`stream_stored_with_readers`]); or,
+/// where the host prepares the bytes, the range gathered whole and transformed.
 pub(crate) fn fill_staged_source(
     stored: &Stored,
     plan: &crate::WeightPlan,
     upload: &mut Tensor,
 ) -> Result<(), SubmitError> {
+    fill_staged_source_with_readers(stored, plan, upload, &NoSourceReaders)
+}
+
+/// [`fill_staged_source`], resolving alternate readers per [`FileSource`] from
+/// `readers` (e.g. a `CachePolicy::Cached` reader when the shard is already
+/// warm in the OS page cache).
+pub(crate) fn fill_staged_source_with_readers(
+    stored: &Stored,
+    plan: &crate::WeightPlan,
+    upload: &mut Tensor,
+    readers: &dyn SourceReaders,
+) -> Result<(), SubmitError> {
     let transfer = |error: String| SubmitError::Device(DeviceError::Transfer(error));
     if !plan.slice.is_full() {
         let bytes = if plan.host_prepared() {
-            let raw = stored_source_bytes(stored)?;
+            let raw = stored_source_bytes_with_readers(stored, readers)?;
             let transformed =
-                crate::import_transforms::upload_bytes(plan, stored, raw).map_err(transfer)?;
+                crate::import_transforms::upload_bytes_with_readers(plan, stored, raw, readers)
+                    .map_err(transfer)?;
             slice_transformed_upload_bytes(plan, stored, &transformed).map_err(transfer)?
         } else {
-            crate::mesh::slice_stored_upload_bytes(stored, &plan.slice).map_err(transfer)?
+            crate::mesh::slice_stored_upload_bytes_with_readers(stored, &plan.slice, readers)
+                .map_err(transfer)?
         };
         if upload.byte_len() != bytes.len() as u64 {
             return Err(transfer("sliced source byte length differs from its tensor".into()));
@@ -112,8 +145,10 @@ pub(crate) fn fill_staged_source(
         return upload.write_from_host(&bytes).map_err(|error| transfer(error.to_string()));
     }
     if plan.host_prepared() {
-        let bytes = stored_source_bytes(stored)?;
-        let bytes = crate::import_transforms::upload_bytes(plan, stored, bytes).map_err(transfer)?;
+        let bytes = stored_source_bytes_with_readers(stored, readers)?;
+        let bytes =
+            crate::import_transforms::upload_bytes_with_readers(plan, stored, bytes, readers)
+                .map_err(transfer)?;
         if upload.byte_len() != bytes.len() as u64 {
             return Err(transfer("transformed source byte length differs from its tensor".into()));
         }
@@ -132,9 +167,18 @@ pub(crate) fn fill_staged_source(
         // until it is filled (`ResourceAllocator::import_workspace`), and its
         // `length` bytes from its first byte are its own (its byte length).
         let bytes = unsafe { std::slice::from_raw_parts_mut(base.as_ptr(), length) };
-        return source.read_into_for(offset, bytes, Want::undated(0.)).map_err(|error| transfer(error.to_string()));
+        return match crate::mesh::resolve_reader_for(readers, source) {
+            Some(reader) => reader
+                .read_at([(offset, bytes)], Want::undated(0.))
+                .map_err(|error| transfer(error.to_string())),
+            None => source
+                .read_into_for(offset, bytes, Want::undated(0.))
+                .map_err(|error| transfer(error.to_string())),
+        };
     }
-    upload.write_chunks(|write| stream_stored(stored, write)).map_err(|error| transfer(error.to_string()))
+    upload
+        .write_chunks(|write| stream_stored_with_readers(stored, readers, write))
+        .map_err(|error| transfer(error.to_string()))
 }
 
 /// Apply `plan.slice` to already host-transformed upload bytes (e.g. a fused
@@ -176,8 +220,15 @@ fn slice_transformed_upload_bytes(
     }
 }
 
-/// The artifact bytes of one stored source tensor ([`stream_stored`]).
+/// The artifact bytes of one stored source tensor ([`stream_stored_with_readers`]).
 pub(crate) fn stored_source_bytes(stored: &Stored) -> Result<Vec<u8>, SubmitError> {
+    stored_source_bytes_with_readers(stored, &NoSourceReaders)
+}
+
+fn stored_source_bytes_with_readers(
+    stored: &Stored,
+    readers: &dyn SourceReaders,
+) -> Result<Vec<u8>, SubmitError> {
     let transfer = |error: String| SubmitError::Device(DeviceError::Transfer(error));
     let length = usize::try_from(stored.file_range().2)
         .map_err(|_| transfer("stored tensor exceeds the host address range".into()))?;
@@ -185,8 +236,10 @@ pub(crate) fn stored_source_bytes(stored: &Stored) -> Result<Vec<u8>, SubmitErro
     bytes
         .try_reserve_exact(length)
         .map_err(|error| transfer(format!("stored tensor of {length} bytes: {error}")))?;
-    stream_stored(stored, &mut |_, chunk| Ok(bytes.extend_from_slice(chunk)))
-        .map_err(|error| transfer(error.to_string()))?;
+    stream_stored_with_readers(stored, readers, &mut |_, chunk| {
+        Ok(bytes.extend_from_slice(chunk))
+    })
+    .map_err(|error| transfer(error.to_string()))?;
     Ok(bytes)
 }
 

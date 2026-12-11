@@ -2708,3 +2708,355 @@ mod sinkhorn_graph_tests {
         }
     }
 }
+
+struct LiveForwardStepOutput {
+    selected: u32,
+    features: Vec<f32>,
+    logits: Vec<f32>,
+    elapsed_ms: f64,
+}
+
+struct LiveForwardRunOutput {
+    prefill: LiveForwardStepOutput,
+    decode: Vec<LiveForwardStepOutput>,
+}
+
+fn max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
+    assert_eq!(a.len(), b.len(), "slice length mismatch");
+    a.iter()
+        .zip(b.iter())
+        .map(|(x, y)| (x - y).abs())
+        .fold(0.0f32, f32::max)
+}
+
+fn run_live_gpu_prefill_and_decode_forward_steps(
+    catalog: &seismic::Devices,
+    backend: BackendName,
+    definition: &std::rc::Rc<magnitude_family_contracts::ModelDefinition>,
+    package: &std::sync::Arc<magnitude_artifacts::Package>,
+) -> LiveForwardRunOutput {
+    use crate::domain::fixtures::loaded::{Banked, LoadRequest, Machine, limits, load_read};
+    use crate::{
+        Operation, Outcome, PhysicalDecision, PlannedMethod, RequestId, ReservedResources,
+        ResourceLimits, Sampling, SelectSpec, Selected, Shaping, TokenId, WorkKind,
+    };
+    use magnitude_family_contracts::PreparedModelInput;
+    use magnitude_state::KvCodec;
+
+    let (mut domain, mut bindings, _, _) = load_read(
+        &LoadRequest {
+            catalog,
+            definition,
+            package,
+            backend,
+            limits: ResourceLimits { max_selected_rows: 4, ..limits(4, false, 1, 4) },
+            banked: Banked::Resident,
+            method: PlannedMethod::Plain,
+            codec: KvCodec::Dense,
+            machine: Machine::Live,
+            pass: None,
+        },
+    );
+
+    let run_step = |domain: &mut crate::ExecutorDomain,
+                    mut bindings: crate::StateBindings,
+                    op: Operation|
+     -> (Outcome, crate::StateBindings) {
+        let ops = [op];
+        let reserved = domain
+            .reserve(&mut bindings, &ops)
+            .expect("reserve target")
+            .into_resources();
+        let ReservedResources::Target(reservation) = reserved else {
+            panic!("expected target reservation");
+        };
+        let flight = domain
+            .submit_target(bindings, &ops, reservation)
+            .unwrap_or_else(|failure| panic!("submit_target failed: {}", failure.error()));
+        let (mut pending, bindings) = domain.finish_target(flight).expect("finish_target");
+        let pending = pending.pop().expect("one outcome");
+        let outcome = pending.outcome().clone();
+        let accepted = ops[0].row_count() - ops[0].front_rows();
+        domain
+            .reconcile(pending, PhysicalDecision::rows(accepted))
+            .expect("reconcile");
+        (outcome, bindings)
+    };
+
+    let scoring_op = |request: RequestId, kind: WorkKind, tokens: &[u32], position: usize| {
+        Operation::Forward {
+            request,
+            kind,
+            tokens: tokens.iter().map(|&t| TokenId(t)).collect(),
+            position,
+            conditioning: None,
+            demand: crate::batching::Demand::SELECT
+                | crate::batching::Demand::LOGITS
+                | crate::batching::Demand::FEATURES,
+            select: vec![SelectSpec {
+                sampling: Sampling::Greedy,
+                seed: 0,
+                position: position + tokens.len() - 1,
+                domain: 0,
+                mask: None,
+                shaping: Shaping::default(),
+                history: None,
+            }],
+            committed: tokens.len(),
+            prime: None,
+            front: Vec::new(),
+            chain: None,
+        }
+    };
+
+    let request = RequestId(1);
+    domain
+        .install_input(request, PreparedModelInput::continuation_only())
+        .expect("install_input");
+    domain.open_served(&mut bindings, request, None).expect("open_served");
+
+    let prompt = [11u32, 48, 85, 122];
+    let t0 = std::time::Instant::now();
+    let (prefill_outcome, returned) = run_step(
+        &mut domain,
+        bindings,
+        scoring_op(request, WorkKind::Prefill, &prompt, 0),
+    );
+    let prefill_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    bindings = returned;
+
+    let Outcome::Forward { rows: prefill_rows, .. } = prefill_outcome else {
+        panic!("expected Forward outcome for prefill: {prefill_outcome:?}");
+    };
+    assert_eq!(prefill_rows.len(), prompt.len());
+    let last_prefill = prefill_rows.last().expect("last prefill row");
+    let prefill_features = last_prefill
+        .features
+        .as_ref()
+        .expect("prefill features")
+        .read_to_host()
+        .expect("read prefill features");
+    let prefill_logits = last_prefill
+        .logits
+        .as_ref()
+        .expect("prefill logits")
+        .read_to_host()
+        .expect("read prefill logits");
+    assert!(prefill_logits.iter().all(|v| v.is_finite()), "prefill logits must be finite");
+    let Some(Selected::Token(TokenId(mut next_token))) = last_prefill.selected else {
+        panic!("expected Selected::Token for prefill, got {:?}", last_prefill.selected);
+    };
+    let prefill_max = prefill_logits
+        .iter()
+        .copied()
+        .fold(f32::NEG_INFINITY, f32::max);
+    assert_eq!(
+        prefill_logits[next_token as usize], prefill_max,
+        "prefill selected token {next_token} must attain max logit {prefill_max}"
+    );
+    eprintln!(
+        "[LIVE {backend:?}] prefill(4 tok): {prefill_ms:.2} ms | selected={next_token} | features[0..4]={:?} | logits[0..4]={:?} | top_logit={:.6}",
+        &prefill_features[..4.min(prefill_features.len())],
+        &prefill_logits[..4.min(prefill_logits.len())],
+        prefill_logits[next_token as usize],
+    );
+    let prefill = LiveForwardStepOutput {
+        selected: next_token,
+        features: prefill_features,
+        logits: prefill_logits,
+        elapsed_ms: prefill_ms,
+    };
+
+    let mut decode = Vec::with_capacity(3);
+    for step in 0..3usize {
+        let pos = prompt.len() + step;
+        let t_dec = std::time::Instant::now();
+        let (decode_outcome, returned) = run_step(
+            &mut domain,
+            bindings,
+            scoring_op(request, WorkKind::Decode, &[next_token], pos),
+        );
+        let decode_ms = t_dec.elapsed().as_secs_f64() * 1000.0;
+        bindings = returned;
+
+        let Outcome::Forward { rows: decode_rows, .. } = decode_outcome else {
+            panic!("expected Forward outcome for decode step {step}: {decode_outcome:?}");
+        };
+        assert_eq!(decode_rows.len(), 1);
+        let row = &decode_rows[0];
+        let features = row
+            .features
+            .as_ref()
+            .expect("decode features")
+            .read_to_host()
+            .expect("read decode features");
+        let logits = row
+            .logits
+            .as_ref()
+            .expect("decode logits")
+            .read_to_host()
+            .expect("read decode logits");
+        assert!(logits.iter().all(|v| v.is_finite()), "decode step {step} logits must be finite");
+        let Some(Selected::Token(TokenId(selected))) = row.selected else {
+            panic!("expected Selected::Token for decode step {step}, got {:?}", row.selected);
+        };
+        let max_logit = logits
+            .iter()
+            .copied()
+            .fold(f32::NEG_INFINITY, f32::max);
+        assert_eq!(
+            logits[selected as usize], max_logit,
+            "decode step {step} selected token {selected} must attain max logit {max_logit}"
+        );
+        eprintln!(
+            "[LIVE {backend:?}] decode step {step} (pos={pos}, in={next_token}): {decode_ms:.2} ms | selected={selected} | features[0..4]={:?} | logits[0..4]={:?} | top_logit={:.6}",
+            &features[..4.min(features.len())],
+            &logits[..4.min(logits.len())],
+            logits[selected as usize],
+        );
+        decode.push(LiveForwardStepOutput {
+            selected,
+            features,
+            logits,
+            elapsed_ms: decode_ms,
+        });
+        next_token = selected;
+    }
+
+    domain.close(request).expect("close request");
+    LiveForwardRunOutput { prefill, decode }
+}
+
+#[test]
+fn live_metal_prefill_and_decode_forward_steps() {
+    use crate::domain::fixtures::loaded::fixture_with;
+
+    let _placement = crate::test_support::process_placement();
+    let catalog = seismic::Devices::discover(&[]).expect("devices are discovered");
+    if !crate::test_support::available(&catalog, BackendName::Metal) {
+        return;
+    }
+
+    let definition = crate::planning::fixtures::fixture_definition();
+    let (directory, definition, package) = fixture_with(
+        "live-metal-prefill-decode",
+        definition,
+        crate::planning::fixtures::fixture_manifest,
+    );
+    let output = run_live_gpu_prefill_and_decode_forward_steps(
+        &catalog,
+        BackendName::Metal,
+        &definition,
+        &package,
+    );
+    let _ = std::fs::remove_dir_all(directory);
+    assert_eq!(output.decode.len(), 3);
+}
+
+fn assert_live_gpu_prefill_and_decode_ab_parity(
+    backend: BackendName,
+    fixture_label: &str,
+    tag: &str,
+) {
+    use crate::domain::fixtures::loaded::fixture_with;
+
+    let _placement = crate::test_support::process_placement();
+    let catalog = seismic::Devices::discover(&[]).expect("devices are discovered");
+    if !crate::test_support::available(&catalog, backend) {
+        return;
+    }
+
+    let definition = crate::planning::fixtures::fixture_definition();
+    let (directory, definition, package) = fixture_with(
+        fixture_label,
+        definition,
+        crate::planning::fixtures::fixture_manifest,
+    );
+    let first = run_live_gpu_prefill_and_decode_forward_steps(
+        &catalog,
+        backend,
+        &definition,
+        &package,
+    );
+    let second = run_live_gpu_prefill_and_decode_forward_steps(
+        &catalog,
+        backend,
+        &definition,
+        &package,
+    );
+    let _ = std::fs::remove_dir_all(directory);
+
+    let prefill_feat_diff = max_abs_diff(&first.prefill.features, &second.prefill.features);
+    let prefill_logit_diff = max_abs_diff(&first.prefill.logits, &second.prefill.logits);
+    eprintln!(
+        "[LIVE {tag}] prefill: first_tok={} second_tok={} | feat_max_diff={:.3e} | logit_max_diff={:.3e} | first={:.2} ms second={:.2} ms",
+        first.prefill.selected,
+        second.prefill.selected,
+        prefill_feat_diff,
+        prefill_logit_diff,
+        first.prefill.elapsed_ms,
+        second.prefill.elapsed_ms,
+    );
+    assert_eq!(
+        second.prefill.selected, first.prefill.selected,
+        "prefill token mismatch: second={} vs first={} (logit_max_diff={:.3e})",
+        second.prefill.selected, first.prefill.selected, prefill_logit_diff
+    );
+    assert!(
+        prefill_feat_diff <= 1e-4,
+        "prefill features max_abs_diff {prefill_feat_diff:.3e} exceeded 1e-4"
+    );
+    assert!(
+        prefill_logit_diff <= 1e-4,
+        "prefill logits max_abs_diff {prefill_logit_diff:.3e} exceeded 1e-4"
+    );
+
+    assert_eq!(first.decode.len(), 3);
+    assert_eq!(second.decode.len(), 3);
+    for step in 0..3 {
+        let a = &first.decode[step];
+        let b = &second.decode[step];
+        let feat_diff = max_abs_diff(&a.features, &b.features);
+        let logit_diff = max_abs_diff(&a.logits, &b.logits);
+        eprintln!(
+            "[LIVE {tag}] decode step {step}: first_tok={} second_tok={} | feat_max_diff={:.3e} | logit_max_diff={:.3e} | first={:.2} ms second={:.2} ms",
+            a.selected,
+            b.selected,
+            feat_diff,
+            logit_diff,
+            a.elapsed_ms,
+            b.elapsed_ms,
+        );
+        assert_eq!(
+            b.selected, a.selected,
+            "decode step {step} token mismatch: second={} vs first={} (logit_max_diff={:.3e})",
+            b.selected, a.selected, logit_diff
+        );
+        assert!(
+            feat_diff <= 1e-4,
+            "decode step {step} features max_abs_diff {feat_diff:.3e} exceeded 1e-4"
+        );
+        assert!(
+            logit_diff <= 1e-4,
+            "decode step {step} logits max_abs_diff {logit_diff:.3e} exceeded 1e-4"
+        );
+    }
+}
+
+#[test]
+fn live_cuda_prefill_and_decode_forward_steps() {
+    assert_live_gpu_prefill_and_decode_ab_parity(
+        BackendName::Cuda,
+        "live-cuda-prefill-decode",
+        "CUDA",
+    );
+}
+
+#[test]
+fn live_vulkan_prefill_and_decode_forward_steps() {
+    assert_live_gpu_prefill_and_decode_ab_parity(
+        BackendName::Vulkan,
+        "live-vulkan-prefill-decode",
+        "VULKAN",
+    );
+}

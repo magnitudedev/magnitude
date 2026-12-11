@@ -22,21 +22,22 @@ pub const VOCAB_BITMASK_ALIGN: u64 = 32;
 /// Default payload crossover (`128 KiB`) separating the low-latency decode
 /// collective regime (`<= 128 KiB`, e.g. mapped staging for `M <= 8`) from the
 /// high-bandwidth prefill regime (`> 128 KiB`, e.g. async DMA for `M > 8`).
-pub const LINK_REGIME_CROSSOVER_BYTES: u64 = 128 * 1024;
+pub use seismic_collectives::{LinkCurve, LinkRegime, LINK_REGIME_CROSSOVER_BYTES};
 
 /// Provenance of a [`DeviceCapability`]'s bandwidth, compute, and launch rates.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RateSource {
-    /// Derived from stored hardware measurement records (`ExecutorCosts`).
+    /// Derived from stored hardware measurement records (`ExecutorCosts` or `HardwareProfile`).
     #[default]
     Measured,
-    /// Proportional hardware estimate used before measurement records exist.
-    Estimated,
+    /// No measured hardware profile or `ExecutorCosts` exists yet.
+    /// Rates are `0.0` (`is_valid() == false`), never guessed positive numbers.
+    Unknown,
 }
 
 /// Hardware capabilities of one candidate device, explicitly distinguishing
-/// measured rates ([`RateSource::Measured`]) from hardware-proportional
-/// estimates ([`RateSource::Estimated`]).
+/// measured rates ([`RateSource::Measured`]) from uncalibrated devices
+/// ([`RateSource::Unknown`]).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct DeviceCapability {
     /// Sustained HBM / memory bandwidth in bytes/sec (`B_g`).
@@ -47,13 +48,14 @@ pub struct DeviceCapability {
     pub vram_available_bytes: u64,
     /// Per-step / per-launch fixed overhead in seconds.
     pub launch_overhead_seconds: f64,
-    /// Whether these rates came from stored measurements or hardware estimates.
+    /// Whether these rates came from stored measurements or are uncalibrated.
     #[serde(default)]
     pub rate_source: RateSource,
 }
 
 impl DeviceCapability {
-    /// Construct a device capability backed by measured [`ExecutorCosts`].
+    /// Construct a device capability backed by measured [`ExecutorCosts`] or
+    /// cached [`HardwareProfile`](seismic::HardwareProfile).
     pub const fn measured(
         bandwidth_bytes_per_sec: f64,
         compute_flops_per_sec: f64,
@@ -69,19 +71,16 @@ impl DeviceCapability {
         }
     }
 
-    /// Construct a device capability backed by proportional hardware estimates.
-    pub const fn estimated(
-        bandwidth_bytes_per_sec: f64,
-        compute_flops_per_sec: f64,
-        vram_available_bytes: u64,
-        launch_overhead_seconds: f64,
-    ) -> Self {
+    /// Construct an uncalibrated device capability (`RateSource::Unknown`).
+    /// All rates are `0.0` (`is_valid() == false`) so `solve_placement` never
+    /// makes positive-rate latency decisions from guessed hardware constants.
+    pub const fn unknown(vram_available_bytes: u64) -> Self {
         Self {
-            bandwidth_bytes_per_sec,
-            compute_flops_per_sec,
+            bandwidth_bytes_per_sec: 0.0,
+            compute_flops_per_sec: 0.0,
             vram_available_bytes,
-            launch_overhead_seconds,
-            rate_source: RateSource::Estimated,
+            launch_overhead_seconds: 0.0,
+            rate_source: RateSource::Unknown,
         }
     }
 
@@ -98,141 +97,6 @@ impl DeviceCapability {
             && self.compute_flops_per_sec > 0.0
             && self.launch_overhead_seconds.is_finite()
             && self.launch_overhead_seconds >= 0.0
-    }
-}
-
-/// One linear collective cost line `(t_0, B_link)` for a single executed
-/// transport regime (either low-latency decode or high-bandwidth prefill).
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-pub struct LinkRegime {
-    /// Fixed per-collective latency `t_0` in seconds.
-    pub latency_seconds: f64,
-    /// Sustained collective algorithmic bandwidth `B_link` in bytes/sec.
-    pub bandwidth_bytes_per_sec: f64,
-}
-
-impl LinkRegime {
-    /// Construct a regime line from fixed latency `t_0` and bandwidth `B_link`.
-    pub const fn new(latency_seconds: f64, bandwidth_bytes_per_sec: f64) -> Self {
-        Self {
-            latency_seconds,
-            bandwidth_bytes_per_sec,
-        }
-    }
-
-    /// Whether latency is finite non-negative and bandwidth is positive finite.
-    pub fn is_valid(&self) -> bool {
-        self.latency_seconds.is_finite()
-            && self.latency_seconds >= 0.0
-            && self.bandwidth_bytes_per_sec.is_finite()
-            && self.bandwidth_bytes_per_sec > 0.0
-    }
-
-    /// Collective duration in seconds for `payload_bytes` on this regime line.
-    pub fn seconds(&self, payload_bytes: u64) -> f64 {
-        if payload_bytes == 0 {
-            return 0.0;
-        }
-        let transfer = if self.bandwidth_bytes_per_sec > 0.0 {
-            payload_bytes as f64 / self.bandwidth_bytes_per_sec
-        } else {
-            f64::INFINITY
-        };
-        self.latency_seconds + transfer
-    }
-}
-
-/// Measured collective link curve with separate executed-regime lines on each
-/// side of the transport crossover (`<= crossover_bytes` low-latency decode vs.
-/// `> crossover_bytes` high-bandwidth prefill), plus exposed multi-GPU host
-/// submission overhead.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-pub struct LinkCurve {
-    /// Physical interconnect kind governing contention domains.
-    pub interconnect: InterconnectKind,
-    /// Payload threshold in bytes separating `decode_regime` (`<= crossover_bytes`)
-    /// from `prefill_regime` (`> crossover_bytes`). Defaults to
-    /// [`LINK_REGIME_CROSSOVER_BYTES`] (`128 KiB`).
-    pub crossover_bytes: u64,
-    /// Executed-regime line for low-latency decode payloads (`<= crossover_bytes`).
-    pub decode_regime: LinkRegime,
-    /// Executed-regime line for high-bandwidth prefill payloads (`> crossover_bytes`).
-    pub prefill_regime: LinkRegime,
-    /// Exposed multi-GPU host submission / synchronization overhead per step in seconds.
-    pub exposed_submit_overhead_seconds: f64,
-}
-
-impl LinkCurve {
-    /// Construct a single-regime link curve where both sides of the crossover
-    /// share the same `(t_0, B_link)` line.
-    pub const fn single_regime(
-        interconnect: InterconnectKind,
-        latency_seconds: f64,
-        bandwidth_bytes_per_sec: f64,
-        exposed_submit_overhead_seconds: f64,
-    ) -> Self {
-        let regime = LinkRegime::new(latency_seconds, bandwidth_bytes_per_sec);
-        Self {
-            interconnect,
-            crossover_bytes: LINK_REGIME_CROSSOVER_BYTES,
-            decode_regime: regime,
-            prefill_regime: regime,
-            exposed_submit_overhead_seconds,
-        }
-    }
-
-    /// Construct a two-regime link curve with distinct decode (`<= crossover_bytes`)
-    /// and prefill (`> crossover_bytes`) lines.
-    pub const fn two_regime(
-        interconnect: InterconnectKind,
-        crossover_bytes: u64,
-        decode_regime: LinkRegime,
-        prefill_regime: LinkRegime,
-        exposed_submit_overhead_seconds: f64,
-    ) -> Self {
-        Self {
-            interconnect,
-            crossover_bytes,
-            decode_regime,
-            prefill_regime,
-            exposed_submit_overhead_seconds,
-        }
-    }
-
-    /// Whether both regime lines and exposed submit overhead are finite and valid.
-    pub fn is_valid(&self) -> bool {
-        self.decode_regime.is_valid()
-            && self.prefill_regime.is_valid()
-            && self.exposed_submit_overhead_seconds.is_finite()
-            && self.exposed_submit_overhead_seconds >= 0.0
-    }
-
-    /// Collective duration in seconds for a single AllReduce of `payload_bytes`,
-    /// priced on the executed regime line for its side of `crossover_bytes`.
-    pub fn seconds(&self, payload_bytes: u64) -> f64 {
-        if payload_bytes == 0 {
-            return 0.0;
-        }
-        if payload_bytes <= self.crossover_bytes {
-            self.decode_regime.seconds(payload_bytes)
-        } else {
-            self.prefill_regime.seconds(payload_bytes)
-        }
-    }
-
-    /// AllReduce duration in seconds for `rows` tokens of width `hidden` with
-    /// `activation_bytes_per_elem` bytes per activation element, charging the
-    /// collective strictly once on its executed regime line.
-    pub fn allreduce_rows_seconds(
-        &self,
-        rows: u64,
-        hidden: u64,
-        activation_bytes_per_elem: u64,
-    ) -> f64 {
-        let payload = rows
-            .saturating_mul(hidden)
-            .saturating_mul(activation_bytes_per_elem);
-        self.seconds(payload)
     }
 }
 

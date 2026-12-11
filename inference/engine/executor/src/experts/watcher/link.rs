@@ -26,7 +26,7 @@ use crate::assessment::TierCopyCosts;
 use crate::experts::copies::{BatchItem, Run, Signal, TransferPriority};
 use crate::experts::directory::{BankRecord, HostRecord, MissCurve, Point};
 use crate::experts::interest::{Act, Admit, Class, Ledger, Read as ReadState, Scheduled};
-use crate::experts::map::stage_word;
+use crate::experts::map::{STAGE_UNSTAGED, stage_word};
 use crate::experts::staging::Staged;
 use crate::experts::watcher::Step;
 use magnitude_cost_model::{PathAdmission, PathKind};
@@ -82,13 +82,26 @@ pub(super) struct LinkMover {
     /// Issue timestamps of in-flight opportunistic staging copies `(group, slot) -> (target_step, issued_at)`
     /// so `settle` can report landed link-staged hints to `NameLedger::link_landed`.
     stage_issued: HashMap<(usize, usize), (Step, Instant)>,
+    /// Live non-zero `MAP_STAGE` marks `(rep, expert) -> (stack_layer, target_step)`
+    /// written by `post_stage`. Explicitly cleared to `STAGE_UNSTAGED` (`0`) once
+    /// `(target_step, stack_layer)` is served so a stale 16-bit step tag can never
+    /// collide after 65,536 steps (ABA wraparound).
+    live_stage_marks: HashMap<(usize, usize), (usize, Step)>,
+    /// In-flight Copy-Engine batches carrying `MAP_STAGE = 0` clear signals for
+    /// mirrored maps, reaped via `copier.copies.completed(batch)`.
+    stage_clear_batches: Vec<u64>,
     /// Total opportunistic staging transfers landed (for one-time activation telemetry log).
     staged_total: u64,
 }
 
 impl LinkMover {
     pub(super) fn new() -> Self {
-        Self { stage_issued: HashMap::new(), staged_total: 0 }
+        Self {
+            stage_issued: HashMap::new(),
+            live_stage_marks: HashMap::new(),
+            stage_clear_batches: Vec::new(),
+            staged_total: 0,
+        }
     }
 
     /// Settle every completed write-back, permanent promotion, and opportunistic
@@ -190,6 +203,88 @@ impl LinkMover {
         //    deferred demand landings, and landed staging slots no longer pinned
         //    by any joined demand consumer in `ExpertTransport`.
         moved |= Self::drain_directory(core, shared, progress);
+
+        // 5. Reap completed `MAP_STAGE` clear batches and explicitly clear any
+        //    retired `MAP_STAGE` marks once `(target_step, layer)` is served so
+        //    stale 16-bit step tags can never ABA-collide 65,536 steps later.
+        moved |= self.clear_retired_stage_marks(core, shared, copier, progress);
+        moved
+    }
+
+    fn clear_retired_stage_marks(
+        &mut self,
+        core: &Core,
+        shared: &Shared,
+        copier: &Copier,
+        progress: Point,
+    ) -> bool {
+        let mut moved = false;
+        let mut remaining_batches = Vec::with_capacity(self.stage_clear_batches.len());
+        for batch in self.stage_clear_batches.drain(..) {
+            match copier.copies.completed(batch) {
+                Ok(false) => remaining_batches.push(batch),
+                Ok(true) => moved = true,
+                Err(error) => {
+                    shared.end_serving(format!("clearing retired MAP_STAGE signals: {error}"));
+                    moved = true;
+                }
+            }
+        }
+        self.stage_clear_batches = remaining_batches;
+        if self.live_stage_marks.is_empty() {
+            return moved;
+        }
+        let in_flight: HashSet<(usize, usize)> = core
+            .directory
+            .staging_copying()
+            .into_iter()
+            .filter_map(|(group, slot, _)| match core.directory.bank_record(group, slot) {
+                Some(crate::experts::records::Record::Staging { staged: (layer, expert), .. }) => {
+                    Some((core.stack_rep(layer), expert))
+                }
+                _ => None,
+            })
+            .collect();
+        let mut host_cleared = Vec::new();
+        let mut mirrored_keys = Vec::new();
+        let mut mirrored_signals = Vec::new();
+        for (&(rep, expert), &(layer, target_step)) in &self.live_stage_marks {
+            if in_flight.contains(&(rep, expert)) || !core.steps.step_served(target_step, layer, progress) {
+                continue;
+            }
+            let map = &core.layers[rep].map;
+            if map.has_device_mirror() {
+                mirrored_keys.push((rep, expert));
+                mirrored_signals.push(BatchItem::Signal(Signal {
+                    word: map.signal_tensor().clone(),
+                    index: (expert as u64) * MAP_WORDS + MAP_STAGE,
+                    value: STAGE_UNSTAGED,
+                }));
+            } else {
+                map.clear_stage_host(expert);
+                host_cleared.push((rep, expert));
+                moved = true;
+            }
+        }
+        for key in host_cleared {
+            self.live_stage_marks.remove(&key);
+        }
+        if !mirrored_signals.is_empty() {
+            match copier.copies.post_items_within(usize::MAX, TransferPriority::WriteBack, || (mirrored_signals, ())) {
+                Ok(Some(((), batch))) => {
+                    self.stage_clear_batches.push(batch);
+                    for key in mirrored_keys {
+                        self.live_stage_marks.remove(&key);
+                    }
+                    moved = true;
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    shared.end_serving(format!("posting retired MAP_STAGE clear signals: {error}"));
+                    moved = true;
+                }
+            }
+        }
         moved
     }
 
@@ -547,7 +642,7 @@ impl LinkMover {
                                 continue;
                             };
                             let priority = TransferPriority::Stage { step: target_step, layer, p };
-                            match post_stage(core, shared, copier, stage_depth, priority, group, slot, target_step, dir_staged) {
+                            match self.post_stage(core, shared, copier, stage_depth, priority, group, slot, target_step, dir_staged) {
                                 Ok(Some((tier, ticket))) => {
                                     self.stage_issued.insert((group, slot), (target_step, Instant::now()));
                                     core.directory.stage(group, slot, dir_staged, target_step, tier, ticket, (target_step & 1) as u8);
@@ -681,7 +776,7 @@ impl LinkMover {
                                 layer: next_layer,
                                 p: p_pred.clamp(0.0, 1.0),
                             };
-                            match post_stage(
+                            match self.post_stage(
                                 core,
                                 shared,
                                 copier,
@@ -775,7 +870,7 @@ impl LinkMover {
                         continue;
                     };
                     let priority = TransferPriority::Stage { step: target_step, layer: core.stack_rep(cand.layer), p: cand.p_next.clamp(0.0, 1.0) };
-                    match post_stage(core, shared, copier, stage_depth, priority, group, slot, target_step, (cand.layer, cand.expert)) {
+                    match self.post_stage(core, shared, copier, stage_depth, priority, group, slot, target_step, (cand.layer, cand.expert)) {
                         Ok(Some((tier, ticket))) => {
                             self.stage_issued.insert((group, slot), (target_step, Instant::now()));
                             core.directory.stage(group, slot, (cand.layer, cand.expert), target_step, tier, ticket, (target_step & 1) as u8);
@@ -841,55 +936,58 @@ impl LinkMover {
         shared.promoted.store(directory.asked(), std::sync::atomic::Ordering::Relaxed);
         !asked.promotions.is_empty() || !asked.releases.is_empty() || !asked.surrendered.is_empty()
     }
-}
-
-/// Post one expert's opportunistic H2D staging copy runs followed by a
-/// `TransferItem::Signal` writing `MAP_STAGE` on the copy engine itself,
-/// registered with `ExpertTransport` so decode demand can join the in-flight
-/// transfer instead of issuing a duplicate PCIe copy.
-#[allow(clippy::too_many_arguments)]
-fn post_stage(
-    core: &mut Core,
-    shared: &Shared,
-    copier: &Copier,
-    depth: usize,
-    priority: TransferPriority,
-    group: usize,
-    slot: usize,
-    target_step: Step,
-    (layer, expert): Staged,
-) -> Result<Option<(HostRecord, u64)>, String> {
-    let rep = core.stack_rep(layer);
-    let (directory, groups, layers) = (&mut core.directory, &core.groups, &core.layers);
-    let signal_value = stage_word(target_step, slot);
-    let signal_index = (expert as u64) * MAP_WORDS + MAP_STAGE;
-    let signal_word = layers[rep].map.signal_tensor().clone();
-    let posted = copier.copies.post_tracked_within(depth, priority, || {
-        let tier = directory.hold_tier(layer, expert).expect("a selected staging candidate's tier record is kept");
-        let transfer_id = shared.transport.register_hint(
-            crate::experts::transport::ExpertKey { group, layer, expert },
-            tier.0 as usize,
-            crate::experts::transport::DestSlot { group, slot },
-        );
-        let tensors = groups[group].tier.as_ref().expect("opportunistic staging copies from its group's host tier");
-        let mut items = Vec::with_capacity(tensors.len() + 1);
-        for (index, tensor) in tensors.iter().enumerate() {
-            items.push(BatchItem::Run(Run {
-                source: tensor.records.tensor(u64::from(tier.0)).clone(),
-                source_offset: 0,
-                destination: groups[group].bank_view(index, slot),
-                destination_offset: 0,
-                bytes: tensor.records.bytes(),
+    /// Post one expert's opportunistic H2D staging copy runs followed by a
+    /// `TransferItem::Signal` writing `MAP_STAGE` on the copy engine itself,
+    /// registered with `ExpertTransport` so decode demand can join the in-flight
+    /// transfer instead of issuing a duplicate PCIe copy.
+    #[allow(clippy::too_many_arguments)]
+    fn post_stage(
+        &mut self,
+        core: &mut Core,
+        shared: &Shared,
+        copier: &Copier,
+        depth: usize,
+        priority: TransferPriority,
+        group: usize,
+        slot: usize,
+        target_step: Step,
+        (layer, expert): Staged,
+    ) -> Result<Option<(HostRecord, u64)>, String> {
+        let rep = core.stack_rep(layer);
+        let (directory, groups, layers) = (&mut core.directory, &core.groups, &core.layers);
+        let signal_value = stage_word(target_step, slot);
+        let signal_index = (expert as u64) * MAP_WORDS + MAP_STAGE;
+        let signal_word = layers[rep].map.signal_tensor().clone();
+        let posted = copier.copies.post_tracked_within(depth, priority, || {
+            let tier = directory.hold_tier(layer, expert).expect("a selected staging candidate's tier record is kept");
+            let transfer_id = shared.transport.register_hint(
+                crate::experts::transport::ExpertKey { group, layer, expert },
+                tier.0 as usize,
+                crate::experts::transport::DestSlot { group, slot },
+            );
+            let tensors = groups[group].tier.as_ref().expect("opportunistic staging copies from its group's host tier");
+            let mut items = Vec::with_capacity(tensors.len() + 1);
+            for (index, tensor) in tensors.iter().enumerate() {
+                items.push(BatchItem::Run(Run {
+                    source: tensor.records.tensor(u64::from(tier.0)).clone(),
+                    source_offset: 0,
+                    destination: groups[group].bank_view(index, slot),
+                    destination_offset: 0,
+                    bytes: tensor.records.bytes(),
+                }));
+            }
+            items.push(BatchItem::Signal(Signal {
+                word: signal_word,
+                index: signal_index,
+                value: signal_value,
             }));
+            (items, tier, Some(transfer_id))
+        })?;
+        if posted.is_some() {
+            self.live_stage_marks.insert((rep, expert), (layer, target_step));
         }
-        items.push(BatchItem::Signal(Signal {
-            word: signal_word,
-            index: signal_index,
-            value: signal_value,
-        }));
-        (items, tier, Some(transfer_id))
-    })?;
-    Ok(posted)
+        Ok(posted)
+    }
 }
 
 /// Post a permanent promotion's copy batch at `TransferPriority::Promote`,
@@ -1142,6 +1240,10 @@ mod tests {
         let wrapped = stage_word(high_step, 127);
         assert_eq!(decode_stage_word(wrapped, high_step), Some(127));
         assert_eq!(decode_stage_word(wrapped, high_step + 1), None);
+        // Without clearing, step + 65536 aliases the 16-bit tag; clearing to
+        // STAGE_UNSTAGED (0) on slot retirement eliminates the ABA collision.
+        assert_eq!(decode_stage_word(word, 42 + (1u64 << 16)), Some(0));
+        assert_eq!(decode_stage_word(crate::experts::map::STAGE_UNSTAGED, 42 + (1u64 << 16)), None);
     }
 
     /// `NameLedger::schedule_for_path(PathKind::Link, ...)` schedules predicted

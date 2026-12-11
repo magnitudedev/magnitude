@@ -1681,6 +1681,12 @@ impl<F: ProgramFamily> Owner<F> {
         )
     }
 
+    /// Update the prefix cache's admission/branching thresholds from measured
+    /// hardware and prefill throughput ([`PrefixThresholds::from_measured`]).
+    pub fn set_prefix_thresholds(&mut self, thresholds: crate::prefix_cache::PrefixThresholds) {
+        self.service.prefix_cache.set_thresholds(thresholds);
+    }
+
     /// Logical admission: record the request and hand the host its stream.
     /// It opens no state and grows nothing; it becomes resident when a round
     /// selects it.
@@ -2294,6 +2300,7 @@ impl<F: ProgramFamily> Service<F> {
         // the controls and events that arrived during the flight.
         let mut submitted = false;
         let mut deferred_boundary = false;
+        let mut stepped_at_boundary = false;
         loop {
             pipeline = match pipeline {
                 Pipeline::InFlight(round, mut active) => {
@@ -2317,13 +2324,15 @@ impl<F: ProgramFamily> Service<F> {
                     // submits the round's next flight; routine OS/driver reads
                     // run in the shadow of that flight above.
                     submitted = true;
-                    self.reconcile(round, active, &mut deferred_boundary)?
+                    self.reconcile(round, active, &mut deferred_boundary, &mut stepped_at_boundary)?
                 }
                 Pipeline::Idle(mut bindings) => {
-                    let t_step = self.pre_submit.is_some().then(Instant::now);
-                    self.step(Some(&mut bindings), false).map_err(|error| (None, error))?;
-                    if let (Some(trace), Some(t)) = (&mut self.pre_submit, t_step) {
-                        trace.step_idle += t.elapsed();
+                    if !std::mem::take(&mut stepped_at_boundary) {
+                        let t_step = self.pre_submit.is_some().then(Instant::now);
+                        self.step(Some(&mut bindings), false).map_err(|error| (None, error))?;
+                        if let (Some(trace), Some(t)) = (&mut self.pre_submit, t_step) {
+                            trace.step_idle += t.elapsed();
+                        }
                     }
                     unload |= std::mem::take(&mut self.unloaded);
                     // Unloading terminated every request: nothing is left to
@@ -4011,6 +4020,7 @@ impl<F: ProgramFamily> Service<F> {
         mut round: Round,
         active: ActiveGroup<F>,
         deferred_boundary: &mut bool,
+        stepped_at_boundary: &mut bool,
     ) -> Result<Pipeline<F>, Fatal> {
         let ActiveGroup {
             flight,
@@ -4072,6 +4082,7 @@ impl<F: ProgramFamily> Service<F> {
         if let Err(error) = self.step(Some(&mut bindings), false) {
             return Err((Some(round.members), error));
         }
+        *stepped_at_boundary = true;
         if let (Some(trace), Some(t)) = (&mut self.pre_submit, t_step) {
             trace.step_boundary += t.elapsed();
         }

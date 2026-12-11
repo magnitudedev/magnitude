@@ -441,8 +441,7 @@ pub(crate) fn prepare_kernel<E: seismic::Entry>(
     let full_spec = implementation
         .default_specialization(&spec)
         .map_err(|e| format!("default_specialization {}: {e}", E::NAME))?;
-    entry
-        .prepare(device, &full_spec)
+    crate::native::prepare_entry(device, entry, &full_spec)
         .map_err(|error| format!("prepare {}: {error}", E::NAME))
 }
 
@@ -1143,6 +1142,7 @@ fn prepare_streamed_routed_blocks(
 impl PreparedBlockAttnRes {
     /// Prepare all kernels required for live `ResidualForm::BlockAttention`
     /// execution from `ModelLoadPlan` and `AttestedTarget`.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn prepare_from_load(
         device: &Device,
         load: &ModelLoadPlan,
@@ -1166,6 +1166,7 @@ impl PreparedBlockAttnRes {
 
     /// Sharded multi-GPU variant that also compiles F32-output `AttentionOutput`
     /// projections for `post_conv` layers (so `AllReduce` sums exact F32 partials).
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn prepare_from_load_sharded(
         device: &Device,
         load: &ModelLoadPlan,
@@ -1198,9 +1199,15 @@ impl PreparedBlockAttnRes {
         tap_points: Vec<TapPoint>,
         sharded_f32_attn_out: bool,
     ) -> Result<Self, String> {
-        let streamed_routed =
-            prepare_streamed_routed_blocks(device, load, limits, decoder, handles, row_classes)
-                .map_err(|e| e.to_string())?;
+        let streamed_routed = prepare_streamed_routed_blocks(
+            device,
+            load,
+            limits,
+            decoder,
+            handles,
+            row_classes,
+        )
+        .map_err(|e| e.to_string())?;
         let meta = |role: WeightRole| -> Result<WeightMeta, String> {
             if let Some(wp) = load.weight_by_role(role) {
                 let scale_extent = wp.scale_extent();

@@ -819,7 +819,7 @@ pub(crate) struct BoundPerLayerEntry {
     pub(super) bound: BTreeMap<u64, BoundNativeGraphPlan>,
     /// The table whose rows each step gathers, streamed: the resident
     /// target's.
-    pub table: std::rc::Rc<StreamedTable>,
+    pub table: std::sync::Arc<StreamedTable>,
     /// The per-layer rows the entry computed for single tokens, kept in the
     /// floor's rows a single-row step leaves unwritten
     /// (`GroupBuffers::per_layer_rows`).

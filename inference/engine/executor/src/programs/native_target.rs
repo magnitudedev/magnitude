@@ -140,6 +140,17 @@ impl SubmissionChunks {
         }
     }
 
+    /// Single-submission schedule for unparked dense decode steps (no streamed
+    /// expert bank or host-parked work): batches the entire decode step into
+    /// one queue submission so fast graph replay does not pay redundant
+    /// `vkQueueSubmit2` / command-buffer submission boundaries.
+    pub(crate) const fn decode_unparked() -> Self {
+        Self {
+            limit: usize::MAX,
+            max_limit: usize::MAX,
+        }
+    }
+
     /// Reset chunk limit after a synchronous mid-step GPU drain
     /// (`wait_completion`), preserving this schedule's `max_limit`:
     /// `2` coalesces `DecodeBack(L) + DecodeFront(L+1)` on consecutive split
@@ -181,6 +192,11 @@ impl SubmissionChunks {
     /// Number of queue submissions required for `runs` prefill runs.
     pub(crate) fn count_prefill(runs: usize) -> usize {
         Self::count_with(Self::prefill(), runs)
+    }
+
+    /// Number of queue submissions required for `runs` unparked dense decode runs.
+    pub(crate) fn count_decode_unparked(runs: usize) -> usize {
+        Self::count_with(Self::decode_unparked(), runs)
     }
 }
 
@@ -383,17 +399,25 @@ impl StoredRead {
 }
 
 impl<'p> StepSubmitter<'p> {
-    fn new(device: &Device, release: Option<RunningRelease<'p>>, prefill: bool) -> Self {
+    fn new(
+        device: &Device,
+        release: Option<RunningRelease<'p>>,
+        prefill: bool,
+        has_bank: bool,
+    ) -> Self {
+        let schedule = if prefill {
+            SubmissionChunks::prefill()
+        } else if release.is_none() && !has_bank {
+            SubmissionChunks::decode_unparked()
+        } else {
+            SubmissionChunks::new()
+        };
         Self {
             device: device.clone(),
             release,
             sequence: device.native_sequence(NativeQueue::Compute),
             queued: 0,
-            schedule: if prefill {
-                SubmissionChunks::prefill()
-            } else {
-                SubmissionChunks::new()
-            },
+            schedule,
             completions: Vec::new(),
             flush_epoch: 0,
             waited_epoch: 0,
@@ -2337,7 +2361,7 @@ impl NativeTargetProgram {
             !crate::operators::routed::fused_graph::decodes(launch.batch().upload().class.rows() as u64)
         });
         let (submitter, queued) = steps.scoped(
-            StepSubmitter::new(&self.device, release, prefill),
+            StepSubmitter::new(&self.device, release, prefill, self.graphs.bank.is_some()),
             |steps, submitter| self.queue_runs(steps, spare, &sets, serving.as_ref(), submitter),
         );
         // Each outcome is taken in a frame of its own, beside the queuing's.
@@ -4801,5 +4825,21 @@ mod row_window_tests {
             super::StepSubmitter::fast_poll_budget(Some(std::time::Duration::from_millis(5))),
             std::time::Duration::ZERO,
         );
+    }
+
+    #[test]
+    fn unparked_dense_decode_uses_single_submission_per_step() {
+        use super::SubmissionChunks;
+
+        assert_eq!(SubmissionChunks::count_decode_unparked(0), 0);
+        assert_eq!(SubmissionChunks::count_decode_unparked(1), 1);
+        // LFM3-1.7B (16 layers = 18 runs): collapses 3 -> 1 submission/step.
+        assert_eq!(SubmissionChunks::count_decode_unparked(18), 1);
+        assert_eq!(SubmissionChunks::count_decode_unparked(34), 1);
+        assert_eq!(SubmissionChunks::count_decode_unparked(82), 1);
+
+        // Existing doubling schedule for banked/parked decode remains exact.
+        assert_eq!(SubmissionChunks::count(18), 3);
+        assert_eq!(SubmissionChunks::count_prefill(18), 5);
     }
 }

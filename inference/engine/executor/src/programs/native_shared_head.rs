@@ -1152,7 +1152,7 @@ pub struct PreparedSharedHeadGraphs {
 }
 
 pub(crate) struct BoundSharedHeadGraphs {
-    prepared: Rc<PreparedSharedHeadGraphs>,
+    prepared: std::sync::Arc<PreparedSharedHeadGraphs>,
     bound: BTreeMap<SharedHeadGraphClass, BoundNativeGraphPlan>,
     constants: Vec<Tensor>,
     /// The token embedding as the passes gather it: the first pass by the
@@ -1287,7 +1287,7 @@ impl PreparedSharedHeadGraphs {
     }
 
     pub(crate) fn bind_weights(
-        self: &Rc<Self>,
+        self: &std::sync::Arc<Self>,
         charges: &seismic::Charges,
         resident: &ResidentHead,
     ) -> Result<BoundSharedHeadGraphs, SubmitError> {

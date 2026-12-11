@@ -915,11 +915,11 @@ pub fn measure_load(domain: &mut ExecutorDomain<TestFamily>, bindings: &mut Stat
 /// every value alike, and its hints cost nothing.
 pub fn load_costs(bank: Option<&crate::ExpertBankPlan>) -> crate::LoadCosts {
     use magnitude_cost_model::{Census, Kind, LaunchCounts, LayerCall, RoutedCall, TargetCensus};
-    use seismic::measure::pricing::{Experts, Work};
+    use seismic::measure::pricing::{RoutedSlabs, Work};
     let decode_rows = magnitude_kernels::constants::VERIFY_ROWS;
     let launches = || LaunchCounts::new(vec![Ok(0); decode_rows as usize]);
     let routed = |(layer, kind)| {
-        let work = Work { experts: Some(Experts { experts: 1, selected: 1, slab_bytes: Vec::new(), slab_flops: Vec::new() }), ..Work::default() };
+        let work = Work { experts: Some(RoutedSlabs { experts: 1, selected: 1, slab_bytes: Vec::new(), slab_flops: Vec::new() }), ..Work::default() };
         (Kind { work, launches: launches() }, Some(LayerCall::Routed(RoutedCall { kind, layer })))
     };
     let resident = Census::new(std::iter::empty(), 0, decode_rows);

@@ -51,18 +51,14 @@ members = [
   "seismic-std",
   "seismic/lang",
   "seismic/native-library",
-  "seismic/ir",
   "seismic/native-target",
   "seismic/cpu-tiers",
   "seismic/native-cpu",
-  "seismic/estimator/core",
-  "seismic/estimator/metal",
   "seismic/backends/metal",
   "seismic/backends/cpu",
   "seismic/backends/cuda",
   "seismic/backends/vulkan",
   "seismic/cli",
-  "seismic/compiler",
   "seismic/memory",
   "seismic/threads",
   "seismic/threads-tokio",
@@ -77,6 +73,11 @@ members = [
   "seismic/corpus",
   "seismic/native-tests",
   "seismic/frontends/python",
+  "seismic/compile/loop-ir",
+  "seismic/compile/operand",
+  "seismic/compile/schedule",
+  "seismic/compile/codegen",
+  "seismic/compile/exec",
 ]
 default-members = [
   "solver",
@@ -94,17 +95,13 @@ default-members = [
   "seismic-std",
   "seismic/lang",
   "seismic/native-library",
-  "seismic/ir",
   "seismic/native-target",
   "seismic/cpu-tiers",
   "seismic/native-cpu",
-  "seismic/estimator/core",
-  "seismic/estimator/metal",
   "seismic/backends/metal",
   "seismic/backends/cpu",
   "seismic/backends/cuda",
   "seismic/cli",
-  "seismic/compiler",
   "seismic/memory",
   "seismic/runtime",
   "seismic/collectives",
@@ -115,6 +112,11 @@ default-members = [
   "seismic/api",
   "seismic/build",
   "seismic/corpus",
+  "seismic/compile/loop-ir",
+  "seismic/compile/operand",
+  "seismic/compile/schedule",
+  "seismic/compile/codegen",
+  "seismic/compile/exec",
 ]
 
 # What clippy refuses (the release pipeline runs it before publishing): code clippy
@@ -139,13 +141,10 @@ seismic-topology = { path = "seismic/topology" }
 seismic-io = { path = "seismic/io" }
 seismic-discovery = { path = "seismic/discovery" }
 seismic-measure = { path = "seismic/measure" }
-seismic-estimator-metal = { path = "seismic/estimator/metal" }
-seismic-ir = { path = "seismic/ir" }
 seismic-native-target = { path = "seismic/native-target" }
 seismic-cpu-tiers = { path = "seismic/cpu-tiers" }
 seismic-native-cpu = { path = "seismic/native-cpu" }
 seismic-native-tests = { path = "seismic/native-tests" }
-seismic-estimator = { path = "seismic/estimator/core" }
 serde = { version = "=1.0.229", features = ["derive"] }
 postcard = { version = "=1.1.3", default-features = false, features = ["use-std"] }
 seismic-std = { path = "seismic-std" }
@@ -159,7 +158,11 @@ seismic-metal = { path = "seismic/backends/metal" }
 seismic-cpu = { path = "seismic/backends/cpu" }
 seismic-cuda = { path = "seismic/backends/cuda" }
 seismic-vulkan = { path = "seismic/backends/vulkan" }
-seismic-compiler = { path = "seismic/compiler" }
+seismic-loop-ir = { path = "seismic/compile/loop-ir" }
+seismic-operand = { path = "seismic/compile/operand" }
+seismic-schedule = { path = "seismic/compile/schedule" }
+seismic-codegen = { path = "seismic/compile/codegen" }
+seismic-exec = { path = "seismic/compile/exec" }
 seismic-memory = { path = "seismic/memory" }
 seismic-threads = { path = "seismic/threads" }
 seismic-threads-tokio = { path = "seismic/threads-tokio" }

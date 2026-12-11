@@ -12,7 +12,7 @@
 
 use crate::census::{Census, RoutedKind};
 use crate::expert_lines::{GpuLines, LineError, Moves, PassLine};
-use seismic_measure::pricing::{self, Bytes, CallSeconds, CallTerm, ExpertRead, Experts, Flops, HistoryFigure, LaunchSeconds, PriceError, Pricing, Rates, Storage};
+use seismic_measure::pricing::{self, Bytes, CallSeconds, CallTerm, ExpertRead, Flops, HistoryFigure, LaunchSeconds, PriceError, Pricing, Rates, RoutedSlabs, Storage};
 use std::collections::BTreeMap;
 
 /// A launch of `census`'s calls over `rows` rows of `sequences` sequences
@@ -26,7 +26,7 @@ pub(crate) fn launch_terms(census: &Census, pricing: &Pricing<'_>, sequences: u6
 /// `read` says of its experts. Within the decode row classes each call is
 /// priced in its decode form ([`pricing::decode_call_seconds`]); beyond
 /// them, in its prefill form, its rows route independently.
-pub(crate) fn read_terms(census: &Census, pricing: &Pricing<'_>, sequences: u64, rows: u64, depth: u32, read: &dyn Fn(&Experts) -> ExpertRead) -> Result<LaunchSeconds, PriceError> {
+pub(crate) fn read_terms(census: &Census, pricing: &Pricing<'_>, sequences: u64, rows: u64, depth: u32, read: &dyn Fn(&RoutedSlabs) -> ExpertRead) -> Result<LaunchSeconds, PriceError> {
     let rates = &pricing.figures.rates;
     let calls = (0..census.kinds().len())
         .map(|kind| {

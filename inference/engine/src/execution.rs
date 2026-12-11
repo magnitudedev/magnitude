@@ -204,21 +204,21 @@ pub fn admitted_mesh_history_rows(
 fn cost_model_link_curve(
     measured: &seismic_collectives::LinkCurve,
 ) -> magnitude_cost_model::LinkCurve {
-    let dec = measured.decode_terms();
-    let pre = measured.prefill_terms();
-    let dec_bw = if dec.slope() > 0.0 {
-        1.0 / dec.slope()
+    let low = measured.low_latency_terms();
+    let bulk = measured.bulk_terms();
+    let low_bw = if low.slope() > 0.0 {
+        1.0 / low.slope()
     } else {
         measured.bandwidth_bytes_per_sec()
     };
-    let pre_bw = if pre.slope() > 0.0 {
-        1.0 / pre.slope()
+    let bulk_bw = if bulk.slope() > 0.0 {
+        1.0 / bulk.slope()
     } else {
-        dec_bw
+        low_bw
     };
-    let dec_lat = dec.fixed().max(1e-9);
-    let pre_lat = pre.fixed().max(1e-9);
-    let exposed_host_submit = dec_lat;
+    let low_lat = low.fixed().max(1e-9);
+    let bulk_lat = bulk.fixed().max(1e-9);
+    let exposed_host_submit = low_lat;
     let interconnect = match measured.interconnect() {
         seismic::InterconnectKind::NvLink => magnitude_cost_model::InterconnectKind::NvLink,
         seismic::InterconnectKind::PcieP2p => magnitude_cost_model::InterconnectKind::PcieP2p,
@@ -226,9 +226,9 @@ fn cost_model_link_curve(
     };
     magnitude_cost_model::LinkCurve::two_regime(
         interconnect,
-        seismic_collectives::LOW_LATENCY_THRESHOLD_BYTES as u64,
-        magnitude_cost_model::LinkRegime::new(dec_lat, dec_bw),
-        magnitude_cost_model::LinkRegime::new(pre_lat, pre_bw),
+        measured.crossover_bytes() as u64,
+        magnitude_cost_model::LinkRegime::new(low_lat, low_bw),
+        magnitude_cost_model::LinkRegime::new(bulk_lat, bulk_bw),
         exposed_host_submit,
     )
 }
@@ -1314,7 +1314,14 @@ pub(crate) fn load_sharded_mesh_executor_in(
         .collect();
     let _unstaff = UnstaffOnDrop(staffed_devices);
 
-    let mut rank_inits = Vec::with_capacity(p);
+    // Prepare all per-rank inputs up front (validating KV budgets before
+    // spawning), then load ranks `0..P` in parallel via `std::thread::scope`:
+    // rank 0 runs on the coordinator thread (also wiring lazy vision/drafter
+    // runtimes) while ranks `1..P` run on `seismic_threads::spawn_scoped`
+    // workers. Shared kernels compile once via thread-safe single-flight
+    // deduplication in `FourLayerCompileCache` & `ProgramStore`, while per-GPU
+    // CUBIN load, qualification, and PCIe weight import overlap across GPUs.
+    let mut rank_jobs = Vec::with_capacity(p);
     for (
         (rank, device, selected, base_draft, sharded_def, sharded_load),
         readout_vocab,
@@ -1338,7 +1345,84 @@ pub(crate) fn load_sharded_mesh_executor_in(
                     "sharded rank {rank} missing positive KV budget in placement.device_kv_bytes"
                 ))
             })?;
-        let init = match load_sharded_rank(
+        rank_jobs.push((
+            rank,
+            device,
+            selected,
+            readout_vocab,
+            owned_experts,
+            base_draft,
+            sharded_def,
+            sharded_load,
+            kv_budget_bytes,
+        ));
+    }
+
+    let inventory = Arc::clone(catalog.inventory());
+    let mut jobs_iter = rank_jobs.into_iter();
+    let first_job = jobs_iter
+        .next()
+        .expect("sharded mesh always stages at least one rank");
+    let rest_jobs: Vec<_> = jobs_iter.collect();
+
+    let (first_outcome, rest_outcomes) = std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(rest_jobs.len());
+        for (
+            rank,
+            device,
+            selected,
+            readout_vocab,
+            owned_experts,
+            base_draft,
+            sharded_def,
+            sharded_load,
+            kv_budget_bytes,
+        ) in rest_jobs
+        {
+            let inventory = Arc::clone(&inventory);
+            let package = Arc::clone(&package);
+            let numerical_profile = &numerical_profile;
+            let kernel_cache = kernel_cache.as_deref();
+            let handle = seismic::threads::spawn_scoped(
+                scope,
+                format!("mesh-load-rank-{rank}"),
+                move || {
+                    load_sharded_rank_worker(
+                        inventory,
+                        manifest,
+                        &package,
+                        &selected,
+                        readout_vocab,
+                        owned_experts,
+                        base_draft,
+                        sharded_def,
+                        sharded_load,
+                        max_rows,
+                        max_seq_len,
+                        kv_budget_bytes,
+                        numerical_profile,
+                        kernel_cache,
+                        unprepared,
+                        rank,
+                        device,
+                    )
+                },
+            );
+            handles.push((rank, handle));
+        }
+
+        let (
+            rank,
+            device,
+            selected,
+            readout_vocab,
+            owned_experts,
+            base_draft,
+            sharded_def,
+            sharded_load,
+            kv_budget_bytes,
+        ) = first_job;
+        let first_outcome = load_sharded_rank(
             catalog,
             manifest,
             &package,
@@ -1356,11 +1440,38 @@ pub(crate) fn load_sharded_mesh_executor_in(
             unprepared,
             rank,
             device,
-        )? {
-            LoadAttempt::Loaded(init) => init,
-            LoadAttempt::Unprepared => return Ok(LoadAttempt::Unprepared),
-        };
-        rank_inits.push(*init);
+        );
+
+        let mut rest_outcomes = Vec::with_capacity(handles.len());
+        for (rank, spawned) in handles {
+            let outcome = match spawned {
+                Ok(handle) => match handle.join() {
+                    Ok(result) => result,
+                    Err(panic) => std::panic::resume_unwind(panic),
+                },
+                Err(error) => Err(internal(format!(
+                    "spawn sharded rank {rank} loader thread: {error}"
+                ))),
+            };
+            rest_outcomes.push(outcome);
+        }
+        (first_outcome, rest_outcomes)
+    });
+
+    let mut rank_inits = Vec::with_capacity(p);
+    let mut any_unprepared = false;
+    match first_outcome? {
+        LoadAttempt::Loaded(init) => rank_inits.push(*init),
+        LoadAttempt::Unprepared => any_unprepared = true,
+    }
+    for outcome in rest_outcomes {
+        match outcome? {
+            LoadAttempt::Loaded(loaded) => rank_inits.push(loaded.into_init()),
+            LoadAttempt::Unprepared => any_unprepared = true,
+        }
+    }
+    if any_unprepared {
+        return Ok(LoadAttempt::Unprepared);
     }
 
     let executor = magnitude_executor::ShardedMeshExecutor::load(
@@ -1375,6 +1486,106 @@ pub(crate) fn load_sharded_mesh_executor_in(
     }
     let _ = planning.finish();
     Ok(LoadAttempt::Loaded(Box::new(executor)))
+}
+
+/// `Send`-safe rank load payload returned by worker threads (`rank > 0`) and
+/// wrapped into [`magnitude_executor::ShardedRankInit`] on the coordinator thread.
+struct LoadedShardedRank {
+    rank: usize,
+    device: seismic::Device,
+    definition: magnitude_family_contracts::ModelDefinition,
+    load_plan: ModelLoadPlan,
+    resident: magnitude_executor::ResidentTarget,
+    attested: AttestedPrograms,
+    state_plan: magnitude_executor::StateResourcePlan,
+    readout_vocab: magnitude_executor::RankReadoutVocab,
+    owed: magnitude_executor::settle::OwedEffects,
+}
+
+impl LoadedShardedRank {
+    fn into_init(self) -> magnitude_executor::ShardedRankInit {
+        // Adopt settlement callbacks registered on the rank-loading worker
+        // thread onto this execution's coordinator thread.
+        self.owed.adopt();
+        magnitude_executor::ShardedRankInit {
+            rank: self.rank,
+            device: self.device,
+            definition: self.definition,
+            load_plan: self.load_plan,
+            resident: self.resident,
+            attested: Rc::new(self.attested),
+            state_plan: self.state_plan,
+            readout_vocab: self.readout_vocab,
+            vision: None,
+            drafter: None,
+        }
+    }
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments, clippy::large_stack_frames)]
+fn load_sharded_rank_worker(
+    inventory: Arc<seismic::Inventory>,
+    manifest: &ExecutionManifest,
+    package: &Arc<Package>,
+    selected: &platform::SelectedDevice,
+    readout_vocab: magnitude_executor::RankReadoutVocab,
+    owned_experts: Option<u64>,
+    base_draft: Box<magnitude_executor::ExecutionPlanDraft>,
+    sharded_def: Box<magnitude_family_contracts::ModelDefinition>,
+    sharded_load: Box<ModelLoadPlan>,
+    max_rows: u64,
+    max_seq_len: usize,
+    kv_budget_bytes: u64,
+    numerical_profile: &magnitude_executor::ResolvedNumericalProfile,
+    kernel_cache: Option<&magnitude_executor::KernelCache>,
+    unprepared: UnpreparedUnits,
+    rank: usize,
+    device: seismic::Device,
+) -> Result<LoadAttempt<LoadedShardedRank>, LoadError> {
+    debug_assert!(rank > 0, "rank 0 runs on the coordinator thread");
+    let catalog = Rc::new(Devices::new(inventory));
+    let (loaded, owed) = magnitude_executor::settle::capture(|| {
+        load_sharded_rank(
+            &catalog,
+            manifest,
+            package,
+            selected,
+            readout_vocab,
+            owned_experts,
+            base_draft,
+            sharded_def,
+            sharded_load,
+            max_rows,
+            max_seq_len,
+            kv_budget_bytes,
+            numerical_profile,
+            kernel_cache,
+            unprepared,
+            rank,
+            device,
+        )
+    });
+    match loaded? {
+        LoadAttempt::Unprepared => Ok(LoadAttempt::Unprepared),
+        LoadAttempt::Loaded(init) => {
+            let init = *init;
+            debug_assert!(init.vision.is_none() && init.drafter.is_none());
+            let attested = Rc::try_unwrap(init.attested)
+                .unwrap_or_else(|_| panic!("rank {rank} attested programs must be uniquely owned after load"));
+            Ok(LoadAttempt::Loaded(Box::new(LoadedShardedRank {
+                rank: init.rank,
+                device: init.device,
+                definition: init.definition,
+                load_plan: init.load_plan,
+                resident: init.resident,
+                attested,
+                state_plan: init.state_plan,
+                readout_vocab: init.readout_vocab,
+                owed,
+            })))
+        }
+    }
 }
 
 #[inline(never)]

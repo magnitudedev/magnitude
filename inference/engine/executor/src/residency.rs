@@ -175,9 +175,16 @@ pub struct StoredTensor {
 
 impl StoredTensor {
     pub fn read(&self) -> Result<Vec<u8>, WeightImportError> {
+        self.read_with_readers(&crate::mesh::NoSourceReaders)
+    }
+
+    pub(crate) fn read_with_readers(
+        &self,
+        readers: &dyn crate::mesh::SourceReaders,
+    ) -> Result<Vec<u8>, WeightImportError> {
         let length = usize::try_from(self.nbytes)
             .map_err(|_| invalid("tensor exceeds the host address range"))?;
-        self.source.read(self.offset, length).map_err(Into::into)
+        crate::mesh::read_file_range(&self.source, self.offset, length, readers).map_err(invalid)
     }
 }
 
@@ -193,9 +200,16 @@ pub struct StoredGrid {
 
 impl StoredGrid {
     pub fn read(&self) -> Result<Vec<u8>, WeightImportError> {
+        self.read_with_readers(&crate::mesh::NoSourceReaders)
+    }
+
+    pub(crate) fn read_with_readers(
+        &self,
+        readers: &dyn crate::mesh::SourceReaders,
+    ) -> Result<Vec<u8>, WeightImportError> {
         let length = usize::try_from(self.nbytes)
             .map_err(|_| invalid("scale grid exceeds the host address range"))?;
-        self.source.read(self.offset, length).map_err(Into::into)
+        crate::mesh::read_file_range(&self.source, self.offset, length, readers).map_err(invalid)
     }
 }
 
@@ -211,12 +225,20 @@ pub struct StoredPart {
 }
 
 impl StoredPart {
-    pub(crate) fn read(&self) -> Result<crate::import_transforms::PartBytes, WeightImportError> {
+    pub(crate) fn read_with_readers(
+        &self,
+        readers: &dyn crate::mesh::SourceReaders,
+    ) -> Result<crate::import_transforms::PartBytes, WeightImportError> {
         let length = usize::try_from(self.nbytes)
             .map_err(|_| invalid("stored part exceeds the host address range"))?;
         Ok(crate::import_transforms::PartBytes {
-            bytes: self.source.read(self.offset, length)?,
-            grid: self.grid.as_ref().map(StoredGrid::read).transpose()?,
+            bytes: crate::mesh::read_file_range(&self.source, self.offset, length, readers)
+                .map_err(invalid)?,
+            grid: self
+                .grid
+                .as_ref()
+                .map(|g| g.read_with_readers(readers))
+                .transpose()?,
         })
     }
 }
@@ -309,6 +331,39 @@ impl Stored {
                 ..
             } => (source, *offset, *nbytes),
         }
+    }
+
+    /// Additional byte ranges read alongside this tensor's primary range
+    /// (companion scale grids, dense companions, and appended parts).
+    pub(crate) fn companion_ranges(&self) -> Vec<(&Arc<FileSource>, u64, u64)> {
+        let mut ranges = Vec::new();
+        match self {
+            Self::Dense {
+                parts, companion, ..
+            } => {
+                if let Some(c) = companion {
+                    ranges.push((&c.source, c.offset, c.nbytes));
+                }
+                for p in parts {
+                    ranges.push((&p.source, p.offset, p.nbytes));
+                    if let Some(g) = &p.grid {
+                        ranges.push((&g.source, g.offset, g.nbytes));
+                    }
+                }
+            }
+            Self::GgmlBlocks { grid, parts, .. } => {
+                if let Some(g) = grid {
+                    ranges.push((&g.source, g.offset, g.nbytes));
+                }
+                for p in parts {
+                    ranges.push((&p.source, p.offset, p.nbytes));
+                    if let Some(g) = &p.grid {
+                        ranges.push((&g.source, g.offset, g.nbytes));
+                    }
+                }
+            }
+        }
+        ranges
     }
 
     pub fn shape(&self) -> &[u64] {
@@ -571,7 +626,7 @@ impl ResidentWeight {
 
     /// The weight of a streamed table: the slots that hold some of its
     /// rows, and the device table they are.
-    fn streamed(descriptor: WeightDescriptor, table: Rc<DeviceTable>) -> Self {
+    fn streamed(descriptor: WeightDescriptor, table: Arc<DeviceTable>) -> Self {
         Self {
             descriptor,
             tensor: table.slots_tensor().clone(),
@@ -747,7 +802,17 @@ struct OrderedImport {
     plan: WeightPlan,
     source: Arc<FileSource>,
     offset: u64,
+    /// Stored byte length in `source` (used for range-scoped `mincore` probing).
+    source_range_len: u64,
+    /// Additional ranges (companion scale grids, companions, appended parts)
+    /// that may live on other shards and need staged cached readers.
+    extra_ranges: Vec<(Arc<FileSource>, u64, u64)>,
     target: DType,
+    /// Whether this tensor's bytes are directly sliceable from a whole-file
+    /// read-only mapping (no host transforms, no axis slice, no planar grid or
+    /// appended parts, and byte offset meets the upload representation's
+    /// alignment).
+    mappable: bool,
 }
 
 impl OrderedImport {
@@ -770,12 +835,22 @@ impl OrderedImport {
                 continue;
             }
             let tensor = ImportArtifactTensor::from_gguf(artifact, &plan.descriptor)?;
-            let (source, offset, _) = tensor.stored().file_range();
+            let stored = tensor.stored();
+            let (source, offset, source_range_len) = stored.file_range();
+            let extra_ranges = stored
+                .companion_ranges()
+                .into_iter()
+                .map(|(src, off, len)| (src.clone(), off, len))
+                .collect();
+            let mappable = can_slice_mapped_source(plan, stored, offset, source.size());
             ordered.push(OrderedImport {
                 plan: plan.clone(),
                 source: source.clone(),
                 offset,
+                source_range_len,
+                extra_ranges,
                 target: plan.resident.dtype().unwrap_or(activation),
+                mappable,
             });
         }
         // A split component's tensors live in several files: order each
@@ -793,6 +868,474 @@ impl OrderedImport {
     fn file(&self) -> *const FileSource {
         Arc::as_ptr(&self.source)
     }
+}
+
+/// Page-aligned mapping length for a file of `file_size` bytes on a host with
+/// page size `page`. Returns `None` for empty files, zero page sizes, or
+/// overflow past `usize::MAX`.
+fn aligned_mapping_len(file_size: u64, page: usize) -> Option<usize> {
+    if file_size == 0 || page == 0 {
+        return None;
+    }
+    usize::try_from(file_size)
+        .ok()?
+        .checked_next_multiple_of(page)
+}
+
+#[cfg(unix)]
+fn host_page_size() -> std::io::Result<usize> {
+    // SAFETY: `sysconf(_SC_PAGESIZE)` reads an immutable OS constant.
+    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    usize::try_from(page)
+        .ok()
+        .filter(|&size| size > 0)
+        .ok_or_else(std::io::Error::last_os_error)
+}
+
+/// Read-only whole-file `mmap(MAP_SHARED)` owner whose `Drop` calls `munmap`.
+/// Held inside an `Arc` retained by Metal's `MTLBuffer` deallocator block
+/// (`seismic::HostRegion`), guaranteeing `munmap` never runs before every GPU
+/// command buffer referencing the mapping has completed.
+#[cfg(unix)]
+struct MappedFile {
+    pointer: std::ptr::NonNull<u8>,
+    len: usize,
+}
+
+#[cfg(unix)]
+unsafe impl Send for MappedFile {}
+#[cfg(unix)]
+unsafe impl Sync for MappedFile {}
+
+#[cfg(unix)]
+impl MappedFile {
+    fn open(file: &std::fs::File, file_size: u64) -> std::io::Result<Self> {
+        use std::os::fd::AsRawFd;
+        let page = host_page_size()?;
+        let len = aligned_mapping_len(file_size, page).ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "file size cannot be page-aligned for mmap",
+            )
+        })?;
+        // SAFETY: `file` is a valid open regular file descriptor; mapping
+        // `[0, len)` read-only `MAP_SHARED` maps all pages covering `file_size`
+        // with OS zero-padding in the final partial page, and `Drop` unmaps
+        // the exact same `(pointer, len)`.
+        let mapped = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                libc::PROT_READ,
+                libc::MAP_SHARED,
+                file.as_raw_fd(),
+                0,
+            )
+        };
+        if mapped == libc::MAP_FAILED {
+            return Err(std::io::Error::last_os_error());
+        }
+        let pointer = std::ptr::NonNull::new(mapped.cast::<u8>()).ok_or_else(|| {
+            unsafe { libc::munmap(mapped, len) };
+            std::io::Error::other("mmap returned a null pointer")
+        })?;
+        Ok(Self { pointer, len })
+    }
+}
+
+#[cfg(unix)]
+impl Drop for MappedFile {
+    fn drop(&mut self) {
+        // SAFETY: `(self.pointer, self.len)` came directly from `libc::mmap`
+        // in `MappedFile::open` and is unmapped once on final owner drop.
+        unsafe {
+            libc::munmap(self.pointer.as_ptr().cast(), self.len);
+        }
+    }
+}
+
+/// Authoritative per-file resident-weight loading policy selected from the OS
+/// page-cache residency probe (`seismic_io::OpenFile::is_warm`) and backend
+/// capabilities.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FileImportPolicy {
+    /// Warm unified-memory / host-addressable backend (`Metal` UMA or `Cpu`,
+    /// `>= 80%` cached in OS page cache, mapped length within
+    /// `max_allocation_bytes`): wrap the whole file once via
+    /// `ReadOnlyMappedRegion` (`newBufferWithBytesNoCopy` on Metal;
+    /// `MADV_SEQUENTIAL` + `MADV_WILLNEED` + `MADV_POPULATE_READ` on Linux CPU
+    /// so PTEs are bulk-populated during load rather than deferred into
+    /// first-token TTFT) for zero-copy weight import.
+    WholeFileMapped,
+    /// Warm OS page cache (`>= 80%` cached) where whole-file mapping is
+    /// unavailable (discrete CUDA/Vulkan, no mappable tensors on the shard, or
+    /// file > `max_allocation_bytes`): read through `Through::Cache` (`pread`
+    /// at RAM bandwidth instead of `O_DIRECT`).
+    CachedReader,
+    /// Cold file (`< 80%` cached): stream through `FileSource`'s default
+    /// uncached reader (`O_DIRECT` + `io_uring` on Linux, `F_NOCACHE` on macOS).
+    UncachedStreaming,
+}
+
+fn select_file_import_policy(
+    backend: seismic::BackendName,
+    residency: seismic_io::CacheResidency,
+    has_mappable: bool,
+    mapped_len: Option<u64>,
+    max_allocation_bytes: u64,
+) -> FileImportPolicy {
+    if !residency.is_warm() {
+        return FileImportPolicy::UncachedStreaming;
+    }
+    if has_mappable
+        && matches!(
+            backend,
+            seismic::BackendName::Metal | seismic::BackendName::Cpu
+        )
+        && mapped_len.is_some_and(|len| len > 0 && len <= max_allocation_bytes)
+    {
+        FileImportPolicy::WholeFileMapped
+    } else {
+        FileImportPolicy::CachedReader
+    }
+}
+
+/// Whether `plan` / `stored` can be sliced directly out of a whole-file
+/// `ReadOnlyMappedRegion` with zero staging copy.
+fn can_slice_mapped_source(
+    plan: &WeightPlan,
+    stored: &Stored,
+    offset: u64,
+    file_size: u64,
+) -> bool {
+    if plan.host_prepared()
+        || !plan.slice.is_full()
+        || plan.source.is_planar()
+        || !stored.parts().is_empty()
+        || stored.companion().is_some()
+        || stored.grid().is_some()
+    {
+        return false;
+    }
+    let (_, _, length) = stored.file_range();
+    if length != plan.source_bytes
+        || offset
+            .checked_add(length)
+            .is_none_or(|end| end > file_size)
+    {
+        return false;
+    }
+    let Ok(extents) = crate::resources::source_extents(plan) else {
+        return false;
+    };
+    seismic::ReadOnlyMappedRegion::keeps_alignment(plan.upload, &extents, offset).unwrap_or(false)
+}
+
+enum FileImportMode {
+    WholeFileMapped {
+        region: seismic::ReadOnlyMappedRegion,
+        file_size: u64,
+        /// Optional cached reader for non-mappable staged neighbors (e.g.
+        /// host-prepared, sliced, or unaligned tensors) on the same warm shard
+        /// so they also read through the OS page cache instead of falling back
+        /// to the uncached default source.
+        staged_reader: Option<crate::mesh::BoundSourceReader>,
+    },
+    CachedReader(crate::mesh::BoundSourceReader),
+    UncachedStreaming,
+}
+
+struct FileImportEntry {
+    /// Keeps the `FileSource` allocation live so its pointer key in
+    /// [`ImportFileAccess::modes`] can never dangle or be reused.
+    _source: Arc<FileSource>,
+    mode: FileImportMode,
+}
+
+/// Per-component file access strategy created once at the start of
+/// `preload_component` and dropped when the component finishes loading (after
+/// every GPU batch referencing any `WholeFileMapped` region has completed).
+///
+/// Every optimization probe (`mincore`, whole-file `mmap`, `ReadOnlyMappedRegion`,
+/// and `CachePolicy::Cached` reader) is strictly non-fatal: if any probe or
+/// setup fails, it logs a warning and degrades cleanly to bounded streaming
+/// without ever failing model loading.
+struct ImportFileAccess {
+    modes: HashMap<*const FileSource, FileImportEntry>,
+}
+
+struct ShardSummary<'a> {
+    source: &'a Arc<FileSource>,
+    ranges: Vec<(u64, u64)>,
+    has_mappable: bool,
+    has_staged: bool,
+}
+
+impl ImportFileAccess {
+    fn for_items(device: &Device, ordered: &[OrderedImport]) -> Self {
+        let mut shards: HashMap<*const FileSource, ShardSummary<'_>> = HashMap::new();
+        for item in ordered {
+            let entry = shards.entry(item.file()).or_insert_with(|| ShardSummary {
+                source: &item.source,
+                ranges: Vec::new(),
+                has_mappable: false,
+                has_staged: false,
+            });
+            entry.ranges.push((item.offset, item.source_range_len));
+            if item.mappable {
+                entry.has_mappable = true;
+            } else {
+                entry.has_staged = true;
+            }
+            for (extra_source, extra_offset, extra_len) in &item.extra_ranges {
+                let extra_entry = shards
+                    .entry(Arc::as_ptr(extra_source))
+                    .or_insert_with(|| ShardSummary {
+                        source: extra_source,
+                        ranges: Vec::new(),
+                        has_mappable: false,
+                        has_staged: false,
+                    });
+                extra_entry.ranges.push((*extra_offset, *extra_len));
+                extra_entry.has_staged = true;
+            }
+        }
+
+        let backend = device.backend();
+        let max_alloc = device.info().limits().max_allocation.reported().value;
+        #[cfg(unix)]
+        let page = host_page_size().ok();
+        #[cfg(not(unix))]
+        let page: Option<usize> = None;
+
+        let mut modes = HashMap::with_capacity(shards.len());
+        for (key, shard) in shards {
+            let open_file: &seismic_io::OpenFile = (**shard.source).as_ref();
+            let shard_source = shard.source.clone();
+            let mode = Self::resolve_shard_mode(
+                open_file,
+                &shard.ranges,
+                shard.has_mappable,
+                shard.has_staged,
+                backend,
+                page,
+                max_alloc,
+                |file, file_size| Self::open_whole_file_region(device, file, file_size),
+                || {
+                    crate::mesh::BoundSourceReader::open(
+                        shard_source.clone(),
+                        seismic_io::CachePolicy::Cached,
+                    )
+                },
+            );
+            modes.insert(
+                key,
+                FileImportEntry {
+                    _source: shard.source.clone(),
+                    mode,
+                },
+            );
+        }
+        Self { modes }
+    }
+
+    #[cfg(unix)]
+    fn open_whole_file_region(
+        device: &Device,
+        open_file: &seismic_io::OpenFile,
+        file_size: u64,
+    ) -> Result<seismic::ReadOnlyMappedRegion, String> {
+        let mapped = Arc::new(
+            MappedFile::open(open_file.file(), file_size).map_err(|error| error.to_string())?,
+        );
+        // On CPU, touching an unpopulated multi-GB mmap across worker threads
+        // triggers sequential minor/major page faults and mmap_lock contention
+        // (e.g. 1.69 s -> 6.89 s on Linux). Advise sequential + willneed (and
+        // MADV_POPULATE_READ on Linux 5.14+ to prefault PTEs in bulk) so CPU
+        // WholeFileMapped runs at true warm mmap floor.
+        if device.backend() == seismic::BackendName::Cpu {
+            unsafe {
+                let ptr = mapped.pointer.as_ptr().cast::<libc::c_void>();
+                let _ = libc::madvise(ptr, mapped.len, libc::MADV_SEQUENTIAL);
+                let _ = libc::madvise(ptr, mapped.len, libc::MADV_WILLNEED);
+                #[cfg(target_os = "linux")]
+                {
+                    // `MADV_POPULATE_READ` (Linux 5.14+ UAPI constant 22); older
+                    // kernels harmlessly return EINVAL which is ignored.
+                    const MADV_POPULATE_READ: libc::c_int = 22;
+                    let _ = libc::madvise(ptr, mapped.len, MADV_POPULATE_READ);
+                }
+            }
+        }
+        // SAFETY: `mapped` owns a read-only `MAP_SHARED` file mapping of
+        // `mapped.len` page-aligned bytes; passing `mapped.clone()` as `owner`
+        // keeps the mapping live until Metal's `MTLBuffer` deallocator runs.
+        let host_region =
+            unsafe { seismic::HostRegion::new(mapped.pointer, mapped.len, mapped.clone()) };
+        seismic::ReadOnlyMappedRegion::new(device, host_region).map_err(|error| error.to_string())
+    }
+
+    #[cfg(not(unix))]
+    fn open_whole_file_region(
+        _device: &Device,
+        _open_file: &seismic_io::OpenFile,
+        _file_size: u64,
+    ) -> Result<seismic::ReadOnlyMappedRegion, String> {
+        Err("whole-file mmap requires unix".into())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_shard_mode(
+        open_file: &seismic_io::OpenFile,
+        ranges: &[(u64, u64)],
+        has_mappable: bool,
+        has_staged: bool,
+        backend: seismic::BackendName,
+        page: Option<usize>,
+        max_alloc: u64,
+        open_region: impl FnOnce(&seismic_io::OpenFile, u64) -> Result<seismic::ReadOnlyMappedRegion, String>,
+        open_cached_reader: impl Fn() -> Result<crate::mesh::BoundSourceReader, seismic_io::Error>,
+    ) -> FileImportMode {
+        let file_size = open_file.size();
+        let residency = match open_file.cache_residency(ranges) {
+            Ok(residency) => residency,
+            Err(error) => {
+                tracing::warn!(
+                    path = %open_file.path().display(),
+                    error = %error,
+                    "page-cache residency probe failed; falling back to uncached streaming"
+                );
+                seismic_io::CacheResidency::Unknown
+            }
+        };
+        let mapped_len = page
+            .and_then(|page| aligned_mapping_len(file_size, page))
+            .map(|len| len as u64);
+        let policy = select_file_import_policy(
+            backend,
+            residency,
+            has_mappable,
+            mapped_len,
+            max_alloc,
+        );
+        match policy {
+            FileImportPolicy::WholeFileMapped => match open_region(open_file, file_size) {
+                Ok(region) => {
+                    let staged_reader = if has_staged {
+                        match open_cached_reader() {
+                            Ok(reader) => Some(reader),
+                            Err(error) => {
+                                tracing::warn!(
+                                    path = %open_file.path().display(),
+                                    error = %error,
+                                    "cached reader for staged neighbors failed; neighbors will stream uncached"
+                                );
+                                None
+                            }
+                        }
+                    } else {
+                        None
+                    };
+                    FileImportMode::WholeFileMapped {
+                        region,
+                        file_size,
+                        staged_reader,
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        path = %open_file.path().display(),
+                        error = %error,
+                        "whole-file read-only mapping failed; falling back to cached/streaming reads"
+                    );
+                    match open_cached_reader() {
+                        Ok(reader) => FileImportMode::CachedReader(reader),
+                        Err(reader_error) => {
+                            tracing::warn!(
+                                path = %open_file.path().display(),
+                                error = %reader_error,
+                                "cached reader fallback failed; falling back to uncached streaming"
+                            );
+                            FileImportMode::UncachedStreaming
+                        }
+                    }
+                }
+            },
+            FileImportPolicy::CachedReader => match open_cached_reader() {
+                Ok(reader) => FileImportMode::CachedReader(reader),
+                Err(error) => {
+                    tracing::warn!(
+                        path = %open_file.path().display(),
+                        error = %error,
+                        "cached reader setup failed; falling back to uncached streaming"
+                    );
+                    FileImportMode::UncachedStreaming
+                }
+            },
+            FileImportPolicy::UncachedStreaming => FileImportMode::UncachedStreaming,
+        }
+    }
+
+    fn has_whole_file_mapping(&self, file: *const FileSource) -> bool {
+        matches!(
+            self.modes.get(&file).map(|entry| &entry.mode),
+            Some(FileImportMode::WholeFileMapped { .. })
+        )
+    }
+
+    fn cached_reader(&self, file: *const FileSource) -> Option<&crate::mesh::BoundSourceReader> {
+        match self.modes.get(&file).map(|entry| &entry.mode) {
+            Some(FileImportMode::CachedReader(reader)) => Some(reader),
+            Some(FileImportMode::WholeFileMapped { staged_reader, .. }) => staged_reader.as_ref(),
+            _ => None,
+        }
+    }
+
+    /// Slice a zero-copy tensor view for `(plan, stored)` when its file is
+    /// whole-file mapped and the tensor's layout/alignment permit direct
+    /// zero-copy access.
+    fn mapped_tensor(
+        &self,
+        plan: &WeightPlan,
+        stored: &Stored,
+    ) -> Result<Option<Tensor>, WeightImportError> {
+        let (source, offset, _) = stored.file_range();
+        let Some(FileImportMode::WholeFileMapped {
+            region, file_size, ..
+        }) = self.modes.get(&Arc::as_ptr(source)).map(|entry| &entry.mode)
+        else {
+            return Ok(None);
+        };
+        if !can_slice_mapped_source(plan, stored, offset, *file_size) {
+            return Ok(None);
+        }
+        let extents = crate::resources::source_extents(plan)
+            .map_err(|error| WeightImportError::of_allocation(seismic::Contract::DeviceOnly, error))?;
+        let tensor = region
+            .tensor(plan.upload, &extents, offset)
+            .map_err(|error| WeightImportError::allocating(seismic::Contract::DeviceOnly, &error))?;
+        Ok(Some(tensor))
+    }
+}
+
+impl crate::mesh::SourceReaders for ImportFileAccess {
+    fn bound_reader_for(&self, source: &FileSource) -> Option<&crate::mesh::BoundSourceReader> {
+        self.cached_reader(source as *const FileSource)
+    }
+}
+
+/// One submitted import batch executing on the device while the host prepares
+/// and reads the next batch into the other half of the upload window.
+struct InFlightImportBatch {
+    completion: seismic::NativeTensorBatchCompletion,
+    pending: Vec<(
+        ResidencyKey,
+        WeightDescriptor,
+        Option<Tensor>,
+        ValidatedImportLaunch,
+    )>,
+    staged_bytes: u64,
+    trace: Option<(usize, Vec<(String, String, u64)>, seismic::SubmissionTrace)>,
 }
 
 /// Coarse host costs of the most recent batched component import. The caller
@@ -848,18 +1391,25 @@ struct Imported {
 /// reads its own bytes from it after the store is gone
 /// ([`crate::ResidentTarget`]).
 #[derive(Clone, Default)]
-pub(crate) struct Imports(Rc<RefCell<HashMap<ResidencyKey, Imported>>>);
+pub(crate) struct Imports(Arc<std::sync::Mutex<HashMap<ResidencyKey, Imported>>>);
 
 impl Imports {
     fn get(&self, key: &ResidencyKey) -> Option<ResidentWeight> {
-        self.0.borrow().get(key).map(|imported| imported.weight.clone())
+        self.0
+            .lock()
+            .expect("residency imports lock is never poisoned")
+            .get(key)
+            .map(|imported| imported.weight.clone())
     }
 
     /// Cache `weight`, `importer`'s import: its bytes as imported.
     fn insert(&self, key: ResidencyKey, weight: ResidentWeight, importer: Importer) -> u64 {
         let bytes = weight.storage_bytes();
         let stagings = weight.table.staging_bytes();
-        self.0.borrow_mut().insert(key, Imported { weight, importer, stagings });
+        self.0
+            .lock()
+            .expect("residency imports lock is never poisoned")
+            .insert(key, Imported { weight, importer, stagings });
         bytes
     }
 
@@ -868,7 +1418,8 @@ impl Imports {
     /// partial set, which this still counts exactly.
     pub(crate) fn bytes(&self, importer: Importer) -> Result<u64, &'static str> {
         self.0
-            .borrow()
+            .lock()
+            .expect("residency imports lock is never poisoned")
             .values()
             .filter(|imported| imported.importer == importer)
             .try_fold(0u64, |bytes, imported| {
@@ -881,7 +1432,10 @@ impl Imports {
     /// Drop `importer`'s imports; every other importer's stay resident with
     /// their storage identity.
     fn release(&self, importer: Importer) {
-        self.0.borrow_mut().retain(|_, imported| imported.importer != importer);
+        self.0
+            .lock()
+            .expect("residency imports lock is never poisoned")
+            .retain(|_, imported| imported.importer != importer);
     }
 
     /// Snapshot all `ResidentTable::Whole` weights owned by `importer` into
@@ -892,7 +1446,10 @@ impl Imports {
         &self,
         importer: Importer,
     ) -> Result<Option<(Vec<(ResidencyKey, ParkedWeight)>, u64)>, crate::ResidencyError> {
-        let map = self.0.borrow();
+        let map = self
+            .0
+            .lock()
+            .expect("residency imports lock is never poisoned");
         let mut weights = Vec::new();
         let mut total_bytes: u64 = 0;
         for (key, imported) in map.iter() {
@@ -936,7 +1493,10 @@ impl Imports {
     }
 
     fn len(&self) -> usize {
-        self.0.borrow().len()
+        self.0
+            .lock()
+            .expect("residency imports lock is never poisoned")
+            .len()
     }
 
 }
@@ -1281,7 +1841,7 @@ impl ResidencyStore {
         charges: &seismic::Charges,
         artifact: &GgufArtifact,
         plan: &WeightPlan,
-    ) -> Result<Rc<DeviceTable>, WeightImportError> {
+    ) -> Result<Arc<DeviceTable>, WeightImportError> {
         let streamed = plan
             .streamed()
             .ok_or_else(|| invalid("a weight held whole has no device table"))?;
@@ -1338,8 +1898,8 @@ impl ResidencyStore {
             None => table.seed(charges),
         }
         .map_err(invalid)?;
-        let table = Rc::new(table);
-        crate::settle::owe(Rc::downgrade(&table));
+        let table = Arc::new(table);
+        crate::settle::owe_shared(Arc::downgrade(&table));
         Ok(table)
     }
 
@@ -1675,6 +2235,17 @@ impl ResidencyStore {
         descriptor: &WeightDescriptor,
         target: DType,
     ) -> Result<ImportPreparation, WeightImportError> {
+        self.prepare_gguf_with_access(charges, artifact, descriptor, target, None)
+    }
+
+    fn prepare_gguf_with_access(
+        &self,
+        charges: &seismic::Charges,
+        artifact: &GgufArtifact,
+        descriptor: &WeightDescriptor,
+        target: DType,
+        file_access: Option<&ImportFileAccess>,
+    ) -> Result<ImportPreparation, WeightImportError> {
         let planned = self
             .execution
             .weights()
@@ -1800,10 +2371,17 @@ impl ResidencyStore {
             }
             return Ok(ImportPreparation::Resident(weight));
         }
-        let tensor = if self.device.backend() == seismic::BackendName::Metal {
-            // SAFETY: the attested import's only result is this tensor. Both
-            // Metal import kernels write every physical byte, including the
-            // packed layout's row and plane padding, before submission returns.
+        let tensor = if import_overwrites_all_bytes(
+            self.device.backend(),
+            planned.resident,
+            &planned.shape,
+        ) {
+            // SAFETY: the attested import's only result is this tensor. On
+            // Metal both import kernels write every physical byte including
+            // packed padding; on other backends `has_zero_canonical_padding`
+            // guarantees zero unpopulated row, column-group, or inter-plane
+            // padding bytes so the import kernel overwrites every byte before
+            // submission returns.
             unsafe { Tensor::uninitialized(charges, planned.resident, &planned.shape) }
         } else {
             Tensor::zeros(charges, planned.resident, &planned.shape)
@@ -1811,17 +2389,31 @@ impl ResidencyStore {
         .map_err(|error| WeightImportError::allocating(seismic::Contract::DeviceOnly, &error))?;
         let destination = ResidentWeightSlot::new(&planned, charges, tensor)
             .map_err(WeightImportError::Invariant)?;
-        let allocate_workspace = |charges: &seismic::Charges| {
-            ResourceAllocator::import_workspace(
+        let workspace = if let Some(mapped) = file_access
+            .map(|access| access.mapped_tensor(&planned, stored))
+            .transpose()?
+            .flatten()
+        {
+            ResourceAllocator::mapped_import_workspace(
                 &self.execution,
                 &planned,
-                charges,
+                &self.device,
                 self.domain.clone(),
+                mapped,
             )
-        };
-        let workspace = match self.upload.borrow_mut().as_mut() {
-            Some(upload) => upload.allocate(&self.device, allocate_workspace),
-            None => allocate_workspace(charges),
+        } else {
+            let allocate_workspace = |charges: &seismic::Charges| {
+                ResourceAllocator::import_workspace(
+                    &self.execution,
+                    &planned,
+                    charges,
+                    self.domain.clone(),
+                )
+            };
+            match self.upload.borrow_mut().as_mut() {
+                Some(upload) => upload.allocate(&self.device, allocate_workspace),
+                None => allocate_workspace(charges),
+            }
         }
         .map_err(|error| WeightImportError::of_allocation(seismic::Contract::DeviceOnly, error))?;
         let launch = ValidatedImportLaunch::new(
@@ -1879,10 +2471,50 @@ impl ResidencyStore {
         Ok(())
     }
 
+    fn finish_in_flight(
+        &mut self,
+        in_flight: InFlightImportBatch,
+        report: &mut ImportReport,
+    ) -> Result<(), WeightImportError> {
+        let waiting = Instant::now();
+        in_flight.completion.wait().map_err(|error| {
+            WeightImportError::Completion(crate::DeviceError::Execution(error.to_string()))
+        })?;
+        report.waiting += waiting.elapsed();
+        if let Some((batch_index, traced_weights, trace)) = in_flight.trace {
+            match trace.collect() {
+                Ok(submissions) => {
+                    report_timed_import(batch_index, &traced_weights, &submissions)
+                }
+                Err(error) => eprintln!("magnitude-engine: import trace failed: {error}"),
+            }
+        }
+        let publishing = Instant::now();
+        for (key, descriptor, scale, launch) in in_flight.pending {
+            let (_, workspace, destination) = launch.into_submission_parts();
+            drop(workspace);
+            let (tensor, bound) = destination.into_parts();
+            self.publish(
+                key,
+                ResidentWeight {
+                    descriptor,
+                    tensor,
+                    scale,
+                    bound,
+                    table: ResidentTable::whole(),
+                },
+            )?;
+        }
+        report.publishing += publishing.elapsed();
+        Ok(())
+    }
+
     /// Import one component in source-file order. Whole adjacent tensors
-    /// share one ordered native submission, their staged sources together
-    /// within the import bound. Semantic
-    /// assembly below then reads the completed weights from the sole cache.
+    /// share one ordered native submission, with Stage 1 (host I/O & batch
+    /// preparation of batch `i+1`) overlapped with Stage 2 (GPU repack of
+    /// batch `i`) while keeping total live staged upload bytes strictly within
+    /// `ImportPlan::peak_bytes()`. Semantic assembly below then reads the
+    /// completed weights from the sole cache.
     fn preload_component(
         &mut self,
         charges: &seismic::Charges,
@@ -1890,7 +2522,7 @@ impl ResidencyStore {
         weights: &[WeightPlan],
         activation: DType,
     ) -> Result<(), WeightImportError> {
-        if self.device.backend() != seismic::BackendName::Metal || weights.is_empty() {
+        if weights.is_empty() {
             return Ok(());
         }
         let ordered: Vec<_> = OrderedImport::of(artifact, weights, activation)?
@@ -1903,105 +2535,166 @@ impl ResidencyStore {
         if ordered.is_empty() {
             return Ok(());
         }
+        // Probe OS page-cache residency once per shard (scoped to imported
+        // resident ranges) and open whole-file read-only Metal mappings (warm
+        // UMA with eligible direct tensors) or cached readers (warm Linux).
+        let file_access = ImportFileAccess::for_items(&self.device, &ordered);
         // The same source bound drives admission and batching. Whole
         // streamed tables, banked expert stacks, and weights already resident
         // from the target never enlarge this bound.
         let imports = ImportPlan::new(ordered.iter().map(|item| &item.plan));
+        let max_window = imports.peak_bytes();
+        // Split the admitted upload window into two halves so batch `i` (on
+        // GPU) and batch `i+1` (staging I/O) overlap without ever exceeding
+        // `max_window`.
+        let pipeline_target = (max_window / 2).max(1);
         let mut report = ImportReport::default();
         // Measurement only: timed Metal encoders change the device path, so
         // these numbers attribute work but are not production load timings.
         let trace_batch = std::env::var("MAGNITUDE_TRACE_IMPORT_BATCH")
             .ok()
             .and_then(|value| value.parse::<usize>().ok());
+        let mut in_flight: Option<InFlightImportBatch> = None;
         let mut first = 0;
-        while first < ordered.len() {
-            let batch_len = imports
-                .batch(ordered[first..].iter().map(|item| (item.file(), item.plan.source_bytes)))
-                .expect("the remaining import sources are nonempty");
-            let last = first + batch_len;
-            report.batches += 1;
-            let mut batch = NativeTensorBatch::new(charges);
-            let mut pending = Vec::new();
-            let mut traced_weights = Vec::new();
-            let preparing = Instant::now();
-            for item in &ordered[first..last] {
-                match self.prepare_gguf(charges, artifact, &item.plan.descriptor, item.target)? {
-                    ImportPreparation::Resident(_) => {}
-                    ImportPreparation::Pending {
-                        key,
-                        descriptor,
-                        scale,
-                        launch,
-                        program,
-                    } => {
-                        let launch = program
-                            .enqueue(&mut batch, launch)
-                            .map_err(|(error, _)| WeightImportError::Submit(error))?;
-                        if trace_batch == Some(report.batches - 1) {
-                            traced_weights.push((
-                                item.plan.descriptor.name.clone(),
-                                item.plan.source.name().to_owned(),
-                                item.plan.source_bytes,
-                            ));
-                        }
-                        pending.push((key, descriptor, scale, launch));
-                    }
-                }
-            }
-            report.preparing += preparing.elapsed();
-            if !pending.is_empty() {
-                report.weights += pending.len();
-                let trace = if trace_batch == Some(report.batches - 1) {
-                    match self.device.trace_submissions(TraceDetail::Launches) {
-                        Ok(trace) => Some(trace),
-                        Err(error) => {
-                            eprintln!("magnitude-engine: import trace unavailable: {error}");
-                            None
-                        }
-                    }
+
+        let result: Result<(), WeightImportError> = (|| {
+            while first < ordered.len() {
+                let batch_index = report.batches;
+                let tracing_this_batch = trace_batch == Some(batch_index);
+                let first_staged = if ordered[first].mappable
+                    && file_access.has_whole_file_mapping(ordered[first].file())
+                {
+                    0
                 } else {
-                    None
+                    ordered[first].plan.source_bytes
                 };
-                let submitting = Instant::now();
-                let completion = batch.submit().map_err(|error| {
-                    WeightImportError::Submit(SubmitError::Device(crate::DeviceError::Execution(
-                        error.to_string(),
-                    )))
-                })?;
-                report.submitting += submitting.elapsed();
-                let waiting = Instant::now();
-                completion.wait().map_err(|error| {
-                    WeightImportError::Completion(crate::DeviceError::Execution(error.to_string()))
-                })?;
-                report.waiting += waiting.elapsed();
-                if let Some(trace) = trace {
-                    match trace.collect() {
-                        Ok(submissions) => {
-                            report_timed_import(report.batches - 1, &traced_weights, &submissions)
-                        }
-                        Err(error) => eprintln!("magnitude-engine: import trace failed: {error}"),
+                // If the next weight cannot coexist with the in-flight batch's
+                // staged upload workspaces (or we are tracing this batch in
+                // isolation), drain `in_flight` first to free its upload bytes.
+                if let Some(active) = &in_flight {
+                    if tracing_this_batch
+                        || active.staged_bytes.saturating_add(first_staged) > max_window
+                    {
+                        let active = in_flight.take().expect("checked Some");
+                        self.finish_in_flight(active, &mut report)?;
                     }
                 }
-                let publishing = Instant::now();
-                for (key, descriptor, scale, launch) in pending {
-                    let (_, workspace, destination) = launch.into_submission_parts();
-                    drop(workspace);
-                    let (tensor, bound) = destination.into_parts();
-                    self.publish(
-                        key,
-                        ResidentWeight {
+                let in_flight_staged = in_flight.as_ref().map_or(0, |active| active.staged_bytes);
+                let remaining_window = max_window.saturating_sub(in_flight_staged);
+                let staged_cap = remaining_window.min(pipeline_target);
+                let batch_len = imports
+                    .batch_within(
+                        ordered[first..].iter().map(|item| {
+                            let staged = if item.mappable
+                                && file_access.has_whole_file_mapping(item.file())
+                            {
+                                0
+                            } else {
+                                item.plan.source_bytes
+                            };
+                            (item.file(), staged, item.plan.source_bytes)
+                        }),
+                        staged_cap,
+                        max_window,
+                    )
+                    .expect("the remaining import sources are nonempty");
+                let last = first + batch_len;
+                report.batches += 1;
+                let mut batch = NativeTensorBatch::new(charges);
+                let mut pending = Vec::new();
+                let mut traced_weights = Vec::new();
+                let mut batch_staged_bytes = 0u64;
+                // Stage 1: prepare workspaces & fill staged sources (CPU / I/O)
+                // while `in_flight` (batch `i-1`) runs on the device.
+                let preparing = Instant::now();
+                for item in &ordered[first..last] {
+                    match self.prepare_gguf_with_access(
+                        charges,
+                        artifact,
+                        &item.plan.descriptor,
+                        item.target,
+                        Some(&file_access),
+                    )? {
+                        ImportPreparation::Resident(_) => {}
+                        ImportPreparation::Pending {
+                            key,
                             descriptor,
-                            tensor,
                             scale,
-                            bound,
-                            table: ResidentTable::whole(),
-                        },
-                    )?;
+                            launch,
+                            program,
+                        } => {
+                            let launch = program
+                                .enqueue_with_readers(&mut batch, launch, &file_access)
+                                .map_err(|(error, _)| WeightImportError::Submit(error))?;
+                            batch_staged_bytes =
+                                batch_staged_bytes.saturating_add(launch.staged_bytes());
+                            if tracing_this_batch {
+                                traced_weights.push((
+                                    item.plan.descriptor.name.clone(),
+                                    item.plan.source.name().to_owned(),
+                                    item.plan.source_bytes,
+                                ));
+                            }
+                            pending.push((key, descriptor, scale, launch));
+                        }
+                    }
                 }
-                report.publishing += publishing.elapsed();
+                report.preparing += preparing.elapsed();
+                if !pending.is_empty() {
+                    report.weights += pending.len();
+                    let trace = if tracing_this_batch {
+                        match self.device.trace_submissions(TraceDetail::Launches) {
+                            Ok(trace) => Some((batch_index, traced_weights, trace)),
+                            Err(error) => {
+                                eprintln!(
+                                    "magnitude-engine: import trace unavailable: {error}"
+                                );
+                                None
+                            }
+                        }
+                    } else {
+                        None
+                    };
+                    // Stage 2: submit batch `i` immediately so the device stays
+                    // fed with zero bubble, then wait on & retire batch `i-1`
+                    // (releasing its upload workspaces before batch `i+1`).
+                    let submitting = Instant::now();
+                    let completion = batch.submit().map_err(|error| {
+                        WeightImportError::Submit(SubmitError::Device(
+                            crate::DeviceError::Execution(error.to_string()),
+                        ))
+                    })?;
+                    report.submitting += submitting.elapsed();
+                    let prev = in_flight.replace(InFlightImportBatch {
+                        completion,
+                        pending,
+                        staged_bytes: batch_staged_bytes,
+                        trace,
+                    });
+                    if let Some(prev) = prev {
+                        self.finish_in_flight(prev, &mut report)?;
+                    }
+                    if tracing_this_batch {
+                        if let Some(traced) = in_flight.take() {
+                            self.finish_in_flight(traced, &mut report)?;
+                        }
+                    }
+                }
+                first = last;
             }
-            first = last;
+            if let Some(active) = in_flight.take() {
+                self.finish_in_flight(active, &mut report)?;
+            }
+            Ok(())
+        })();
+
+        // Ensure no submitted batch is abandoned if a later batch fails.
+        if result.is_err() {
+            if let Some(active) = in_flight.take() {
+                let _ = active.completion.wait();
+            }
         }
+        result?;
         self.import_report = report;
         Ok(())
     }
@@ -2851,6 +3544,23 @@ fn validate_dense(stored: &StoredTensor) -> Result<usize, WeightImportError> {
     Ok(count)
 }
 
+/// Whether the attested weight import kernel (`import_dense` or `repack_weight`)
+/// is provably guaranteed to overwrite every physical byte of a canonical
+/// destination allocation of `(resident, shape)` on `backend`, making
+/// `Tensor::uninitialized` sound without a redundant `Tensor::zeros` memset.
+pub(crate) fn import_overwrites_all_bytes(
+    backend: seismic::BackendName,
+    resident: Element,
+    shape: &[u64],
+) -> bool {
+    if backend == seismic::BackendName::Metal {
+        // Both Metal import kernels explicitly write every physical byte,
+        // including packed row and plane padding.
+        return true;
+    }
+    resident.has_zero_canonical_padding(shape)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3372,5 +4082,666 @@ mod tests {
             .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
             .collect();
         assert_eq!(down_decoded, vec![1.0, 2.0, 3.0, 4.0]);
+    }
+
+    #[test]
+    fn import_overwrites_all_bytes_guards_padding_across_backends() {
+        use seismic::{BackendName, Element, Layout};
+
+        // Dense elements have zero padding on every backend.
+        for backend in [
+            BackendName::Metal,
+            BackendName::Cuda,
+            BackendName::Vulkan,
+            BackendName::Cpu,
+        ] {
+            assert!(import_overwrites_all_bytes(backend, Element::bf16(), &[1, 17, 33]));
+            assert!(import_overwrites_all_bytes(backend, Element::f32(), &[4, 128, 256]));
+        }
+
+        // Packed row layouts: aligned shapes have zero padding and skip Tensor::zeros.
+        let q4k_mma16 = Element::stored("q4k", Layout::Mma16).unwrap();
+        let q4k_rows8 = Element::stored("q4k", Layout::Rows8).unwrap();
+        let q4k_rows16 = Element::stored("q4k", Layout::Rows16).unwrap();
+        assert!(import_overwrites_all_bytes(BackendName::Cuda, q4k_mma16, &[1, 256, 4096]));
+        assert!(import_overwrites_all_bytes(BackendName::Cpu, q4k_rows8, &[1, 256, 4096]));
+        assert!(import_overwrites_all_bytes(BackendName::Vulkan, q4k_rows16, &[1, 256, 4096]));
+
+        // Unaligned row count (N=17) leaves unpopulated rows in tiled storage on non-Metal,
+        // so EP3 falls back safely to Tensor::zeros while Metal still overwrites every byte.
+        assert!(!import_overwrites_all_bytes(BackendName::Cuda, q4k_mma16, &[1, 17, 4096]));
+        assert!(!import_overwrites_all_bytes(BackendName::Cpu, q4k_rows8, &[1, 17, 4096]));
+        assert!(import_overwrites_all_bytes(BackendName::Metal, q4k_mma16, &[1, 17, 4096]));
+    }
+
+    #[test]
+    fn whole_file_mmap_alignment_offset_slicing_and_safe_drop_order() {
+        // 16 KiB Apple Silicon & 4 KiB Linux page alignment rounding edge cases.
+        assert_eq!(aligned_mapping_len(0, 16384), None);
+        assert_eq!(aligned_mapping_len(1, 0), None);
+        assert_eq!(aligned_mapping_len(1, 16384), Some(16384));
+        assert_eq!(aligned_mapping_len(16384, 16384), Some(16384));
+        assert_eq!(aligned_mapping_len(16385, 16384), Some(32768));
+        assert_eq!(aligned_mapping_len(4097, 4096), Some(8192));
+
+        #[cfg(unix)]
+        {
+            use std::io::Write;
+            let page = host_page_size().expect("host page size");
+            // Non-page-aligned file size spanning more than one host page.
+            let file_size = page + 4096 + 123;
+            let offset_a: u64 = 64;
+            let offset_b: u64 = page as u64 + 32;
+            let payload_a: [f32; 4] = [1.25, -2.5, 3.75, 4.0];
+            let payload_b: [f32; 4] = [10.5, 20.25, -30.0, 40.75];
+
+            let mut bytes = vec![0u8; file_size];
+            for (i, v) in payload_a.iter().enumerate() {
+                let at = offset_a as usize + i * 4;
+                bytes[at..at + 4].copy_from_slice(&v.to_le_bytes());
+            }
+            for (i, v) in payload_b.iter().enumerate() {
+                let at = offset_b as usize + i * 4;
+                bytes[at..at + 4].copy_from_slice(&v.to_le_bytes());
+            }
+
+            let path = std::env::temp_dir().join(format!(
+                "magnitude-whole-file-mmap-test-{}.bin",
+                std::process::id()
+            ));
+            {
+                let mut f = std::fs::File::create(&path).expect("create temp file");
+                f.write_all(&bytes).expect("write temp file");
+                f.sync_all().expect("sync temp file");
+            }
+            let open_file = seismic_io::OpenFile::open(&path).expect("open temp file");
+            let mapped = Arc::new(
+                MappedFile::open(open_file.file(), open_file.size()).expect("mmap file"),
+            );
+            assert_eq!(mapped.len % page, 0);
+            assert!(mapped.len >= file_size);
+            let weak = Arc::downgrade(&mapped);
+
+            let catalog = seismic::Devices::discover(&[]).expect("discover devices");
+            // Prefer Metal on Apple Silicon so this exercises `newBufferWithBytesNoCopy`;
+            // fall back to CPU where Metal is unavailable.
+            let device = crate::test_support::open_backend(&catalog, seismic::BackendName::Metal)
+                .or_else(|_| crate::test_support::open_backend(&catalog, seismic::BackendName::Cpu))
+                .expect("open Metal or CPU device");
+
+            let host_region = unsafe {
+                seismic::HostRegion::new(mapped.pointer, mapped.len, mapped.clone())
+            };
+            let region = seismic::ReadOnlyMappedRegion::new(&device, host_region)
+                .expect("wrap read-only whole-file mapping");
+            // Drop our direct Arc<MappedFile>; the device region must keep it alive.
+            drop(mapped);
+            assert!(
+                weak.upgrade().is_some(),
+                "ReadOnlyMappedRegion must retain MappedFile owner"
+            );
+
+            // Unaligned offset (65 % 4 != 0 for F32) is rejected cleanly.
+            assert!(!seismic::ReadOnlyMappedRegion::keeps_alignment(
+                Element::f32(),
+                &[4],
+                65
+            )
+            .unwrap());
+            assert!(region.tensor(Element::f32(), &[4], 65).is_err());
+
+            // Aligned slices at non-zero offsets across page boundaries succeed.
+            assert!(seismic::ReadOnlyMappedRegion::keeps_alignment(
+                Element::f32(),
+                &[4],
+                offset_a
+            )
+            .unwrap());
+            assert!(seismic::ReadOnlyMappedRegion::keeps_alignment(
+                Element::f32(),
+                &[4],
+                offset_b
+            )
+            .unwrap());
+            let view_a = region
+                .tensor(Element::f32(), &[4], offset_a)
+                .expect("slice view A");
+            let view_b = region
+                .tensor(Element::f32(), &[4], offset_b)
+                .expect("slice view B");
+
+            // Drop the region handle while sliced Tensor views are still alive:
+            // `MappedFile` must remain mapped until the last view drops!
+            drop(region);
+            assert!(
+                weak.upgrade().is_some(),
+                "sliced tensor views must keep MappedFile alive after ReadOnlyMappedRegion drops"
+            );
+
+            let out_a = view_a.read_to_host().expect("read view A");
+            let out_b = view_b.read_to_host().expect("read view B");
+            let expected_a: Vec<u8> = payload_a.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let expected_b: Vec<u8> = payload_b.iter().flat_map(|v| v.to_le_bytes()).collect();
+            assert_eq!(out_a, expected_a);
+            assert_eq!(out_b, expected_b);
+
+            drop(view_a);
+            assert!(
+                weak.upgrade().is_some(),
+                "second view still retains MappedFile"
+            );
+            drop(view_b);
+            assert!(
+                weak.upgrade().is_none(),
+                "MappedFile must be unmapped once the final view drops"
+            );
+
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+
+    #[test]
+    fn mincore_warm_vs_cold_reader_policy_selection() {
+        use seismic::BackendName;
+        use seismic_io::{CachePolicy, CacheResidency, is_warm_cache};
+
+        // Threshold boundary checks (`>= 80%` resident pages, non-empty).
+        assert!(!is_warm_cache(0, 0));
+        assert!(!is_warm_cache(0, 100));
+        assert!(!is_warm_cache(79, 100));
+        assert!(is_warm_cache(80, 100));
+        assert!(is_warm_cache(100, 100));
+        assert!(!is_warm_cache(3, 5));
+        assert!(is_warm_cache(4, 5));
+
+        assert_eq!(CachePolicy::for_resident_load(79, 100), CachePolicy::Uncached);
+        assert_eq!(CachePolicy::for_resident_load(80, 100), CachePolicy::Cached);
+
+        // `CacheResidency::Unknown` (e.g. Linux non-owned RO file where mincore
+        // is untrustworthy) must never be treated as warm.
+        assert!(!CacheResidency::Unknown.is_warm());
+        assert_eq!(
+            CacheResidency::Unknown.resident_load_policy(),
+            CachePolicy::Uncached
+        );
+        let warm = CacheResidency::Known { cached: 80, total: 100 };
+        let cold = CacheResidency::Known { cached: 79, total: 100 };
+
+        let max_alloc = 16u64 << 30;
+        let file_4g = Some(4u64 << 30);
+        let file_24g = Some(24u64 << 30);
+
+        // Warm Metal UMA and host-addressable CPU with eligible mappable
+        // tensors within `max_allocation_bytes` -> whole-file mmap (with
+        // MADV_SEQUENTIAL + MADV_WILLNEED + MADV_POPULATE_READ on Linux CPU).
+        for backend in [BackendName::Metal, BackendName::Cpu] {
+            assert_eq!(
+                select_file_import_policy(backend, warm, true, file_4g, max_alloc),
+                FileImportPolicy::WholeFileMapped
+            );
+            // With NO eligible mappable tensors -> never allocate an unused
+            // mapping; use CachedReader directly.
+            assert_eq!(
+                select_file_import_policy(backend, warm, false, file_4g, max_alloc),
+                FileImportPolicy::CachedReader
+            );
+            // Exceeding `max_allocation_bytes` -> cached reader fallback.
+            assert_eq!(
+                select_file_import_policy(backend, warm, true, file_24g, max_alloc),
+                FileImportPolicy::CachedReader
+            );
+        }
+        // Discrete GPU backends (CUDA, Vulkan) -> cached reader
+        // (`Through::Cache`), bypassing `O_DIRECT`.
+        for backend in [BackendName::Cuda, BackendName::Vulkan] {
+            assert_eq!(
+                select_file_import_policy(backend, warm, true, file_4g, max_alloc),
+                FileImportPolicy::CachedReader
+            );
+        }
+        // Cold or `Unknown` residency stays on uncached streaming across every backend.
+        for residency in [cold, CacheResidency::Unknown] {
+            for backend in [
+                BackendName::Metal,
+                BackendName::Cuda,
+                BackendName::Vulkan,
+                BackendName::Cpu,
+            ] {
+                assert_eq!(
+                    select_file_import_policy(backend, residency, true, file_4g, max_alloc),
+                    FileImportPolicy::UncachedStreaming
+                );
+            }
+        }
+
+        #[cfg(unix)]
+        {
+            use std::io::{Read, Seek, SeekFrom, Write};
+            let page = host_page_size().expect("host page size");
+            let path = std::env::temp_dir().join(format!(
+                "magnitude-mincore-warm-policy-test-{}.bin",
+                std::process::id()
+            ));
+            let data = vec![0x5Au8; page * 8];
+            {
+                let mut f = std::fs::File::create(&path).expect("create temp file");
+                f.write_all(&data).expect("write temp file");
+                f.sync_all().expect("sync temp file");
+            }
+            // Read the file sequentially to fault all pages into the OS page cache.
+            {
+                let mut f = std::fs::File::open(&path).expect("open temp file");
+                let mut sink = Vec::new();
+                f.read_to_end(&mut sink).expect("read temp file");
+                assert_eq!(sink.len(), data.len());
+            }
+            let open_file = seismic_io::OpenFile::open(&path).expect("OpenFile::open");
+            let (cached, total) = open_file
+                .cached_pages(0, open_file.size())
+                .expect("cached_pages");
+            assert_eq!(total, 8);
+            assert!(
+                open_file.is_warm().expect("is_warm"),
+                "recently read file should be warm in OS page cache ({cached}/{total})"
+            );
+            // After explicit cache eviction, `mincore` reports cold (< 80%).
+            let reader = seismic_io::Reader::of(&open_file, CachePolicy::Uncached)
+                .expect("open uncached reader");
+            reader.evict_cached().expect("evict_cached");
+            let (cached_after, total_after) = open_file
+                .cached_pages(0, open_file.size())
+                .expect("cached_pages after evict");
+            assert_eq!(total_after, 8);
+            assert!(
+                !open_file.is_warm().expect("is_warm after evict"),
+                "evicted file should be cold ({cached_after}/{total_after})"
+            );
+
+            // Range-scoped probing: fault ONLY the first 2 pages back into cache.
+            // The whole 8-page shard is still cold (2/8 = 25%), but the requested
+            // 2-page resident range is warm (2/2 = 100%)!
+            {
+                let mut f = std::fs::File::open(&path).expect("open temp file");
+                f.seek(SeekFrom::Start(0)).expect("seek");
+                let mut prefix = vec![0u8; page * 2];
+                f.read_exact(&mut prefix).expect("read first 2 pages");
+            }
+            let prefix_residency = open_file
+                .cache_residency(&[(0, (page * 2) as u64)])
+                .expect("range-scoped cache_residency");
+            assert!(
+                prefix_residency.is_warm(),
+                "requested resident range should be warm ({prefix_residency:?})"
+            );
+            let tail_residency = open_file
+                .cache_residency(&[((page * 4) as u64, (page * 4) as u64)])
+                .expect("tail cache_residency");
+            assert!(
+                !tail_residency.is_warm(),
+                "untouched tail range should remain cold ({tail_residency:?})"
+            );
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn optional_file_access_fallbacks_and_staged_neighbor_slice_reader() {
+        use seismic::BackendName;
+        use seismic_io::CachePolicy;
+        use std::io::{Read, Write};
+
+        let page = host_page_size().expect("host page size");
+        let path = std::env::temp_dir().join(format!(
+            "magnitude-import-access-fallback-test-{}.bin",
+            std::process::id()
+        ));
+        let mut bytes = vec![0u8; page * 2];
+        // Write 8 f32 rows (4 cols each -> 8 * 4 * 4 = 128 bytes) at offset 64.
+        let offset = 64u64;
+        for row in 0..8u32 {
+            for col in 0..4u32 {
+                let val = (row * 10 + col) as f32;
+                let at = offset as usize + ((row * 4 + col) as usize) * 4;
+                bytes[at..at + 4].copy_from_slice(&val.to_le_bytes());
+            }
+        }
+        {
+            let mut f = std::fs::File::create(&path).expect("create temp file");
+            f.write_all(&bytes).expect("write temp file");
+            f.sync_all().expect("sync temp file");
+        }
+        // Warm the file in page cache.
+        {
+            let mut f = std::fs::File::open(&path).expect("open temp file");
+            let mut sink = Vec::new();
+            f.read_to_end(&mut sink).expect("read temp file");
+        }
+        let open_file = seismic_io::OpenFile::open(&path).expect("OpenFile::open");
+        let ranges = [(0u64, open_file.size())];
+        let max_alloc = 16u64 << 30;
+
+        // 1. Ineligible shard (`has_mappable = false`) on warm Metal must NEVER
+        //    call `open_region`; it goes straight to `CachedReader`.
+        let file_source_for_modes = Arc::new(FileSource::open(&path).expect("FileSource::open"));
+        let mut region_called = false;
+        let mode_ineligible = ImportFileAccess::resolve_shard_mode(
+            &open_file,
+            &ranges,
+            false,
+            true,
+            BackendName::Metal,
+            Some(page),
+            max_alloc,
+            |_, _| {
+                region_called = true;
+                Err("should not be called".into())
+            },
+            || crate::mesh::BoundSourceReader::open(file_source_for_modes.clone(), CachePolicy::Cached),
+        );
+        assert!(!region_called, "ineligible shard must not attempt whole-file mmap");
+        assert!(matches!(mode_ineligible, FileImportMode::CachedReader(_)));
+
+        // 2. Failing `open_region` on warm Metal degrades non-fatally to `CachedReader`.
+        let mode_region_fail = ImportFileAccess::resolve_shard_mode(
+            &open_file,
+            &ranges,
+            true,
+            false,
+            BackendName::Metal,
+            Some(page),
+            max_alloc,
+            |_, _| Err("simulated mmap/Metal refusal".into()),
+            || crate::mesh::BoundSourceReader::open(file_source_for_modes.clone(), CachePolicy::Cached),
+        );
+        assert!(matches!(mode_region_fail, FileImportMode::CachedReader(_)));
+
+        // 3. Failing BOTH `open_region` and `open_cached_reader` degrades non-fatally
+        //    to `UncachedStreaming`.
+        let mode_both_fail = ImportFileAccess::resolve_shard_mode(
+            &open_file,
+            &ranges,
+            true,
+            false,
+            BackendName::Metal,
+            Some(page),
+            max_alloc,
+            |_, _| Err("simulated mmap failure".into()),
+            || Err(seismic_io::Error::Invalid("simulated reader failure".into())),
+        );
+        assert!(matches!(mode_both_fail, FileImportMode::UncachedStreaming));
+
+        // 4. Successful `WholeFileMapped` with `has_staged = true` also carries a
+        //    `staged_reader` so staged neighbors and slices share the cached reader.
+        let catalog = seismic::Devices::discover(&[]).expect("discover devices");
+        let device = crate::test_support::open_backend(&catalog, BackendName::Metal)
+            .or_else(|_| crate::test_support::open_backend(&catalog, BackendName::Cpu))
+            .expect("open Metal or CPU device");
+        let file_source = Arc::new(FileSource::open(&path).expect("FileSource::open"));
+        let mode_with_neighbors = ImportFileAccess::resolve_shard_mode(
+            (*file_source).as_ref(),
+            &ranges,
+            true,
+            true,
+            BackendName::Metal,
+            Some(page),
+            max_alloc,
+            |file, size| ImportFileAccess::open_whole_file_region(&device, file, size),
+            || crate::mesh::BoundSourceReader::open(file_source.clone(), CachePolicy::Cached),
+        );
+        assert!(
+            matches!(
+                &mode_with_neighbors,
+                FileImportMode::WholeFileMapped {
+                    staged_reader: Some(_),
+                    ..
+                }
+            ),
+            "expected WholeFileMapped with staged_reader"
+        );
+        let mut access_modes = HashMap::new();
+        access_modes.insert(
+            Arc::as_ptr(&file_source),
+            FileImportEntry {
+                _source: file_source.clone(),
+                mode: mode_with_neighbors,
+            },
+        );
+        let file_access = ImportFileAccess {
+            modes: access_modes,
+        };
+
+        // 5. `slice_stored_upload_bytes_with_readers` resolves the source-keyed
+        //    cached reader from `ImportFileAccess` and produces identical bytes
+        //    to `slice_stored_upload_bytes`.
+        let stored = Stored::dense(StoredTensor {
+            source: file_source,
+            offset,
+            nbytes: 8 * 4 * 4,
+            dtype: DType::F32,
+            shape: vec![8, 4],
+        });
+        let slice = crate::mesh::AxisSlice::Rows { start: 2, len: 3 };
+        let via_default = crate::mesh::slice_stored_upload_bytes(&stored, &slice)
+            .expect("slice via default");
+        let via_cached =
+            crate::mesh::slice_stored_upload_bytes_with_readers(&stored, &slice, &file_access)
+                .expect("slice via source-keyed cached reader");
+        assert_eq!(via_cached, via_default);
+        assert_eq!(via_cached.len(), 3 * 4 * 4);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn optional_file_access_fallbacks_cross_shard_grid_and_unregistered_source() {
+        use crate::mesh::{SourceReaderMap, SourceReaders};
+        use magnitude_artifacts::gguf::Encoding;
+        use seismic_io::CachePolicy;
+        use std::cell::RefCell;
+
+        let dir = std::env::temp_dir().join(format!(
+            "magnitude-cross-shard-grid-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let codes_path = dir.join("shard_codes.bin");
+        let grid_path = dir.join("shard_grid.bin");
+
+        // 2x4x4 F8E4M3 codes (32 bytes, 1 byte/elem) with [2, 2] F32 scale grid
+        // (2 batches * 2 * 2 * 4 = 32 bytes) stored on a DIFFERENT shard file.
+        let codes_bytes: Vec<u8> = (0u8..32).map(|i| 0x10u8.wrapping_add(i)).collect();
+        let grid_bytes: Vec<u8> = (0u8..32).map(|i| 0xA0u8.wrapping_add(i)).collect();
+        std::fs::write(&codes_path, &codes_bytes).expect("write codes shard");
+        std::fs::write(&grid_path, &grid_bytes).expect("write grid shard");
+
+        let codes_source = Arc::new(FileSource::open(&codes_path).expect("open codes shard"));
+        let grid_source = Arc::new(FileSource::open(&grid_path).expect("open grid shard"));
+        let stored = Stored::GgmlBlocks {
+            source: codes_source.clone(),
+            offset: 0,
+            nbytes: codes_bytes.len() as u64,
+            shape: vec![2, 4, 4],
+            encoding: Encoding::F8E4M3,
+            grid: Some(StoredGrid {
+                source: grid_source.clone(),
+                offset: 0,
+                nbytes: grid_bytes.len() as u64,
+                grid: Grid {
+                    scale: seismic::GridScale::F32,
+                    tile: [2, 2],
+                },
+            }),
+            parts: Vec::new(),
+        };
+        let slice = crate::mesh::AxisSlice::Rows { start: 2, len: 2 };
+        let expected = crate::mesh::slice_stored_upload_bytes(&stored, &slice)
+            .expect("baseline slice via default FileSource");
+
+        struct TrackingReaders {
+            inner: SourceReaderMap,
+            lookups: RefCell<Vec<(*const FileSource, bool)>>,
+        }
+        impl SourceReaders for TrackingReaders {
+            fn bound_reader_for(
+                &self,
+                source: &FileSource,
+            ) -> Option<&crate::mesh::BoundSourceReader> {
+                let resolved = self.inner.bound_reader_for(source);
+                self.lookups
+                    .borrow_mut()
+                    .push((source as *const FileSource, resolved.is_some()));
+                resolved
+            }
+        }
+
+        // (a) Both shards registered: primary codes resolve codes_source's reader
+        //     and companion scale grid resolves grid_source's OWN reader (never
+        //     codes_source's reader!).
+        let mut both_map = SourceReaderMap::new();
+        both_map
+            .open(codes_source.clone(), CachePolicy::Cached)
+            .expect("open codes cached reader");
+        both_map
+            .open(grid_source.clone(), CachePolicy::Cached)
+            .expect("open grid cached reader");
+        let both_tracked = TrackingReaders {
+            inner: both_map,
+            lookups: RefCell::new(Vec::new()),
+        };
+        let got_both =
+            crate::mesh::slice_stored_upload_bytes_with_readers(&stored, &slice, &both_tracked)
+                .expect("slice with both shard readers");
+        assert_eq!(got_both, expected);
+        assert_eq!(
+            *both_tracked.lookups.borrow(),
+            vec![
+                (Arc::as_ptr(&codes_source), true),
+                (Arc::as_ptr(&grid_source), true),
+            ],
+            "each shard must resolve its own registered reader"
+        );
+
+        // (c) Misbehaving `SourceReaders` returning `grid_source`'s bound reader
+        //     when asked for `codes_source`: `resolve_reader_for` rejects the
+        //     mismatched `BoundSourceReader` by construction, so `codes_source`
+        //     never reads `grid_source`'s bytes.
+        struct SwappedReaders(crate::mesh::BoundSourceReader);
+        impl SourceReaders for SwappedReaders {
+            fn bound_reader_for(
+                &self,
+                _source: &FileSource,
+            ) -> Option<&crate::mesh::BoundSourceReader> {
+                Some(&self.0)
+            }
+        }
+        let swapped = SwappedReaders(
+            crate::mesh::BoundSourceReader::open(grid_source.clone(), CachePolicy::Cached)
+                .expect("open grid bound reader"),
+        );
+        assert!(
+            crate::mesh::resolve_reader_for(&swapped, &codes_source).is_none(),
+            "BoundSourceReader opened for grid_source must never resolve for codes_source"
+        );
+        assert!(
+            crate::mesh::resolve_reader_for(&swapped, &grid_source).is_some(),
+            "BoundSourceReader opened for grid_source must resolve for grid_source"
+        );
+        let got_swapped =
+            crate::mesh::slice_stored_upload_bytes_with_readers(&stored, &slice, &swapped)
+                .expect("slice with swapped reader falls back safely to codes_source");
+        assert_eq!(got_swapped, expected);
+
+        // (b) Only primary shard registered: companion grid shard has no
+        //     registered reader, resolves `None`, and falls back cleanly to its
+        //     own default `FileSource::read` (still matching `expected` bytes).
+        let mut primary_only_map = SourceReaderMap::new();
+        primary_only_map
+            .open(codes_source.clone(), CachePolicy::Cached)
+            .expect("open codes cached reader");
+        let primary_only_tracked = TrackingReaders {
+            inner: primary_only_map,
+            lookups: RefCell::new(Vec::new()),
+        };
+        let got_fallback = crate::mesh::slice_stored_upload_bytes_with_readers(
+            &stored,
+            &slice,
+            &primary_only_tracked,
+        )
+        .expect("slice with unregistered grid fallback");
+        assert_eq!(got_fallback, expected);
+        assert_eq!(
+            *primary_only_tracked.lookups.borrow(),
+            vec![
+                (Arc::as_ptr(&codes_source), true),
+                (Arc::as_ptr(&grid_source), false),
+            ],
+            "unregistered grid shard must fall back cleanly to its own FileSource"
+        );
+
+        let _ = std::fs::remove_file(&codes_path);
+        let _ = std::fs::remove_file(&grid_path);
+        let _ = std::fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn overlapped_batch_pipeline_never_exceeds_upload_window() {
+        // Simulate the exact double-buffered batch scheduling loop from
+        // `preload_component` across mixed normal weights, giant weights
+        // (> max_window / 2), and zero-copy mapped weights (`staged = 0`).
+        let max_window = 100u64;
+        let pipeline_target = (max_window / 2).max(1);
+        let plan = ImportPlan::new_for_test(max_window);
+
+        // (file_id, staged_bytes, source_bytes)
+        let items: Vec<(u8, u64, u64)> = vec![
+            (0, 30, 30),
+            (0, 20, 20), // batch 0: staged=50
+            (0, 25, 25),
+            (0, 25, 25), // batch 1: staged=50 (overlaps batch 0: 50+50 <= 100!)
+            (0, 90, 90), // giant weight: must drain batch 1 first, then solo staged=90
+            (0, 10, 10), // overlaps giant weight: 90+10 <= 100!
+            (1, 0, 40),
+            (1, 0, 40), // mapped file 1: staged=0, total=80 <= 100 (overlaps!)
+            (1, 0, 40), // mapped file 1: staged=0, total=40 <= 100
+        ];
+
+        let mut in_flight_staged = 0u64;
+        let mut peak_live_staged = 0u64;
+        let mut overlapped_batches = 0usize;
+        let mut first = 0usize;
+        let mut batch_sizes = Vec::new();
+
+        while first < items.len() {
+            let first_staged = items[first].1;
+            if in_flight_staged > 0 && in_flight_staged + first_staged > max_window {
+                in_flight_staged = 0;
+            }
+            let remaining = max_window.saturating_sub(in_flight_staged);
+            let staged_cap = remaining.min(pipeline_target);
+            let len = plan
+                .batch_within(items[first..].iter().copied(), staged_cap, max_window)
+                .unwrap();
+            let batch_staged: u64 = items[first..first + len].iter().map(|i| i.1).sum();
+            let live_staged = in_flight_staged + batch_staged;
+            assert!(
+                live_staged <= max_window,
+                "live staged {live_staged} exceeded max_window {max_window}"
+            );
+            peak_live_staged = peak_live_staged.max(live_staged);
+            if in_flight_staged > 0 {
+                overlapped_batches += 1;
+            }
+            in_flight_staged = batch_staged;
+            batch_sizes.push(len);
+            first += len;
+        }
+
+        assert_eq!(batch_sizes, vec![2, 2, 1, 1, 2, 1]);
+        assert_eq!(peak_live_staged, 100);
+        assert!(
+            overlapped_batches >= 2,
+            "expected multiple overlapped batches, got {overlapped_batches}"
+        );
     }
 }

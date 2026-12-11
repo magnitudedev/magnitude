@@ -299,6 +299,50 @@ impl<'a> QualificationView<'a> {
         Ok(admitted)
     }
 
+    /// Disk-only lookup of each sited streamed block's stored CPU site
+    /// admission verdict (used when synthetic GPU qualification fixtures are
+    /// skipped via a verified warm [`crate::kernel_cache::QualificationReceipt`]).
+    pub(super) fn collect_bank_site_verdicts(
+        &self,
+        charges: &seismic::Charges,
+    ) -> Result<Vec<(usize, crate::assessment::Priced<()>)>, CatalogFailure> {
+        let mut admitted = Vec::new();
+        for (index, (slot, attested)) in self
+            .plan
+            .target()
+            .blocks()
+            .iter()
+            .zip(&self.programs.target.blocks)
+            .enumerate()
+        {
+            let (Some((_, binding)), Some(bank)) = (slot.bank(), &attested.bank) else {
+                continue;
+            };
+            let Some(site) = bank.site.as_ref() else {
+                continue;
+            };
+            let weights = binding
+                .record
+                .gate
+                .map(|t| t.resident)
+                .into_iter()
+                .chain([binding.record.up.resident, binding.record.down.resident]);
+            let requirement = self
+                .profile
+                .site_requirement(site.form.activation.dtype(), weights);
+            let verdict = match requirement.as_ref() {
+                Some(requirement) => {
+                    super::site::site_verdict(charges, &binding, site.form, requirement, self.cache)
+                }
+                None => crate::assessment::Priced::Unavailable(
+                    "the numerical profile approves no CPU site".into(),
+                ),
+            };
+            admitted.push((index, verdict));
+        }
+        Ok(admitted)
+    }
+
     /// The readout and the features, which read the decoder's exit: the
     /// final row under the exit norm, or the exit site's partials,
     /// unnormalized.

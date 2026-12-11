@@ -1249,6 +1249,15 @@ impl<E: ShardedExecutorOps> ShardedExecutionOwner<E> {
         }
     }
 
+    /// Update the prefix cache's admission/branching thresholds from measured
+    /// hardware and prefill throughput ([`PrefixThresholds::from_measured`]).
+    pub fn set_prefix_thresholds(
+        &mut self,
+        thresholds: magnitude_scheduler::prefix_cache::PrefixThresholds,
+    ) {
+        self.prefix_cache.set_thresholds(thresholds);
+    }
+
     fn held_entries_with(
         prefix_cache: &PrefixCache<MeshCheckpoint>,
         active: &VecDeque<Box<ShardedRequest>>,

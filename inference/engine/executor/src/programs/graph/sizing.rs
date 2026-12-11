@@ -1325,16 +1325,25 @@ pub(crate) type LaunchesEvalFn = fn(
     &[(&str, u64, bool)],
 ) -> Result<u64, ContractError>;
 
-fn eval_contract_launches<E: EntryContract>(
+pub(crate) fn eval_contract_launches<E: EntryContract>(
     backend: BackendName,
     elements: &[(&str, Element)],
     dims: &[(&str, u64)],
     words: &[(&str, u64, bool)],
 ) -> Result<u64, ContractError> {
-    eval_with_device(backend, |dev| {
-        let params = E::contract_default_params(backend, Some(dev), elements, dims)?;
-        E::contract_active_launches(backend, Some(dev), elements, dims, &params, words)
-    })
+    if E::NAME == "routed_land"
+        && words.iter().any(|&(name, word, set)| {
+            name == "policy" && word == magnitude_kernels::constants::POLICY_RESOLVED && set
+        })
+    {
+        return Ok(0);
+    }
+    if E::NAME == "routed_scratch_request"
+        && words.iter().any(|&(name, _, set)| name == "resident" && set)
+    {
+        return Ok(0);
+    }
+    seismic::contract::estimate_logical_entry_launch_count::<E>(backend, elements, dims)
 }
 
 /// One external or uploaded port bound to a node call (weight, norm, scale,
@@ -2001,6 +2010,7 @@ impl SizingDraft {
                         args: &node.args,
                         results: results.as_slice(),
                         scratch: scratch.as_slice(),
+                        writes: node.shape.writes,
                         activation: node.activation,
                         share: node.share,
                     })
@@ -2011,6 +2021,8 @@ impl SizingDraft {
                     &links,
                     &self.exports,
                     &self.stores,
+                    &self.timelines,
+                    &self.marks,
                 )
             },
         );

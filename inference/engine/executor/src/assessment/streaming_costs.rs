@@ -185,7 +185,13 @@ impl ConvertForm {
         )
     }
 
-    fn key(&self, executor: &seismic::Identity, backend: seismic::BackendName, tensor_ops: bool, converted: u64) -> Result<PointKey, ExecutorCostsError> {
+    fn key(
+        &self,
+        executor: &seismic::Identity,
+        backend: seismic::BackendName,
+        tensor_ops: bool,
+        converted: u64,
+    ) -> Result<PointKey, ExecutorCostsError> {
         // Measured with any load beside it holding its own traffic
         // (`SCHEMA`).
         let mut configuration = named(&[("convert", CONVERTED_RECORDS), SCHEMA]);
@@ -209,9 +215,7 @@ impl ConvertForm {
     /// landing by its bytes at this form's rate
     /// ([`Self::stored_byte_seconds`]).
     pub(crate) fn reference(backend: seismic::BackendName) -> Result<Option<Self>, ExecutorCostsError> {
-        let convert = seismic::generated::native_implementation_for_backend::<routed_land::Entry>(backend)
-            .map_err(|cause| failed("routed_land")(&cause))?;
-        if convert.is_none() {
+        if !backend.streams_experts() {
             return Ok(None);
         }
         let source = Element::named("gguf_q4_k").expect("the registry names Q4_K's stored form");
@@ -795,7 +799,12 @@ impl TierCopyCosts {
         )
     }
 
-    fn key(identity: &seismic::Identity, backend: seismic::BackendName, tensor_ops: bool, blocks: u32) -> Result<PointKey, ExecutorCostsError> {
+    fn key(
+        identity: &seismic::Identity,
+        backend: seismic::BackendName,
+        tensor_ops: bool,
+        blocks: u32,
+    ) -> Result<PointKey, ExecutorCostsError> {
         let (records, bytes) = TIER_COPY_PROBE;
         Ok(PointKey {
             subject: seismic::PointSubject::executor(identity),
@@ -819,7 +828,12 @@ impl TierCopyCosts {
     /// The stall probe's key: a read-only decode GEMV (`dense_output`) over
     /// [`STALL_GEMV_PROBE`] bf16 weights in device memory, each run its own
     /// submission, `beside` an H2D transfer-queue copy.
-    fn stall_key(identity: &seismic::Identity, backend: seismic::BackendName, tensor_ops: bool, beside: Beside) -> Result<PointKey, ExecutorCostsError> {
+    fn stall_key(
+        identity: &seismic::Identity,
+        backend: seismic::BackendName,
+        tensor_ops: bool,
+        beside: Beside,
+    ) -> Result<PointKey, ExecutorCostsError> {
         let (h, f) = STALL_GEMV_PROBE;
         Ok(PointKey {
             subject: seismic::PointSubject::executor(identity),

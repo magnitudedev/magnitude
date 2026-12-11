@@ -28,9 +28,12 @@ pub use sharded::{
 };
 pub use slice::{
     block_geometry, gcd, k_align_for, lcm, n_align_for, slice_grid_bytes,
-    slice_planar_upload_bytes, slice_raw_bytes, slice_stored_upload_bytes, validate_slice,
-    AxisSlice, BASE_N_ALIGN, UNIVERSAL_K_ALIGN,
+    slice_planar_upload_bytes, slice_raw_bytes, slice_stored_upload_bytes,
+    slice_stored_upload_bytes_with_readers, validate_slice,
+    AxisSlice, BoundSourceReader, NoSourceReaders, SourceReaderMap, SourceReaders, BASE_N_ALIGN,
+    UNIVERSAL_K_ALIGN,
 };
+pub(crate) use slice::{read_file_range, resolve_reader_for};
 
 #[cfg(test)]
 mod tests;

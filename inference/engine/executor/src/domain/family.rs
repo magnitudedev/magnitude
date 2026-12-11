@@ -668,7 +668,7 @@ pub struct NativeFamily {
     /// The streamed tables the bound head holds of its own, beside the
     /// target's: their stagings follow the class held as the target's do,
     /// held for the class held when it binds by `hold_bound_head`.
-    head_tables: Vec<std::rc::Rc<crate::device_table::DeviceTable>>,
+    head_tables: Vec<std::sync::Arc<crate::device_table::DeviceTable>>,
     vision: Option<crate::programs::native_vision::NativeVisionProgram>,
     /// The load's expert bank and its moves' kernels; none of a load whose
     /// experts are held whole.
@@ -768,8 +768,8 @@ impl NativeFamily {
 
     /// Every streamed table a lane's launches name rows of, each once: the
     /// target's and the bound head's own.
-    fn device_tables(&self) -> Vec<std::rc::Rc<crate::device_table::DeviceTable>> {
-        let mut tables: Vec<std::rc::Rc<crate::device_table::DeviceTable>> = Vec::new();
+    fn device_tables(&self) -> Vec<std::sync::Arc<crate::device_table::DeviceTable>> {
+        let mut tables: Vec<std::sync::Arc<crate::device_table::DeviceTable>> = Vec::new();
         self.resident.visit_weights(|weight| {
             if let Some(table) = weight.table().device() {
                 tables.push(table.clone());
@@ -778,7 +778,7 @@ impl NativeFamily {
         tables.extend(self.head_tables.iter().cloned());
         let mut unique = Vec::with_capacity(tables.len());
         for table in tables {
-            if !unique.iter().any(|held| std::rc::Rc::ptr_eq(held, &table)) {
+            if !unique.iter().any(|held| std::sync::Arc::ptr_eq(held, &table)) {
                 unique.push(table);
             }
         }
@@ -824,7 +824,7 @@ impl ProgramFamily for NativeFamily {
                 .embedding
                 .table()
                 .device()
-                .filter(|table| !target.iter().any(|held| std::rc::Rc::ptr_eq(held, table)))
+                .filter(|table| !target.iter().any(|held| std::sync::Arc::ptr_eq(held, table)))
                 .cloned();
             let head = self
                 .programs

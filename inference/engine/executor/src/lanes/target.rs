@@ -747,6 +747,7 @@ mod tests {
             domain.clone(),
             family,
             &charge,
+            None,
             &arena,
             charges,
             crate::resources::Outputs::Host,

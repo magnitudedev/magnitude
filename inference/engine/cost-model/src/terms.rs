@@ -26,41 +26,27 @@
 //! the regime's depth weighs the GPU's term against every other one
 //! ([`Terms::each_path`], `crate::Regime`).
 
-use serde::{Deserialize, Serialize};
+/// Physical GPU-to-GPU interconnect kind (single canonical owner in `seismic-topology` /
+/// `seismic-collectives`).
+pub use seismic_collectives::InterconnectKind;
 
-/// Physical GPU-to-GPU interconnect kind governing which contention domains
-/// inter-device collectives share with host/storage streaming:
-/// - `NvLink`: dedicated GPU↔GPU fabric, isolated from each device's PCIe
-///   `link[g]` and from shared `host_memory` (DDR5).
-/// - `PcieP2p`: direct peer-to-peer over PCIe, sharing each device's `link[g]`
-///   but bypassing `host_memory`.
-/// - `HostStaged`: staged through pinned host RAM (`PORTABLE | DEVICEMAP` or
-///   DMA bounce), sharing BOTH each device's `link[g]` and shared `host_memory`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum InterconnectKind {
-    NvLink,
-    PcieP2p,
-    #[default]
-    HostStaged,
+/// Whether collectives on this interconnect share each device's PCIe / host
+/// `link[g]` contention domain.
+#[inline]
+const fn interconnect_shares_device_link(kind: InterconnectKind) -> bool {
+    match kind {
+        InterconnectKind::NvLink => false,
+        InterconnectKind::PcieP2p | InterconnectKind::HostStaged => true,
+    }
 }
 
-impl InterconnectKind {
-    /// Whether collectives on this interconnect share each device's PCIe / host
-    /// `link[g]` contention domain.
-    pub const fn shares_device_link(self) -> bool {
-        match self {
-            Self::NvLink => false,
-            Self::PcieP2p | Self::HostStaged => true,
-        }
-    }
-
-    /// Whether collectives on this interconnect share the host RAM (`host_memory`
-    /// / DDR5) contention domain.
-    pub const fn shares_host_memory(self) -> bool {
-        match self {
-            Self::NvLink | Self::PcieP2p => false,
-            Self::HostStaged => true,
-        }
+/// Whether collectives on this interconnect share the host RAM (`host_memory`
+/// / DDR5) contention domain.
+#[inline]
+const fn interconnect_shares_host_memory(kind: InterconnectKind) -> bool {
+    match kind {
+        InterconnectKind::NvLink | InterconnectKind::PcieP2p => false,
+        InterconnectKind::HostStaged => true,
     }
 }
 
@@ -292,10 +278,10 @@ impl MeshTerms {
     }
 
     /// Effective PCIe / host-link busy seconds on device `device`, charging
-    /// `collective` when `interconnect.shares_device_link()`.
+    /// `collective` when `interconnect_shares_device_link(self.interconnect)`.
     pub fn effective_link(&self, device: usize) -> f64 {
         let base = self.link[device];
-        if self.interconnect.shares_device_link() {
+        if interconnect_shares_device_link(self.interconnect) {
             base + self.collective
         } else {
             base
@@ -303,9 +289,9 @@ impl MeshTerms {
     }
 
     /// Effective shared host memory (DDR5) busy seconds, charging `collective`
-    /// when `interconnect.shares_host_memory()` (`HostStaged`).
+    /// when `interconnect_shares_host_memory(self.interconnect)` (`HostStaged`).
     pub fn effective_host_memory(&self) -> f64 {
-        if self.interconnect.shares_host_memory() {
+        if interconnect_shares_host_memory(self.interconnect) {
             self.host_memory + self.collective
         } else {
             self.host_memory

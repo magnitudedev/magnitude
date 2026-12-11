@@ -868,17 +868,18 @@ fn compile(
     )
     .unwrap();
     let charges = seismic::Charges::tally(device);
+    let tuning = crate::TuningContext {
+        definition,
+        weights: &crate::ZeroTuningWeights,
+        observer: &crate::UnreportedTuning,
+        cache: None,
+        numerical_profile: crate::ResolvedNumericalProfile::standard(),
+        settings: crate::TuningSettings::STANDARD,
+    };
     let mut programs = AttestedPrograms::prepare_draft(
         &draft,
         &charges,
-        crate::TuningContext {
-            definition,
-            weights: &crate::ZeroTuningWeights,
-            observer: &crate::UnreportedTuning,
-            cache: None,
-            numerical_profile: crate::ResolvedNumericalProfile::standard(),
-            settings: crate::TuningSettings::STANDARD,
-        },
+        tuning,
         crate::UnpreparedUnits::ServeDefaults,
     )
     .unwrap_or_else(|error| panic!("{backend:?}: {error}"));
@@ -936,7 +937,7 @@ fn prepare_graphs(
         &target_graphs,
         &target_readout_graphs,
         programs.drafter_graphs(),
-        programs.vision_graphs().map(Rc::as_ref),
+        programs.vision_graphs().map(std::sync::Arc::as_ref),
         programs.state_graphs().unwrap(),
     )
     .unwrap();
@@ -1002,7 +1003,7 @@ fn bind_domain(
                 programs.target_graphs().unwrap(),
                 programs.target_readout_graphs().unwrap(),
                 programs.drafter_graphs(),
-                programs.vision_graphs().map(Rc::as_ref),
+                programs.vision_graphs().map(std::sync::Arc::as_ref),
                 programs.state_graphs().unwrap(),
                 &ledgers,
             )

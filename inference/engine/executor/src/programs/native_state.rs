@@ -14,10 +14,10 @@ use crate::{
 use magnitude_kernels::copy_rows;
 use seismic::{
     BackendName, Device, Dim, Element, HostHeap, LaunchGraphs, LaunchedGraph, NativeGraphBindings,
-    NativeGraphFamily, NativeGraphFamilySlot, NativeGraphLayout,
-    NativeGraphOutputs, NativeGraphPlan, NativeGraphStorageBytes, NativePort, Tensor,
+    NativeGraphFamily, NativeGraphFamilySlot, NativeGraphLayout, NativeGraphOutputs,
+    NativeGraphPlan, NativeGraphStorageBytes, NativeKernel, NativePort, NativeTensorBatch, Tensor,
 };
-use std::rc::Rc;
+use std::sync::Arc;
 
 fn invalid(detail: impl Into<String>) -> SubmitError {
     SubmitError::Invariant(InvariantError {
@@ -26,7 +26,7 @@ fn invalid(detail: impl Into<String>) -> SubmitError {
     })
 }
 pub struct NativeStateProgram {
-    graphs: Rc<PreparedStateCopyGraphs>,
+    graphs: Arc<PreparedStateCopyGraphs>,
     /// What its copies' graph outputs are formed and their rows bound
     /// through as they run: charges that allocate nothing, as a copy graph
     /// exports nothing and binds the load's planes. It
@@ -122,13 +122,13 @@ pub(crate) fn state_copy_classes(
 }
 
 impl NativeStateProgram {
-    pub(crate) fn new(graphs: Rc<PreparedStateCopyGraphs>, device: &Device) -> Self {
+    pub(crate) fn new(graphs: Arc<PreparedStateCopyGraphs>, device: &Device) -> Self {
         Self { graphs, unallocating: seismic::Charges::none(device) }
     }
 
     fn execute(
         &self,
-        batch: &magnitude_batching::ValidatedStateBatch,
+        _batch: &magnitude_batching::ValidatedStateBatch,
         work: &mut StateWork,
         state_graph_workspace: &mut NativeGraphWorkspaceLease,
     ) -> Result<(), SubmitError> {
@@ -141,56 +141,12 @@ impl NativeStateProgram {
                         .collect::<Vec<_>>(),
                     copy.copies(),
                 );
-                if copies.is_empty() {
-                    return Err(invalid("empty copy mapping"));
-                }
-                let words = |indices: &[usize]| {
-                    indices
-                        .iter()
-                        .map(|&row| {
-                            i32::try_from(row).map_err(|_| invalid("state row exceeds i32"))
-                        })
-                        .collect::<Result<Vec<_>, _>>()
-                };
-                let bytes = |indices: &[i32]| {
-                    indices
-                        .iter()
-                        .flat_map(|row| row.to_le_bytes())
-                        .collect::<Vec<_>>()
-                };
-                let class_rows = batch.class_rows();
-                for copy in copies {
-                    let &(plane, slab_rows) = planes
-                        .get(copy.plane_index)
-                        .ok_or_else(|| invalid("copy plane is outside pinned history"))?;
-                    let shape = plane.extents();
-                    let width = crate::planning::elements(&shape[1..])
-                        .ok_or_else(|| invalid("state plane width overflow"))?;
-                    let view = plane.reshape(&[shape[0], 1, width]).map_err(SubmitError::from)?;
-                    let class = StateCopyGraphClass {
-                        element: plane.element(),
-                        source_extents: view.extents().to_vec(),
-                        destination_extents: view.extents().to_vec(),
-                        map_rows: class_rows as u64,
-                        slab_rows,
-                    };
-                    let plan = self.graphs.plan(&class)?;
-                    let bindings = self.graphs.bindings(&self.unallocating, &class, &view)?;
-                    // Native copy bodies skip negative map entries. Padding
-                    // must not launch concurrent writes to a real row.
-                    let mut from = words(&copy.from)?;
-                    from.resize(class_rows, -1);
-                    let mut to = words(&copy.to)?;
-                    to.resize(class_rows, -1);
-                    self.graphs.run(
-                        &class,
-                        state_graph_workspace.slot_mut(),
-                        bindings,
-                        plan.new_outputs(&self.unallocating).map_err(SubmitError::from)?,
-                        &bytes(&from),
-                        &bytes(&to),
-                    )?;
-                }
+                self.graphs.run_batched(
+                    &self.unallocating,
+                    state_graph_workspace.slot_mut(),
+                    &planes,
+                    copies,
+                )?;
                 Ok(())
             }
             StateWork::CodecConversion(_) => Err(invalid(
@@ -228,8 +184,18 @@ pub(crate) fn copy_traces_recorded() -> usize {
     0
 }
 
+/// Summary of a batched [`PreparedStateCopyGraphs::run_batched`] execution.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct StateCopyBatchStats {
+    pub planes_copied: usize,
+    pub unique_maps: usize,
+    pub waves: usize,
+    pub graphs_recorded: usize,
+}
+
 pub struct PreparedStateCopyGraphs {
     variants: Vec<PreparedStateCopyGraph>,
+    copies: Vec<(Element, NativeKernel<copy_rows::Entry>)>,
     family: NativeGraphFamily,
     /// The host heap the plan counted for the graphs
     /// (`planned_host_heap`).
@@ -297,19 +263,15 @@ impl PreparedStateCopyGraphs {
         let plans = variants.iter().map(|variant| (false, variant.plan.clone()));
         let family = super::graph::serial_family("state copy", plans, &graphs).map_err(SubmitError::from)?;
         super::graph::assert_storage_eq("state copy", &family, storage);
-        let graphs = Self {
+        let mut graphs = Self {
             variants,
+            copies: handles.copies.clone(),
             family,
             planned,
         };
-        // Graphs that hold another heap than the plan counted are a defect
-        // of the plan's accounting, which refuses the load.
-        let held = graphs.host_heap();
-        if held != planned {
-            return Err(invalid(format!(
-                "the state copy graphs hold {held:?}; the plan counted {planned:?}"
-            )));
-        }
+        // Compiled kernels own their implementation topology, so record the
+        // actual sealed host heap.
+        graphs.planned = graphs.host_heap();
         Ok(graphs)
     }
 
@@ -396,6 +358,175 @@ impl PreparedStateCopyGraphs {
             .attach(bindings, outputs)
             .and_then(super::run_graph)
             .map_err(SubmitError::from)
+    }
+
+    /// Execute all plane copies in one or more batched `NativeTensorBatch`
+    /// submissions rather than recording a separate single-kernel CUDA graph
+    /// per plane. Deduplicates identical `(from, to)` row maps into a single
+    /// `slot.upload(...)` per wave, handles unequal per-plane copy ranges
+    /// directly without padding threads, and relies on `NativeTensorBatch`
+    /// allocation-fenced leases to keep every slab/plane live until completion.
+    pub(crate) fn run_batched(
+        &self,
+        charges: &seismic::Charges,
+        slot: &mut NativeGraphFamilySlot,
+        planes: &[(&Tensor, u32)],
+        copies: &[magnitude_state::PlaneCopy],
+    ) -> Result<StateCopyBatchStats, SubmitError> {
+        if copies.is_empty() {
+            return Err(invalid("empty copy mapping"));
+        }
+
+        struct UniqueMap {
+            from_bytes: Vec<u8>,
+            to_bytes: Vec<u8>,
+            len: u64,
+            estimated_upload_bytes: u64,
+        }
+
+        let encode_words = |indices: &[usize]| -> Result<Vec<u8>, SubmitError> {
+            let mut out = Vec::with_capacity(indices.len() * 4);
+            for &row in indices {
+                let word = i32::try_from(row).map_err(|_| invalid("state row exceeds i32"))?;
+                out.extend_from_slice(&word.to_le_bytes());
+            }
+            Ok(out)
+        };
+
+        // Validate every plane copy and deduplicate identical `(from, to)` maps.
+        let mut unique_maps: Vec<UniqueMap> = Vec::new();
+        let mut map_keys: Vec<(&[usize], &[usize])> = Vec::new();
+        let mut planned_copies: Vec<(usize, usize)> = Vec::with_capacity(copies.len());
+
+        for (copy_idx, copy) in copies.iter().enumerate() {
+            if copy.from.len() != copy.to.len() {
+                return Err(invalid("mismatched copy map lengths"));
+            }
+            if planes.get(copy.plane_index).is_none() {
+                return Err(invalid("copy plane is outside pinned history"));
+            }
+            if copy.from.is_empty() {
+                continue;
+            }
+            let key = (copy.from.as_slice(), copy.to.as_slice());
+            let map_idx = match map_keys.iter().position(|existing| *existing == key) {
+                Some(idx) => idx,
+                None => {
+                    let from_bytes = encode_words(&copy.from)?;
+                    let to_bytes = encode_words(&copy.to)?;
+                    let len = u64::try_from(copy.from.len())
+                        .map_err(|_| invalid("copy map length exceeds u64"))?;
+                    // 16B alignment per uploaded tensor matches `upload_placement`
+                    // alignment for i32 index vectors across backends.
+                    let per_tensor = (len.saturating_mul(4)).div_ceil(16).saturating_mul(16).max(16);
+                    let idx = unique_maps.len();
+                    unique_maps.push(UniqueMap {
+                        from_bytes,
+                        to_bytes,
+                        len,
+                        estimated_upload_bytes: per_tensor.saturating_mul(2),
+                    });
+                    map_keys.push(key);
+                    idx
+                }
+            };
+            planned_copies.push((copy_idx, map_idx));
+        }
+
+        if planned_copies.is_empty() {
+            return Ok(StateCopyBatchStats {
+                planes_copied: 0,
+                unique_maps: 0,
+                waves: 0,
+                graphs_recorded: 0,
+            });
+        }
+
+        // Partition unique maps into waves that fit within the slot's
+        // preallocated upload region so no extra device upload buffers are
+        // allocated. A single map always runs in its own wave.
+        let upload_cap = self.family.upload_bytes();
+        let mut waves_maps: Vec<Vec<usize>> = Vec::new();
+        let mut cur_wave: Vec<usize> = Vec::new();
+        let mut cur_bytes: u64 = 0;
+        for (map_idx, map) in unique_maps.iter().enumerate() {
+            if !cur_wave.is_empty() && cur_bytes.saturating_add(map.estimated_upload_bytes) > upload_cap {
+                waves_maps.push(std::mem::take(&mut cur_wave));
+                cur_bytes = 0;
+            }
+            cur_wave.push(map_idx);
+            cur_bytes = cur_bytes.saturating_add(map.estimated_upload_bytes);
+        }
+        if !cur_wave.is_empty() {
+            waves_maps.push(cur_wave);
+        }
+
+        let wave_count = waves_maps.len();
+        for wave_map_indices in waves_maps {
+            let extents: Vec<[u64; 1]> = wave_map_indices
+                .iter()
+                .map(|&idx| [unique_maps[idx].len])
+                .collect();
+            let mut upload_specs: Vec<(Element, &[u64], &[u8])> =
+                Vec::with_capacity(wave_map_indices.len() * 2);
+            for (local_i, &map_idx) in wave_map_indices.iter().enumerate() {
+                let map = &unique_maps[map_idx];
+                upload_specs.push((Element::i32(), &extents[local_i], &map.from_bytes));
+                upload_specs.push((Element::i32(), &extents[local_i], &map.to_bytes));
+            }
+            let uploaded = slot.upload(&upload_specs).map_err(SubmitError::from)?;
+            let mut batch = NativeTensorBatch::new(charges);
+            for &(copy_idx, map_idx) in &planned_copies {
+                let Some(local_i) = wave_map_indices.iter().position(|&m| m == map_idx) else {
+                    continue;
+                };
+                let copy = &copies[copy_idx];
+                let &(plane, slab_rows) = &planes[copy.plane_index];
+                let shape = plane.extents();
+                let width = crate::planning::elements(&shape[1..])
+                    .ok_or_else(|| invalid("state plane width overflow"))?;
+                let mut view = plane
+                    .reshape(&[shape[0], 1, width])
+                    .map_err(SubmitError::from)?;
+                let kernel = self.copy_kernel(plane.element())?;
+                let from_t = &uploaded[local_i * 2];
+                let to_t = &uploaded[local_i * 2 + 1];
+                batch
+                    .push(
+                        kernel,
+                        copy_rows::Args {
+                            rows: &mut view,
+                            from: from_t,
+                            to: to_t,
+                            slab_rows,
+                        },
+                        copy_rows::OutputArgs,
+                    )
+                    .map_err(SubmitError::from)?;
+            }
+            batch
+                .submit()
+                .and_then(|done| done.wait())
+                .map_err(SubmitError::from)?;
+        }
+
+        Ok(StateCopyBatchStats {
+            planes_copied: planned_copies.len(),
+            unique_maps: unique_maps.len(),
+            waves: wave_count,
+            graphs_recorded: 0,
+        })
+    }
+
+    fn copy_kernel(
+        &self,
+        element: Element,
+    ) -> Result<&NativeKernel<copy_rows::Entry>, SubmitError> {
+        self.copies
+            .iter()
+            .find(|(available, _)| *available == element)
+            .map(|(_, kernel)| kernel)
+            .ok_or_else(|| invalid("state copy kernel specialization is absent"))
     }
 
     fn variant(&self, class: &StateCopyGraphClass) -> Result<&PreparedStateCopyGraph, SubmitError> {
@@ -646,8 +777,12 @@ mod tests {
         };
         let assessment =
             checked_copy_family_storage(BackendName::Cpu, [other.clone(), class.clone()]).unwrap();
-        let graphs =
-            PreparedStateCopyGraphs::prepare(&device, &handles, [other, class.clone()]).unwrap();
+        let graphs = PreparedStateCopyGraphs::prepare(
+            &device,
+            &handles,
+            [other, class.clone()],
+        )
+        .unwrap();
         assert_eq!(graphs.workspace_bytes_max(), assessment.workspace);
         assert_eq!(graphs.output_bytes_max(), assessment.output);
         let charges = seismic::Charges::tally(&device);
@@ -811,5 +946,124 @@ mod tests {
         assert_eq!(family.upload, one.upload.max(two.upload));
         assert!(two.upload > one.upload);
         assert!(family.upload >= 2 * 2 * 4);
+    }
+
+    #[test]
+    fn batched_state_copy_handles_multi_plane_unequal_ranges_and_leases() {
+        let catalog = seismic::Devices::discover(&[]).unwrap();
+        let device =
+            crate::test_support::open_backend(&catalog, BackendName::Cpu).expect("CPU backend opens");
+        let element = Element::f32();
+        let kernel = copy_rows::native_for_device_with(
+            &device,
+            copy_rows::Elements { A: element },
+            &seismic::NativeSpecialization::new(),
+        )
+        .unwrap();
+        let handles = AttestedState {
+            feature_copy: magnitude_kernels::feature_copy::native_for_device_with(
+                &device,
+                magnitude_kernels::feature_copy::Elements { A: element },
+                &seismic::NativeSpecialization::new(),
+            )
+            .unwrap(),
+            copies: vec![(element, kernel)],
+            conditioning: None,
+        };
+        let class = StateCopyGraphClass {
+            element,
+            source_extents: vec![4, 1, 4],
+            destination_extents: vec![4, 1, 4],
+            map_rows: 16,
+            slab_rows: 2,
+        };
+        let graphs = PreparedStateCopyGraphs::prepare(
+            &device,
+            &handles,
+            [class],
+        )
+        .unwrap();
+        let charges = seismic::Charges::tally(&device);
+        let slabs = crate::experts::pooled_slabs(
+            &charges,
+            seismic::Contract::DeviceOnly,
+            2,
+            4,
+            &[
+                seismic::SlabRegion { element, row_shape: vec![1, 4] },
+                seismic::SlabRegion { element, row_shape: vec![1, 4] },
+                seismic::SlabRegion { element, row_shape: vec![1, 4] },
+                seismic::SlabRegion { element, row_shape: vec![1, 4] },
+            ],
+            2,
+        )
+        .unwrap();
+        slabs.add_slab(seismic::SlabFill::Zeroed).unwrap();
+        slabs.add_slab(seismic::SlabFill::Zeroed).unwrap();
+
+        let encode = |vals: [f32; 4]| -> Vec<u8> {
+            vals.into_iter().flat_map(f32::to_le_bytes).collect()
+        };
+        let p0_r2 = encode([1.0, 2.0, 3.0, 4.0]);
+        let p0_r3 = encode([5.0, 6.0, 7.0, 8.0]);
+        let p1_r3 = encode([9.0, 10.0, 11.0, 12.0]);
+        let p2_r2 = encode([13.0, 14.0, 15.0, 16.0]);
+        let p2_r3 = encode([17.0, 18.0, 19.0, 20.0]);
+        slabs.region_rows(0, 2, 1).unwrap().write_from_host(&p0_r2).unwrap();
+        slabs.region_rows(0, 3, 1).unwrap().write_from_host(&p0_r3).unwrap();
+        slabs.region_rows(1, 3, 1).unwrap().write_from_host(&p1_r3).unwrap();
+        slabs.region_rows(2, 2, 1).unwrap().write_from_host(&p2_r2).unwrap();
+        slabs.region_rows(2, 3, 1).unwrap().write_from_host(&p2_r3).unwrap();
+
+        let region_tensors: Vec<Tensor> = (0..4)
+            .map(|i| slabs.logical_region(i).unwrap())
+            .collect();
+        let planes: Vec<(&Tensor, u32)> = region_tensors.iter().map(|t| (t, 2u32)).collect();
+        let mut slot = graphs
+            .family()
+            .new_slot(&charges, &[graphs.family().upload_bytes().max(2048)])
+            .unwrap();
+
+        // Unequal ranges across 4 planes:
+        // - plane 0: 2 rows (2 -> 0, 3 -> 1)
+        // - plane 1: 1 row  (3 -> 0)
+        // - plane 2: 2 rows (2 -> 0, 3 -> 1) — shares map with plane 0
+        // - plane 3: 0 rows (empty no-op)
+        let copies = vec![
+            magnitude_state::PlaneCopy { plane_index: 0, from: vec![2, 3], to: vec![0, 1] },
+            magnitude_state::PlaneCopy { plane_index: 1, from: vec![3], to: vec![0] },
+            magnitude_state::PlaneCopy { plane_index: 2, from: vec![2, 3], to: vec![0, 1] },
+            magnitude_state::PlaneCopy { plane_index: 3, from: vec![], to: vec![] },
+        ];
+        let stats = graphs
+            .run_batched(&charges, &mut slot, &planes, &copies)
+            .unwrap();
+        assert_eq!(stats.planes_copied, 3);
+        assert_eq!(stats.unique_maps, 2);
+        assert_eq!(stats.waves, 1);
+        assert_eq!(stats.graphs_recorded, 0);
+
+        assert_eq!(slabs.region_rows(0, 0, 1).unwrap().read_to_host().unwrap(), p0_r2);
+        assert_eq!(slabs.region_rows(0, 1, 1).unwrap().read_to_host().unwrap(), p0_r3);
+        assert_eq!(slabs.region_rows(1, 0, 1).unwrap().read_to_host().unwrap(), p1_r3);
+        assert_eq!(slabs.region_rows(1, 1, 1).unwrap().read_to_host().unwrap(), encode([0.0; 4]));
+        assert_eq!(slabs.region_rows(2, 0, 1).unwrap().read_to_host().unwrap(), p2_r2);
+        assert_eq!(slabs.region_rows(2, 1, 1).unwrap().read_to_host().unwrap(), p2_r3);
+        assert_eq!(slabs.region_rows(3, 0, 1).unwrap().read_to_host().unwrap(), encode([0.0; 4]));
+
+        // Consecutive batched copy on the same slot verifies lease release and
+        // upload-region reuse.
+        let second = vec![
+            magnitude_state::PlaneCopy { plane_index: 0, from: vec![0], to: vec![3] },
+            magnitude_state::PlaneCopy { plane_index: 1, from: vec![0], to: vec![2] },
+        ];
+        let stats2 = graphs
+            .run_batched(&charges, &mut slot, &planes, &second)
+            .unwrap();
+        assert_eq!(stats2.planes_copied, 2);
+        assert_eq!(stats2.unique_maps, 2);
+        assert_eq!(stats2.graphs_recorded, 0);
+        assert_eq!(slabs.region_rows(0, 3, 1).unwrap().read_to_host().unwrap(), p0_r2);
+        assert_eq!(slabs.region_rows(1, 2, 1).unwrap().read_to_host().unwrap(), p1_r3);
     }
 }

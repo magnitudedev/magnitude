@@ -2182,11 +2182,13 @@ fn launch_prices_supplies_draft_and_verify_priors_replaced_on_first_observation(
     fast_load.observe_launch_prices(Some(fast_prices));
     let mut ctrl = DraftController::new(7, fast_load.clone());
 
-    // Unscored depths stay optimistic (1.0) so high-acceptance workloads explore deeper widths
-    // rather than getting trapped at shallow widths by a pessimistic offline prior.
+    // Unscored depths use the structural `sigma_prior` cumulative survival curve
+    // when `LaunchPrices` supplies a `DraftMethod`.
     let prior_right = ctrl.right();
-    assert!((prior_right[0] - 1.0).abs() < 1e-12);
-    assert!((prior_right[1] - 1.0).abs() < 1e-12);
+    let expected_s1 = magnitude_cost_model::sigma_prior(DraftMethod::Block, 1);
+    let expected_s2 = expected_s1 * magnitude_cost_model::sigma_prior(DraftMethod::Block, 2);
+    assert!((prior_right[0] - expected_s1).abs() < 1e-12);
+    assert!((prior_right[1] - expected_s2).abs() < 1e-12);
 
     // Unmeasured launches return LaunchPrices priors directly.
     {
@@ -2233,6 +2235,106 @@ fn launch_prices_supplies_draft_and_verify_priors_replaced_on_first_observation(
     let live_right = ctrl.right();
     assert!((live_right[0] - 1.0).abs() < 1e-12);
     assert!((live_right[1] - 0.0).abs() < 1e-12);
+}
+
+/// Under `LaunchPrices` with `DraftMethod::Mtp`, unscored depths follow
+/// `sigma_prior(Mtp, depth)` so Round 1 picks a cost-optimal moderate width
+/// (e.g. `G = 3`) instead of over-drafting `G = 15`, and a single plain sample
+/// does not trigger `plain_unsettled` `M = 1` hijacks when `LaunchPrices`
+/// already prices plain decode.
+#[test]
+fn mtp_sigma_prior_avoids_cold_start_max_width_overdraft_and_plain_hijack() {
+    use magnitude_cost_model::{
+        Census, DraftCensus, DraftMethod, DraftWidthCensus, Kind, LaunchCounts,
+        LaunchPrices, TargetCensus,
+    };
+    use seismic_measure::pricing::{Bytes, Figures, Flops, Format, Rates, Storage, Work};
+
+    const BF16: Format = Format("bf16");
+    const Q4K: Format = Format("q4k");
+
+    let rates = Rates {
+        activation: BF16,
+        weights: Storage::ALL
+            .iter()
+            .flat_map(|&storage| [(storage, BF16, 1_200e9), (storage, Q4K, 1_200e9)])
+            .collect(),
+        flops: vec![(BF16, 200e12), (Q4K, 200e12)],
+        history: Vec::new(),
+        launch: 5e-6,
+        decode: None,
+    };
+    let figures = Figures {
+        rates,
+        composition: Ok(1.0),
+        step_pipelined: 50e-6,
+        step_round_trip: 200e-6,
+    };
+    let census_of = |bytes: u64, launches_per_step: u64| {
+        let launches = LaunchCounts::new((1..=16).map(|_| Ok(launches_per_step)).collect());
+        let work = Work {
+            weights: vec![Bytes { format: Q4K, bytes }],
+            row_flops: vec![Flops { format: Q4K, flops: bytes * 2 }],
+            ..Work::default()
+        };
+        Census::new(vec![(Kind { work, launches }, None)], 0, 16)
+    };
+    let target = TargetCensus::Resident(census_of(2_500_000_000, 40));
+    // Autoregressive MTP: draft work scales linearly with `proposals`.
+    let head_pass_bytes = 180_000_000u64;
+    let draft = DraftCensus {
+        method: DraftMethod::Mtp,
+        widths: [1u8, 3, 7, 15]
+            .into_iter()
+            .map(|g| DraftWidthCensus {
+                proposals: g,
+                rows_per_sequence: 1,
+                census: census_of(head_pass_bytes * g as u64, 6 * g as u64),
+            })
+            .collect(),
+        max_proposals: 15,
+        banked: false,
+    };
+    let prices = LaunchPrices::with_draft(target, Some(draft), figures, true);
+    let load = Arc::new(DraftLoad::default());
+    load.observe_launch_prices(Some(prices));
+    let mut ctrl = DraftController::new(15, load);
+
+    // Cold survival curve matches `sigma_prior(DraftMethod::Mtp, depth)`.
+    let right = ctrl.right();
+    let mut expected_surv = 1.0;
+    for (idx, &r) in right.iter().enumerate() {
+        expected_surv *= magnitude_cost_model::sigma_prior(DraftMethod::Mtp, idx + 1);
+        assert!(
+            (r - expected_surv).abs() < 1e-12,
+            "depth {} survival {} != sigma_prior {}",
+            idx + 1,
+            r,
+            expected_surv
+        );
+    }
+
+    // Round 1 must NOT over-draft G = 15.
+    let round1 = ctrl.generate(15, 1024, true);
+    assert!(
+        round1 > 0 && round1 < 15,
+        "expected moderate cold-start MTP width (< 15), got {round1}"
+    );
+
+    // Observing a single plain M = 1 sample (!plain.proven()) must not hijack
+    // active drafting rounds into back-to-back M = 1 bursts when LaunchPrices
+    // already prices plain decode.
+    ctrl.timed(
+        TimedLaunch::Target,
+        Some(LaunchDuration::settled(std::time::Duration::from_micros(2500))),
+        1,
+        1,
+    );
+    let after_one_plain = ctrl.generate(15, 1024, true);
+    assert!(
+        after_one_plain > 0,
+        "expected drafting to continue without plain_unsettled hijack, got {after_one_plain}"
+    );
 }
 
 /// On cold start for a banked MoE target without a `StreamedVerifyPrior`

@@ -177,6 +177,22 @@ impl HeadGraphClass {
         }
     }
 
+    /// Whether this class runs on the hot decode proposing path and should be
+    /// pre-recorded at load time so decode never triggers lazy graph capture.
+    pub(crate) fn is_decode_graph(&self) -> bool {
+        match self.launch {
+            HeadLaunchClass::Front { shaped: false, .. } => true,
+            HeadLaunchClass::Transaction {
+                slots: 1,
+                steps: 1..,
+                shaped: false,
+                device: true,
+                ..
+            } => true,
+            _ => false,
+        }
+    }
+
     /// The span class every head graph is sealed with: the most spans any
     /// history of the head's store presents to a launch, to a power of two.
     pub(crate) fn segments(&self) -> Result<u64, String> {
@@ -589,6 +605,10 @@ impl<P> HeadGraphParts<P> {
 
 pub struct PreparedHeadGraphs {
     conditioning_bytes: usize,
+    /// Fixed device conditioning scratch `(element, rows, width)` for CUDA
+    /// proposing flights so `HeadConditioning::Features` binds one invariant
+    /// allocation instead of rotating Target's `GraphOutputTensor` slots.
+    conditioning_scratch: Option<(Element, u64, u64)>,
     /// The units its attention's indexer picks, if it selects: a launch
     /// scores where some row has more complete units.
     selection_top: Option<u64>,
@@ -597,9 +617,11 @@ pub struct PreparedHeadGraphs {
 }
 
 pub(crate) struct BoundHeadGraphs {
-    prepared: Rc<PreparedHeadGraphs>,
+    prepared: std::sync::Arc<PreparedHeadGraphs>,
     bound: BTreeMap<HeadGraphClass, BoundNativeGraphPlan>,
     constants: Vec<Tensor>,
+    /// Fixed device conditioning scratch on CUDA.
+    conditioning_scratch: Option<Tensor>,
     /// The token embedding as the passes gather it: the entry pass by the
     /// host's tokens, a chained pass by the device's selections.
     embedding: crate::device_table::ResidentTable,
@@ -2289,12 +2311,74 @@ fn certify_head_group<L: Certified>(
     Ok((layout, constants))
 }
 
+/// Fixed device conditioning scratch `[rows, width]` for CUDA proposing
+/// flights so `HeadConditioning::Features` binds a single invariant
+/// allocation instead of rotating Target's `GraphOutputTensor` slots.
+fn conditioning_scratch_spec(
+    backend: BackendName,
+    load: &ModelLoadPlan,
+    geometry: &Decoder,
+    classes: &[HeadGraphClass],
+) -> Option<(Element, u64, u64)> {
+    if backend != BackendName::Cuda {
+        return None;
+    }
+    let rows = classes
+        .iter()
+        .filter(|class| {
+            matches!(
+                class.launch,
+                HeadLaunchClass::Transaction {
+                    device: true,
+                    steps: 1..,
+                    ..
+                }
+            )
+        })
+        .map(|class| class.entry_rows)
+        .max()?;
+    let (element, width) = match load.residual_conditioning() {
+        Some(width) => (Element::f32(), width),
+        None => (activation(geometry.activation_dtype), geometry.hidden),
+    };
+    (rows > 0 && width > 0).then_some((element, rows, width))
+}
+
+fn conditioning_scratch_bytes(spec: Option<(Element, u64, u64)>) -> Result<u64, String> {
+    let Some((element, rows, width)) = spec else {
+        return Ok(0);
+    };
+    element
+        .canonical_byte_len(&[rows, width])
+        .map_err(|error| format!("head conditioning scratch charge: {error}"))
+}
+
+fn include_conditioning_scratch(
+    resources: &mut CheckedGraphResources,
+    backend: BackendName,
+    load: &ModelLoadPlan,
+    geometry: &Decoder,
+    classes: &[HeadGraphClass],
+) -> Result<(), GraphError> {
+    let scratch_bytes =
+        conditioning_scratch_bytes(conditioning_scratch_spec(backend, load, geometry, classes))?;
+    if scratch_bytes > 0 {
+        resources.binding_constant_allocations.push(scratch_bytes);
+        resources.binding_constant_bytes = resources
+            .binding_constant_bytes
+            .checked_add(scratch_bytes)
+            .ok_or("head binding constant charge overflows")?;
+    }
+    Ok(())
+}
+
 struct HeadGroupOut {
     storage: NativeGraphStorageBytes,
     constants: Vec<GraphConstant>,
     plan_heap: seismic::HostHeap,
     topology_heap: seismic::HostHeap,
     plan_count: usize,
+    decodes: bool,
     kernels: Vec<seismic::KernelRequest>,
     draft_width: Option<crate::programs::graph::sizing::DraftWidthSizingCensus>,
 }
@@ -2354,6 +2438,7 @@ impl HeadFamilyComposition {
                     plan_heap: layout.plan_heap(),
                     topology_heap: layout.topology_heap(),
                     plan_count: group.len(),
+                    decodes: group.iter().any(HeadGraphClass::is_decode_graph),
                     kernels: layout.kernels().to_vec(),
                     draft_width,
                 })
@@ -2364,8 +2449,7 @@ impl HeadFamilyComposition {
         let mut widths = std::collections::BTreeMap::new();
         for out in group_outputs {
             family.include(out.storage, out.constants);
-            // A head launch runs on its own lane, never in a decode step's.
-            family.include_graph(out.storage.recorded, false);
+            family.include_graph(out.storage.recorded, out.decodes);
             if out.plan_count > 0 {
                 family.include_plan(out.topology_heap)?;
             }
@@ -2381,7 +2465,9 @@ impl HeadFamilyComposition {
         let census = crate::programs::graph::sizing::DraftFamilySizingCensus {
             widths: widths.into_values().collect(),
         };
-        Ok((family.finish()?, kernels, census))
+        let mut resources = family.finish()?;
+        include_conditioning_scratch(&mut resources, backend, load, geometry, classes)?;
+        Ok((resources, kernels, census))
     }
 }
 
@@ -2407,9 +2493,9 @@ pub(crate) fn certify_head_family<L: Certified>(
     let mut layouts = BTreeMap::new();
     for group in groups {
         let (layout, constants) = certify_head_group::<L>(backend, &entries, &split, &group)?;
+        let decodes = group.iter().any(HeadGraphClass::is_decode_graph);
         family.include(layout.storage_bytes(), constants);
-        // A head launch runs on its own lane, never in a decode step's.
-        family.include_graph(layout.storage_bytes().recorded, false);
+        family.include_graph(layout.storage_bytes().recorded, decodes);
         if !group.is_empty() {
             family.include_plan(layout.topology_heap())?;
         }
@@ -2418,7 +2504,9 @@ pub(crate) fn certify_head_family<L: Certified>(
             layouts.insert(class, layout.clone());
         }
     }
-    Ok((family.finish()?, layouts))
+    let mut resources = family.finish()?;
+    include_conditioning_scratch(&mut resources, backend, load, geometry, classes)?;
+    Ok((resources, layouts))
 }
 
 #[cfg(test)]
@@ -2454,19 +2542,27 @@ pub(crate) fn verify_head_family_certificates(
 
 impl PreparedHeadGraphs {
     pub fn binding_constant_allocations(&self) -> Result<Vec<u64>, String> {
-        crate::programs::native_constants::distinct_storage_allocations(
+        let mut allocations = crate::programs::native_constants::distinct_storage_allocations(
             self.classes
                 .values()
                 .flat_map(|graph| graph.constants.iter()),
-        )
+        )?;
+        let scratch = conditioning_scratch_bytes(self.conditioning_scratch)?;
+        if scratch > 0 {
+            allocations.push(scratch);
+        }
+        Ok(allocations)
     }
 
     pub fn binding_constant_bytes(&self) -> Result<u64, String> {
-        distinct_storage_bytes(
+        let base = distinct_storage_bytes(
             self.classes
                 .values()
                 .flat_map(|graph| graph.constants.iter()),
-        )
+        )?;
+        let scratch = conditioning_scratch_bytes(self.conditioning_scratch)?;
+        base.checked_add(scratch)
+            .ok_or_else(|| "head binding constant charge overflows".to_owned())
     }
 
     /// `landing`: the landing entries of the token table, when it has
@@ -2505,6 +2601,8 @@ impl PreparedHeadGraphs {
             .map_err(invalid)?;
         let split = HeadSplit::of(load, geometry, head, binding.feed_forward, checked_bank.as_ref())
             .map_err(|error| invalid(error.to_string()))?;
+        let conditioning_scratch =
+            conditioning_scratch_spec(target_device.backend(), load, geometry, &classes);
         let mut prepared = BTreeMap::new();
         for class in classes {
             if prepared.contains_key(&class) {
@@ -2516,7 +2614,9 @@ impl PreparedHeadGraphs {
         if prepared.is_empty() {
             return Err(invalid("head graph family has no classes"));
         }
-        let plans = prepared.values().map(|graph| (false, graph.plan.clone()));
+        let plans = prepared
+            .iter()
+            .map(|(class, graph)| (class.is_decode_graph(), graph.plan.clone()));
         let family = super::graph::serial_family("head", plans, &resources.graphs).map_err(SubmitError::from)?;
         super::graph::assert_storage_eq("head", &family, resources.storage);
         Ok(Self {
@@ -2525,6 +2625,7 @@ impl PreparedHeadGraphs {
                 geometry.hidden as usize * geometry.activation_dtype.bytes(),
                 |width| width as usize * 4,
             ),
+            conditioning_scratch,
             classes: prepared,
             family,
         })
@@ -2569,7 +2670,7 @@ impl PreparedHeadGraphs {
     }
 
     pub(crate) fn bind_weights(
-        self: &Rc<Self>,
+        self: &std::sync::Arc<Self>,
         charges: &seismic::Charges,
         resident: &ResidentHead,
         bank: Option<&crate::experts::ExpertBank>,
@@ -2658,10 +2759,24 @@ impl PreparedHeadGraphs {
                 .collect::<Result<Vec<_>, SubmitError>>()?;
             bound.insert(*class, graph.plan.bind_static(charges, &fixed).map_err(SubmitError::from)?);
         }
+        let conditioning_scratch = if let Some((element, rows, width)) = self.conditioning_scratch {
+            let bytes = element
+                .canonical_byte_len(&[rows, width])
+                .map_err(|error| invalid(format!("head conditioning scratch: {error}")))?;
+            let bytes_usize = usize::try_from(bytes)
+                .map_err(|_| invalid("head conditioning scratch exceeds usize"))?;
+            let zeros = vec![0u8; bytes_usize];
+            let tensor =
+                Tensor::from_host(charges, element, &[rows, width], &zeros).map_err(SubmitError::from)?;
+            Some(tensor)
+        } else {
+            None
+        };
         Ok(BoundHeadGraphs {
             prepared: self.clone(),
             bound,
             constants: uploaded.into_tensors(),
+            conditioning_scratch,
             embedding: resident.embedding.table().clone(),
         })
     }
@@ -2680,11 +2795,17 @@ impl BoundHeadGraphs {
     }
 
     fn constant_bytes(&self) -> Result<u64, &'static str> {
-        self.constants.iter().try_fold(0u64, |bytes, tensor| {
+        let base = self.constants.iter().try_fold(0u64, |bytes, tensor| {
             bytes
                 .checked_add(tensor.storage_bytes())
                 .ok_or("head graph constant charge overflows")
-        })
+        })?;
+        let scratch = self
+            .conditioning_scratch
+            .as_ref()
+            .map_or(0, |tensor| tensor.storage_bytes());
+        base.checked_add(scratch)
+            .ok_or("head graph constant charge overflows")
     }
 
     fn class(
@@ -2987,6 +3108,7 @@ impl NativeHeadProgram {
             }
         }
         let mut active = workspace.slot_mut().activate(&graph.plan).map_err(SubmitError::from)?;
+        let mut conditioning_copy: Option<(&Tensor, &Tensor, u64)> = None;
         match conditioning {
             // Host rows in entry-row order (the launch checked each slot's
             // rows against the activation width), padded with zeros.
@@ -3031,11 +3153,30 @@ impl NativeHeadProgram {
                         .map_err(SubmitError::from)?;
                 }
                 if let Some(port) = &graph.conditioning {
-                    let features = features
-                        .tensor()
-                        .slice_leading(0, entry_rows as u64)
-                        .map_err(|error| invalid(format!("head conditioning features: {error}")))?;
-                    bindings.set(&self.unallocating, port, &features).map_err(SubmitError::from)?;
+                    let scratch = previous
+                        .is_none()
+                        .then_some(self.graphs.conditioning_scratch.as_ref())
+                        .flatten()
+                        .filter(|scratch| (entry_rows as u64) <= scratch.extents()[0]);
+                    if let Some(scratch) = scratch {
+                        let copy_bytes = scratch
+                            .element()
+                            .canonical_byte_len(&[entry.actual_rows as u64, scratch.extents()[1]])
+                            .map_err(|error| invalid(format!("head conditioning copy size: {error}")))?;
+                        if copy_bytes > 0 {
+                            conditioning_copy = Some((features.tensor(), scratch, copy_bytes));
+                        }
+                        let pinned = scratch
+                            .slice_leading(0, entry_rows as u64)
+                            .map_err(|error| invalid(format!("head conditioning scratch: {error}")))?;
+                        bindings.set(&self.unallocating, port, &pinned).map_err(SubmitError::from)?;
+                    } else {
+                        let features = features
+                            .tensor()
+                            .slice_leading(0, entry_rows as u64)
+                            .map_err(|error| invalid(format!("head conditioning features: {error}")))?;
+                        bindings.set(&self.unallocating, port, &features).map_err(SubmitError::from)?;
+                    }
                 }
             }
             // The target step's leading class rows: entry row `r` reads its
@@ -3245,13 +3386,18 @@ impl NativeHeadProgram {
         let mut registered = Ok(());
         let (active_output, completion) = match active_output.run(|outputs| {
             let ready = active.attach(bindings, outputs)?;
-            if let Some((bank, sequences)) = &step_refs {
+            if step_refs.is_some() || conditioning_copy.is_some() {
                 let mut seq = self
                     .unallocating
                     .device()
                     .native_sequence(NativeQueue::Compute);
+                if let Some((source, destination, bytes)) = conditioning_copy.take() {
+                    seq.copy_device(source, destination, bytes)?;
+                }
                 let graph_outputs = ready.queue(&mut seq)?;
-                registered = register_head_parks(bank, sequences, &graph.parks, &graph_outputs);
+                if let Some((bank, sequences)) = &step_refs {
+                    registered = register_head_parks(bank, sequences, &graph.parks, &graph_outputs);
+                }
                 let completion = seq.submit()?;
                 Ok((graph_outputs, completion))
             } else {
@@ -3734,5 +3880,75 @@ mod composition_tests {
                 "{class:?}: banked head must not declare target front guesses port"
             );
         }
+    }
+
+    #[test]
+    fn decode_head_classes_are_pinned_and_cuda_conditioning_scratch_is_charged() {
+        let hidden = crate::planning::fixtures::mix_site_hidden();
+        let definition = crate::planning::fixtures::with_mtp_head(
+            crate::planning::fixtures::fixture_definition_of(hidden),
+        );
+        let manifest = crate::planning::fixtures::fixture_manifest(&definition);
+        let load = ModelLoadPlan::derive(
+            &manifest,
+            &definition,
+            crate::ComponentSelection {
+                head: true,
+                vision: false,
+            },
+            seismic::Layout::Rows16,
+            crate::PlannedMethod::Plain,
+            crate::planning::fixtures::LIMITS,
+        )
+        .unwrap();
+        let history = HeadHistoryGeometry {
+            tokens: crate::planning::DomainRows {
+                read: 0,
+                rows: 1024,
+                slab_rows: 16,
+            },
+            span_limit: 4,
+            indexer: None,
+        };
+        let tx = |entry_rows, slots, steps, shaped, device| HeadGraphClass {
+            entry_rows,
+            history,
+            launch: HeadLaunchClass::Transaction {
+                slots,
+                steps,
+                shaped,
+                scored: false,
+                device,
+                prefix: false,
+            },
+        };
+        assert!(tx(1, 1, 3, false, true).is_decode_graph());
+        assert!(tx(4, 1, 7, false, true).is_decode_graph());
+        assert!(HeadGraphClass {
+            entry_rows: 1,
+            history,
+            launch: HeadLaunchClass::Front {
+                shaped: false,
+                scored: false,
+                prefix: true,
+            },
+        }
+        .is_decode_graph());
+        assert!(!tx(1, 1, 0, false, true).is_decode_graph());
+        assert!(!tx(1, 1, 3, false, false).is_decode_graph());
+        assert!(!tx(1, 1, 3, true, true).is_decode_graph());
+        assert!(!tx(2, 2, 3, false, true).is_decode_graph());
+
+        let classes = vec![tx(1, 1, 3, false, true), tx(8, 1, 7, false, true)];
+        let cuda_spec =
+            conditioning_scratch_spec(BackendName::Cuda, &load, &definition.decoder, &classes);
+        assert_eq!(
+            cuda_spec,
+            Some((activation(definition.decoder.activation_dtype), 8, definition.decoder.hidden))
+        );
+        assert_eq!(
+            conditioning_scratch_spec(BackendName::Cpu, &load, &definition.decoder, &classes),
+            None
+        );
     }
 }

@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports, unused_variables)]
 //! Tuning cases of the recurrent block: the normed segmented input
 //! projection, the in-place state advance publishing the gated rows
 //! (`gated_delta_step` below [`CHUNKED_ROWS`] rows, `gated_delta_chunk` from
@@ -13,12 +14,9 @@
 //! slot reads, the bank it publishes to), filled with pseudo-random state; the
 //! published bank is the case state restored before each validation run.
 
-use super::attention::{segment_bounds, segment_scales};
 use super::cases::{packing_statics, projection_shape, scale_extent, scale_statics};
 use super::{
-    CaseState, EntryTuning, ModelInputs, PointShape, TuningInputs, TuningLimits, UnitWork,
-    row_points, served_row_points,
-};
+    EntryTuning, ModelInputs, PointShape, TuningLimits, row_points, };
 use std::collections::BTreeMap;
 use crate::operators::gated_delta::{self, graph::CHUNKED_ROWS};
 use magnitude_family_contracts::{Operator, RecurrentHeadMapping, WeightKind, WeightScope};
@@ -98,17 +96,6 @@ pub(crate) struct RecurrentProjectTuning {
     pub epsilon: f32,
 }
 
-pub(crate) struct RecurrentProjectCase {
-    hidden: Tensor,
-    norm: Tensor,
-    qkv: Tensor,
-    gate: Tensor,
-    alpha: Tensor,
-    beta: Tensor,
-    epsilon: f32,
-    qkv_bound: Tensor,
-    gate_bound: Tensor,
-}
 
 impl RecurrentProjectTuning {
     fn elements(&self) -> gated_delta_project::Elements {
@@ -125,11 +112,7 @@ impl RecurrentProjectTuning {
 
 impl EntryTuning for RecurrentProjectTuning {
     type Entry = gated_delta_project::Entry;
-    type Case = RecurrentProjectCase;
 
-    fn launches(&self) -> usize {
-        self.shape.scopes.len()
-    }
 
     fn bindings(&self) -> String {
         format!(
@@ -157,69 +140,9 @@ impl EntryTuning for RecurrentProjectTuning {
         Ok(statics)
     }
 
-    fn unit_work(&self, statics: &BTreeMap<String, u64>) -> UnitWork {
-        let shape = &self.shape;
-        let k = statics.get("H").copied().unwrap_or(1).max(1);
-        UnitWork::Segments {
-            k,
-            g: 1,
-            segments: vec![
-                (shape.channels(), self.qkv),
-                (shape.value_heads * shape.width, self.gate),
-                (shape.value_heads, self.alpha),
-                (shape.value_heads, self.beta),
-            ],
-        }
-    }
 
-    fn points(&self, limits: TuningLimits) -> Vec<PointShape> {
-        row_points(limits)
-    }
 
-    fn rotation(
-        &self,
-        inputs: &mut TuningInputs<'_, '_>,
-        point: &PointShape,
-    ) -> Result<Vec<Self::Case>, BuildError> {
-        TuningInputs::rotation_scopes(&self.shape.scopes, point)
-            .into_iter()
-            .enumerate()
-            .map(|(index, scope)| {
-                let qkv = inputs.weight(scope, WeightKind::RecurrentQueryKeyValue)?;
-                let hidden = qkv.extents()[1];
-                let (parts, norm) = inputs.input_form(&self.shape.scopes, hidden)?;
-                Ok(RecurrentProjectCase {
-                    hidden: inputs.activation(
-                        Element::f32(),
-                        &[point.rows, parts * hidden],
-                        index as u64 + 1,
-                    )?,
-                    norm: inputs.input_norm(scope, WeightKind::InputNorm, self.norm, norm)?,
-                    gate: inputs.weight(scope, WeightKind::RecurrentGate)?,
-                    alpha: inputs.weight(scope, WeightKind::RecurrentAlpha)?,
-                    beta: inputs.weight(scope, WeightKind::RecurrentBeta)?,
-                    qkv_bound: inputs.bound(scope, WeightKind::RecurrentQueryKeyValue)?,
-                    gate_bound: inputs.bound(scope, WeightKind::RecurrentGate)?,
-                    qkv,
-                    epsilon: self.epsilon,
-                })
-            })
-            .collect()
-    }
 
-    fn args<'a>(case: &'a mut Self::Case) -> gated_delta_project::Args<'a> {
-        gated_delta_project::Args {
-            hidden: &case.hidden,
-            input_norm: &case.norm,
-            qkv_weight: &case.qkv,
-            gate_weight: &case.gate,
-            alpha_weight: &case.alpha,
-            beta_weight: &case.beta,
-            epsilon: case.epsilon,
-            qkv_bound: &case.qkv_bound,
-            gate_bound: &case.gate_bound,
-        }
-    }
 
     generated_entry!(gated_delta_project, this => this.elements());
 }
@@ -233,14 +156,6 @@ pub(crate) struct RecurrentOutputTuning {
     pub shape: RecurrentShape,
 }
 
-pub(crate) struct RecurrentOutputCase {
-    hidden: Tensor,
-    inject: Tensor,
-    gated: Tensor,
-    output: Tensor,
-    scale: Tensor,
-    bound: Tensor,
-}
 
 impl RecurrentOutputTuning {
     fn elements(&self) -> attention_output::Elements {
@@ -253,11 +168,7 @@ impl RecurrentOutputTuning {
 
 impl EntryTuning for RecurrentOutputTuning {
     type Entry = attention_output::Entry;
-    type Case = RecurrentOutputCase;
 
-    fn launches(&self) -> usize {
-        self.shape.scopes.len()
-    }
 
     fn bindings(&self) -> String {
         format!("OW={},A={}", self.output.name(), self.activation.name())
@@ -289,64 +200,9 @@ impl EntryTuning for RecurrentOutputTuning {
         Ok(statics)
     }
 
-    fn unit_work(&self, statics: &BTreeMap<String, u64>) -> UnitWork {
-        UnitWork::Dense {
-            rows: statics.get("D").copied().unwrap_or(1).max(1),
-            cols: self.shape.value_heads * self.shape.width,
-            groups: 1,
-            weights: vec![self.output],
-        }
-    }
 
-    fn points(&self, limits: TuningLimits) -> Vec<PointShape> {
-        row_points(limits)
-    }
 
-    fn rotation(
-        &self,
-        inputs: &mut TuningInputs<'_, '_>,
-        point: &PointShape,
-    ) -> Result<Vec<Self::Case>, BuildError> {
-        let (streams, inject) = inputs.join(&self.shape.scopes)?;
-        TuningInputs::rotation_scopes(&self.shape.scopes, point)
-            .into_iter()
-            .enumerate()
-            .map(|(index, scope)| {
-                let output = inputs.weight(scope, WeightKind::RecurrentOutput)?;
-                let hidden = output.extents()[0];
-                let seed = 2 * index as u64;
-                Ok(RecurrentOutputCase {
-                    hidden: inputs.activation(
-                        Element::f32(),
-                        &[point.rows, streams * hidden],
-                        seed + 1,
-                    )?,
-                    inject: inputs.activation(Element::f32(), &[point.rows, inject], seed + 3)?,
-                    gated: inputs.activation(
-                        self.activation,
-                        &[point.rows, self.shape.value_heads, self.shape.width],
-                        seed + 2,
-                    )?,
-                    scale: inputs
-                        .unit_scale(inputs.scale_extent(scope, WeightKind::RecurrentOutput)?)?,
-                    bound: inputs.bound(scope, WeightKind::RecurrentOutput)?,
-                    output,
-                })
-            })
-            .collect()
-    }
 
-    fn args<'a>(case: &'a mut Self::Case) -> attention_output::Args<'a> {
-        attention_output::Args {
-            hidden: &case.hidden,
-            inject: &case.inject,
-            gated: &case.gated,
-            output_weight: &case.output,
-            unrounded: 0,
-            output_scale: &case.scale,
-            output_bound: &case.bound,
-        }
-    }
 
     generated_entry!(attention_output, this => this.elements());
 }
@@ -382,93 +238,11 @@ pub(crate) struct SlotTables {
 }
 
 impl SlotTables {
-    fn new(inputs: &mut TuningInputs<'_, '_>, rows: u64) -> Result<Self, BuildError> {
-        let tables = inputs.batch(rows, 0, &[Vec::new()], 0)?;
-        let slots = tables.actual_slots;
-        let segments = tables.segments[..=slots]
-            .iter()
-            .flatten()
-            .copied()
-            .collect::<Vec<_>>();
-        let stop = tables.segments[..slots]
-            .iter()
-            .map(|[start, end]| end - start)
-            .collect::<Vec<_>>();
-        let banks = slots as u64;
-        Ok(Self {
-            segments: inputs.i32s(&[banks + 1, 2], &segments)?,
-            stop: inputs.i32s(&[banks], &stop)?,
-            previous_bank: inputs.i32s(&[banks], &tables.bank[..slots])?,
-            previous_tape: inputs.i32s(&[banks], &vec![0; slots])?,
-            following_bank: inputs.i32s(&[banks], &tables.following_bank[..slots])?,
-        })
-    }
 }
 
-/// A tuning arena's window banks of pseudo-random activations.
-fn window_state(
-    inputs: &mut TuningInputs<'_, '_>,
-    shape: &RecurrentShape,
-    activation: Element,
-    seed: u64,
-) -> Result<CaseState, BuildError> {
-    let window = inputs.activation(
-        activation,
-        &[
-            TUNING_BANKS,
-            shape.convolution_width - 1 + TUNING_TAPE_ROWS,
-            shape.channels(),
-        ],
-        seed,
-    )?;
-    inputs.slab_state(window, TUNING_BANKS, PUBLISHED_BANK..PUBLISHED_BANK + 1)
-}
 
-/// A tuning arena's delta and tape banks of pseudo-random state (seeds
-/// `seed + 3` and `seed + 4`), its tape rows recording the shape's decay
-/// factors.
-fn delta_tape_states(
-    inputs: &mut TuningInputs<'_, '_>,
-    shape: &RecurrentShape,
-    seed: u64,
-) -> Result<(CaseState, CaseState), BuildError> {
-    let delta = inputs.activation(
-        Element::f32(),
-        &[TUNING_BANKS, shape.value_heads, shape.width, shape.width],
-        seed + 3,
-    )?;
-    let tape = inputs.activation(
-        Element::f32(),
-        &[
-            TUNING_BANKS,
-            TUNING_TAPE_ROWS,
-            (shape.value_heads + shape.key_heads) * shape.width + shape.value_heads * shape.decay_width,
-        ],
-        seed + 4,
-    )?;
-    let published = PUBLISHED_BANK..PUBLISHED_BANK + 1;
-    Ok((
-        inputs.slab_state(delta, TUNING_BANKS, published.clone())?,
-        inputs.slab_state(tape, TUNING_BANKS, published)?,
-    ))
-}
 
 /// One argument set of either state entry; they share one contract.
-pub(crate) struct RecurrentStateCase {
-    projection: Tensor,
-    convolution: Tensor,
-    rate: Tensor,
-    time_bias: Tensor,
-    recurrent_norm: Tensor,
-    tables: SlotTables,
-    window: CaseState,
-    delta: CaseState,
-    tape: CaseState,
-    slab_banks: u32,
-    norm_epsilon: f32,
-    epsilon: f32,
-    codes: RecurrentCodes,
-}
 
 /// The model's per-layer recurrent codes a state entry takes.
 #[derive(Clone, Copy)]
@@ -494,64 +268,8 @@ impl RecurrentState {
         )
     }
 
-    fn rotation(
-        &self,
-        inputs: &mut TuningInputs<'_, '_>,
-        point: &PointShape,
-    ) -> Result<Vec<RecurrentStateCase>, BuildError> {
-        let codes = self.codes(inputs)?;
-        TuningInputs::rotation_scopes(&self.shape.scopes, point)
-            .into_iter()
-            .enumerate()
-            .map(|(index, scope)| self.case(inputs, scope, point.rows, 4 * index as u64, codes))
-            .collect()
-    }
 
-    fn codes(&self, inputs: &TuningInputs<'_, '_>) -> Result<RecurrentCodes, String> {
-        match inputs.operator(&self.shape.scopes)? {
-            Operator::GatedDelta(delta) => Ok(RecurrentCodes {
-                grouped: matches!(delta.head_mapping, RecurrentHeadMapping::Grouped),
-                gate_function: gated_delta::AdmittedGateFunction::admit(delta.output_gate.function)
-                    .map_err(|error| error.to_string())?
-                    .code(),
-                key_norm_epsilon: delta.key_norm_epsilon as f32,
-            }),
-            other => Err(format!("a {} layer has no recurrent mixer", other.name())),
-        }
-    }
 
-    fn case(
-        &self,
-        inputs: &mut TuningInputs<'_, '_>,
-        scope: WeightScope,
-        rows: u64,
-        seed: u64,
-        codes: RecurrentCodes,
-    ) -> Result<RecurrentStateCase, BuildError> {
-        let shape = &self.shape;
-        let tables = SlotTables::new(inputs, rows)?;
-        let window = window_state(inputs, shape, self.activation, seed + 2)?;
-        let (delta, tape) = delta_tape_states(inputs, shape, seed)?;
-        Ok(RecurrentStateCase {
-            projection: inputs.activation(
-                self.activation,
-                &[rows, shape.projection_width()],
-                seed + 1,
-            )?,
-            convolution: inputs.weight(scope, WeightKind::RecurrentConvolution)?,
-            rate: inputs.weight(scope, WeightKind::RecurrentDecay)?,
-            time_bias: inputs.weight(scope, WeightKind::RecurrentTimeBias)?,
-            recurrent_norm: inputs.weight(scope, WeightKind::RecurrentNorm)?,
-            tables,
-            window,
-            delta,
-            tape,
-            slab_banks: TUNING_BANKS as u32,
-            norm_epsilon: codes.key_norm_epsilon,
-            epsilon: self.epsilon,
-            codes,
-        })
-    }
 }
 
 /// The two state entries differ only in the rows they serve; they share one
@@ -560,11 +278,7 @@ macro_rules! state_entry {
     ($tuning:ident, $module:ident, $serves:expr) => {
         impl EntryTuning for $tuning {
             type Entry = $module::Entry;
-            type Case = RecurrentStateCase;
 
-            fn launches(&self) -> usize {
-                self.0.shape.scopes.len()
-            }
 
             fn bindings(&self) -> String {
                 self.0.bindings()
@@ -577,57 +291,10 @@ macro_rules! state_entry {
                 Ok(self.0.shape.state_statics())
             }
 
-            fn unit_work(&self, _statics: &BTreeMap<String, u64>) -> UnitWork {
-                UnitWork::MatrixState {
-                    heads: self.0.shape.value_heads,
-                    state_rows: self.0.shape.width,
-                    state_cols: self.0.shape.width,
-                    projection_width: self.0.shape.projection_width(),
-                }
-            }
 
-            fn points(&self, limits: TuningLimits) -> Vec<PointShape> {
-                served_row_points(limits, $serves)
-            }
 
-            fn rotation(
-                &self,
-                inputs: &mut TuningInputs<'_, '_>,
-                point: &PointShape,
-            ) -> Result<Vec<Self::Case>, BuildError> {
-                self.0.rotation(inputs, point)
-            }
 
-            fn args<'a>(case: &'a mut Self::Case) -> $module::Args<'a> {
-                $module::Args {
-                    projection: &case.projection,
-                    convolution: &case.convolution,
-                    rate: &case.rate,
-                    time_bias: &case.time_bias,
-                    recurrent_norm: &case.recurrent_norm,
-                    segments: &case.tables.segments,
-                    stop: &case.tables.stop,
-                    previous_bank: &case.tables.previous_bank,
-                    previous_tape: &case.tables.previous_tape,
-                    following_bank: &case.tables.following_bank,
-                    window: case.window.tensor_mut(),
-                    delta: case.delta.tensor_mut(),
-                    tape: case.tape.tensor_mut(),
-                    slab_banks: case.slab_banks,
-                    norm_epsilon: case.norm_epsilon,
-                    epsilon: case.epsilon,
-                    grouped: case.codes.grouped,
-                    gate_function: case.codes.gate_function,
-                }
-            }
 
-            fn state(case: &Self::Case) -> Vec<(&'static str, &CaseState)> {
-                vec![
-                    ("window", &case.window),
-                    ("delta", &case.delta),
-                    ("tape", &case.tape),
-                ]
-            }
 
             generated_entry!($module, this => $module::Elements {
                 RN: this.0.recurrent_norm,
@@ -648,21 +315,10 @@ state_entry!(RecurrentChunkTuning, gated_delta_chunk, |rows| rows
 #[derive(Clone)]
 pub(crate) struct RecurrentProjectConvolvedTuning(pub RecurrentProjectTuning);
 
-pub(crate) struct RecurrentProjectConvolvedCase {
-    project: RecurrentProjectCase,
-    convolution: Tensor,
-    tables: SlotTables,
-    window: CaseState,
-    slab_banks: u32,
-}
 
 impl EntryTuning for RecurrentProjectConvolvedTuning {
     type Entry = gated_delta_project_convolved::Entry;
-    type Case = RecurrentProjectConvolvedCase;
 
-    fn launches(&self) -> usize {
-        self.0.shape.scopes.len()
-    }
 
     fn bindings(&self) -> String {
         self.0.bindings()
@@ -674,60 +330,10 @@ impl EntryTuning for RecurrentProjectConvolvedTuning {
         Ok(statics)
     }
 
-    fn unit_work(&self, statics: &BTreeMap<String, u64>) -> UnitWork {
-        self.0.unit_work(statics)
-    }
 
-    fn points(&self, limits: TuningLimits) -> Vec<PointShape> {
-        served_row_points(limits, |rows| rows < CHUNKED_ROWS)
-    }
 
-    fn rotation(
-        &self,
-        inputs: &mut TuningInputs<'_, '_>,
-        point: &PointShape,
-    ) -> Result<Vec<Self::Case>, BuildError> {
-        let shape = &self.0.shape;
-        let projections = self.0.rotation(inputs, point)?;
-        TuningInputs::rotation_scopes(&shape.scopes, point)
-            .into_iter()
-            .zip(projections)
-            .enumerate()
-            .map(|(index, (scope, project))| {
-                Ok(RecurrentProjectConvolvedCase {
-                    project,
-                    convolution: inputs.weight(scope, WeightKind::RecurrentConvolution)?,
-                    tables: SlotTables::new(inputs, point.rows)?,
-                    window: window_state(inputs, shape, self.0.activation, 4 * index as u64 + 2)?,
-                    slab_banks: TUNING_BANKS as u32,
-                })
-            })
-            .collect()
-    }
 
-    fn args<'a>(case: &'a mut Self::Case) -> gated_delta_project_convolved::Args<'a> {
-        gated_delta_project_convolved::Args {
-            hidden: &case.project.hidden,
-            input_norm: &case.project.norm,
-            qkv_weight: &case.project.qkv,
-            gate_weight: &case.project.gate,
-            alpha_weight: &case.project.alpha,
-            beta_weight: &case.project.beta,
-            convolution: &case.convolution,
-            segments: &case.tables.segments,
-            stop: &case.tables.stop,
-            previous_bank: &case.tables.previous_bank,
-            previous_tape: &case.tables.previous_tape,
-            following_bank: &case.tables.following_bank,
-            window: case.window.tensor_mut(),
-            epsilon: case.project.epsilon,
-            slab_banks: case.slab_banks,
-        }
-    }
 
-    fn state(case: &Self::Case) -> Vec<(&'static str, &CaseState)> {
-        vec![("window", &case.window)]
-    }
 
     generated_entry!(gated_delta_project_convolved, this => gated_delta_project_convolved::Elements {
         NW: this.0.norm,
@@ -745,28 +351,10 @@ impl EntryTuning for RecurrentProjectConvolvedTuning {
 #[derive(Clone)]
 pub(crate) struct RecurrentStepConvolvedTuning(pub RecurrentState);
 
-pub(crate) struct RecurrentStepConvolvedCase {
-    projection: Tensor,
-    convolved: Tensor,
-    rate: Tensor,
-    time_bias: Tensor,
-    recurrent_norm: Tensor,
-    tables: SlotTables,
-    delta: CaseState,
-    tape: CaseState,
-    slab_banks: u32,
-    norm_epsilon: f32,
-    epsilon: f32,
-    codes: RecurrentCodes,
-}
 
 impl EntryTuning for RecurrentStepConvolvedTuning {
     type Entry = gated_delta_step_convolved::Entry;
-    type Case = RecurrentStepConvolvedCase;
 
-    fn launches(&self) -> usize {
-        self.0.shape.scopes.len()
-    }
 
     fn bindings(&self) -> String {
         self.0.bindings()
@@ -781,84 +369,10 @@ impl EntryTuning for RecurrentStepConvolvedTuning {
         ])
     }
 
-    fn unit_work(&self, _statics: &BTreeMap<String, u64>) -> UnitWork {
-        UnitWork::MatrixState {
-            heads: self.0.shape.value_heads,
-            state_rows: self.0.shape.width,
-            state_cols: self.0.shape.width,
-            projection_width: self.0.shape.projection_width(),
-        }
-    }
 
-    fn points(&self, limits: TuningLimits) -> Vec<PointShape> {
-        served_row_points(limits, |rows| rows < CHUNKED_ROWS)
-    }
 
-    fn rotation(
-        &self,
-        inputs: &mut TuningInputs<'_, '_>,
-        point: &PointShape,
-    ) -> Result<Vec<Self::Case>, BuildError> {
-        let state = &self.0;
-        let shape = &state.shape;
-        let codes = state.codes(inputs)?;
-        TuningInputs::rotation_scopes(&shape.scopes, point)
-            .into_iter()
-            .enumerate()
-            .map(|(index, scope)| {
-                let seed = 4 * index as u64;
-                let (delta, tape) = delta_tape_states(inputs, shape, seed)?;
-                Ok(RecurrentStepConvolvedCase {
-                    projection: inputs.activation(
-                        state.activation,
-                        &[point.rows, shape.projection_width()],
-                        seed + 1,
-                    )?,
-                    convolved: inputs.activation(
-                        Element::f32(),
-                        &[point.rows, shape.channels()],
-                        seed + 2,
-                    )?,
-                    rate: inputs.weight(scope, WeightKind::RecurrentDecay)?,
-                    time_bias: inputs.weight(scope, WeightKind::RecurrentTimeBias)?,
-                    recurrent_norm: inputs.weight(scope, WeightKind::RecurrentNorm)?,
-                    tables: SlotTables::new(inputs, point.rows)?,
-                    delta,
-                    tape,
-                    slab_banks: TUNING_BANKS as u32,
-                    norm_epsilon: codes.key_norm_epsilon,
-                    epsilon: state.epsilon,
-                    codes,
-                })
-            })
-            .collect()
-    }
 
-    fn args<'a>(case: &'a mut Self::Case) -> gated_delta_step_convolved::Args<'a> {
-        gated_delta_step_convolved::Args {
-            projection: &case.projection,
-            convolved: &case.convolved,
-            rate: &case.rate,
-            time_bias: &case.time_bias,
-            recurrent_norm: &case.recurrent_norm,
-            segments: &case.tables.segments,
-            stop: &case.tables.stop,
-            previous_bank: &case.tables.previous_bank,
-            previous_tape: &case.tables.previous_tape,
-            following_bank: &case.tables.following_bank,
-            delta: case.delta.tensor_mut(),
-            tape: case.tape.tensor_mut(),
-            slab_banks: case.slab_banks,
-            norm_epsilon: case.norm_epsilon,
-            epsilon: case.epsilon,
-            grouped: case.codes.grouped,
-            gate_function: case.codes.gate_function,
-        }
-    }
 
-    fn state(case: &Self::Case) -> Vec<(&'static str, &CaseState)> {
-        vec![("delta", &case.delta), ("tape", &case.tape)]
-    }
 
     generated_entry!(gated_delta_step_convolved, this => gated_delta_step_convolved::Elements {
         RN: this.0.recurrent_norm,
@@ -893,17 +407,6 @@ pub(crate) struct KimiProjectTuning {
     pub epsilon: f32,
 }
 
-pub(crate) struct KimiProjectCase {
-    hidden: Tensor,
-    input_norm: Tensor,
-    /// The segments' weights, scales and packing bounds, in
-    /// [`KIMI_SEGMENTS`]'s order, plus an empty weight for unused segments 4..5.
-    weights: [Tensor; 4],
-    empty: Tensor,
-    scales: [Tensor; 4],
-    bounds: [Tensor; 4],
-    epsilon: f32,
-}
 
 impl KimiProjectTuning {
     fn elements(&self) -> attention_project::Elements {
@@ -924,11 +427,7 @@ impl KimiProjectTuning {
 
 impl EntryTuning for KimiProjectTuning {
     type Entry = attention_project::Entry;
-    type Case = KimiProjectCase;
 
-    fn launches(&self) -> usize {
-        self.shape.scopes.len()
-    }
 
     fn bindings(&self) -> String {
         format!(
@@ -980,84 +479,9 @@ impl EntryTuning for KimiProjectTuning {
         Ok(statics)
     }
 
-    fn unit_work(&self, statics: &BTreeMap<String, u64>) -> UnitWork {
-        let k = statics.get("D").copied().unwrap_or(1).max(1);
-        UnitWork::Segments {
-            k,
-            g: 1,
-            segments: vec![
-                (self.shape.channels(), self.qkv),
-                (self.ranks[0], self.gate),
-                (self.ranks[1], self.alpha),
-                (self.shape.value_heads, self.beta),
-            ],
-        }
-    }
 
-    fn points(&self, limits: TuningLimits) -> Vec<PointShape> {
-        row_points(limits)
-    }
 
-    fn rotation(
-        &self,
-        inputs: &mut TuningInputs<'_, '_>,
-        point: &PointShape,
-    ) -> Result<Vec<Self::Case>, BuildError> {
-        TuningInputs::rotation_scopes(&self.shape.scopes, point)
-            .into_iter()
-            .enumerate()
-            .map(|(index, scope)| {
-                let [qkv, gate, alpha, beta] = KIMI_SEGMENTS;
-                let weights = [
-                    inputs.weight(scope, qkv)?,
-                    inputs.weight(scope, gate)?,
-                    inputs.weight(scope, alpha)?,
-                    inputs.weight(scope, beta)?,
-                ];
-                let empty = weights[0]
-                    .slice_leading(0, 0)
-                    .map_err(|error| error.to_string())?;
-                let hidden = weights[0].extents()[1];
-                let (parts, norm) = inputs.input_form(&self.shape.scopes, hidden)?;
-                Ok(KimiProjectCase {
-                    hidden: inputs.activation(
-                        Element::f32(),
-                        &[point.rows, parts * hidden],
-                        index as u64 + 1,
-                    )?,
-                    input_norm: inputs.input_norm(scope, WeightKind::InputNorm, self.norm, norm)?,
-                    weights,
-                    empty,
-                    scales: segment_scales(inputs, scope, KIMI_SEGMENTS.map(Some))?,
-                    bounds: segment_bounds(inputs, scope, KIMI_SEGMENTS.map(Some))?,
-                    epsilon: self.epsilon,
-                })
-            })
-            .collect()
-    }
 
-    fn args<'a>(case: &'a mut Self::Case) -> attention_project::Args<'a> {
-        attention_project::Args {
-            hidden: &case.hidden,
-            input_norm: &case.input_norm,
-            query_weight: &case.weights[0],
-            gate_weight: &case.weights[1],
-            key_weight: &case.weights[2],
-            value_weight: &case.weights[3],
-            indexer_query_weight: &case.empty,
-            indexer_key_weight: &case.empty,
-            epsilon: case.epsilon,
-            project_mode: 0,
-            query_scale: &case.scales[0],
-            gate_scale: &case.scales[1],
-            key_scale: &case.scales[2],
-            value_scale: &case.scales[3],
-            query_bound: &case.bounds[0],
-            gate_bound: &case.bounds[1],
-            key_bound: &case.bounds[2],
-            value_bound: &case.bounds[3],
-        }
-    }
 
     generated_entry!(attention_project, this => this.elements());
 }
@@ -1076,23 +500,6 @@ pub(crate) struct KimiStepTuning(pub KimiState);
 pub(crate) struct KimiChunkTuning(pub KimiState);
 
 /// One argument set of either Kimi Delta Attention state entry.
-pub(crate) struct KimiStateCase {
-    projection: Tensor,
-    beta: Tensor,
-    gate: Tensor,
-    decay: Tensor,
-    convolution: Tensor,
-    rate: Tensor,
-    time_bias: Tensor,
-    recurrent_norm: Tensor,
-    tables: SlotTables,
-    window: CaseState,
-    delta: CaseState,
-    tape: CaseState,
-    slab_banks: u32,
-    epsilon: f32,
-    codes: KimiCodes,
-}
 
 /// The model's per-layer Kimi Delta Attention codes a state entry takes.
 #[derive(Clone, Copy)]
@@ -1103,66 +510,8 @@ struct KimiCodes {
 }
 
 impl KimiState {
-    fn codes(&self, inputs: &TuningInputs<'_, '_>) -> Result<KimiCodes, String> {
-        let recurrent = self.0.codes(inputs)?;
-        let Operator::GatedDelta(delta) = inputs.operator(&self.0.shape.scopes)? else {
-            unreachable!("the recurrent codes are a gated delta layer's")
-        };
-        let decay_lower = gated_delta::admit(delta, delta.norm.epsilon)
-            .map_err(|error| error.to_string())?
-            .decay_lower()
-            .expect("a Kimi Delta Attention case's layers have the per-channel decay");
-        Ok(KimiCodes {
-            recurrent,
-            decay_lower,
-        })
-    }
 
-    fn rotation(
-        &self,
-        inputs: &mut TuningInputs<'_, '_>,
-        point: &PointShape,
-    ) -> Result<Vec<KimiStateCase>, BuildError> {
-        let codes = self.codes(inputs)?;
-        TuningInputs::rotation_scopes(&self.0.shape.scopes, point)
-            .into_iter()
-            .enumerate()
-            .map(|(index, scope)| self.case(inputs, scope, point.rows, 8 * index as u64, codes))
-            .collect()
-    }
 
-    fn case(
-        &self,
-        inputs: &mut TuningInputs<'_, '_>,
-        scope: WeightScope,
-        rows: u64,
-        seed: u64,
-        codes: KimiCodes,
-    ) -> Result<KimiStateCase, BuildError> {
-        let state = &self.0;
-        let shape = &state.shape;
-        let inner = shape.value_heads * shape.width;
-        let tables = SlotTables::new(inputs, rows)?;
-        let window = window_state(inputs, shape, state.activation, seed + 2)?;
-        let (delta, tape) = delta_tape_states(inputs, shape, seed)?;
-        Ok(KimiStateCase {
-            projection: inputs.activation(state.activation, &[rows, shape.channels()], seed + 1)?,
-            beta: inputs.activation(state.activation, &[rows, shape.value_heads], seed + 5)?,
-            gate: inputs.activation(state.activation, &[rows, inner], seed + 6)?,
-            decay: inputs.activation(state.activation, &[rows, inner], seed + 7)?,
-            convolution: inputs.weight(scope, WeightKind::RecurrentConvolution)?,
-            rate: inputs.weight(scope, WeightKind::RecurrentDecay)?,
-            time_bias: inputs.weight(scope, WeightKind::RecurrentTimeBias)?,
-            recurrent_norm: inputs.weight(scope, WeightKind::RecurrentNorm)?,
-            tables,
-            window,
-            delta,
-            tape,
-            slab_banks: TUNING_BANKS as u32,
-            epsilon: state.epsilon,
-            codes,
-        })
-    }
 }
 
 /// The two Kimi Delta Attention state entries differ only in the rows they
@@ -1171,11 +520,7 @@ macro_rules! kimi_state_entry {
     ($tuning:ident, $module:ident, $serves:expr) => {
         impl EntryTuning for $tuning {
             type Entry = $module::Entry;
-            type Case = KimiStateCase;
 
-            fn launches(&self) -> usize {
-                self.0.0.shape.scopes.len()
-            }
 
             fn bindings(&self) -> String {
                 self.0.0.bindings()
@@ -1188,61 +533,10 @@ macro_rules! kimi_state_entry {
                 Ok(self.0.0.shape.state_statics())
             }
 
-            fn unit_work(&self, _statics: &BTreeMap<String, u64>) -> UnitWork {
-                UnitWork::MatrixState {
-                    heads: self.0.0.shape.value_heads,
-                    state_rows: self.0.0.shape.width,
-                    state_cols: self.0.0.shape.width,
-                    projection_width: self.0.0.shape.channels(),
-                }
-            }
 
-            fn points(&self, limits: TuningLimits) -> Vec<PointShape> {
-                served_row_points(limits, $serves)
-            }
 
-            fn rotation(
-                &self,
-                inputs: &mut TuningInputs<'_, '_>,
-                point: &PointShape,
-            ) -> Result<Vec<Self::Case>, BuildError> {
-                self.0.rotation(inputs, point)
-            }
 
-            fn args<'a>(case: &'a mut Self::Case) -> $module::Args<'a> {
-                $module::Args {
-                    projection: &case.projection,
-                    beta: &case.beta,
-                    gate: &case.gate,
-                    decay: &case.decay,
-                    convolution: &case.convolution,
-                    rate: &case.rate,
-                    time_bias: &case.time_bias,
-                    recurrent_norm: &case.recurrent_norm,
-                    segments: &case.tables.segments,
-                    stop: &case.tables.stop,
-                    previous_bank: &case.tables.previous_bank,
-                    previous_tape: &case.tables.previous_tape,
-                    following_bank: &case.tables.following_bank,
-                    window: case.window.tensor_mut(),
-                    delta: case.delta.tensor_mut(),
-                    tape: case.tape.tensor_mut(),
-                    slab_banks: case.slab_banks,
-                    norm_epsilon: case.codes.recurrent.key_norm_epsilon,
-                    epsilon: case.epsilon,
-                    decay_lower: case.codes.decay_lower,
-                    grouped: case.codes.recurrent.grouped,
-                    gate_function: case.codes.recurrent.gate_function,
-                }
-            }
 
-            fn state(case: &Self::Case) -> Vec<(&'static str, &CaseState)> {
-                vec![
-                    ("window", &case.window),
-                    ("delta", &case.delta),
-                    ("tape", &case.tape),
-                ]
-            }
 
             generated_entry!($module, this => $module::Elements {
                 RN: this.0.0.recurrent_norm,

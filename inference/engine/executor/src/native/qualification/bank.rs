@@ -1309,18 +1309,6 @@ mod tests {
                 UD: down.resident,
                 A: activation,
             }), &[("K", bank.selected)]);
-        let record_statics = |tensor: RecordTensor, list: u64| {
-            let [n, k] = tensor.matrix;
-            [
-                ("R", bank.staging),
-                ("V", bank.conveyor),
-                ("S", bank.experts),
-                ("D", bank.records),
-                ("L", list),
-                ("N", n),
-                ("K", k),
-            ]
-        };
         ExpertBankKernels {
             route,
             land,
@@ -1339,9 +1327,18 @@ mod tests {
             pass_map: prepare(device, routed_pass_map::native_entry(), &[]),
             placement: DevicePlacement {
                 seed: bank.record.map(|_, tensor| {
-                    prepare(device, routed_copy::native_entry_with(routed_copy::Elements { U: tensor.resident }), &record_statics(tensor, bank.window_slots))
+                    let [n, k] = tensor.matrix;
+                    prepare(
+                        device,
+                        routed_copy::native_entry_with(routed_copy::Elements { U: tensor.resident }),
+                        &[("L", bank.window_slots), ("N", n), ("K", k)],
+                    )
                 }),
-                seed_commit: prepare(device, routed_seed_commit::native_entry(), &[&[("X", bank.window_slots), ("BANK", bank.records)], scratch.as_slice()].concat()),
+                seed_commit: prepare(
+                    device,
+                    routed_seed_commit::native_entry(),
+                    &[&[("X", bank.window_slots)], scratch.as_slice()].concat(),
+                ),
                 list_grid: prepare(device, routed_list_grid::native_entry(), &[]),
             },
             site: None,

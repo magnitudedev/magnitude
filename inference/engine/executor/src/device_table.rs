@@ -14,15 +14,11 @@ use crate::planning::{DirectoryForm, TableFlights};
 use crate::slot_directory::SlotDirectory;
 use crate::stored_table::StoredTable;
 use sha2::{Digest, Sha256};
-use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
-use std::{
-    path::{Path, PathBuf},
-    rc::Rc,
-};
 
 /// How long the filler waits for the device (a read's notice, the read
 /// before it): far beyond any step's device time.
@@ -46,7 +42,7 @@ const ABANDON_POLL: Duration = Duration::from_millis(10);
 pub enum ResidentTable {
     /// A table the device holds whole: a row is its own index.
     Whole,
-    Streamed(Rc<DeviceTable>),
+    Streamed(Arc<DeviceTable>),
     Stored(Arc<StoredTable>),
 }
 
@@ -56,7 +52,7 @@ impl ResidentTable {
         Self::Whole
     }
 
-    pub fn streamed(table: Rc<DeviceTable>) -> Self {
+    pub fn streamed(table: Arc<DeviceTable>) -> Self {
         Self::Streamed(table)
     }
 
@@ -78,7 +74,7 @@ impl ResidentTable {
     }
 
     /// The streamed table this is.
-    pub fn device(&self) -> Option<&Rc<DeviceTable>> {
+    pub fn device(&self) -> Option<&Arc<DeviceTable>> {
         match self {
             Self::Streamed(table) => Some(table),
             _ => None,
@@ -105,7 +101,13 @@ impl ResidentTable {
     /// serves (`DeviceTable::hold_places`).
     pub fn staging_bytes(&self) -> u64 {
         match self {
-            Self::Streamed(table) => table.staging.borrow().values().map(|slot| slot.tensor.storage_bytes()).sum(),
+            Self::Streamed(table) => table
+                .staging
+                .lock()
+                .expect("device table staging lock is never poisoned")
+                .values()
+                .map(|slot| slot.tensor.storage_bytes())
+                .sum(),
             Self::Whole | Self::Stored(_) => 0,
         }
     }
@@ -147,7 +149,7 @@ pub struct TileRun<'a> {
 }
 
 /// Where a streamed table's tiles come from.
-pub trait TileSource {
+pub trait TileSource: Send + Sync {
     /// Queue the tiles of every run into their slots, together, through
     /// `staging`: the tiles' rows as the table stores them, run after run.
     /// Device work queued after it finds the tiles in their slots. The
@@ -209,7 +211,7 @@ pub struct DeviceTable {
     /// each bring the table's lanes can have in flight at the class held
     /// (`TableFlights::stagings`), each written again only once the
     /// conversion that last read it has completed.
-    staging: RefCell<seismic::FlightRing<StagingSlot, seismic::NativeTensorBatchCompletion>>,
+    staging: Mutex<seismic::FlightRing<StagingSlot, seismic::NativeTensorBatchCompletion>>,
     /// The rows one staging holds, as `stored`.
     staging_rows: u64,
     stored: seismic::Element,
@@ -381,7 +383,7 @@ const KEPT_ROWS_BYTES: u64 = 64 << 20;
 /// its step binds. Dropped unsubmitted, it is abandoned: its filler opens its
 /// gate and its read is done, so the reads after it are filled.
 pub struct SelectedRead {
-    table: Rc<DeviceTable>,
+    table: Arc<DeviceTable>,
     /// The read's value on the table's timelines.
     pub value: u64,
     /// Where the step copies its `[rows, 2]` selection for the host.
@@ -419,7 +421,7 @@ impl Drop for SelectedRead {
 /// `complete` brings the tiles it landed into slots of their own; dropped
 /// instead, they are landed again by the next read that names them.
 pub struct SubmittedRead {
-    table: Rc<DeviceTable>,
+    table: Arc<DeviceTable>,
     value: u64,
 }
 
@@ -585,7 +587,7 @@ impl DeviceTable {
         };
         let table = Self {
             settled: Default::default(),
-            staging: RefCell::default(),
+            staging: Mutex::default(),
             staging_rows,
             stored,
             flights,
@@ -620,7 +622,12 @@ impl DeviceTable {
         floor: bool,
     ) -> Result<PreparedStagings, seismic::TensorError> {
         let target = self.flights.stagings(places);
-        let need = target.saturating_sub(self.staging.borrow().len());
+        let need = target.saturating_sub(
+            self.staging
+                .lock()
+                .expect("device table staging lock is never poisoned")
+                .len(),
+        );
         let mut grown = Vec::with_capacity(need);
         for _ in 0..need {
             let tensor = staging(charges, &self.slots, self.stored, self.staging_rows)?;
@@ -637,7 +644,8 @@ impl DeviceTable {
     /// backing off the scheduler thread.
     fn shrink_places(&self, target: usize) -> Vec<seismic::Tensor> {
         self.staging
-            .borrow_mut()
+            .lock()
+            .expect("device table staging lock is never poisoned")
             .shrink_take_where(target, |slot| !slot.floor)
             .into_iter()
             .map(|slot| slot.tensor)
@@ -649,11 +657,20 @@ impl DeviceTable {
     /// floor stagings (`ArenaClaim`) are preserved ahead of class stagings
     /// (`GroupClass`) even after ring rotation.
     pub fn install_places(&self, prepared: PreparedStagings) {
-        if prepared.target < self.staging.borrow().len() {
+        if prepared.target
+            < self
+                .staging
+                .lock()
+                .expect("device table staging lock is never poisoned")
+                .len()
+        {
             drop(self.shrink_places(prepared.target));
             return;
         }
-        let mut ring = self.staging.borrow_mut();
+        let mut ring = self
+            .staging
+            .lock()
+            .expect("device table staging lock is never poisoned");
         let mut grown = prepared.grown.into_iter();
         ring.resize(prepared.target, || -> Result<StagingSlot, std::convert::Infallible> {
             Ok(grown.next().expect("prepared stagings cover target"))
@@ -764,7 +781,7 @@ impl DeviceTable {
     /// A read of rows the device selects, at most `rows` of them, is being
     /// queued: its bindings. The filler takes it once the device copied its
     /// selection.
-    pub fn read_selected(self: &Rc<Self>, rows: u64) -> Result<SelectedRead, String> {
+    pub fn read_selected(self: &Arc<Self>, rows: u64) -> Result<SelectedRead, String> {
         let failed = |error: &dyn std::fmt::Display| format!("device table: {error}");
         let landing_rows = rows * self.tile_rows();
         if rows as usize > self.shared.landing_tiles {
@@ -948,7 +965,10 @@ impl DeviceTable {
             self.tile_rows(),
             self.staging_rows
         );
-        let mut ring = self.staging.borrow_mut();
+        let mut ring = self
+            .staging
+            .lock()
+            .expect("device table staging lock is never poisoned");
         let mut entry = ring.next().map_err(|error| format!("device table: {error}"))?;
         if let Some(converted) = self.bring(tiles, taken, served, &mut entry.value().tensor)? {
             entry.submitted(converted);
@@ -1249,7 +1269,7 @@ mod tests {
     /// as it is held, in four slots and two landing slots with stagings for a
     /// step that brings up to every slot's row, seeded with the rows `kept`
     /// keeps.
-    fn device_table(kept: Option<&Path>) -> Rc<DeviceTable> {
+    fn device_table(kept: Option<&Path>) -> Arc<DeviceTable> {
         let catalog = seismic::Devices::discover(&[]).unwrap();
         let device = crate::test_support::open_backend(&catalog, seismic::testing::requested_backend().unwrap_or(BackendName::Cpu)).unwrap();
         let charges = seismic::Charges::tally(&device);
@@ -1269,7 +1289,7 @@ mod tests {
         )
         .unwrap();
         table.seed(&charges).unwrap();
-        Rc::new(table)
+        Arc::new(table)
     }
 
     fn directory(table: &DeviceTable) -> Vec<i32> {
@@ -1436,7 +1456,7 @@ mod tests {
         ));
         let file = KeptRows::of(&kept, "table").unwrap().path();
         let table = device_table(Some(&kept));
-        crate::settle::owe(Rc::downgrade(&table));
+        crate::settle::owe_shared(Arc::downgrade(&table));
         let table = ResidentTable::streamed(table);
         table.indices(&[6, 1]).unwrap();
         // The rows are kept as the load settles, and once after its first
@@ -1493,7 +1513,7 @@ mod tests {
             None,
         )
         .unwrap();
-        let floor_len = table.staging.borrow().len();
+        let floor_len = table.staging.lock().unwrap().len();
         let one_staging = table.staging_bytes(1).unwrap() / floor_len as u64;
         // Room for one additional staging, short of the stagings three places add.
         let tally = seismic::memory::Tally::limited(seismic::StoreIdentity::HostRam, one_staging);
@@ -1503,7 +1523,7 @@ mod tests {
             matches!(error, seismic::TensorError::Execution(ref execution) if execution.capacity_refusal().is_some()),
             "capacity refusal must be preserved as TensorError, got: {error}"
         );
-        assert_eq!(table.staging.borrow().len(), floor_len, "failed growth leaves the floor ring untouched");
+        assert_eq!(table.staging.lock().unwrap().len(), floor_len, "failed growth leaves the floor ring untouched");
         assert_eq!(tally.held(), 0, "partially allocated stagings are dropped on failure");
     }
 
@@ -1534,16 +1554,16 @@ mod tests {
             None,
         )
         .unwrap();
-        let table = Rc::new(table);
+        let table = Arc::new(table);
         let resident = ResidentTable::streamed(table.clone());
-        let floor_len = table.staging.borrow().len();
+        let floor_len = table.staging.lock().unwrap().len();
         let floor_held_initial = floor_tally.held();
 
         // Grow to places=4 under a separate class tally.
         let class_tally = Arc::new(seismic::memory::Tally::unbounded(seismic::StoreIdentity::HostRam));
         let class_charges = device.charges_in(seismic::Contract::DeviceOnly, class_tally.clone());
         table.hold_places(&class_charges, 4).unwrap();
-        let places4_len = table.staging.borrow().len();
+        let places4_len = table.staging.lock().unwrap().len();
         assert!(places4_len > floor_len);
         let class_full = class_tally.held();
         assert!(class_full > 0, "class stagings must charge class tally");
@@ -1556,7 +1576,7 @@ mod tests {
 
         // Shrink to an intermediate class (`places=2`) through `install_places`.
         table.hold_places(&class_charges, 2).unwrap();
-        let places2_len = table.staging.borrow().len();
+        let places2_len = table.staging.lock().unwrap().len();
         assert!(places2_len >= floor_len && places2_len < places4_len);
         assert_eq!(
             floor_tally.held(),
@@ -1564,7 +1584,7 @@ mod tests {
             "intermediate shrink must never drop floor stagings"
         );
         assert_eq!(
-            table.staging.borrow().values().filter(|s| s.floor).count(),
+            table.staging.lock().unwrap().values().filter(|s| s.floor).count(),
             floor_len,
             "all floor stagings must survive intermediate shrink"
         );
@@ -1579,8 +1599,8 @@ mod tests {
         // Shrink back to floor (`release_places`): all class charge drops to 0,
         // all floor stagings remain intact.
         table.release_places();
-        assert_eq!(table.staging.borrow().len(), floor_len);
-        assert!(table.staging.borrow().values().all(|s| s.floor));
+        assert_eq!(table.staging.lock().unwrap().len(), floor_len);
+        assert!(table.staging.lock().unwrap().values().all(|s| s.floor));
         assert_eq!(floor_tally.held(), floor_held_initial);
         assert_eq!(class_tally.held(), 0);
     }
@@ -1616,9 +1636,9 @@ mod tests {
             None,
         )
         .unwrap();
-        let table = Rc::new(table);
+        let table = Arc::new(table);
         let resident = ResidentTable::streamed(table.clone());
-        let floor_len = table.staging.borrow().len();
+        let floor_len = table.staging.lock().unwrap().len();
         let floor_held_initial = floor_tally.held();
 
         let class_tally = Arc::new(seismic::memory::Tally::unbounded(seismic::StoreIdentity::HostRam));
@@ -1626,7 +1646,7 @@ mod tests {
 
         // 1 -> 8
         table.hold_places(&class_charges, 8).unwrap();
-        let places8_len = table.staging.borrow().len();
+        let places8_len = table.staging.lock().unwrap().len();
         assert!(places8_len > floor_len);
         let class_8_held = class_tally.held();
         assert!(class_8_held > 0);
@@ -1638,10 +1658,10 @@ mod tests {
 
         // 8 -> 4 (smaller install): floor preserved intact.
         table.hold_places(&class_charges, 4).unwrap();
-        let places4_len = table.staging.borrow().len();
+        let places4_len = table.staging.lock().unwrap().len();
         assert!(places4_len > floor_len && places4_len < places8_len);
         assert_eq!(floor_tally.held(), floor_held_initial);
-        assert_eq!(table.staging.borrow().values().filter(|s| s.floor).count(), floor_len);
+        assert_eq!(table.staging.lock().unwrap().values().filter(|s| s.floor).count(), floor_len);
         let class_4_held = class_tally.held();
         assert!(class_4_held > 0 && class_4_held <= class_8_held);
 
@@ -1651,8 +1671,8 @@ mod tests {
         }
         let detached = table.take_places();
         assert_eq!(detached.len(), places4_len - floor_len);
-        assert_eq!(table.staging.borrow().len(), floor_len);
-        assert!(table.staging.borrow().values().all(|s| s.floor));
+        assert_eq!(table.staging.lock().unwrap().len(), floor_len);
+        assert!(table.staging.lock().unwrap().values().all(|s| s.floor));
         assert_eq!(floor_tally.held(), floor_held_initial, "floor must never be detached");
         // Off-thread drop separation: ring is already at floor, yet ledger bytes
         // stay charged to `class_tally` until the async release worker drops `detached`.
@@ -1671,8 +1691,8 @@ mod tests {
 
         // 1 -> 8 (regrow cleanly after off-thread drop).
         table.hold_places(&class_charges, 8).unwrap();
-        assert_eq!(table.staging.borrow().len(), places8_len);
-        assert_eq!(table.staging.borrow().values().filter(|s| s.floor).count(), floor_len);
+        assert_eq!(table.staging.lock().unwrap().len(), places8_len);
+        assert_eq!(table.staging.lock().unwrap().values().filter(|s| s.floor).count(), floor_len);
         assert_eq!(floor_tally.held(), floor_held_initial);
         assert_eq!(class_tally.held(), class_8_held);
     }

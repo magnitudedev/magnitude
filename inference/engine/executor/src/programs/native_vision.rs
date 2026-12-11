@@ -49,7 +49,6 @@ use seismic::{
 };
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
-use std::rc::Rc;
 
 fn invalid(detail: impl Into<String>) -> SubmitError {
     SubmitError::Invariant(InvariantError {
@@ -2377,7 +2376,7 @@ pub struct PreparedVisionGraphs {
 }
 
 pub(crate) struct BoundVisionGraphs {
-    prepared: Rc<PreparedVisionGraphs>,
+    prepared: std::sync::Arc<PreparedVisionGraphs>,
     variants: Vec<BoundNativeGraphPlan>,
     /// The uploaded graph constants, held with the plans that bind them.
     constants: Vec<Tensor>,
@@ -2520,7 +2519,7 @@ impl PreparedVisionGraphs {
     }
 
     pub(crate) fn bind_weights(
-        self: &Rc<Self>,
+        self: &std::sync::Arc<Self>,
         charges: &seismic::Charges,
         resident: &ResidentVision,
     ) -> Result<BoundVisionGraphs, SubmitError> {

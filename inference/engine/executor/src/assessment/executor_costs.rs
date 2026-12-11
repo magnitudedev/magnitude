@@ -93,7 +93,7 @@
 use super::demand::{element_of, format_of, layout_of};
 use super::streaming_costs::ConvertForm;
 use magnitude_cost_model::Census;
-use seismic::measure::pricing::{self, Bytes, DecodeLine, Figures, Flops, Format, HistoryFigure, HistoryLadder, HistoryRead, Layout, PriceError, Rates, Storage, Work};
+use seismic::measure::pricing::{self, Bytes, DepthLadder, Figures, Flops, Format, HistoryFigure, HistoryRead, Layout, PriceError, Rates, RowSlopeLine, Storage, Work};
 use super::requests::JobDeadlines;
 use super::AssessmentError;
 use crate::{resident_element, resident_elements, resident_layout, ExecutionPath};
@@ -183,26 +183,39 @@ pub(super) fn chain_element(backend: seismic::BackendName) -> Option<Element> {
 /// holds: rows, state and uploads) and the chain's ([`CHAIN_FORMAT`]) are
 /// among them.
 fn measured_formats(backend: seismic::BackendName) -> Vec<Element> {
+    use seismic::EntryContract;
+    let dev = seismic::device::BackendFloor(backend);
+    let dims = [
+        ("H", HIDDEN),
+        ("F", HIDDEN),
+        ("PT", 1),
+        ("NM", HIDDEN),
+        ("GS", 0),
+        ("US", 0),
+        ("GB", 0),
+        ("UB", 0),
+        ("LB", 0),
+    ];
     resident_elements(resident_layout(ExecutionPath::Native, backend))
         .into_iter()
         .filter(|&format| {
-            seismic::generated::native_implementation_at::<dense_expand::Entry>(
-                backend,
-                &[
-                    ("NW", Element::f32()),
-                    ("GW", format),
-                    ("UW", format),
-                    ("A", Element::bf16()),
-                ],
-            )
-            .expect("dense_expand checked module resolves")
-            .is_some_and(|implementation| {
-                implementation
-                    .constraint
-                    .as_ref()
-                    .and_then(|constraint| constraint.decided(&|_| None, &|_| None))
-                    != Some(false)
-            })
+            let elements = [
+                ("NW", Element::f32()),
+                ("GW", format),
+                ("UW", format),
+                ("A", Element::bf16()),
+            ];
+            dense_expand::Entry::contract_default_params(backend, Some(&dev), &elements, &dims)
+                .and_then(|params| {
+                    dense_expand::Entry::contract_admit(
+                        backend,
+                        Some(&dev),
+                        &elements,
+                        &dims,
+                        &params,
+                    )
+                })
+                .is_ok()
         })
         .collect()
 }
@@ -429,12 +442,12 @@ impl HistoryCosts {
         HISTORY_DEPTHS.into_iter().zip(&self.rungs)
     }
 
-    /// The ladder its rungs make ([`HistoryLadder`]), each rung's time at
+    /// The ladder its rungs make ([`DepthLadder`]), each rung's time at
     /// least that of every rung below it, as a call over more history takes
     /// no less time (a GB10's 20-core CPU read 16K tokens of affine history
     /// no slower than 8K, 2026-10-22).
-    pub fn ladder(&self) -> HistoryLadder {
-        HistoryLadder::new(self.per_token, self.rungs().map(|(depth, cost)| (depth, cost.value)))
+    pub fn ladder(&self) -> DepthLadder {
+        DepthLadder::new(self.per_token, self.rungs().map(|(depth, cost)| (depth, cost.value)))
     }
 }
 
@@ -574,7 +587,7 @@ pub struct ExecutorCosts {
     pub activation_matrix: Option<MatrixCosts>,
     /// The decode form's row line, fitted from 4 and 8 rows of the chain
     /// format's ([`CHAIN_FORMAT`]) `dense_output` projection, where read.
-    pub decode_line: Option<DecodeLine>,
+    pub decode_line: Option<RowSlopeLine>,
     /// Each other format's matrix throughput, where it was measured.
     pub matrices: Vec<(Element, MatrixCosts)>,
     /// The dense history's costs.
@@ -1090,7 +1103,11 @@ impl<E: Entry> Clone for Program<E> {
 }
 
 impl<E: Entry> Program<E> {
-    fn of(formation: Formation<E>, backend: seismic::BackendName, tensor_ops: bool) -> Self {
+    fn of(
+        formation: Formation<E>,
+        backend: seismic::BackendName,
+        tensor_ops: bool,
+    ) -> Self {
         Self { formation, backend, tensor_ops, identity: std::sync::OnceLock::new() }
     }
 
@@ -1102,7 +1119,11 @@ impl<E: Entry> Program<E> {
     }
 
     /// Formed on `device` ([`Formation::form`]).
-    fn form(&self, device: &Device, rows: Option<(u64, u64)>) -> Result<NativeKernel<E>, ExecutorCostsError> {
+    fn form(
+        &self,
+        device: &Device,
+        rows: Option<(u64, u64)>,
+    ) -> Result<NativeKernel<E>, ExecutorCostsError> {
         self.formation.form(device, rows)
     }
 }
@@ -1137,90 +1158,62 @@ impl<E: Entry> Formation<E> {
         }
     }
 
-    /// The statics its declaration on `backend` names, from its values.
-    fn statics(
-        &self,
-        backend: seismic::BackendName,
-    ) -> Result<NativeSpecialization, ExecutorCostsError> {
-        let implementation = seismic::generated::native_implementation_for_backend::<E>(backend)
-            .map_err(|error| failed(E::NAME)(&error))?
-            .ok_or_else(|| {
-                ExecutorCostsError(format!(
-                    "`{}` has no {} implementation",
-                    E::NAME,
-                    backend.as_str()
-                ))
-            })?;
-        let mut statics = NativeSpecialization::new();
-        for name in &implementation.statics {
-            let value = self
-                .values
-                .iter()
-                .find(|(candidate, _)| candidate == name)
-                .map(|(_, value)| *value)
-                .ok_or_else(|| {
-                    ExecutorCostsError(format!("`{}` declares `{name}` static, not given", E::NAME))
-                })?;
-            statics = statics.with_static(name.clone(), value);
-        }
-        Ok(statics)
+    /// The logical statics of this entry from its values.
+    fn statics(&self) -> Result<NativeSpecialization, ExecutorCostsError> {
+        crate::native::logical_statics(&self.entry, E::NAME, &self.values)
+            .map_err(|error| ExecutorCostsError(format!("{error:?}")))
     }
 
-    /// Its source identity on `backend`, formable without opening a device.
+    /// Its source identity on `backend`.
     pub(super) fn identity(
         &self,
         backend: seismic::BackendName,
         tensor_ops: bool,
     ) -> Result<KernelIdentity, ExecutorCostsError> {
-        KernelIdentity::of(backend, tensor_ops, &self.entry, &self.statics(backend)?)
-            .map_err(|error| failed(E::NAME)(&error))
+        KernelIdentity::of_with_route(
+            backend,
+            tensor_ops,
+            &self.entry,
+            &self.statics()?,
+            true,
+        )
+        .map_err(|error| failed(E::NAME)(&error))
     }
 
-    /// Formed on `device` at its default specialization, its calls held to
-    /// `low..=high` selected rows where given.
+    /// Formed on `device` through the single Seismic compiler route, forwarding
+    /// `low..=high` selected rows to scheduling.
     pub(super) fn form(
         &self,
         device: &Device,
         rows: Option<(u64, u64)>,
     ) -> Result<NativeKernel<E>, ExecutorCostsError> {
-        let specialization = self.default(device)?;
+        let specialization = self.statics()?;
         let specialization = match rows {
             Some((low, high)) => specialization.with_range(SELECTED_ROWS, low, high),
             None => specialization,
         };
-        self.prepare(device, &specialization)
+        let row_range = rows.map(|(low, high)| low..high.saturating_add(1));
+        self.prepare_compiled(device, &specialization, row_range.as_ref())
     }
 
-    /// Formed on `device` at its default specialization with its parameter
-    /// `name` at `value`; a configuration the device does not admit is
-    /// refused as its declaration refuses it.
+    /// Formed on `device` with parameter `name` at `value`.
     #[cfg(feature = "machine-line")]
     pub(super) fn form_at(
         &self,
         device: &Device,
         (name, value): (&str, u64),
     ) -> Result<NativeKernel<E>, ExecutorCostsError> {
-        self.prepare(device, &self.default(device)?.with_param(name, value))
+        let specialization = self.statics()?.with_param(name, value);
+        self.prepare_compiled(device, &specialization, None)
     }
 
-    /// Its default specialization on `device`.
-    fn default(&self, device: &Device) -> Result<NativeSpecialization, ExecutorCostsError> {
-        let statics = self.statics(device.backend())?;
-        self.entry
-            .default_specialization(device, &statics)
-            .map_err(|error| failed(E::NAME)(&error))?
-            .ok_or_else(|| {
-                ExecutorCostsError(format!("`{}` admits nothing at {statics:?}", E::NAME))
-            })
-    }
-
-    fn prepare(
+    fn prepare_compiled(
         &self,
         device: &Device,
         specialization: &NativeSpecialization,
+        rows: Option<&std::ops::Range<u64>>,
     ) -> Result<NativeKernel<E>, ExecutorCostsError> {
-        self.entry
-            .prepare(device, specialization)
+        crate::native::prepare_entry_for_rows(device, self.entry.clone(), specialization, rows)
             .map_err(|error| failed(E::NAME)(&error))
     }
 }
@@ -1304,7 +1297,10 @@ impl ProgramSet {
     }
 
     /// A set holding only `converts` (for a job with no cost walk).
-    pub(super) fn converts(executor: &Executor, converts: &[ConvertForm]) -> Self {
+    pub(super) fn converts(
+        executor: &Executor,
+        converts: &[ConvertForm],
+    ) -> Self {
         let backend = executor.backend();
         let tensor_ops = executor.forms_tensor_operations();
         let converts = converts
@@ -1342,6 +1338,7 @@ impl ProgramSet {
     /// The programs of `formats` ([`measured_formats`]) at `sizes` on an
     /// executor of `backend` whose largest allocation is `largest`, the
     /// chain in `chain`, plus every convert form `converts` the job measures.
+    #[allow(clippy::too_many_arguments)]
     fn new(
         backend: seismic::BackendName,
         tensor_ops: bool,
@@ -1494,18 +1491,15 @@ impl Programs {
             }
             Job::DecodeLine => {
                 let [low, high] = DECODE_LINE_ROWS;
-                self.walk()
-                    .decode_line
-                    .set(set.walk().output.form(device, Some((low, high))));
+                let formed = set.walk().output.form(device, Some((low, high)));
+                self.walk().decode_line.set(formed);
             }
             Job::Copy => self.walk().copy.set(set.walk().copy.form(device, None)),
             Job::Dense => self.walk().dense.set(set.walk().dense.form(device, None)),
             Job::Affine => self.walk().affine.set(set.walk().affine.form(device, None)),
             Job::Output => self.walk().output.set(set.walk().output.form(device, Some((1, 1)))),
             Job::Convert(index) => {
-                self.converts[index]
-                    .1
-                    .set(set.converts[index].1.form(device, None));
+                self.converts[index].1.set(set.converts[index].1.form(device, None));
             }
         }
     }
@@ -4178,7 +4172,7 @@ struct Read {
     affine: Ladder,
     chain: Option<ChainRead>,
     activation_matrix: Option<MatrixCosts>,
-    decode_line: Option<DecodeLine>,
+    decode_line: Option<RowSlopeLine>,
     matrices: Vec<(Element, MatrixCosts)>,
     /// The steps that ended without a figure ([`Unobtainable`]).
     unobtainable: Vec<Unobtainable>,
@@ -4832,7 +4826,7 @@ fn fit_decode_line(
     t4: &Timing,
     t8: &Timing,
     one_row_flops: f64,
-) -> Result<DecodeLine, ExecutorCostsError> {
+) -> Result<RowSlopeLine, ExecutorCostsError> {
     let valid_interval = |interval: Option<(f64, f64)>| match interval {
         Some((lo, hi)) => lo.is_finite() && hi.is_finite() && lo >= 0.0 && hi >= lo,
         None => true,
@@ -4851,7 +4845,7 @@ fn fit_decode_line(
         )));
     }
     if t8.median <= t4.median {
-        return Ok(DecodeLine {
+        return Ok(RowSlopeLine {
             fixed: 0.5 * (t4.median + t8.median) / one_row_flops,
             row: 0.0,
         });
@@ -4864,10 +4858,10 @@ fn fit_decode_line(
         )));
     }
     if fixed >= 0.0 {
-        return Ok(DecodeLine { fixed, row });
+        return Ok(RowSlopeLine { fixed, row });
     }
     match (t4.interval, t8.interval) {
-        (Some((_, hi4)), Some((lo8, _))) if 2.0 * hi4 >= lo8 => Ok(DecodeLine {
+        (Some((_, hi4)), Some((lo8, _))) if 2.0 * hi4 >= lo8 => Ok(RowSlopeLine {
             fixed: 0.0,
             row: t8.median / (8.0 * one_row_flops),
         }),
@@ -4892,7 +4886,7 @@ fn decode_line<T: Times>(
     route: &Route,
     times: &mut T,
     share: Share,
-) -> Result<DecodeLine, Stop<T::Missing>> {
+) -> Result<RowSlopeLine, Stop<T::Missing>> {
     let format = programs.walk().chain;
     let (features, _) = programs.expand(format);
     let identity = programs.walk().output.identity()?;
@@ -5729,7 +5723,15 @@ mod tests {
         let backend = seismic::BackendName::Cpu;
         let chain = chain_element(backend).unwrap();
         let programs =
-            ProgramSet::new(backend, false, Sizes::of(backend), &measured_formats(backend), chain, 1 << 34, &[])
+            ProgramSet::new(
+                backend,
+                false,
+                Sizes::of(backend),
+                &measured_formats(backend),
+                chain,
+                1 << 34,
+                &[],
+            )
                 .unwrap();
         let (features, _) = programs.expand(chain);
         let depth = HISTORY_DEPTHS[0] as f64;
@@ -5886,12 +5888,16 @@ mod tests {
             .unwrap();
             let walk = programs.walk();
             let mut statics = vec![
-                walk.output.formation.statics(backend),
-                walk.dense.formation.statics(backend),
-                walk.affine.formation.statics(backend),
-                walk.copy.formation.statics(backend),
+                walk.output.formation.statics(),
+                walk.dense.formation.statics(),
+                walk.affine.formation.statics(),
+                walk.copy.formation.statics(),
             ];
-            statics.extend(walk.expands.iter().map(|(_, _, expand)| expand.formation.statics(backend)));
+            statics.extend(
+                walk.expands
+                    .iter()
+                    .map(|(_, _, expand)| expand.formation.statics()),
+            );
             for given in statics {
                 given.unwrap_or_else(|error| panic!("{backend:?}: {}", error.0));
             }
@@ -5903,12 +5909,30 @@ mod tests {
     /// derives it once, and no key or record changes.
     #[test]
     fn a_walk_program_keys_by_the_identity_its_formation_derives() {
-        fn same<E: Entry>(program: &Program<E>, backend: seismic::BackendName, tensor_ops: bool) {
-            assert_eq!(program.identity(), program.formation.identity(backend, tensor_ops), "{backend:?}: {}", E::NAME);
+        fn same<E: Entry>(
+            program: &Program<E>,
+            backend: seismic::BackendName,
+            tensor_ops: bool,
+        ) {
+            assert_eq!(
+                program.identity(),
+                program.formation.identity(backend, tensor_ops),
+                "{backend:?}: {}",
+                E::NAME
+            );
         }
         for backend in seismic::BackendName::ALL {
             let chain = chain_element(backend).unwrap();
-            let programs = ProgramSet::new(backend, false, Sizes::of(backend), &measured_formats(backend), chain, 1 << 34, &[]).unwrap();
+            let programs = ProgramSet::new(
+                backend,
+                false,
+                Sizes::of(backend),
+                &measured_formats(backend),
+                chain,
+                1 << 34,
+                &[],
+            )
+            .unwrap();
             let walk = programs.walk();
             same(&walk.output, backend, false);
             same(&walk.dense, backend, false);
@@ -6001,7 +6025,7 @@ mod tests {
     fn decode_line_fits_exact_fixed_and_row_from_four_and_eight_rows() {
         let timing = |median, interval| Timing { median, interval, samples: 16 };
         let flops = 2.0 * (16384 * HIDDEN) as f64;
-        let expected = DecodeLine { fixed: 0.25e-12, row: 0.31e-12 };
+        let expected = RowSlopeLine { fixed: 0.25e-12, row: 0.31e-12 };
         let t4 = flops * (expected.fixed + 4.0 * expected.row);
         let t8 = flops * (expected.fixed + 8.0 * expected.row);
         let fitted = fit_decode_line(&timing(t4, None), &timing(t8, None), flops).unwrap();

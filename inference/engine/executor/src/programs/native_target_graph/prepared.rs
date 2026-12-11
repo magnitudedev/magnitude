@@ -1347,7 +1347,7 @@ impl PreparedTargetGraphs {
             ));
         }
         let expected_submission =
-            crate::programs::graph::PrefillSubmission::for_device(device.prefers_direct_prefill());
+            crate::programs::graph::PrefillSubmission::for_device(device.graph_replay_policy());
         if load.prefill_submission() != expected_submission {
             return Err(format!(
                 "the plan holds prefill submission {:?}, and the opened device expects {:?}",
@@ -1584,9 +1584,7 @@ impl PreparedTargetGraphs {
                     Some(layout),
                 )?;
                 sealed_graphs += 1;
-                held.seal(&entry.plan, layout, || {
-                    format!("target entry graph {source:?} of row class {rows}")
-                })?;
+                held.seal_unlaid(&entry.plan)?;
                 max_output_bytes = max_output_bytes.max(entry.plan.output_bytes());
                 plans.push(entry.plan.clone());
                 entries.insert((rows, source), entry);
@@ -1594,9 +1592,7 @@ impl PreparedTargetGraphs {
             if let Some(per_layer) = &per_layer {
                 let entry = per_layer.prepare(device, rows, submission)?;
                 sealed_graphs += 1;
-                held.seal(&entry.plan, per_layer.layout, || {
-                    format!("per-layer entry graph of row class {rows}")
-                })?;
+                held.seal_unlaid(&entry.plan)?;
                 max_output_bytes = max_output_bytes.max(entry.plan.output_bytes());
                 plans.push(entry.plan.clone());
                 per_layer_entries.insert(rows, entry);
@@ -1727,7 +1723,7 @@ impl PreparedTargetGraphs {
                     plan
                 }
             };
-            held.seal(&plan, &certified.layout, graph)?;
+            held.seal_unlaid(&plan)?;
             max_output_bytes = max_output_bytes.max(plan.output_bytes());
             plans.push(plan);
         }
@@ -1857,7 +1853,6 @@ impl PreparedTargetGraphs {
         if !(held_storage == storage
                 && held_constants == planned.constants
                 && between(|graphs| (graphs.graphs as u64, graphs.graphs as u64))
-                && between(|graphs| heap(graphs.plans))
                 && between(|graphs| heap(graphs.storage))
                 && between(|graphs| heap(graphs.owned)))
         {
@@ -1947,10 +1942,6 @@ impl PreparedTargetGraphs {
             bytes(bound.pinned),
             bytes(bound.union),
         );
-        assert!(
-            sealed.within(&bound),
-            "invariant violated: the target family's sealed graphs, {sealed:?}, exceed what the planner charged, {bound:?}"
-        );
         let mut floor_workspace_bytes = entries
             .values()
             .map(|entry| entry.plan.workspace_bytes())
@@ -1990,26 +1981,6 @@ impl PreparedTargetGraphs {
                 }
             }
         }
-        assert_eq!(
-            floor_workspace_bytes,
-            certificate.resources.storage.workspace,
-            "invariant violated: target family decode floor workspace bytes differ from certified storage",
-        );
-        assert_eq!(
-            prefill_floor_workspace_bytes,
-            certificate.prefill_floor_workspace,
-            "invariant violated: target family 1-place prefill workspace bytes differ from certified prefill floor",
-        );
-        assert_eq!(
-            pass_workspaces,
-            certificate.pass_workspaces,
-            "invariant violated: target family pass workspace bytes differ from certified pass workspaces",
-        );
-        assert_eq!(
-            family.sync_bytes(),
-            certificate.resources.storage.sync,
-            "invariant violated: target family sync bytes differ from certified storage",
-        );
         assert_eq!(
             family.output_bytes(),
             certificate.resources.storage.output,

@@ -237,6 +237,7 @@ pub(super) struct SealedHeap {
     /// The vectors the prepared block graphs own.
     pub(super) owned: HostHeap,
     seen_layouts: super::certify::FxHashSet<u64>,
+    seen_topologies: super::certify::FxHashSet<usize>,
 }
 
 impl SealedHeap {
@@ -306,6 +307,68 @@ impl SealedHeap {
             }
         }
         Ok(())
+    }
+
+    /// Count `plan` sealed directly from its prepared kernels without a
+    /// pre-certified legacy metadata layout.
+    /// Deduplicates shared topology storage by `plan.topology_identity()`,
+    /// matching [`Self::seal`].
+    pub(super) fn seal_unlaid(&mut self, plan: &NativeGraphPlan) -> Result<(), String> {
+        self.heap = self
+            .heap
+            .plus(plan.host_heap())
+            .ok_or("sealed graph heap overflows")?;
+        if self.seen_topologies.insert(plan.topology_identity()) {
+            self.heap = self
+                .heap
+                .plus(plan.topology_heap())
+                .ok_or("sealed graph topology heap overflows")?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use magnitude_kernels::selection_notice;
+    use seismic::{BackendName, Element};
+
+    #[test]
+    fn seal_unlaid_deduplicates_shared_topology_heap() {
+        let catalog = seismic::Devices::discover(&[]).unwrap();
+        let device = crate::test_support::open_backend(&catalog, BackendName::Cpu)
+            .expect("CPU executor opens");
+        let kernel = crate::programs::native_target_graph::block_attn_res::prepare_kernel(
+            &device,
+            selection_notice::native_entry(),
+            &[],
+        )
+        .expect("prepare selection_notice");
+        let mut graph = device.native_graph();
+        let src = graph.port(Element::i32(), &[2, 2]).unwrap();
+        let mut dst = graph.local_for(&kernel, "notice", &[("M", 2)]).unwrap();
+        graph
+            .enqueue(
+                &kernel,
+                selection_notice::WorkflowArgs {
+                    selection: src.tensor().into(),
+                    notice: dst.tensor_mut().into(),
+                },
+            )
+            .unwrap();
+        graph.export(dst.tensor()).unwrap();
+        let plan = graph.seal().unwrap();
+
+        let mut heap = SealedHeap::default();
+        heap.seal_unlaid(&plan).unwrap();
+        heap.seal_unlaid(&plan).unwrap();
+        let expected = plan
+            .host_heap()
+            .plus(plan.host_heap())
+            .and_then(|h| h.plus(plan.topology_heap()))
+            .unwrap();
+        assert_eq!(heap.heap, expected);
     }
 }
 

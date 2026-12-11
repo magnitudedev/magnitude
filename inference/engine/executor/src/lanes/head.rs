@@ -8,16 +8,54 @@ use magnitude_batching::{coalesce_spans, FrontContinuation, HeadPasses, Validate
 use magnitude_state::{SequenceState, StateStore, TentativeAdvance};
 use std::rc::Rc;
 
+/// Device-resident conditioning features held alive for a head launch:
+/// either a pooled target graph output or an independently owned device row
+/// (such as a closing prefill chunk's boundary feature).
+pub struct DeviceFeatures(DeviceFeaturesInner);
+
+enum DeviceFeaturesInner {
+    Graph(crate::GraphOutputTensor),
+    Owned(crate::FeatureRef),
+}
+
+impl DeviceFeatures {
+    pub fn graph(tensor: crate::GraphOutputTensor) -> Self {
+        Self(DeviceFeaturesInner::Graph(tensor))
+    }
+
+    pub fn owned(feature: crate::FeatureRef) -> Result<Self, crate::ResourceError> {
+        feature.allocation().tensor()?;
+        Ok(Self(DeviceFeaturesInner::Owned(feature)))
+    }
+
+    pub fn tensor(&self) -> &seismic::Tensor {
+        match &self.0 {
+            DeviceFeaturesInner::Graph(tensor) => tensor.tensor(),
+            DeviceFeaturesInner::Owned(feature) => feature
+                .allocation()
+                .tensor()
+                .expect("invariant violated: DeviceFeatures::owned verified tensor presence"),
+        }
+    }
+}
+
+impl From<crate::GraphOutputTensor> for DeviceFeatures {
+    fn from(tensor: crate::GraphOutputTensor) -> Self {
+        Self::graph(tensor)
+    }
+}
+
 /// What conditions a head launch's entry rows.
 pub enum HeadConditioning {
     /// Per slot, the host rows conditioning its entry rows in row order.
     Rows(Vec<FeatureRows>),
     /// A lone slot's entry rows, conditioned by the leading rows of a target
     /// feature output on the device (`[rows, hidden]` activation rows): a
-    /// prompt chunk's entry drafted behind the chunk. Holding the output
-    /// keeps its arena from recycling until the entry is drafted.
+    /// prompt chunk's entry drafted behind the chunk, or a closing boundary
+    /// feature. Holding the output keeps its backing from recycling until the
+    /// entry is drafted.
     Features {
-        current: crate::GraphOutputTensor,
+        current: DeviceFeatures,
         previous: Option<crate::FeatureRef>,
     },
     /// A front launch's entry rows (`HeadPasses::Front`), behind the

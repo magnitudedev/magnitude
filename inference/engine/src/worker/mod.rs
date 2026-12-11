@@ -330,6 +330,31 @@ struct ChatIdentity {
     modalities: InputModalities,
 }
 
+/// Derive initial [`magnitude_scheduler::prefix_cache::PrefixThresholds`] from
+/// a measured [`seismic::HardwareProfile`], active model weight footprint, and
+/// per-checkpoint KV/recurrent state size (DD 87 §2.4).
+fn measured_prefix_thresholds(
+    profile: &seismic::HardwareProfile,
+    model_active_weight_bytes: u64,
+    kv_checkpoint_bytes: u64,
+) -> magnitude_scheduler::prefix_cache::PrefixThresholds {
+    let bw_bytes_s = (profile.stream_bw_gb_s * 1e9).max(1.0);
+    let tc_flops_s = (profile.effective_compute_tflops() * 1e12).max(1.0);
+    let launch_s = (profile.launch_overhead_us * 1e-6).max(0.0);
+    let restore_overhead_s = (kv_checkpoint_bytes as f64) / bw_bytes_s + launch_s;
+    let branch_overhead_s = 2.0 * restore_overhead_s;
+    let active_bytes = (model_active_weight_bytes.max(1)) as f64;
+    let flops_per_tok = 2.0 * active_bytes;
+    let prefill_tokens_per_s = (tc_flops_s / flops_per_tok)
+        .min((bw_bytes_s / active_bytes) * 64.0)
+        .max(1.0);
+    magnitude_scheduler::prefix_cache::PrefixThresholds::from_measured(
+        restore_overhead_s,
+        branch_overhead_s,
+        prefill_tokens_per_s,
+    )
+}
+
 /// Construct the single-device execution owner and readiness summary from a
 /// built [`magnitude_executor::ExecutorDomain`] and its admitted plan. Shared
 /// by [`load`] and the `P == 1` [`crate::execution::MeshRuntime::Single`] arm
@@ -369,7 +394,8 @@ fn build_single_execution_owner(
     let backend = domain.execution_backend();
     let service = resolved_service_limits(&manifest.service, &domain.execution_limits());
     let resources = ResourcePlanSummary::from_plan(&plan).map_err(internal)?;
-    let owner = Owner::with_resource_plan(
+    let hw_profile = domain.hardware_profile();
+    let mut owner = Owner::with_resource_plan(
         domain,
         bindings,
         service.clone(),
@@ -377,6 +403,11 @@ fn build_single_execution_owner(
         Arc::new(wakes) as Arc<dyn Wakes>,
     )
     .map_err(internal)?;
+    owner.set_prefix_thresholds(measured_prefix_thresholds(
+        &hw_profile,
+        resources.immutable_bytes,
+        resources.state_bytes / resources.retention_entries.max(1) as u64,
+    ));
     let census = AllocationCensus {
         stores: owner.store_allocations(),
         serving: owner.serving_census().map_err(internal)?,
@@ -524,7 +555,8 @@ fn load_mesh_worker(
                 backend: loaded.backend,
                 census,
             };
-            let owner = ShardedExecutionOwner::new(
+            let slowest_profile = sharded.slowest_hardware_profile();
+            let mut owner = ShardedExecutionOwner::new(
                 sharded,
                 method,
                 service,
@@ -532,6 +564,13 @@ fn load_mesh_worker(
                 state_bytes,
                 retention_entries,
             );
+            if let Some(profile) = slowest_profile {
+                owner.set_prefix_thresholds(measured_prefix_thresholds(
+                    &profile,
+                    immutable_bytes,
+                    state_bytes / retention_entries.max(1) as u64,
+                ));
+            }
             Ok(Some((
                 Box::new(owner) as Box<dyn Driven<Stopped = UnloadCause>>,
                 ready,

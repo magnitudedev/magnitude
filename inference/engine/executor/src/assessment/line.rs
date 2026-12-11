@@ -241,6 +241,10 @@ impl From<StoreError> for MachineLineError {
 trait Probe: Entry + Send + Sync {
     fn args<'a>(operands: &'a Operands, input: &'a Tensor, out: &'a mut Tensor) -> Self::Args<'a>;
 
+    /// The `UNROLL` parameter values declared for this hardware probe on
+    /// `backend`, or `None` when the backend does not run this probe.
+    fn unrolls(backend: BackendName) -> Option<&'static [u64]>;
+
     /// Why `device` lacks the probe's operand, where a property of the
     /// device says so, which the probe's declaration cannot: a kernel's
     /// identity, which keys its records, names no device.
@@ -253,17 +257,44 @@ impl Probe for line_stream::Entry {
     fn args<'a>(_operands: &'a Operands, input: &'a Tensor, out: &'a mut Tensor) -> Self::Args<'a> {
         line_stream::Args { input, out }
     }
+
+    fn unrolls(backend: BackendName) -> Option<&'static [u64]> {
+        match backend {
+            BackendName::Metal | BackendName::Cuda | BackendName::Vulkan => {
+                Some(&[1, 2, 4, 8, 16])
+            }
+            BackendName::Cpu => None,
+        }
+    }
 }
 
 impl Probe for line_f32::Entry {
     fn args<'a>(operands: &'a Operands, x: &'a Tensor, out: &'a mut Tensor) -> Self::Args<'a> {
         line_f32::Args { x, steps: operands.steps(), out }
     }
+
+    fn unrolls(backend: BackendName) -> Option<&'static [u64]> {
+        match backend {
+            BackendName::Cuda => Some(&[1, 2, 4, 8, 16, 32, 64, 128]),
+            BackendName::Metal | BackendName::Vulkan | BackendName::Cpu => {
+                Some(&[1, 2, 4, 8, 16, 32])
+            }
+        }
+    }
 }
 
 impl Probe for line_matrix::Entry {
     fn args<'a>(operands: &'a Operands, x: &'a Tensor, out: &'a mut Tensor) -> Self::Args<'a> {
         line_matrix::Args { x, steps: operands.steps(), out }
+    }
+
+    fn unrolls(backend: BackendName) -> Option<&'static [u64]> {
+        match backend {
+            BackendName::Metal | BackendName::Cuda | BackendName::Vulkan => {
+                Some(&[1, 2, 4, 8, 16, 32])
+            }
+            BackendName::Cpu => None,
+        }
     }
 
     fn lacking(device: &Device) -> Option<String> {
@@ -282,11 +313,25 @@ impl Probe for line_matrix_f32::Entry {
     fn args<'a>(operands: &'a Operands, x: &'a Tensor, out: &'a mut Tensor) -> Self::Args<'a> {
         line_matrix_f32::Args { x, steps: operands.steps(), out }
     }
+
+    fn unrolls(backend: BackendName) -> Option<&'static [u64]> {
+        match backend {
+            BackendName::Metal => Some(&[1, 2, 4, 8, 16, 32]),
+            BackendName::Cuda | BackendName::Vulkan | BackendName::Cpu => None,
+        }
+    }
 }
 
 impl Probe for line_int8::Entry {
     fn args<'a>(operands: &'a Operands, x: &'a Tensor, out: &'a mut Tensor) -> Self::Args<'a> {
         line_int8::Args { x, steps: operands.steps(), out }
+    }
+
+    fn unrolls(backend: BackendName) -> Option<&'static [u64]> {
+        match backend {
+            BackendName::Cuda | BackendName::Cpu => Some(&[1, 2, 4, 8, 16, 32]),
+            BackendName::Metal | BackendName::Vulkan => None,
+        }
     }
 
     /// The CPU's quantized dots are the tier's instructions; a tier with none
@@ -389,19 +434,15 @@ impl<E: Probe> Plan<E> {
         statics: &[(&'static str, u64)],
         (units, point): (f64, Vec<(&'static str, u64)>),
     ) -> Result<Option<Self>, ExecutorCostsError> {
-        let Some(implementation) = seismic::generated::native_implementation_for_backend::<E>(backend)
-            .map_err(|error| failed(E::NAME)(&error))?
-        else {
+        let Some(unrolls) = E::unrolls(backend) else {
             return Ok(None);
         };
-        let parameter = implementation
-            .params
-            .iter()
-            .find(|parameter| parameter.name == UNROLL)
-            .ok_or_else(|| ExecutorCostsError(format!("`{}` declares no {UNROLL} on {}", E::NAME, backend.as_str())))?;
-        let mut unrolls = parameter.values.clone();
-        unrolls.sort_unstable();
-        Ok(Some(Self { formation: Formation::new(entry, statics), unrolls, units, point }))
+        Ok(Some(Self {
+            formation: Formation::new(entry, statics),
+            unrolls: unrolls.to_vec(),
+            units,
+            point,
+        }))
     }
 
     /// The key of its point at `unroll`.

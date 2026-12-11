@@ -1,8 +1,8 @@
-use super::specialization::{Specializer, Tuning, UntunedEntries};
+use super::specialization::{Specializer, Tuning};
 use super::readout::{ReadoutRecipe, RecipePreparation};
 use super::tuning::streams::{StreamMixDownTuning, StreamMixUpTuning};
 use super::tuning::{
-    EntryTuning, ModelInputs, TunedEntry, Tuner, TuningLimits, TuningWeights, decode_experts,
+    EntryTuning, ModelInputs, TunedEntry, TuningLimits, decode_experts,
     attention::{
         AttentionDecodeK8V4Tuning, AttentionDecodeTuning, AttentionMix, AttentionOutputTuning,
         AttentionPrefillK8V4Tuning, AttentionPrefillTuning, AttentionProjectTuning,
@@ -123,10 +123,8 @@ pub(super) struct PreparationInputs<'a> {
     pub selection_limits: crate::ResourceLimits,
     pub method: crate::PlannedMethod,
     pub graph_demand: GraphInvocationDemand,
-    /// Optional absolute wall-clock search cutoff independent of
-    /// `tuning.settings.budget` (which remains part of cache-key identity).
-    /// Used by multi-rank search to enforce one shared allowance across ranks
-    /// even across census time, without altering record keys.
+    /// Optional absolute wall-clock search cutoff (unused under compiler-owned
+    /// scheduling).
     pub cutoff: Option<std::time::Instant>,
 }
 
@@ -207,7 +205,7 @@ impl NativePreparationCache {
     /// Nothing is searched, measured or published.
     pub(super) fn prepare_programs(
         inputs: PreparationInputs<'_>,
-        unprepared: super::tuning::UnpreparedUnits,
+        _unprepared: super::tuning::UnpreparedUnits,
     ) -> Result<Self, CatalogFailure> {
         let PreparationInputs {
             charges,
@@ -215,7 +213,7 @@ impl NativePreparationCache {
             load,
             limits,
             tuning,
-            room: _,
+            room,
             selection_limits,
             method,
             graph_demand,
@@ -225,11 +223,19 @@ impl NativePreparationCache {
         let _sizing = crate::programs::graph::sizing::SizingScope::enter_with_device(Some(
             *device.properties(),
         ));
+        tracing::info!(
+            backend = device.backend().as_str(),
+            "preparing programs via Seismic compiler"
+        );
         let began = std::time::Instant::now();
-        let mut spec = Specializer::new(device);
-        let import = imports(&mut spec, plan)?;
+        let import = {
+            let mut collect = Specializer::collect(device);
+            let _ = imports(&mut collect, plan)?;
+            let prepared = collect.into_collected().form_all_with_room(device, room)?;
+            let mut serve = Specializer::from_prepared(device, &prepared);
+            imports(&mut serve, plan)?
+        };
         let owner = AttestedPrograms::owner(charges)?;
-        let objective = super::tuning::Objective::new(graph_demand.terms.clone());
         let walks = Walks {
             plan,
             definition: tuning.definition,
@@ -241,9 +247,31 @@ impl NativePreparationCache {
             method: Some(method),
             graph_demand: Some(Rc::new(graph_demand)),
         };
-        let invocations = invocation_demand(&walks, device, load, objective)?;
+        let model = ModelInputs {
+            definition: tuning.definition,
+            limits,
+            load,
+        };
         let demanded = began.elapsed();
         let forming = device.programs_formed();
+        // Pass 1: walk the plan without invoking backend compilers, gathering
+        // every unique entry specialization (deduplicated by PreparedKey).
+        let collected = {
+            let mut preparation = walks.preparation(
+                Specializer::collect(device),
+                Tuning::serve(model, device.clone()),
+            );
+            let _ = preparation.walk(plan)?;
+            preparation.spec.into_collected()
+        };
+        // Pass 2: form all unique collected entries in parallel across the
+        // device's worker pool, honoring `room` for compilation and
+        // `ProgramStore` persistence concurrency, returning results and errors
+        // deterministically.
+        let prepared = collected.form_all_with_room(device, room)?;
+        let formed_after_pass2 = device.programs_formed();
+        // Pass 3: assemble the catalog in exact deterministic walk order from
+        // the already-formed kernels (zero new formations allowed).
         let (
             glue,
             target,
@@ -252,24 +280,19 @@ impl NativePreparationCache {
             block_attn_res_segments,
             drafter,
             vision,
-            tuned,
-            unprepared,
             readout_choices,
         ) = {
             let mut preparation = walks.preparation(
-                spec,
-                Tuning::Tuner(Tuner::serve(
-                    charges,
-                    tuning,
-                    limits,
-                    TuningWeights::new(charges, load, tuning.weights, &import),
-                    invocations,
-                    unprepared,
-                )),
+                Specializer::from_prepared(device, &prepared),
+                Tuning::serve(model, device.clone()),
             );
             let glue = preparation.walk(plan)?;
+            assert_eq!(
+                device.programs_formed(),
+                formed_after_pass2,
+                "ServePrepared invariant violation: Pass 3 assembly must form zero new programs"
+            );
             let Preparation {
-                tuning,
                 target,
                 attention_rel_bias,
                 block_attn_res_projects,
@@ -279,8 +302,6 @@ impl NativePreparationCache {
                 readout_choices,
                 ..
             } = preparation;
-            let tuner = tuning.into_tuner();
-            let unprepared = tuner.unprepared();
             (
                 glue,
                 target,
@@ -289,14 +310,12 @@ impl NativePreparationCache {
                 block_attn_res_segments,
                 drafter,
                 vision,
-                tuner.conclude(),
-                unprepared,
                 readout_choices,
             )
         };
         let formed = device.programs_formed();
         tracing::info!(
-            "programs walked in {:.2} s: imports and launch demand {:.2} s, serving walk {:.2} s, \
+            "programs walked in {:.2} s: imports {:.2} s, serving walk {:.2} s, \
              forming {} programs in {:.2} s of its threads: {} compiled, {} stored loads that \
              missed (damaged, or declined by the platform)",
             began.elapsed().as_secs_f64(),
@@ -318,130 +337,10 @@ impl NativePreparationCache {
             block_attn_res_segments,
             drafter,
             vision,
-            tuned,
-            unprepared,
+            tuned: Vec::new(),
+            unprepared: 0,
         })
     }
-
-    /// The search: every unit without a stored tuning record is searched on
-    /// the device within the tuning budget and its record published. A count
-    /// walk finds those units and their launches, and the entries without
-    /// tuning parameters; the mandatory phase forms and publishes each
-    /// unit's canonical default and forms those entries; a census walk
-    /// collects the units with optional work, which are then searched
-    /// together within the tuning time left. Each walk's preparation ends
-    /// with its walk: the tuner, which borrows the import kernels, passes on
-    /// to the next. No walk prepares the choices for serving: a load does,
-    /// from the records. Returns every unit's outcome.
-    ///
-    /// The vision projections, whose objective term is their own, are
-    /// searched apart, after the text's units and within a tuning budget of
-    /// their own, as the second search of the one tuning run: the text's
-    /// search is the same with or without a vision program ([`Search`]).
-    pub(super) fn search_programs(
-        inputs: PreparationInputs<'_>,
-    ) -> Result<Vec<TunedEntry>, CatalogFailure> {
-        let PreparationInputs {
-            charges,
-            plan,
-            load,
-            limits,
-            tuning,
-            room,
-            selection_limits,
-            method,
-            graph_demand,
-            cutoff,
-        } = inputs;
-        let device = &charges.device();
-        let _sizing = crate::programs::graph::sizing::SizingScope::enter_with_device(Some(
-            *device.properties(),
-        ));
-        // The search imports the weights its units measure through the
-        // import kernels.
-        let import = imports(&mut Specializer::new(device), plan)?;
-        let objective = super::tuning::Objective::new(graph_demand.terms.clone());
-        let walks = Walks {
-            plan,
-            definition: tuning.definition,
-            load,
-            limits,
-            epsilon: epsilon(tuning.definition)?,
-            recipe_states: ReadoutRecipeStates::default(),
-            selection_limits: Some(selection_limits),
-            method: Some(method),
-            graph_demand: Some(Rc::new(graph_demand)),
-        };
-        let invocations = invocation_demand(&walks, device, load, objective)?;
-        let mut formed = HashSet::new();
-        let mut rounds = |mut tuner, search: Search| {
-            // The search runs in rounds on one tuning clock and budget. A
-            // round whose search replaced a choice a dependant was counted
-            // at (`Tuner::stale`) is followed by one that counts it at the
-            // replacement and forms and searches it there; nothing else is
-            // counted again.
-            loop {
-                let (searched, round_formed) =
-                    walks.search_round(device, tuner, std::mem::take(&mut formed), search)?;
-                formed = round_formed;
-                if !searched.stale() {
-                    break Ok::<_, CatalogFailure>(searched);
-                }
-                tuner = searched.recount();
-            }
-        };
-        // One tuning run: the text search, then the vision search of a
-        // model that sees images, each within the tuning budget from when it
-        // begins, on one clock whose progress is over both.
-        let searches = if plan.vision().is_some() { 2 } else { 1 };
-        let mut tuner = Tuner::count(
-            charges,
-            tuning,
-            limits,
-            TuningWeights::new(charges, load, tuning.weights, &import),
-            invocations,
-        )
-        .held_to(room)
-        .searches(searches);
-        if let Some(cutoff) = cutoff {
-            tuner = tuner.with_cutoff(cutoff);
-        }
-        let mut searched = rounds(tuner, Search::Text)?;
-        if plan.vision().is_some() {
-            searched = rounds(searched.next_search(), Search::Vision)?;
-        }
-        // The tuner borrows the import kernels: it ends here, before them.
-        Ok(searched.conclude())
-    }
-}
-
-/// The logical calls of every tuned entry, collected by a metadata-only walk
-/// before any tuner reads a record or opens a search: the same operator walk
-/// under the same settings, so every key it records is the key the tuner
-/// looks up. Physical weight provenance is absent from this map's role and
-/// frequency decisions.
-fn invocation_demand(
-    walks: &Walks<'_>,
-    device: &Device,
-    load: &ModelLoadPlan,
-    objective: super::tuning::Objective,
-) -> Result<super::specialization::InvocationDemand, CatalogFailure> {
-    let model = ModelInputs {
-        definition: walks.definition,
-        limits: walks.limits,
-        load,
-    };
-    let (_, served) = walks.walk(
-        Specializer::count(device),
-        Tuning::served_ranges(model),
-        None,
-    )?;
-    let (_, demand) = walks.walk(
-        Specializer::count(device),
-        Tuning::demand(model, device, objective, served.into_served_rows()),
-        None,
-    )?;
-    Ok(demand.into_invocations())
 }
 
 /// The requests of the native kernels preparing `plan` on `backend` prepares,
@@ -469,7 +368,7 @@ pub(crate) fn kernel_requests(
     };
     let (spec, _) = walks.walk(
         spec,
-        Tuning::Listing(ModelInputs {
+        Tuning::listing(ModelInputs {
             definition,
             limits,
             load,
@@ -645,83 +544,6 @@ impl Walks<'_> {
         }
         let Preparation { spec, tuning, .. } = preparation;
         Ok((spec, tuning))
-    }
-
-    /// One round of the search, each of its walks in a frame of its own:
-    /// the count, which also collects every entry without tuning parameters
-    /// but those of `formed`; the census; the search of the censused units;
-    /// and, with a development survey installed, the survey; each over the
-    /// entries of `search`. Returns the searched tuner and every entry formed
-    /// by this round or those before.
-    fn search_round<'a>(
-        &self,
-        device: &'a Device,
-        tuner: Tuner<'a>,
-        formed: HashSet<KernelRequest>,
-        search: Search,
-    ) -> Result<(Tuner<'a>, HashSet<KernelRequest>), CatalogFailure> {
-        let (counted, untuned) = self.count(device, tuner, formed, search)?;
-        let formed = untuned.formed();
-        let searched = self.census(device, counted, untuned, search)?.search()?;
-        #[cfg(feature = "tuning-survey")]
-        let searched = if !super::tuning::survey::installed() {
-            searched
-        } else {
-            self.survey(device, searched, search)?
-        };
-        Ok((searched, formed))
-    }
-
-    /// A round's count: it also collects every entry without tuning
-    /// parameters but those of `formed`, which the mandatory phase forms
-    /// with the units' canonical programs, so a load after the search forms
-    /// nothing the search did not.
-    fn count<'a>(
-        &self,
-        device: &'a Device,
-        tuner: Tuner<'a>,
-        formed: HashSet<KernelRequest>,
-        search: Search,
-    ) -> Result<(Tuner<'a>, UntunedEntries<'a>), CatalogFailure> {
-        let (spec, tuning) = self.walk(
-            Specializer::count_untuned(device, formed),
-            Tuning::Tuner(tuner),
-            Some(search),
-        )?;
-        Ok((tuning.into_tuner(), spec.into_untuned()))
-    }
-
-    /// A round's census of the units with optional work, once the count's
-    /// mandatory phase formed `untuned` and every unit's canonical default.
-    fn census<'a>(
-        &self,
-        device: &Device,
-        counted: Tuner<'a>,
-        untuned: UntunedEntries<'a>,
-        search: Search,
-    ) -> Result<Tuner<'a>, CatalogFailure> {
-        let (_, tuning) = self.walk(
-            Specializer::count(device),
-            Tuning::Tuner(counted.census(untuned)?),
-            Some(search),
-        )?;
-        Ok(tuning.into_tuner())
-    }
-
-    /// A development survey measures the units it owns in the search's
-    /// process, after the round's search: one walk that forms nothing and
-    /// reads every settled unit's published choice, before the search checks
-    /// whether a prerequisite's choice left a dependant stale.
-    #[cfg(feature = "tuning-survey")]
-    fn survey<'a>(
-        &self,
-        device: &Device,
-        searched: Tuner<'a>,
-        search: Search,
-    ) -> Result<Tuner<'a>, CatalogFailure> {
-        let (_, tuning) =
-            self.walk(Specializer::count(device), Tuning::Tuner(searched), Some(search))?;
-        Ok(tuning.into_tuner())
     }
 }
 
@@ -907,16 +729,18 @@ impl<'a> Preparation<'a> {
             return Ok(None);
         }
         let [top, levels @ ..] = recipe.digests(device)?;
+        let certified = crate::programs::graph::readout::certified_rows(backend);
+        let certified_rows = 1..certified.max(1).saturating_add(1);
+        let planes_rows = 1..self.limits.max_projected_rows.max(1).saturating_add(1);
         let preparation = self
             .recipe_states
             .borrow_mut()
             .entry(format!(
-                "readout-physical-programs/device={:?}/top={top}/levels={levels:?}",
+                "readout-physical-programs/device={:?}/top={top}/levels={levels:?}/rows={certified_rows:?}/{planes_rows:?}",
                 device.tuning_identity(),
             ))
             .or_insert_with(|| Rc::new(RefCell::new(None)))
             .clone();
-        let certified = crate::programs::graph::readout::certified_rows(backend);
         let rows = selected_rows.into_iter().filter(|&rows| rows <= certified);
         if let Some(choice) = self.readout_choices.iter_mut().find(|choice| {
             choice.scope == scope && choice.norm_scope == norm_scope && choice.prepared == prepared
@@ -934,12 +758,27 @@ impl<'a> Preparation<'a> {
         }
         // A count or a listing forms no kernels, the canonical projection
         // among them: the stored form above is all such a pass records.
-        let Some(packed) = canonical else {
+        // During Pass 1 (`Collect`) and Pass 3 (`ServePrepared`) / `Prepare`,
+        // route progressive readout levels through `self.spec` so Pass 1
+        // collects them for parallel compilation in Pass 2 and Pass 3 serves
+        // them with zero new formations.
+        let progressive = if self.spec.is_forming_or_collecting() {
+            recipe.prepare_shared(
+                &mut self.spec,
+                device,
+                &preparation,
+                &certified_rows,
+                &planes_rows,
+            )?
+        } else {
+            None
+        };
+        let (Some(packed), Some(progressive)) = (canonical, progressive) else {
             return Ok(None);
         };
         Ok(Some(ProjectionKernels::Qualified {
             packed: Box::new(packed),
-            progressive: recipe.form_shared(device, &preparation)?,
+            progressive,
         }))
     }
 
@@ -1602,18 +1441,24 @@ impl<'a> Preparation<'a> {
             bindings: format!("{:?}", binding.shape),
             outcome,
         })?;
+        let prefill_rows = self.prefill_rows();
         let mut unlisted = base.clone();
         if lists {
             unlisted.listing = PrefillListing::Unlisted { capacity };
         }
-        let prefill = self
-            .spec
-            .tuned(&mut self.tuning, &AttentionPrefillK8V4Tuning(unlisted))?;
+        let prefill = self.spec.tuned_for_rows(
+            &mut self.tuning,
+            &AttentionPrefillK8V4Tuning(unlisted),
+            &prefill_rows,
+        )?;
         let prefill_listed = if lists {
             let mut listed = base;
             listed.listing = PrefillListing::Listed { capacity };
-            self.spec
-                .tuned(&mut self.tuning, &AttentionPrefillK8V4Tuning(listed))?
+            self.spec.tuned_for_rows(
+                &mut self.tuning,
+                &AttentionPrefillK8V4Tuning(listed),
+                &prefill_rows,
+            )?
         } else {
             None
         };
@@ -1712,13 +1557,21 @@ impl<'a> Preparation<'a> {
                 } else {
                     // The prefill entry attends the decode row classes, tuned
                     // on them alone.
+                    let decode_rows = narrow_served(DECODE_SERVED, self.served_rows.clone());
                     self.spec
-                        .tuned(&mut self.tuning, &AttentionPrefillTuning(visible(), PrefillRows::Decode))?
+                        .tuned_for_rows(
+                            &mut self.tuning,
+                            &AttentionPrefillTuning(visible(), PrefillRows::Decode),
+                            &decode_rows,
+                        )?
                         .map(DenseDecodeKernels::Prefill)
                 };
-                let prefill = self
-                    .spec
-                    .tuned(&mut self.tuning, &AttentionPrefillTuning(visible(), PrefillRows::Prefill))?;
+                let prefill_rows = self.prefill_rows();
+                let prefill = self.spec.tuned_for_rows(
+                    &mut self.tuning,
+                    &AttentionPrefillTuning(visible(), PrefillRows::Prefill),
+                    &prefill_rows,
+                )?;
                 let append = fixed!(
                     self.spec,
                     attention_append_dense,
@@ -1792,10 +1645,16 @@ impl<'a> Preparation<'a> {
                             prefill,
                             prefill_listed,
                         }),
-                    _ => self
-                        .spec
-                        .tuned(&mut self.tuning, &AttentionPrefillTuning(mix(), PrefillRows::Prefill))?
-                        .map(SelectedPrefillKernel::Dense),
+                    _ => {
+                        let prefill_rows = self.prefill_rows();
+                        self.spec
+                            .tuned_for_rows(
+                                &mut self.tuning,
+                                &AttentionPrefillTuning(mix(), PrefillRows::Prefill),
+                                &prefill_rows,
+                            )?
+                            .map(SelectedPrefillKernel::Dense)
+                    }
                 };
                 // Every entry is prepared whatever another yields: a demand
                 // walk collects each one's launches.
@@ -2192,9 +2051,12 @@ impl<'a> Preparation<'a> {
         let step = self
             .spec
             .tuned(&mut self.tuning, &StateSpaceStepTuning(state()))?;
-        let chunk = self
-            .spec
-            .tuned(&mut self.tuning, &StateSpaceChunkTuning(state()))?;
+        let prefill_rows = self.prefill_rows();
+        let chunk = self.spec.tuned_for_rows(
+            &mut self.tuning,
+            &StateSpaceChunkTuning(state()),
+            &prefill_rows,
+        )?;
         let shape = binding.shape;
         let gate = fixed!(
             self.spec,
@@ -2355,9 +2217,12 @@ impl<'a> Preparation<'a> {
                     .map(|(project, step)| RecurrentStepKernels::Convolved { project, step })
             }
         };
-        let chunk = self
-            .spec
-            .tuned(&mut self.tuning, &RecurrentChunkTuning(state))?;
+        let prefill_rows = self.prefill_rows();
+        let chunk = self.spec.tuned_for_rows(
+            &mut self.tuning,
+            &RecurrentChunkTuning(state),
+            &prefill_rows,
+        )?;
         let project = self.projection(project_tuning())?;
         Ok(match (project, step, chunk) {
             (Some(project), Some(step), Some(chunk)) => Some(RecurrentFormKernels::Gated {
@@ -2383,7 +2248,12 @@ impl<'a> Preparation<'a> {
         let step = self
             .spec
             .tuned(&mut self.tuning, &KimiStepTuning(state.clone()))?;
-        let chunk = self.spec.tuned(&mut self.tuning, &KimiChunkTuning(state))?;
+        let prefill_rows = self.prefill_rows();
+        let chunk = self.spec.tuned_for_rows(
+            &mut self.tuning,
+            &KimiChunkTuning(state),
+            &prefill_rows,
+        )?;
         let project = self.projection(KimiProjectTuning {
             norm: b.norm,
             qkv: b.qkv,
@@ -2824,6 +2694,14 @@ impl<'a> Preparation<'a> {
             }),
             _ => None,
         })
+    }
+
+    /// Half-open multi-row range served by prefill and chunk kernels
+    /// (`VERIFY_ROWS + 1..=max_rows`), narrowed to `self.served_rows`.
+    fn prefill_rows(&self) -> Range<u64> {
+        let lo = magnitude_kernels::constants::VERIFY_ROWS + 1;
+        let hi_excl = self.limits.max_rows.max(lo).saturating_add(1);
+        narrow_served(lo..hi_excl, self.served_rows.clone())
     }
 
     /// Execute `f` with `self.served_rows` set to `served`, restoring the
@@ -3958,7 +3836,7 @@ impl<'a> Preparation<'a> {
             routed_scratch_request, routed_seed_commit, routed_step,
         };
         let bindings = format!("{slot:?} {bank:?}");
-        let ([experts, selected], route) = self.bank_route(slot, bank, layers, &bindings)?;
+        let (selected, route) = self.bank_route(slot, bank, layers, &bindings)?;
         let spec = &mut self.spec;
         let crate::planning::RecordTensors { gate, up, down } = bank.record;
         // A landing launch converts each record from its stored element
@@ -4011,17 +3889,22 @@ impl<'a> Preparation<'a> {
         )?;
         let pass_map = spec.fixed(&bindings, &[], routed_pass_map::native_entry())?;
         // The device's placements, a prompt group's seeds, whoever places.
+        // `S` and `D` are left dynamic: `routed_copy` serves tier-to-scratch,
+        // scratch-to-bank over the unlent suffix `records - seeded_from`, and
+        // qualification with distinct source/destination record counts.
         let seed = bank.record.try_map(|_, tensor| {
             let [n, k] = tensor.matrix;
             spec.fixed(
                 &bindings,
-                &[("S", experts.min(bank.window_slots)), ("D", bank.records), ("L", bank.window_slots), ("N", n), ("K", k)],
+                &[("L", bank.window_slots), ("N", n), ("K", k)],
                 routed_copy::native_entry_with(routed_copy::Elements { U: tensor.resident }),
             )
         })?;
+        // `BANK` is left dynamic: `commits` is sliced to `records - seeded_from`
+        // at execution time and `RECORDS` during qualification.
         let seed_commit = spec.fixed(
             &bindings,
-            &[&[("X", bank.window_slots), ("BANK", bank.records)], scratch.as_slice()].concat(),
+            &[&[("X", bank.window_slots)], scratch.as_slice()].concat(),
             routed_seed_commit::native_entry(),
         )?;
         let list_grid = spec.fixed(&bindings, &[], routed_list_grid::native_entry())?;
@@ -4284,7 +4167,7 @@ impl<'a> Preparation<'a> {
         bank: crate::BankBinding,
         layers: &[WeightScope],
         bindings: &str,
-    ) -> Result<([u64; 2], Option<super::BankRouteKernels>), CatalogFailure> {
+    ) -> Result<(u64, Option<super::BankRouteKernels>), CatalogFailure> {
         use crate::planning::BankedFeedForward;
         let failure = |entry, outcome| CatalogFailure::Preparation {
             entry,
@@ -4294,7 +4177,7 @@ impl<'a> Preparation<'a> {
         match slot {
             BankedFeedForward::Routed(b) => {
                 if layers.is_empty() {
-                    return Ok(([b.experts, b.selected], None));
+                    return Ok((b.selected, None));
                 }
                 let entry = "routed_route_streamed";
                 let resident = self.resident_routes.get(&b).cloned().ok_or_else(|| {
@@ -4307,7 +4190,7 @@ impl<'a> Preparation<'a> {
                 };
                 let route = self.served_projection_following(DECODE_SERVED, route_case, resident.clone())?;
                 Ok((
-                    [b.experts, b.selected],
+                    b.selected,
                     route.map(|route| super::BankRouteKernels::Fused { activation: b.activation, route }),
                 ))
             }
@@ -4315,7 +4198,7 @@ impl<'a> Preparation<'a> {
             // the branch's.
             BankedFeedForward::GeneralRouted(b) | BankedFeedForward::Parallel(crate::ParallelBinding { routed: b, .. }) => {
                 if layers.is_empty() {
-                    return Ok(([b.shape.experts, b.shape.selected], None));
+                    return Ok((b.shape.selected, None));
                 }
                 let entry = "routed_select_streamed";
                 let resident = self.resident_selects.get(&b).cloned().ok_or_else(|| {
@@ -4328,7 +4211,7 @@ impl<'a> Preparation<'a> {
                 };
                 let select = self.spec.tuned_following(&mut self.tuning, &select_case, &resident)?;
                 Ok((
-                    [b.shape.experts, b.shape.selected],
+                    b.shape.selected,
                     select.map(|select| super::BankRouteKernels::General { activation: b.activation, select }),
                 ))
             }
@@ -5570,6 +5453,13 @@ impl<'a> Preparation<'a> {
             return Ok(());
         };
         let geometry = vision_plan.geometry();
+        let max_patches = geometry
+            .rows(
+                crate::operators::vision::VisionRows::Patches,
+                self.limits.image_cells.max(1),
+            )
+            .max(1);
+        let vision_rows = 1..max_patches.saturating_add(1);
         for kernel in vision_plan.kernels() {
             let projects = matches!(kernel.entry, VisionEntry::PatchStem | VisionEntry::Linear);
             let walked = match self.search {
@@ -5590,9 +5480,12 @@ impl<'a> Preparation<'a> {
             macro_rules! prepare {
                 ($module:ident, $map:ident, $elements:expr) => {{
                     let elements = $elements;
-                    if let Some(native) =
-                        fixed!(self.spec, $module, label, elements, statics & statics)
-                    {
+                    if let Some(native) = self.spec.fixed_for_rows(
+                        &label,
+                        statics,
+                        $module::native_entry_with(elements),
+                        &vision_rows,
+                    )? {
                         self.vision_kernels().$map.insert(kernel.clone(), native);
                     }
                 }};
@@ -5675,9 +5568,12 @@ impl<'a> Preparation<'a> {
                     }
                 ),
                 VisionEntry::ResidualAdd => {
-                    if let Some(native) =
-                        self.spec.fixed(&label, statics, stream_join::native_entry())?
-                    {
+                    if let Some(native) = self.spec.fixed_for_rows(
+                        &label,
+                        statics,
+                        stream_join::native_entry(),
+                        &vision_rows,
+                    )? {
                         self.vision_kernels()
                             .residual_add
                             .insert(kernel.clone(), native);
@@ -5835,72 +5731,9 @@ mod tests {
         levels
     }
 
-    fn prefill_listings_in_demand(
-        definition: &ModelDefinition,
-        load: &ModelLoadPlan,
-        programs: &ProgramPlan,
-        properties: seismic::device::DeviceProperties,
-        tensor_operations: bool,
-    ) -> Vec<Option<u64>> {
-        let limits = TuningLimits::of(LIMITS, load, definition);
-        let terms = super::tuning::workload::terms(limits, &[], false);
-        let graph_demand = GraphInvocationDemand::new(
-            PlannedMethod::Plain,
-            terms.clone(),
-            None,
-            limits.max_rows,
-            limits.max_pass_rows,
-        );
-        let walks = Walks {
-            plan: programs,
-            definition,
-            load,
-            limits,
-            epsilon: epsilon(definition).unwrap(),
-            recipe_states: ReadoutRecipeStates::default(),
-            selection_limits: Some(LIMITS),
-            method: Some(PlannedMethod::Plain),
-            graph_demand: Some(Rc::new(graph_demand)),
-        };
-        let model = ModelInputs {
-            definition,
-            limits,
-            load,
-        };
-        let (_, served) = walks
-            .walk(
-                Specializer::count_properties(properties, tensor_operations),
-                Tuning::served_ranges(model),
-                None,
-            )
-            .unwrap();
-        let (_, demand) = walks
-            .walk(
-                Specializer::count_properties(properties, tensor_operations),
-                Tuning::demand_properties(
-                    model,
-                    properties,
-                    super::tuning::Objective::new(terms),
-                    served.into_served_rows(),
-                ),
-                None,
-            )
-            .unwrap();
-        let mut levels: Vec<Option<u64>> = demand
-            .into_invocations()
-            .units
-            .into_keys()
-            .filter(|(entry, _, _)| *entry == "attention_prefill_k8v4")
-            .map(|(_, _, statics)| statics.get("L").copied())
-            .collect();
-        levels.sort_unstable();
-        levels
-    }
-
     #[test]
-    fn affine_prefill_demand_and_listing_visit_listed_only_when_decoded_history_is_read() {
+    fn affine_prefill_listing_visits_listed_only_when_decoded_history_is_read() {
         let (def64, load64, prog64) = affine_fixture(64);
-        let (def128, load128, prog128) = affine_fixture(128);
 
         // Listing: Metal enables tensor operations (reads decoded history for any head width);
         // Vulkan and CPU never read decoded history.
@@ -5914,26 +5747,6 @@ mod tests {
         );
         assert_eq!(
             prefill_listings_in_requests(BackendName::Cpu, &def64, &load64, &prog64),
-            vec![None]
-        );
-
-        // Demand: Metal 3 (`tensor_operations = false`) reads decoded history at head width 128
-        // (both unlisted and listed) and does not at head width 64 (only unlisted); Metal 4
-        // reads decoded history at head width 64 (both); CPU does not (only unlisted).
-        assert_eq!(
-            prefill_listings_in_demand(&def128, &load128, &prog128, metal_properties(false), false),
-            vec![Some(0), Some(1)]
-        );
-        assert_eq!(
-            prefill_listings_in_demand(&def64, &load64, &prog64, metal_properties(true), true),
-            vec![Some(0), Some(1)]
-        );
-        assert_eq!(
-            prefill_listings_in_demand(&def64, &load64, &prog64, metal_properties(false), false),
-            vec![Some(0)]
-        );
-        assert_eq!(
-            prefill_listings_in_demand(&def64, &load64, &prog64, cpu_properties(), false),
             vec![None]
         );
     }

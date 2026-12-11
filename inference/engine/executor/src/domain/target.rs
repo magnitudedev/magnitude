@@ -444,7 +444,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             batch,
             vec![advance],
             HeadConditioning::Features {
-                current: features,
+                current: features.into(),
                 previous,
             },
             windowed,

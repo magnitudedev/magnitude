@@ -13,7 +13,7 @@
 //!   order for fused `StateSpace` (`z|x|B|C|dt`) and `GatedDelta` (`q|k|v`)
 //!   projections.
 
-use crate::residency::{Stored, StoredGrid};
+use crate::residency::Stored;
 use magnitude_artifacts::gguf::Encoding;
 use magnitude_family_contracts::WeightKind;
 use seismic::Grid;
@@ -772,12 +772,186 @@ pub fn slice_planar_upload_bytes(
     }
 }
 
+/// A [`seismic_io::Reader`] paired at construction time with the exact
+/// [`magnitude_artifacts::FileSource`] it was opened from.
+///
+/// Because [`Self::open`] is the only constructor and opens the reader directly
+/// from `source` while retaining its [`std::sync::Arc`], and because the inner
+/// reader can only be accessed via [`Self::reader_for`] after verifying pointer
+/// identity against the requested `FileSource`, returning or using reader B for
+/// file A is unrepresentable by construction.
+pub struct BoundSourceReader {
+    source: std::sync::Arc<magnitude_artifacts::FileSource>,
+    reader: seismic_io::Reader,
+}
+
+impl BoundSourceReader {
+    pub fn open(
+        source: std::sync::Arc<magnitude_artifacts::FileSource>,
+        policy: seismic_io::CachePolicy,
+    ) -> Result<Self, seismic_io::Error> {
+        let open_file: &seismic_io::OpenFile = (*source).as_ref();
+        let reader = seismic_io::Reader::of(open_file, policy)?;
+        Ok(Self { source, reader })
+    }
+
+    pub fn source(&self) -> &magnitude_artifacts::FileSource {
+        &self.source
+    }
+
+    /// Returns the underlying reader ONLY when `source` is the exact
+    /// [`magnitude_artifacts::FileSource`] this reader was opened from.
+    pub(crate) fn reader_for(
+        &self,
+        source: &magnitude_artifacts::FileSource,
+    ) -> Option<&seismic_io::Reader> {
+        std::ptr::eq(std::sync::Arc::as_ptr(&self.source), source).then_some(&self.reader)
+    }
+}
+
+/// Source-keyed provider of alternate [`BoundSourceReader`] instances (for
+/// example, `CachePolicy::Cached` readers on warm shards).
+///
+/// Returning a [`BoundSourceReader`] (whose inner reader is only accessible
+/// after verifying identity against the queried `FileSource`) makes it
+/// impossible to bounds-check one file and read another, and lets multi-shard
+/// tensors (such as a quantized weight whose companion scale grid or appended
+/// part lives on a different shard) resolve each shard's own reader.
+pub trait SourceReaders {
+    fn bound_reader_for(
+        &self,
+        source: &magnitude_artifacts::FileSource,
+    ) -> Option<&BoundSourceReader>;
+}
+
+/// Resolve an alternate [`seismic_io::Reader`] from `readers` guaranteed by
+/// construction to have been opened from `source`.
+pub(crate) fn resolve_reader_for<'a>(
+    readers: &'a dyn SourceReaders,
+    source: &magnitude_artifacts::FileSource,
+) -> Option<&'a seismic_io::Reader> {
+    readers
+        .bound_reader_for(source)
+        .and_then(|bound| bound.reader_for(source))
+}
+
+/// [`SourceReaders`] supplying no alternate readers; every read uses its
+/// [`magnitude_artifacts::FileSource`]'s own default reader.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NoSourceReaders;
+
+impl SourceReaders for NoSourceReaders {
+    fn bound_reader_for(
+        &self,
+        _source: &magnitude_artifacts::FileSource,
+    ) -> Option<&BoundSourceReader> {
+        None
+    }
+}
+
+impl<T: SourceReaders + ?Sized> SourceReaders for &T {
+    fn bound_reader_for(
+        &self,
+        source: &magnitude_artifacts::FileSource,
+    ) -> Option<&BoundSourceReader> {
+        (**self).bound_reader_for(source)
+    }
+}
+
+impl<T: SourceReaders + ?Sized> SourceReaders for Option<&T> {
+    fn bound_reader_for(
+        &self,
+        source: &magnitude_artifacts::FileSource,
+    ) -> Option<&BoundSourceReader> {
+        self.and_then(|readers| readers.bound_reader_for(source))
+    }
+}
+
+/// Map from [`magnitude_artifacts::FileSource`] to an alternate
+/// [`BoundSourceReader`] opened directly from that source's
+/// [`seismic_io::OpenFile`].
+///
+/// Entries can only be registered via [`Self::open`], which opens a
+/// [`BoundSourceReader`] from the supplied source itself and keeps its
+/// [`std::sync::Arc`] alive, making a reader-vs-source mismatch unrepresentable
+/// by construction.
+#[derive(Default)]
+pub struct SourceReaderMap {
+    entries: std::collections::HashMap<*const magnitude_artifacts::FileSource, BoundSourceReader>,
+}
+
+impl SourceReaderMap {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn open(
+        &mut self,
+        source: std::sync::Arc<magnitude_artifacts::FileSource>,
+        policy: seismic_io::CachePolicy,
+    ) -> Result<&BoundSourceReader, seismic_io::Error> {
+        let key = std::sync::Arc::as_ptr(&source);
+        let bound = BoundSourceReader::open(source, policy)?;
+        self.entries.insert(key, bound);
+        Ok(&self.entries[&key])
+    }
+}
+
+impl SourceReaders for SourceReaderMap {
+    fn bound_reader_for(
+        &self,
+        source: &magnitude_artifacts::FileSource,
+    ) -> Option<&BoundSourceReader> {
+        self.entries
+            .get(&(source as *const magnitude_artifacts::FileSource))
+    }
+}
+
+pub(crate) fn read_file_range(
+    source: &magnitude_artifacts::FileSource,
+    offset: u64,
+    len: usize,
+    readers: &dyn SourceReaders,
+) -> Result<Vec<u8>, String> {
+    match resolve_reader_for(readers, source) {
+        Some(reader) => {
+            if offset
+                .checked_add(len as u64)
+                .is_none_or(|end| end > source.size())
+            {
+                return Err("read outside artifact".into());
+            }
+            let mut data = Vec::new();
+            data.try_reserve_exact(len)
+                .map_err(|_| "cannot allocate artifact read".to_owned())?;
+            data.resize(len, 0);
+            reader
+                .read_at([(offset, &mut data[..])], seismic_io::Want::undated(0.))
+                .map_err(|e| e.to_string())?;
+            Ok(data)
+        }
+        None => source.read(offset, len).map_err(|e| e.to_string()),
+    }
+}
+
 /// Extract the sliced upload bytes (codes, interleaved per matrix with its
 /// sliced scale grid when present, matching `seismic::GgufScales::Grid`) from
 /// a [`Stored`] tensor for `slice`.
 pub fn slice_stored_upload_bytes(
     stored: &Stored,
     slice: &AxisSlice,
+) -> Result<Vec<u8>, String> {
+    slice_stored_upload_bytes_with_readers(stored, slice, &NoSourceReaders)
+}
+
+/// [`slice_stored_upload_bytes`], resolving an optional alternate reader from
+/// `readers` for each [`magnitude_artifacts::FileSource`] touched (primary
+/// tensor bytes and, when present, its companion scale grid — including when
+/// the grid lives on a different shard).
+pub fn slice_stored_upload_bytes_with_readers(
+    stored: &Stored,
+    slice: &AxisSlice,
+    readers: &dyn SourceReaders,
 ) -> Result<Vec<u8>, String> {
     let shape = stored.shape();
     match stored {
@@ -791,7 +965,9 @@ pub fn slice_stored_upload_bytes(
                 seismic::DType::BF16 => Encoding::BF16,
                 other => return Err(format!("unsupported dense dtype {other:?} for axis slice")),
             };
-            let raw = tensor.read().map_err(|e| e.to_string())?;
+            let len = usize::try_from(tensor.nbytes)
+                .map_err(|_| "tensor exceeds host address range".to_owned())?;
+            let raw = read_file_range(&tensor.source, tensor.offset, len, readers)?;
             slice_raw_bytes(&raw, shape, encoding, slice)
         }
         Stored::GgmlBlocks {
@@ -807,14 +983,18 @@ pub fn slice_stored_upload_bytes(
                 return Err("cannot axis-slice a stored tensor with appended parts directly".into());
             }
             let len = usize::try_from(*nbytes).map_err(|_| "tensor exceeds host address range")?;
-            let raw = source.read(*offset, len).map_err(|e| e.to_string())?;
+            let raw = read_file_range(source, *offset, len, readers)?;
             let sliced_codes = slice_raw_bytes(&raw, shape, *encoding, slice)?;
-            if let Some(StoredGrid {
-                grid: scale_grid, ..
-            }) = grid
-            {
-                let raw_grid = grid.as_ref().unwrap().read().map_err(|e| e.to_string())?;
-                let sliced_grid = slice_grid_bytes(&raw_grid, shape, *scale_grid, slice)?;
+            if let Some(stored_grid) = grid {
+                let grid_len = usize::try_from(stored_grid.nbytes)
+                    .map_err(|_| "scale grid exceeds host address range".to_owned())?;
+                let raw_grid = read_file_range(
+                    &stored_grid.source,
+                    stored_grid.offset,
+                    grid_len,
+                    readers,
+                )?;
+                let sliced_grid = slice_grid_bytes(&raw_grid, shape, stored_grid.grid, slice)?;
                 let sliced_shape = slice.sliced_shape(shape)?;
                 interleave_planar_matrices(&sliced_codes, &sliced_grid, &sliced_shape)
             } else {

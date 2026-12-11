@@ -120,10 +120,6 @@ pub enum PlatformError {
     Memory(MemoryPolicyError),
     Resolve(ResolveError),
     Open(OpenError),
-    Policy {
-        path: ExecutionPath,
-        outcome: String,
-    },
     Qualification(CatalogError),
     Records(crate::assessment::ExecutorCostsError),
 }
@@ -135,9 +131,6 @@ impl fmt::Display for PlatformError {
             Self::Memory(error) => write!(formatter, "{error}"),
             Self::Resolve(error) => write!(formatter, "{error}"),
             Self::Open(error) => write!(formatter, "{error}"),
-            Self::Policy { path, outcome } => {
-                write!(formatter, "platform rejected path {path}: {outcome}")
-            }
             Self::Qualification(error) => write!(formatter, "{error}"),
             Self::Records(error) => write!(formatter, "{error}"),
         }
@@ -156,7 +149,6 @@ pub fn select_device(
     request: DeviceRequest,
     release: &ReleaseRate,
 ) -> Result<SelectedDevice, PlatformError> {
-    enforce_phase_one(path)?;
     let topology = catalog.topology();
     let info = select(&topology, path, request).map_err(PlatformError::Selection)?;
     let status = catalog.status(&topology, info.id());
@@ -179,7 +171,6 @@ pub fn select_recorded(
     release: &ReleaseRate,
     root: Option<&std::path::Path>,
 ) -> Result<SelectedDevice, PlatformError> {
-    enforce_phase_one(path)?;
     let topology = catalog.topology();
     let info = select(&topology, path, request).map_err(PlatformError::Selection)?;
     let status = catalog.status(&topology, info.id());
@@ -271,7 +262,6 @@ pub fn open_selected(
     selector: ExecutorSelector,
     config: PlatformConfig,
 ) -> Result<OpenedPlatform, PlatformError> {
-    enforce_phase_one(config.path)?;
     let id = catalog.resolve(selector).map_err(PlatformError::Resolve)?;
     // The device charges the process's ledger of each store it reaches.
     let stores = crate::memory::ledger::Ledgers::process().stores(catalog.reached_stores(id));
@@ -290,31 +280,9 @@ pub fn open_selected(
     Ok(OpenedPlatform { selector, device })
 }
 
-fn enforce_phase_one(path: ExecutionPath) -> Result<(), PlatformError> {
-    match path {
-        ExecutionPath::Native => Ok(()),
-        ExecutionPath::Planned => Err(PlatformError::Policy {
-            path,
-            outcome: "Planned remains unavailable until compiler convergence gate G6".into(),
-        }),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn phase_one_rejects_planned_without_qualification() {
-        assert!(matches!(
-            enforce_phase_one(ExecutionPath::Planned),
-            Err(PlatformError::Policy {
-                path: ExecutionPath::Planned,
-                ..
-            })
-        ));
-        assert!(enforce_phase_one(ExecutionPath::Native).is_ok());
-    }
 
     #[test]
     fn opening_an_unknown_selector_never_substitutes_a_device() {

@@ -101,7 +101,7 @@ pub fn costs() -> super::ExecutorCosts {
         },
         routes: Vec::new(),
         activation_matrix: Some(matrix()),
-        decode_line: Some(seismic::measure::pricing::DecodeLine {
+        decode_line: Some(seismic::measure::pricing::RowSlopeLine {
             fixed: 0.25e-12,
             row: 0.31e-12,
         }),

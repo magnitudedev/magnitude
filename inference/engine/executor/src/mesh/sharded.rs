@@ -11776,6 +11776,15 @@ impl ShardedMeshExecutor {
         self.ranks.iter().map(|r| r.graphs.len()).collect()
     }
 
+    /// Empirically measured [`seismic::HardwareProfile`] of the slowest rank
+    /// (by sustained streaming bandwidth) in this sharded mesh.
+    pub fn slowest_hardware_profile(&self) -> Option<seismic::HardwareProfile> {
+        self.ranks
+            .iter()
+            .map(|r| *r.device.hardware_profile())
+            .min_by(|a, b| a.stream_bw_gb_s.total_cmp(&b.stream_bw_gb_s))
+    }
+
     /// Per-rank store allocations (resident weights + KV state) for worker
     /// observation.
     pub fn store_allocations(&self) -> Vec<crate::StoreAllocation> {
@@ -20126,8 +20135,7 @@ mod tests {
             .default_specialization(&device, &statics)
             .expect("default_specialization")
             .unwrap_or(statics);
-        let kernel = entry
-            .prepare(&device, &spec)
+        let kernel = crate::native::prepare_entry(&device, entry, &spec)
             .expect("prepare CPU readout_head_rows");
 
         let build_readout_graph = |v_rows: u64| -> Result<_, String> {

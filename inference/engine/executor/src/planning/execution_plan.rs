@@ -80,10 +80,10 @@ impl PlannedDevice {
         self.tensor_operations
     }
 
-    /// Whether large compute-heavy prefill runs bypass CUDA graph replay
-    /// (`Executor::prefers_direct_prefill`).
-    pub fn prefers_direct_prefill(&self) -> bool {
-        self.executor.prefers_direct_prefill()
+    /// Policy for submitting large multi-kernel step graphs on this executor
+    /// (`Executor::graph_replay_policy`).
+    pub fn graph_replay_policy(&self) -> seismic_topology::GraphReplayPolicy {
+        self.executor.graph_replay_policy()
     }
 
     /// How its host tier is held, where it has one
@@ -4431,7 +4431,7 @@ impl ExecutionPlanner {
         )?;
         let load = load.with_prefill_submission(
             crate::programs::graph::PrefillSubmission::for_device(
-                device.info.prefers_direct_prefill(),
+                device.info.graph_replay_policy(),
             ),
         );
         Ok(ExecutionPlanDraft {
@@ -4502,7 +4502,6 @@ impl ExecutionPlanner {
                 |t, ns| t.pr_record_ports_ns += ns,
                 || load.with_record_ports(backend),
             ),
-            ExecutionPath::Planned => load,
         };
         // The head in progressive planes, where the backend reads them.
         let load = if path == ExecutionPath::Native

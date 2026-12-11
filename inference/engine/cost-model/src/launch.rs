@@ -16,7 +16,7 @@ use crate::census::{Census, RoutedKind};
 use crate::compute::{launch_terms, read_terms, routed_seconds};
 use crate::speculative::{DraftCensus, DraftMethod, SpeculativePrice};
 use crate::streamed::FormSeconds;
-use seismic_measure::pricing::{expert_union, ExpertRead, Experts, Figures, LaunchSeconds, PriceError, Pricing};
+use seismic_measure::pricing::{expert_union, ExpertRead, Figures, LaunchSeconds, PriceError, Pricing, RoutedSlabs};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
@@ -91,7 +91,7 @@ impl FrontRoutes {
     /// The experts a sequence's exact row and its `ahead` front rows read
     /// of a layer of `experts`, a layer's mean, the front rows' fresh
     /// experts read where held (`streamed`) or all of them.
-    fn sequence(&self, experts: &Experts, ahead: u64, streamed: bool) -> f64 {
+    fn sequence(&self, experts: &RoutedSlabs, ahead: u64, streamed: bool) -> f64 {
         let independent = |lag: u64| expert_union(experts.experts, experts.selected, lag + 1) - expert_union(experts.experts, experts.selected, lag);
         let fresh = (1..=ahead).map(|lag| self.fresh.get(lag as usize - 1).copied().unwrap_or_else(|| independent(lag))).sum::<f64>();
         let held = match streamed {
@@ -106,7 +106,7 @@ impl FrontRoutes {
     /// sequences route independently of one another, the union of their
     /// experts; it computes every pick of its rows, the most its front rows
     /// can compute.
-    fn read(&self, experts: &Experts, requests: u64, fronted: u64, ahead: u64, streamed: bool) -> ExpertRead {
+    fn read(&self, experts: &RoutedSlabs, requests: u64, fronted: u64, ahead: u64, streamed: bool) -> ExpertRead {
         let total = experts.experts as f64;
         let missed = |read: f64, sequences: u64| (1. - read / total).clamp(0., 1.).powf(sequences as f64);
         let unread = missed(experts.selected as f64, requests - fronted) * missed(self.sequence(experts, ahead, streamed), fronted);
@@ -365,7 +365,7 @@ mod tests {
     /// negative or out-of-range `experts`.
     #[test]
     fn front_routes_read_saturates_when_fresh_exceeds_total() {
-        let experts = Experts { experts: 16, selected: 4, slab_bytes: Vec::new(), slab_flops: Vec::new() };
+        let experts = RoutedSlabs { experts: 16, selected: 4, slab_bytes: Vec::new(), slab_flops: Vec::new() };
         // selected + fresh = 4 + 40 = 44 > 2 * 16: unclamped `1 - 44/16 = -1.75`
         // would give `(-1.75)^2 > 1` and negative `experts` for `fronted = 2`.
         let oversaturated = FrontRoutes { fresh: vec![20., 20.], held: Some(1.) };

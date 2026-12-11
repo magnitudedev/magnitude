@@ -1,9 +1,10 @@
+#![allow(dead_code, unused_imports, unused_variables)]
 //! Tuning case of a post-norm sublayer's output projection (`project_rows`
 //! publishing F32 for the `post_norm_residual` row op). The row op itself has
 //! no tuning parameters.
 
 use super::cases::{packing_statics, projection_shape, scale_extent};
-use super::{EntryTuning, ModelInputs, PointShape, TuningInputs, TuningLimits, UnitWork, row_points};
+use super::{EntryTuning, ModelInputs, PointShape, TuningLimits, row_points};
 use magnitude_family_contracts::{WeightKind, WeightScope};
 use magnitude_kernels::{project_rows, project_segments};
 use seismic::{Element, Tensor};
@@ -46,12 +47,6 @@ pub(crate) struct ProjectRowsTuning {
     pub callers: Vec<ProjectRowsCaller>,
 }
 
-pub(crate) struct ProjectRowsCase {
-    source: Tensor,
-    weight: Tensor,
-    weight_scale: Tensor,
-    weight_bound: Tensor,
-}
 
 impl ProjectRowsTuning {
     pub(crate) fn single(
@@ -82,11 +77,7 @@ impl ProjectRowsTuning {
 
 impl EntryTuning for ProjectRowsTuning {
     type Entry = project_rows::Entry;
-    type Case = ProjectRowsCase;
 
-    fn launches(&self) -> usize {
-        self.callers.iter().map(|caller| caller.scopes.len()).sum()
-    }
 
     fn bindings(&self) -> String {
         format!(
@@ -175,64 +166,9 @@ impl EntryTuning for ProjectRowsTuning {
         ])
     }
 
-    fn unit_work(&self, statics: &BTreeMap<String, u64>) -> UnitWork {
-        UnitWork::Dense {
-            rows: statics.get("K").copied().unwrap_or(1).max(1),
-            cols: statics.get("N").copied().unwrap_or(1).max(1),
-            groups: self.groups.max(1),
-            weights: vec![self.weight],
-        }
-    }
 
-    fn points(&self, limits: TuningLimits) -> Vec<PointShape> {
-        row_points(limits)
-    }
 
-    fn rotation(
-        &self,
-        inputs: &mut TuningInputs<'_, '_>,
-        point: &PointShape,
-    ) -> Result<Vec<Self::Case>, seismic::BuildError> {
-        let mut cases = Vec::new();
-        for caller in &self.callers {
-            for scope in TuningInputs::rotation_scopes(&caller.scopes, point) {
-                let (weight, weight_scale, weight_bound) = match caller.kinds.as_slice() {
-                    [kind] => (
-                        inputs.weight(scope, *kind)?,
-                        inputs.unit_scale(inputs.scale_extent(scope, *kind)?)?,
-                        inputs.bound(scope, *kind)?,
-                    ),
-                    stacked => (
-                        inputs.stack_weights(scope, stacked)?,
-                        inputs.unit_scale(0)?,
-                        inputs.unit_scale(0)?,
-                    ),
-                };
-                let width = weight.extents()[1];
-                let seed = cases.len() as u64 + 1;
-                cases.push(ProjectRowsCase {
-                    source: inputs.activation(
-                        self.activation,
-                        &[point.rows, self.groups * width],
-                        seed,
-                    )?,
-                    weight,
-                    weight_scale,
-                    weight_bound,
-                });
-            }
-        }
-        Ok(cases)
-    }
 
-    fn args<'a>(case: &'a mut Self::Case) -> project_rows::Args<'a> {
-        project_rows::Args {
-            source: &case.source,
-            weight: &case.weight,
-            weight_scale: &case.weight_scale,
-            weight_bound: &case.weight_bound,
-        }
-    }
 
     generated_entry!(project_rows, this => this.elements());
 }
@@ -257,21 +193,6 @@ pub(crate) struct ProjectSegmentsTuning {
     pub callers: Vec<ProjectSegmentsCaller>,
 }
 
-pub(crate) struct ProjectSegmentsCase {
-    source: Tensor,
-    w0: Tensor,
-    w1: Tensor,
-    w2: Tensor,
-    w3: Tensor,
-    w0_scale: Tensor,
-    w1_scale: Tensor,
-    w2_scale: Tensor,
-    w3_scale: Tensor,
-    w0_bound: Tensor,
-    w1_bound: Tensor,
-    w2_bound: Tensor,
-    w3_bound: Tensor,
-}
 
 impl ProjectSegmentsTuning {
     fn elements(&self) -> project_segments::Elements {
@@ -288,11 +209,7 @@ impl ProjectSegmentsTuning {
 
 impl EntryTuning for ProjectSegmentsTuning {
     type Entry = project_segments::Entry;
-    type Case = ProjectSegmentsCase;
 
-    fn launches(&self) -> usize {
-        self.callers.iter().map(|caller| caller.scopes.len()).sum()
-    }
 
     fn bindings(&self) -> String {
         format!(
@@ -367,91 +284,9 @@ impl EntryTuning for ProjectSegmentsTuning {
         Ok(expected.expect("at least one caller"))
     }
 
-    fn unit_work(&self, statics: &BTreeMap<String, u64>) -> UnitWork {
-        let k = statics.get("K").copied().unwrap_or(1).max(1);
-        let segments = ["N0", "N1", "N2", "N3"]
-            .into_iter()
-            .zip(self.weights)
-            .filter_map(|(key, weight)| statics.get(key).copied().filter(|&n| n > 0).map(|n| (n, weight)))
-            .collect();
-        UnitWork::Segments { k, g: 1, segments }
-    }
 
-    fn points(&self, limits: TuningLimits) -> Vec<PointShape> {
-        row_points(limits)
-    }
 
-    fn rotation(
-        &self,
-        inputs: &mut TuningInputs<'_, '_>,
-        point: &PointShape,
-    ) -> Result<Vec<Self::Case>, seismic::BuildError> {
-        let mut cases = Vec::new();
-        for caller in &self.callers {
-            let first_kind = caller.kinds[0].expect("project_segments requires w0");
-            for scope in TuningInputs::rotation_scopes(&caller.scopes, point) {
-                let w0 = inputs.weight(scope, first_kind)?;
-                let width = w0.extents()[1];
-                let load_seg = |inputs: &mut TuningInputs<'_, '_>,
-                                kind: Option<WeightKind>|
-                 -> Result<(Tensor, Tensor, Tensor), seismic::BuildError> {
-                    match kind {
-                        Some(kind) => Ok((
-                            inputs.weight(scope, kind)?,
-                            inputs.unit_scale(inputs.scale_extent(scope, kind)?)?,
-                            inputs.bound(scope, kind)?,
-                        )),
-                        None => Ok((
-                            w0.slice_leading(0, 0)
-                                .map_err(|e| seismic::BuildError::Failed(e.to_string()))?,
-                            inputs.unit_scale(0)?,
-                            inputs.unit_scale(0)?,
-                        )),
-                    }
-                };
-                let w0_scale = inputs.unit_scale(inputs.scale_extent(scope, first_kind)?)?;
-                let w0_bound = inputs.bound(scope, first_kind)?;
-                let (w1, w1_scale, w1_bound) = load_seg(inputs, caller.kinds[1])?;
-                let (w2, w2_scale, w2_bound) = load_seg(inputs, caller.kinds[2])?;
-                let (w3, w3_scale, w3_bound) = load_seg(inputs, caller.kinds[3])?;
-                let seed = cases.len() as u64 + 1;
-                cases.push(ProjectSegmentsCase {
-                    source: inputs.activation(self.activation, &[point.rows, width], seed)?,
-                    w0,
-                    w1,
-                    w2,
-                    w3,
-                    w0_scale,
-                    w1_scale,
-                    w2_scale,
-                    w3_scale,
-                    w0_bound,
-                    w1_bound,
-                    w2_bound,
-                    w3_bound,
-                });
-            }
-        }
-        Ok(cases)
-    }
 
-    fn args<'a>(case: &'a mut Self::Case) -> project_segments::Args<'a> {
-        project_segments::Args {
-            source: &case.source,
-            w0: &case.w0,
-            w1: &case.w1,
-            w2: &case.w2,
-            w3: &case.w3,
-            w0_scale: &case.w0_scale,
-            w1_scale: &case.w1_scale,
-            w2_scale: &case.w2_scale,
-            w3_scale: &case.w3_scale,
-            w0_bound: &case.w0_bound,
-            w1_bound: &case.w1_bound,
-            w2_bound: &case.w2_bound,
-            w3_bound: &case.w3_bound,
-        }
-    }
 
     generated_entry!(project_segments, this => this.elements());
 }

@@ -9,14 +9,12 @@ use std::fmt;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum ExecutionPath {
     Native,
-    Planned,
 }
 
 impl fmt::Display for ExecutionPath {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(match self {
             Self::Native => "native",
-            Self::Planned => "planned",
         })
     }
 }

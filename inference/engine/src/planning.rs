@@ -713,18 +713,48 @@ fn auto_mesh_backend_rank(b: seismic::BackendName) -> u8 {
     }
 }
 
-fn auto_mesh_cap_score(ex: &seismic::Executor) -> (u64, u64, u8) {
+/// Comparable capability sort key for `DeviceSelection::AutoMesh`.
+///
+/// Never mixes cached empirical FLOP/s with uncached hardware unit counts in
+/// the same numeric field: measured profiles compare only against measured
+/// profiles (by effective compute FLOP/s, streaming bandwidth, and backend
+/// rank), unmeasured devices compare only against unmeasured devices (by
+/// compute unit count and backend rank), with an explicit variant tie-breaker.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum AutoMeshCapScore {
+    Unmeasured {
+        units: u64,
+        backend_rank: u8,
+    },
+    Measured {
+        effective_flops: u64,
+        stream_bw_bps: u64,
+        backend_rank: u8,
+    },
+}
+
+fn auto_mesh_cap_score(
+    topology: &seismic::DeviceTopology,
+    ex: &seismic::Executor,
+) -> AutoMeshCapScore {
+    if let Some(profile) = topology
+        .executor_identity(ex.id())
+        .and_then(|id| seismic::Device::stored_hardware_profile(&id))
+    {
+        return AutoMeshCapScore::Measured {
+            effective_flops: (profile.effective_compute_tflops() * 1e12) as u64,
+            stream_bw_bps: (profile.stream_bw_gb_s * 1e9) as u64,
+            backend_rank: auto_mesh_backend_rank(ex.backend()),
+        };
+    }
     let props = ex
         .properties()
         .map(|p| seismic::device::UniversalGpuProperties::of(&p))
         .unwrap_or_else(|| seismic::device::UniversalGpuProperties::floor(ex.backend()));
-    let units = props.units.max(1) as f64;
-    let (bw_per_unit, flops_per_unit) = estimated_unit_rates(ex.backend(), ex.kind());
-    (
-        (units * flops_per_unit) as u64,
-        (units * bw_per_unit) as u64,
-        auto_mesh_backend_rank(ex.backend()),
-    )
+    AutoMeshCapScore::Unmeasured {
+        units: u64::from(props.units.max(1)),
+        backend_rank: auto_mesh_backend_rank(ex.backend()),
+    }
 }
 
 /// Deterministic ordered selectors for `DeviceSelection::AutoMesh` over `topology`.
@@ -777,7 +807,7 @@ pub(crate) fn auto_mesh_selectors(
     gpus.sort_by(|a, b| {
         (a.kind() != seismic::ExecutorKind::DiscreteGpu)
             .cmp(&(b.kind() != seismic::ExecutorKind::DiscreteGpu))
-            .then_with(|| auto_mesh_cap_score(b).cmp(&auto_mesh_cap_score(a)))
+            .then_with(|| auto_mesh_cap_score(topology, b).cmp(&auto_mesh_cap_score(topology, a)))
             .then_with(|| a.name().cmp(b.name()))
             .then_with(|| physical_tie_key(topology, a).cmp(&physical_tie_key(topology, b)))
     });
@@ -977,66 +1007,77 @@ pub fn topology_interconnect(
     best.or(Some(seismic::InterconnectKind::HostStaged))
 }
 
-/// Derive a physics-scaled two-regime read-only [`magnitude_cost_model::LinkCurve`]
-/// for a collective across `rank_count >= 2` ranks over `kind`.
-///
-/// Accounts for ring/tree hop latency scaling `(P - 1)` and algorithmic ring
-/// bandwidth efficiency `P / (2 * (P - 1))`, plus shared host-bus contention
-/// (`2 / P`) on host-staged PCIe fabrics.
-pub fn topology_link_curve(
+/// Read-only lookup of a measured collective [`magnitude_cost_model::LinkCurve`]
+/// persisted in the user artifact store for `(sorted peer identities, interconnect kind)`.
+/// Returns `None` if unmeasured (never fabricates static link bandwidths).
+pub fn stored_link_curve(
+    store: &dyn seismic::ArtifactStore,
+    identities: &[seismic::Identity],
     kind: seismic::InterconnectKind,
-    rank_count: usize,
-) -> magnitude_cost_model::LinkCurve {
-    use magnitude_cost_model::{
-        InterconnectKind as CostInterconnect, LinkCurve, LinkRegime, LINK_REGIME_CROSSOVER_BYTES,
-    };
-    let p = rank_count.max(2) as f64;
-    let ring_eff = p / (2.0 * (p - 1.0));
-    match kind {
-        seismic::InterconnectKind::NvLink => {
-            let lat = 4e-6 * (1.0 + 0.5 * (p - 2.0));
-            let bw = 200e9 * ring_eff;
-            let submit = 8e-6 * (1.0 + 0.25 * (p - 2.0));
-            LinkCurve::single_regime(CostInterconnect::NvLink, lat, bw, submit)
-        }
-        seismic::InterconnectKind::PcieP2p => {
-            let dec_lat = 14e-6 * (p - 1.0);
-            let dec_bw = 20e9 * ring_eff;
-            let pre_lat = 18e-6 * (p - 1.0);
-            let pre_bw = 24e9 * ring_eff;
-            let submit = 15e-6 * (p / 2.0);
-            LinkCurve::two_regime(
-                CostInterconnect::PcieP2p,
-                LINK_REGIME_CROSSOVER_BYTES,
-                LinkRegime::new(dec_lat, dec_bw),
-                LinkRegime::new(pre_lat, pre_bw),
-                submit,
-            )
-        }
-        seismic::InterconnectKind::HostStaged => {
-            let host_share = 2.0 / p;
-            let dec_lat = 20e-6 * (p - 1.0);
-            let dec_bw = 12e9 * host_share;
-            let pre_lat = 24e-6 * (p - 1.0);
-            let pre_bw = 14e9 * host_share;
-            let submit = 18e-6 * (p / 2.0);
-            LinkCurve::two_regime(
-                CostInterconnect::HostStaged,
-                LINK_REGIME_CROSSOVER_BYTES,
-                LinkRegime::new(dec_lat, dec_bw),
-                LinkRegime::new(pre_lat, pre_bw),
-                submit,
-            )
-        }
+) -> Option<magnitude_cost_model::LinkCurve> {
+    let key = link_curve_artifact_key(identities, kind);
+    let bytes = store.get(seismic::PROBES_NAMESPACE, &key)?;
+    let curve: magnitude_cost_model::LinkCurve = serde_json::from_slice(&bytes).ok()?;
+    curve.is_valid().then_some(curve)
+}
+
+/// Persist a measured collective [`magnitude_cost_model::LinkCurve`] into `store`.
+pub fn store_link_curve(
+    store: &dyn seismic::ArtifactStore,
+    identities: &[seismic::Identity],
+    kind: seismic::InterconnectKind,
+    curve: &magnitude_cost_model::LinkCurve,
+) {
+    if !curve.is_valid() {
+        return;
+    }
+    let key = link_curve_artifact_key(identities, kind);
+    if let Ok(bytes) = serde_json::to_vec(curve) {
+        let _ = store.put(seismic::PROBES_NAMESPACE, &key, &bytes);
     }
 }
 
-/// Build read-only topology-derived link curves (opening no device) for preview and assessment.
+fn link_curve_artifact_key(
+    identities: &[seismic::Identity],
+    kind: seismic::InterconnectKind,
+) -> seismic::ArtifactKey {
+    let mut parts: Vec<Vec<u8>> = identities
+        .iter()
+        .map(|id| format!("{id:?}").into_bytes())
+        .collect();
+    parts.sort();
+    let kind_tag = match kind {
+        seismic::InterconnectKind::NvLink => b"nvlink".as_slice(),
+        seismic::InterconnectKind::PcieP2p => b"pcie_p2p".as_slice(),
+        seismic::InterconnectKind::HostStaged => b"host_staged".as_slice(),
+    };
+    let mut slices: Vec<&[u8]> = Vec::with_capacity(parts.len() + 3);
+    slices.push(seismic::PROBES_NAMESPACE.as_bytes());
+    slices.push(b"link_curve_v1");
+    slices.push(kind_tag);
+    for p in &parts {
+        slices.push(p.as_slice());
+    }
+    seismic::ArtifactKey::of(&slices)
+}
+
+/// Build read-only measured link curves (opening no device) for preview and assessment.
 ///
-/// When `auto_mesh` is `true`, enumerates `k`-of-`N` candidate subsets (`2..=N`)
-/// via [`candidate_mesh_groups`] with per-subset interconnect detection and
-/// rank-scaled [`topology_link_curve`]s so `solve_placement` compares `P = 1..=N`.
+/// Only groups with a stored measured [`magnitude_cost_model::LinkCurve`] are inserted;
+/// unmeasured groups are omitted rather than fabricated from static constants.
 pub fn topology_group_links_for(
+    topology: &seismic::DeviceTopology,
+    selected: &[SelectedDevice],
+    auto_mesh: bool,
+) -> std::collections::BTreeMap<Vec<usize>, magnitude_cost_model::LinkCurve> {
+    let store = seismic::ProgramStore::user();
+    topology_group_links_from_store(&*store, topology, selected, auto_mesh)
+}
+
+/// Store-parameterized variant of [`topology_group_links_for`] for tests and
+/// isolated artifact stores.
+pub fn topology_group_links_from_store(
+    store: &dyn seismic::ArtifactStore,
     topology: &seismic::DeviceTopology,
     selected: &[SelectedDevice],
     auto_mesh: bool,
@@ -1045,14 +1086,24 @@ pub fn topology_group_links_for(
     for group in candidate_mesh_groups(selected.len(), auto_mesh) {
         let sub_selected: Vec<SelectedDevice> =
             group.iter().map(|&idx| selected[idx].clone()).collect();
-        let kind = topology_interconnect(topology, &sub_selected)
-            .unwrap_or(seismic::InterconnectKind::HostStaged);
-        out.insert(group.clone(), topology_link_curve(kind, group.len()));
+        let Some(kind) = topology_interconnect(topology, &sub_selected) else {
+            continue;
+        };
+        let identities: Option<Vec<seismic::Identity>> = sub_selected
+            .iter()
+            .map(|dev| topology.executor_identity(dev.info.id()))
+            .collect();
+        let Some(identities) = identities else {
+            continue;
+        };
+        if let Some(curve) = stored_link_curve(store, &identities, kind) {
+            out.insert(group, curve);
+        }
     }
     out
 }
 
-/// Build read-only topology-derived link curve for the full explicit group `[0..selected.len()]`.
+/// Build read-only measured link curve for the full explicit group `[0..selected.len()]`.
 pub fn topology_group_links(
     topology: &seismic::DeviceTopology,
     selected: &[SelectedDevice],
@@ -1517,23 +1568,6 @@ pub fn model_geometry_from_definition(
 }
 
 /// Estimated per-hardware-unit `(bandwidth_bytes_per_sec, flops_per_sec)` rates
-/// used for capability estimation before measurements exist and for ordering
-/// discrete GPUs during automatic mesh selection.
-fn estimated_unit_rates(
-    backend: seismic::BackendName,
-    kind: seismic::ExecutorKind,
-) -> (f64, f64) {
-    match backend {
-        seismic::BackendName::Cuda => match kind {
-            seismic::ExecutorKind::DiscreteGpu => (10.5e9, 1.25e12),
-            _ => (6.0e9, 0.6e12),
-        },
-        seismic::BackendName::Metal => (12.0e9, 0.7e12),
-        seismic::BackendName::Vulkan => (9.0e9, 0.8e12),
-        seismic::BackendName::Cpu => (8.0e9, 0.08e12),
-    }
-}
-
 /// Derive a cost-model [`magnitude_cost_model::ModelGeometry`] from
 /// `manifest.definition` and `manifest.package`, pricing weight footprints from
 /// the actual resident tensor byte sizes in `package` rather than a hardcoded
@@ -1546,8 +1580,12 @@ pub fn model_geometry_from_manifest(
     model_geometry_from_definition(definition, weight_bytes_per_elem)
 }
 
-/// Derive a [`magnitude_cost_model::DeviceCapability`] for `dev` from optional
-/// measured [`ExecutorCosts`] or proportional discovered hardware properties.
+/// Derive a [`magnitude_cost_model::DeviceCapability`] for `dev` from measured
+/// [`ExecutorCosts`] or a cached [`seismic::HardwareProfile`].
+///
+/// Honor Astra `mr278n #2`: when neither measurement exists, returns
+/// [`DeviceCapability::unknown`] (`RateSource::Unknown`, `0.0` rates), never
+/// guessed positive constants.
 pub fn device_capability_for_device(
     dev: &SelectedDevice,
     vram_available_bytes: u64,
@@ -1562,55 +1600,36 @@ pub fn device_capability_for_device(
                 bw,
                 flops,
                 vram_available_bytes,
-                if launch.is_finite() && launch > 0.0 {
+                if launch.is_finite() && launch >= 0.0 {
                     launch
                 } else {
-                    10e-6
+                    0.0
                 },
             );
         }
     }
 
-    // Fallback before the measurement job stores `ExecutorCosts`: derive
-    // proportional device rates from the executor's discovered hardware unit
-    // count (`DeviceProperties::units`: SMs on CUDA, GPU cores on Metal,
-    // CUs on Vulkan, worker cores on CPU) and backend/kind, explicitly tagged
-    // `RateSource::Estimated`.
-    let units = if dev.info.backend() == seismic::BackendName::Cpu {
-        std::thread::available_parallelism()
-            .map(|n| n.get() as f64)
-            .unwrap_or(1.0)
-    } else {
-        let props = dev
-            .info
-            .properties()
-            .map(|p| seismic::device::UniversalGpuProperties::of(&p))
-            .unwrap_or_else(|| seismic::device::UniversalGpuProperties::floor(dev.info.backend()));
-        props.units.max(1) as f64
-    };
-    let (bw_per_unit, flops_per_unit) = estimated_unit_rates(dev.info.backend(), dev.info.kind());
-    let launch_overhead_seconds = match dev.info.backend() {
-        seismic::BackendName::Cuda => match dev.info.kind() {
-            seismic::ExecutorKind::DiscreteGpu => 10e-6,
-            _ => 12e-6,
-        },
-        seismic::BackendName::Metal => 15e-6,
-        seismic::BackendName::Vulkan => 20e-6,
-        seismic::BackendName::Cpu => 25e-6,
-    };
-    magnitude_cost_model::DeviceCapability::estimated(
-        units * bw_per_unit,
-        units * flops_per_unit,
-        vram_available_bytes,
-        launch_overhead_seconds,
-    )
+    if let Some(profile) = dev
+        .reading
+        .topology
+        .executor_identity(dev.info.id())
+        .and_then(|id| seismic::Device::stored_hardware_profile(&id))
+    {
+        return magnitude_cost_model::DeviceCapability::measured(
+            profile.stream_bw_gb_s * 1e9,
+            profile.effective_compute_tflops() * 1e12,
+            vram_available_bytes,
+            profile.launch_overhead_us * 1e-6,
+        );
+    }
+
+    magnitude_cost_model::DeviceCapability::unknown(vram_available_bytes)
 }
 
 /// Derive a [`magnitude_cost_model::DeviceCapability`] for `dev` from its
-/// stored [`ExecutorCosts`] measurements when available
-/// ([`magnitude_cost_model::RateSource::Measured`]), or proportionally from its
-/// discovered hardware properties (`units`, backend, kind) when no measurement
-/// record has been stored yet ([`magnitude_cost_model::RateSource::Estimated`]).
+/// stored [`ExecutorCosts`] or cached [`seismic::HardwareProfile`]
+/// ([`magnitude_cost_model::RateSource::Measured`]), or
+/// [`magnitude_cost_model::RateSource::Unknown`] when uncalibrated.
 pub fn device_capability_for(
     manifest: &ExecutionManifest,
     dev: &SelectedDevice,
@@ -2793,10 +2812,22 @@ mod tests {
         let catalog = Devices::discover(&[]).unwrap();
         let selected = select_mesh_devices(&catalog, &manifest).unwrap();
 
-        // Without stored ExecutorCosts, capability must be explicitly tagged Estimated.
-        let est = device_capability_for(&manifest, &selected[0], 8 << 30);
-        assert_eq!(est.rate_source, RateSource::Estimated);
-        assert!(!est.is_measured());
+        // Without stored ExecutorCosts or HardwareProfile, capability must be Unknown
+        // (or Measured if a cached HardwareProfile already exists in the user store).
+        let unmeas = device_capability_for(&manifest, &selected[0], 8 << 30);
+        if catalog
+            .topology()
+            .executor_identity(selected[0].info.id())
+            .and_then(|id| seismic::Device::stored_hardware_profile(&id))
+            .is_some()
+        {
+            assert_eq!(unmeas.rate_source, RateSource::Measured);
+            assert!(unmeas.is_measured());
+        } else {
+            assert_eq!(unmeas.rate_source, RateSource::Unknown);
+            assert!(!unmeas.is_measured());
+            assert!(!unmeas.is_valid());
+        }
 
         // Once ExecutorCosts are stored, capability must be explicitly tagged Measured.
         crate::execution::store_fixed_costs(&catalog.topology(), &selected[0].info, empty_cache.path());
@@ -3462,29 +3493,33 @@ mod tests {
     }
 
     #[test]
-    fn topology_link_curve_scales_monotonically_with_rank_count_and_automesh_groups() {
-        for kind in [
-            seismic::InterconnectKind::HostStaged,
-            seismic::InterconnectKind::PcieP2p,
-            seismic::InterconnectKind::NvLink,
-        ] {
-            let p2 = topology_link_curve(kind, 2);
-            let p3 = topology_link_curve(kind, 3);
-            let p4 = topology_link_curve(kind, 4);
-            assert!(p2.is_valid() && p3.is_valid() && p4.is_valid());
-            assert!(
-                p2.decode_regime.latency_seconds < p3.decode_regime.latency_seconds
-                    && p3.decode_regime.latency_seconds < p4.decode_regime.latency_seconds,
-                "{kind:?}: decode collective latency must increase with rank count"
-            );
-            assert!(
-                p2.prefill_regime.bandwidth_bytes_per_sec
-                    > p3.prefill_regime.bandwidth_bytes_per_sec
-                    && p3.prefill_regime.bandwidth_bytes_per_sec
-                        > p4.prefill_regime.bandwidth_bytes_per_sec,
-                "{kind:?}: algorithmic collective bandwidth must decrease with rank count"
-            );
-        }
+    fn measured_link_curve_store_roundtrip_and_automesh_groups() {
+        let store = seismic::MemoryStore::default();
+        let ids = vec![
+            seismic::Identity {
+                physical: seismic::PhysicalIdentity::Registry(1),
+                backend: seismic::BackendName::Cpu,
+                driver: "rank0".into(),
+            },
+            seismic::Identity {
+                physical: seismic::PhysicalIdentity::Registry(2),
+                backend: seismic::BackendName::Cpu,
+                driver: "rank1".into(),
+            },
+        ];
+        // Unmeasured group returns None (never fabricates static link bandwidths).
+        assert!(stored_link_curve(&store, &ids, seismic::InterconnectKind::PcieP2p).is_none());
+
+        let curve = magnitude_cost_model::LinkCurve::single_regime(
+            magnitude_cost_model::InterconnectKind::PcieP2p,
+            12e-6,
+            24e9,
+            8e-6,
+        );
+        store_link_curve(&store, &ids, seismic::InterconnectKind::PcieP2p, &curve);
+        let loaded = stored_link_curve(&store, &ids, seismic::InterconnectKind::PcieP2p)
+            .expect("measured link curve round-trips");
+        assert_eq!(loaded, curve);
 
         // AutoMesh enumerates all k-of-4 subsets (6 pairs + 4 triples + 1 quad = 11),
         // while explicit Mesh emits only [0, 1, 2, 3].

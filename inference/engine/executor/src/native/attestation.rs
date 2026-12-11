@@ -15,7 +15,7 @@ use magnitude_kernels::{
     feature_rows, import_dense, packing_bound, project_rows, repack_weight, selection_notice,
     tap_rows, token_confidence, widen_rows,
 };
-use std::rc::Rc;
+use std::sync::Arc;
 
 pub struct AttestedPrograms {
     backend: BackendName,
@@ -35,8 +35,8 @@ pub struct AttestedPrograms {
     target_graphs: Option<std::sync::Arc<crate::PreparedTargetGraphs>>,
     target_readout_graphs: Option<std::sync::Arc<crate::PreparedTargetReadoutGraphs>>,
     drafter_graphs: Option<crate::PreparedDrafterGraphs>,
-    vision_graphs: Option<Rc<crate::programs::native_vision::PreparedVisionGraphs>>,
-    state_graphs: Option<Rc<crate::programs::native_state::PreparedStateCopyGraphs>>,
+    vision_graphs: Option<Arc<crate::programs::native_vision::PreparedVisionGraphs>>,
+    state_graphs: Option<Arc<crate::programs::native_state::PreparedStateCopyGraphs>>,
 }
 
 #[derive(Clone)]
@@ -524,7 +524,7 @@ impl AttestedPrograms {
             head_state,
             &row_classes,
         )?;
-        self.state_graphs = Some(Rc::new(
+        self.state_graphs = Some(Arc::new(
             crate::programs::native_state::PreparedStateCopyGraphs::prepare(
                 device,
                 &self.state,
@@ -564,7 +564,7 @@ impl AttestedPrograms {
                     limits, proposals,
                 )?;
                 let landing = self.landing(load, TARGET_TABLE)?;
-                Some(crate::PreparedDrafterGraphs::SharedHead(Rc::new(
+                Some(crate::PreparedDrafterGraphs::SharedHead(Arc::new(
                     crate::programs::native_shared_head::PreparedSharedHeadGraphs::prepare(
                         device,
                         handles,
@@ -598,7 +598,7 @@ impl AttestedPrograms {
                             head_plan.has_bank(),
                         )?;
                         let landing = self.landing(load, TARGET_TABLE)?;
-                        Some(crate::PreparedDrafterGraphs::Head(Rc::new(
+                        Some(crate::PreparedDrafterGraphs::Head(Arc::new(
                             crate::programs::native_head::PreparedHeadGraphs::prepare(
                                 device,
                                 handles,
@@ -634,7 +634,7 @@ impl AttestedPrograms {
                     )?;
                     let landing =
                         self.landing(load, crate::programs::native_draft::token_table(draft))?;
-                    Some(crate::PreparedDrafterGraphs::Draft(Rc::new(
+                    Some(crate::PreparedDrafterGraphs::Draft(Arc::new(
                         crate::programs::native_draft::PreparedDraftGraphs::prepare(
                             device,
                             handles,
@@ -663,7 +663,7 @@ impl AttestedPrograms {
 
     pub fn vision_graphs(
         &self,
-    ) -> Option<&Rc<crate::programs::native_vision::PreparedVisionGraphs>> {
+    ) -> Option<&Arc<crate::programs::native_vision::PreparedVisionGraphs>> {
         self.vision_graphs.as_ref()
     }
 
@@ -680,7 +680,7 @@ impl AttestedPrograms {
         if let (Some(handles), Some(vision)) = (&self.vision, definition.vision.as_deref()) {
             let patch_rows =
                 crate::programs::native_vision::image_patch_classes(max_image_cells, vision)?;
-            self.vision_graphs = Some(Rc::new(
+            self.vision_graphs = Some(Arc::new(
                 crate::programs::native_vision::PreparedVisionGraphs::prepare_classes(
                     device, handles, load, vision, patch_rows,
                 )
@@ -698,7 +698,7 @@ impl AttestedPrograms {
 
     pub fn state_graphs(
         &self,
-    ) -> Option<&Rc<crate::programs::native_state::PreparedStateCopyGraphs>> {
+    ) -> Option<&Arc<crate::programs::native_state::PreparedStateCopyGraphs>> {
         self.state_graphs.as_ref()
     }
 
@@ -888,31 +888,15 @@ impl AttestedPrograms {
     /// independent of `tuning.settings.budget` (which remains part of cache-key
     /// identity) so multi-rank search enforces one shared allowance across ranks.
     pub fn search_draft_with_cutoff(
-        plan: &ExecutionPlanDraft,
-        charges: &seismic::Charges,
-        tuning: TuningContext<'_>,
-        room: Option<&'_ dyn super::tuning::TuningRoom>,
-        cutoff: Option<std::time::Instant>,
+        _plan: &ExecutionPlanDraft,
+        _charges: &seismic::Charges,
+        _tuning: TuningContext<'_>,
+        _room: Option<&'_ dyn super::tuning::TuningRoom>,
+        _cutoff: Option<std::time::Instant>,
     ) -> Result<Vec<TunedEntry>, CatalogError> {
-        let limits = TuningLimits::of(plan.policy().limits(), plan.load(), tuning.definition);
-        Self::preparation_inputs(
-            plan.policy().path(),
-            plan.device(),
-            plan.programs(),
-            plan.load(),
-            limits,
-            plan.policy().limits(),
-            plan.policy().method(),
-            charges,
-            tuning,
-            room,
-        )
-        .map(|mut inputs| {
-            inputs.cutoff = cutoff;
-            inputs
-        })
-        .and_then(NativePreparationCache::search_programs)
-        .map_err(|failure| CatalogError::native(charges.device().backend(), failure))
+        // Scheduling is compiler-owned (pure analytical Seismic compiler);
+        // there is no legacy empirical auto-tuning search.
+        Ok(Vec::new())
     }
 
     /// What a walk of `topology` on `device` reads, once the plan and the
@@ -930,13 +914,7 @@ impl AttestedPrograms {
         tuning: TuningContext<'a>,
         room: Option<&'a dyn super::tuning::TuningRoom>,
     ) -> Result<PreparationInputs<'a>, CatalogFailure> {
-        if path != ExecutionPath::Native {
-            return Err(CatalogFailure::Preparation {
-                entry: "program_factory",
-                bindings: "execution path".into(),
-                outcome: format!("the native program factory cannot serve the {path} path"),
-            });
-        }
+        let ExecutionPath::Native = path;
         if planned_device.selector() != charges.device().info().selector() {
             return Err(CatalogFailure::Preparation {
                 entry: "program_factory",
@@ -969,14 +947,8 @@ impl AttestedPrograms {
     }
 
     /// Prepare every native entry the draft's program plan needs on the
-    /// opened device, as a load does: static values from the model, each
-    /// tuned entry at the choice its stored tuning record names; then
-    /// qualification. At a unit without a record it does what `unprepared`
-    /// says: stops with [`CatalogFailure::Unprepared`], or prepares the
-    /// unit at its canonical default. Nothing is searched, measured or
-    /// published. Errors name the native
-    /// path and the device's backend; entries without an implementation for
-    /// that backend are reported together.
+    /// opened device via the single Seismic compiler route, then run
+    /// qualification.
     pub fn prepare_draft(
         plan: &ExecutionPlanDraft,
         charges: &seismic::Charges,

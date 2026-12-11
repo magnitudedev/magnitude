@@ -11,12 +11,12 @@ use crate::{
     HeadLaunchCore, NativeGraphWorkspaceLease, SubmitError, ValidatedHeadLaunch,
 };
 use seismic::NativeGraphFamily;
-use std::rc::Rc;
+use std::sync::Arc;
 
 pub enum PreparedDrafterGraphs {
-    Head(Rc<PreparedHeadGraphs>),
-    SharedHead(Rc<PreparedSharedHeadGraphs>),
-    Draft(Rc<PreparedDraftGraphs>),
+    Head(Arc<PreparedHeadGraphs>),
+    SharedHead(Arc<PreparedSharedHeadGraphs>),
+    Draft(Arc<PreparedDraftGraphs>),
 }
 
 impl PreparedDrafterGraphs {

@@ -105,6 +105,7 @@ pub const DEFAULT_KERNEL_CACHE_BYTES: u64 = seismic::DEFAULT_STORE_CAPACITY;
 const TUNING: &str = "tuning";
 const EVIDENCE: &str = "evidence";
 const PREPARED: &str = "prepared";
+const QUALIFICATION: &str = "qualification";
 const RECORDS: &str = "records";
 const MEASUREMENT_ATTEMPTS: &str = "measurement-attempts";
 const MEASUREMENT_REQUESTS: &str = "measurement-requests";
@@ -210,6 +211,102 @@ impl StoredEvidence {
 struct ChoiceEntry<C> {
     evidence: String,
     choice: C,
+}
+
+/// One ordered entry in a [`QualificationReceipt`]'s complete executable
+/// manifest, binding a deterministic catalog slot path to its exact formed
+/// artifact identity digest.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct QualificationManifestEntry {
+    pub slot: String,
+    pub artifact: String,
+}
+
+/// Persisted qualification receipt proving that synthetic qualification
+/// fixtures already succeeded for this exact `(device_fingerprint,
+/// compiler_version, binary_cache_digest, profile_digest, geometry_digest)`.
+///
+/// `binary_cache_digest` is the SHA-256 of the **complete ordered manifest**
+/// of every qualified executable's exact artifact identity plus every active
+/// fixture identity/version ([`QualificationReceipt::digest_manifest`]), so
+/// changing even a single block executable or fixture version deterministically
+/// invalidates the receipt.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct QualificationReceipt {
+    pub schema_version: u32,
+    pub digest: String,
+    pub device_fingerprint: String,
+    pub compiler_version: String,
+    pub binary_cache_digest: String,
+    pub profile_digest: String,
+    pub geometry_digest: String,
+}
+
+impl QualificationReceipt {
+    pub const SCHEMA_VERSION: u32 = 2;
+
+    /// Compute the deterministic SHA-256 hex digest of the complete ordered
+    /// executable manifest and active fixture identity/version list.
+    pub fn digest_manifest(
+        executables: &[QualificationManifestEntry],
+        fixtures: &[String],
+    ) -> String {
+        let mut hasher = Sha256::new();
+        hasher.update(b"magnitude-qualification-manifest-v2\0");
+        hasher.update((executables.len() as u64).to_le_bytes());
+        for entry in executables {
+            hasher.update((entry.slot.len() as u64).to_le_bytes());
+            hasher.update(entry.slot.as_bytes());
+            hasher.update((entry.artifact.len() as u64).to_le_bytes());
+            hasher.update(entry.artifact.as_bytes());
+        }
+        hasher.update((fixtures.len() as u64).to_le_bytes());
+        for fixture in fixtures {
+            hasher.update((fixture.len() as u64).to_le_bytes());
+            hasher.update(fixture.as_bytes());
+        }
+        hasher
+            .finalize()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    }
+
+    pub fn new(
+        device_fingerprint: String,
+        compiler_version: String,
+        binary_cache_digest: String,
+        profile_digest: String,
+        geometry_digest: String,
+    ) -> Self {
+        let mut hasher = Sha256::new();
+        hasher.update(b"magnitude-qualification-receipt-v2\0");
+        hasher.update(Self::SCHEMA_VERSION.to_le_bytes());
+        for part in [
+            device_fingerprint.as_str(),
+            compiler_version.as_str(),
+            binary_cache_digest.as_str(),
+            profile_digest.as_str(),
+            geometry_digest.as_str(),
+        ] {
+            hasher.update((part.len() as u64).to_le_bytes());
+            hasher.update(part.as_bytes());
+        }
+        let digest = hasher
+            .finalize()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>();
+        Self {
+            schema_version: Self::SCHEMA_VERSION,
+            digest,
+            device_fingerprint,
+            compiler_version,
+            binary_cache_digest,
+            profile_digest,
+            geometry_digest,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -357,6 +454,10 @@ impl KernelCache {
         Path::new(PREPARED).join(format!("{}.json", key.as_str()))
     }
 
+    fn qualification_path(digest: &str) -> PathBuf {
+        Path::new(QUALIFICATION).join(format!("{digest}.json"))
+    }
+
     /// What failed `doing` in the cache: an error of the access, never a
     /// miss.
     fn failed(&self, doing: &str, error: impl std::fmt::Display) -> String {
@@ -478,6 +579,48 @@ impl KernelCache {
         let records = self.store.writing().map_err(|error| self.failed("cannot take its lock to store a record", error))?;
         records
             .write(&path, b"{}", Durability::Durable)
+            .map_err(|error| self.failed(&format!("cannot write {}", path.display()), error))
+    }
+
+    /// Whether a verified [`QualificationReceipt`] matching `expected` (every
+    /// field and digest identical) is persisted in this cache. Corrupt or
+    /// mismatched files fail closed to `Ok(false)`.
+    pub fn has_qualification_receipt(
+        &self,
+        expected: &QualificationReceipt,
+    ) -> Result<bool, String> {
+        let path = Self::qualification_path(&expected.digest);
+        let records = self
+            .store
+            .reading()
+            .map_err(|error| self.failed("cannot take its lock to read a qualification receipt", error))?;
+        let Some(bytes) = records
+            .read(&path, u64::MAX)
+            .map_err(|error| self.failed(&format!("cannot read {}", path.display()), error))?
+        else {
+            return Ok(false);
+        };
+        let Ok(stored) = serde_json::from_slice::<QualificationReceipt>(&bytes) else {
+            return Ok(false);
+        };
+        Ok(stored == *expected)
+    }
+
+    /// Persist a verified [`QualificationReceipt`] so subsequent warm loads
+    /// with identical device, compiler, binaries, numerical profile, and
+    /// geometry skip redundant synthetic qualification fixtures.
+    pub fn store_qualification_receipt(
+        &self,
+        receipt: &QualificationReceipt,
+    ) -> Result<(), String> {
+        let path = Self::qualification_path(&receipt.digest);
+        let bytes = serde_json::to_vec(receipt).expect("a qualification receipt serializes");
+        let records = self
+            .store
+            .writing()
+            .map_err(|error| self.failed("cannot take its lock to store a qualification receipt", error))?;
+        records
+            .write(&path, &bytes, Durability::Durable)
             .map_err(|error| self.failed(&format!("cannot write {}", path.display()), error))
     }
 }
@@ -703,6 +846,178 @@ mod tests {
         let (choice, evidence) = cache.tuning::<u32>(&key, |_| true).unwrap().expect("a record remains");
         assert_eq!(evidence.unwrap().read().unwrap().entry, choice.to_string());
         assert_eq!(evidence_files(&root), 1, "no evidence outlives the choice that named it");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn qualification_receipt_hits_when_matching_and_invalidates_on_any_digest_change() {
+        let root = scratch("qual-receipt");
+        let cache = KernelCache::open(root.clone(), DEFAULT_KERNEL_CACHE_BYTES).unwrap();
+
+        let base = QualificationReceipt::new(
+            "dev-fp-1".into(),
+            "0.1.0;compiler-abc".into(),
+            "bin-digest-1".into(),
+            "profile-1".into(),
+            "geom-1".into(),
+        );
+        assert!(!cache.has_qualification_receipt(&base).unwrap());
+
+        cache.store_qualification_receipt(&base).unwrap();
+        assert!(cache.has_qualification_receipt(&base).unwrap());
+
+        // Any change in device, compiler, binary digest, profile, or geometry invalidates cleanly.
+        let changed = [
+            QualificationReceipt::new("dev-fp-2".into(), "0.1.0;compiler-abc".into(), "bin-digest-1".into(), "profile-1".into(), "geom-1".into()),
+            QualificationReceipt::new("dev-fp-1".into(), "0.1.0;compiler-xyz".into(), "bin-digest-1".into(), "profile-1".into(), "geom-1".into()),
+            QualificationReceipt::new("dev-fp-1".into(), "0.1.0;compiler-abc".into(), "bin-digest-2".into(), "profile-1".into(), "geom-1".into()),
+            QualificationReceipt::new("dev-fp-1".into(), "0.1.0;compiler-abc".into(), "bin-digest-1".into(), "profile-2".into(), "geom-1".into()),
+            QualificationReceipt::new("dev-fp-1".into(), "0.1.0;compiler-abc".into(), "bin-digest-1".into(), "profile-1".into(), "geom-2".into()),
+        ];
+        for candidate in &changed {
+            assert_ne!(candidate.digest, base.digest);
+            assert!(!cache.has_qualification_receipt(candidate).unwrap());
+        }
+
+        // Corrupt JSON on disk fails closed to false (never panics or falsely hits).
+        fs::write(root.join(KernelCache::qualification_path(&base.digest)), b"{corrupt").unwrap();
+        assert!(!cache.has_qualification_receipt(&base).unwrap());
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn qualification_receipt_invalidates_when_single_block_executable_changes() {
+        let root = scratch("qual-receipt-manifest");
+        let cache = KernelCache::open(root.clone(), DEFAULT_KERNEL_CACHE_BYTES).unwrap();
+
+        let fixtures = vec![
+            "fixture:v2:imports".to_string(),
+            "fixture:v2:target:blocks=2".to_string(),
+            "fixture:v2:readout".to_string(),
+        ];
+        let mut manifest_a = vec![
+            QualificationManifestEntry {
+                slot: "target.embedding".into(),
+                artifact: "metal;embedding_rows;aaaa1111;tc1".into(),
+            },
+            QualificationManifestEntry {
+                slot: "target.blocks[0].mixer.attention.project[0..16]".into(),
+                artifact: "metal;attention_project;bbbb2222;tc1".into(),
+            },
+            QualificationManifestEntry {
+                slot: "target.blocks[1].ffn.dense.expand.gated[0..16]".into(),
+                artifact: "metal;dense_expand;cccc3333;tc1".into(),
+            },
+        ];
+        let receipt_a = QualificationReceipt::new(
+            "dev-fp-same".into(),
+            "0.1.0;compiler-same".into(),
+            QualificationReceipt::digest_manifest(&manifest_a, &fixtures),
+            "profile-same".into(),
+            "geom-same".into(),
+        );
+        cache.store_qualification_receipt(&receipt_a).unwrap();
+        assert!(cache.has_qualification_receipt(&receipt_a).unwrap());
+
+        // Swap ONLY ONE block executable's artifact digest while keeping tuning
+        // metadata, device fingerprint, compiler version, profile, geometry, and
+        // warm counters completely identical -> receipt MUST invalidate!
+        manifest_a[2].artifact = "metal;dense_expand;dddd4444;tc1".into();
+        let receipt_b = QualificationReceipt::new(
+            "dev-fp-same".into(),
+            "0.1.0;compiler-same".into(),
+            QualificationReceipt::digest_manifest(&manifest_a, &fixtures),
+            "profile-same".into(),
+            "geom-same".into(),
+        );
+        assert_ne!(receipt_a.binary_cache_digest, receipt_b.binary_cache_digest);
+        assert_ne!(receipt_a.digest, receipt_b.digest);
+        assert!(
+            !cache.has_qualification_receipt(&receipt_b).unwrap(),
+            "changing a single block executable digest must invalidate QualificationReceipt"
+        );
+
+        // Changing a fixture version also invalidates the receipt even when all
+        // executables are identical.
+        let fixtures_v3 = vec![
+            "fixture:v3:imports".to_string(),
+            "fixture:v2:target:blocks=2".to_string(),
+            "fixture:v2:readout".to_string(),
+        ];
+        let receipt_c = QualificationReceipt::new(
+            "dev-fp-same".into(),
+            "0.1.0;compiler-same".into(),
+            QualificationReceipt::digest_manifest(&manifest_a, &fixtures_v3),
+            "profile-same".into(),
+            "geom-same".into(),
+        );
+        assert_ne!(receipt_b.digest, receipt_c.digest);
+        assert!(!cache.has_qualification_receipt(&receipt_c).unwrap());
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn qualification_receipt_invalidates_when_protocol_placement_changes_with_identical_launch_code() {
+        let root = scratch("qual-receipt-protocol-placement");
+        let cache = KernelCache::open(root.clone(), DEFAULT_KERNEL_CACHE_BYTES).unwrap();
+
+        let fixtures = vec!["fixture:v2:target:blocks=1".to_string()];
+        // Simulate two formed-execution digests whose underlying launch code
+        // (`artifact_identity`) is byte-for-byte identical, differing ONLY in
+        // HostWait / protocol placement (as hashed into
+        // `NativePrepared::artifact_execution_digest`).
+        let hash_exec = |code_id: &str, host_wait_before_launch: usize| -> String {
+            let mut h = Sha256::new();
+            h.update(b"native-formed-execution-v1\0");
+            h.update(code_id.as_bytes());
+            h.update((host_wait_before_launch as u64).to_le_bytes());
+            h.finalize()
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect()
+        };
+        let same_code = "metal;routed_experts;deadbeef;tc1";
+        let exec_wait_before = hash_exec(same_code, 0);
+        let exec_wait_after = hash_exec(same_code, 1);
+        assert_ne!(exec_wait_before, exec_wait_after);
+
+        let manifest_before = vec![QualificationManifestEntry {
+            slot: "target.blocks[0].ffn.routed".into(),
+            artifact: exec_wait_before,
+        }];
+        let manifest_after = vec![QualificationManifestEntry {
+            slot: "target.blocks[0].ffn.routed".into(),
+            artifact: exec_wait_after,
+        }];
+
+        let receipt_before = QualificationReceipt::new(
+            "dev-fp-same".into(),
+            "0.1.0;compiler-same".into(),
+            QualificationReceipt::digest_manifest(&manifest_before, &fixtures),
+            "profile-same".into(),
+            "geom-same".into(),
+        );
+        let receipt_after = QualificationReceipt::new(
+            "dev-fp-same".into(),
+            "0.1.0;compiler-same".into(),
+            QualificationReceipt::digest_manifest(&manifest_after, &fixtures),
+            "profile-same".into(),
+            "geom-same".into(),
+        );
+
+        cache.store_qualification_receipt(&receipt_before).unwrap();
+        assert!(cache.has_qualification_receipt(&receipt_before).unwrap());
+        assert_ne!(
+            receipt_before.binary_cache_digest,
+            receipt_after.binary_cache_digest
+        );
+        assert!(
+            !cache.has_qualification_receipt(&receipt_after).unwrap(),
+            "changing HostWait / protocol placement with identical launch code must invalidate QualificationReceipt"
+        );
+
         fs::remove_dir_all(root).unwrap();
     }
 }

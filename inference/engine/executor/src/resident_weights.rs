@@ -236,7 +236,7 @@ impl ResidentPlanes {
 pub struct ResidentPerLayer {
     pub projection: ResidentWeight,
     pub norm: ResidentWeight,
-    pub table: std::rc::Rc<crate::streamed_table::StreamedTable>,
+    pub table: std::sync::Arc<crate::streamed_table::StreamedTable>,
 }
 
 /// The draft's fusion projection of the concatenated taps, and the norm the
@@ -434,7 +434,7 @@ pub(crate) fn import_target(
                     &entry.projection_norm.weight,
                     operators::resident_dtype(WeightKind::PerLayerProjectionNorm, activation),
                 )?,
-                table: std::rc::Rc::new(row_cached(&stored, residency.host_table(&entry.table), host_tables)?),
+                table: std::sync::Arc::new(row_cached(&stored, residency.host_table(&entry.table), host_tables)?),
             })
         })
         .transpose()?;

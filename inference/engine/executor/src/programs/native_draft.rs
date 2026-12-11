@@ -4880,7 +4880,7 @@ pub struct PreparedDraftGraphs {
 }
 
 pub(crate) struct BoundDraftGraphs {
-    prepared: Rc<PreparedDraftGraphs>,
+    prepared: std::sync::Arc<PreparedDraftGraphs>,
     bound: BTreeMap<DraftGraphClass, BoundNativeGraphPlan>,
     constants: Vec<Tensor>,
     /// Fixed device conditioning scratch on CUDA.
@@ -5034,7 +5034,7 @@ impl PreparedDraftGraphs {
     }
 
     pub(crate) fn bind_weights(
-        self: &Rc<Self>,
+        self: &std::sync::Arc<Self>,
         charges: &seismic::Charges,
         resident: &ResidentHead,
         bank: Option<&crate::experts::ExpertBank>,

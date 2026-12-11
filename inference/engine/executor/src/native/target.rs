@@ -739,6 +739,11 @@ impl<E: Entry> RangedKernels<E> {
         &self.parts[0].1
     }
 
+    /// All `(row_range, kernel)` parts in ascending range order.
+    pub(crate) fn parts(&self) -> &[(Range<u64>, NativeKernel<E>)] {
+        &self.parts
+    }
+
     /// The kernel of the range `rows` lie in: the highest that starts at or
     /// below them. Each comparison is recorded, so a recorded graph holds
     /// the kernel only at the rows its trace checks.

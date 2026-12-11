@@ -69,10 +69,16 @@ impl NativeGraphPool {
     /// its upload regions, and its startup output slots. Each activation's
     /// slot is a launch in flight of its family's graph hold
     /// (`seismic::NativeGraphFamily::graphs`).
+    ///
+    /// Workspace and sync bytes are read directly from the sealed `family`
+    /// (single owner), except when `workspace_bound` caps a target pool's
+    /// startup slots to its sealed decode-floor workspace.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         domain: ResourceDomainId,
         family: &NativeGraphFamily,
         charge: &crate::NativeGraphCharge,
+        workspace_bound: Option<u64>,
         arena: &NativeExecutionArena,
         charges: &seismic::Charges,
         outputs: Outputs,
@@ -83,6 +89,21 @@ impl NativeGraphPool {
             charge.mirrors_upload,
             "invariant violated: graph family upload mirroring differs from admitted charge"
         );
+        let workspace_bytes = workspace_bound.unwrap_or_else(|| family.workspace_bytes());
+        let sync_bytes = family.sync_bytes();
+        let mirrors_upload = family.mirrors_upload();
+        let activation_bytes = seismic::UploadRegionFootprint::of(
+            &charge.upload_regions,
+            mirrors_upload,
+        )
+        .and_then(seismic::UploadRegionFootprint::checked_total)
+        .and_then(|upload| sync_bytes.checked_add(upload))
+        .ok_or_else(|| {
+            super::AllocationError::Plan(InvariantError {
+                context: "native graph pool",
+                detail: "graph activation byte count overflows".into(),
+            })
+        })?;
         let floor = GraphSlots {
             activations: charge.activations,
             output: charge.output_slots,
@@ -91,11 +112,11 @@ impl NativeGraphPool {
             domain,
             family: family.clone(),
             arena: arena.clone(),
-            workspace_bytes: charge.workspace_bytes,
-            sync_bytes: charge.sync_bytes,
+            workspace_bytes,
+            sync_bytes,
             upload_regions: charge.upload_regions.clone(),
-            mirrors_upload: charge.mirrors_upload,
-            activation_bytes: charge.activation_bytes(),
+            mirrors_upload,
+            activation_bytes,
             output_bytes: charge.output_bytes,
             outputs,
             floor,
@@ -180,7 +201,7 @@ impl NativeGraphPool {
             committed_bytes: 0,
             graphs: family.graphs(),
         };
-        Self::new(domain, family, &charge, &arena, charges, outputs, 1)
+        Self::new(domain, family, &charge, None, &arena, charges, outputs, 1)
     }
 
     /// Per-contract claim demand [`Self::grow`] of `slots` allocates, from
@@ -1121,6 +1142,7 @@ mod tests {
             crate::ResourceDomainId::new("test").expect("domain"),
             &family,
             &charge,
+            None,
             &arena,
             &charges,
             super::Outputs::Host,
@@ -1215,6 +1237,7 @@ mod tests {
             crate::ResourceDomainId::new("test").expect("domain"),
             &family,
             &base_charge,
+            None,
             &arena,
             &charges,
             super::Outputs::Host,
@@ -1368,5 +1391,87 @@ mod tests {
                 ..Default::default()
             }
         );
+    }
+
+    /// Under 4-layer compilation, a sealed `NativeGraphFamily` may have
+    /// different `workspace_bytes` and `sync_bytes` than legacy `.seismic`
+    /// metadata in `NativeGraphCharge`. `NativeGraphPool::new` must read both
+    /// directly from the sealed family (single owner) and `serial_family_admitted`
+    /// must check port-derived layout without rejecting differing scratch/sync.
+    #[test]
+    fn pool_reads_workspace_and_sync_from_sealed_family_not_legacy_charge() {
+        let catalog = seismic::Devices::discover(&[]).expect("devices are discovered");
+        let device = crate::test_support::open_backend(&catalog, seismic::BackendName::Cpu)
+            .expect("CPU backend opens");
+        let charges = seismic::Charges::tally(&device);
+        let implementation = magnitude_kernels::selection_notice::native_implementation(&device)
+            .expect("selection_notice implementation")
+            .expect("CPU supports selection_notice");
+        let copy = magnitude_kernels::selection_notice::native_for_device(
+            &device,
+            &implementation
+                .default_specialization(&seismic::NativeSpecialization::new())
+                .expect("default specialization"),
+        )
+        .expect("selection_notice compiles");
+        let mut graph = device.native_graph();
+        let src = graph.port(seismic::Element::i32(), &[4, 2]).expect("src port");
+        let mut dst = graph
+            .local_for(&copy, "notice", &[("M", 4)])
+            .expect("dst local");
+        graph
+            .enqueue(
+                &copy,
+                magnitude_kernels::selection_notice::WorkflowArgs {
+                    selection: src.tensor().into(),
+                    notice: dst.tensor_mut().into(),
+                },
+            )
+            .expect("enqueue");
+        graph.export(dst.tensor()).expect("export");
+        let plan = graph.seal().expect("seal");
+        let family = seismic::NativeGraphFamily::new(&[plan], 0).expect("family");
+
+        // Legacy charge intentionally reports different workspace/sync bytes.
+        let legacy_charge = crate::NativeGraphCharge {
+            activations: 1,
+            output_slots: 1,
+            workspace_bytes: family.workspace_bytes().saturating_add(4096),
+            sync_bytes: family.sync_bytes().saturating_add(256),
+            output_bytes: family.output_bytes(),
+            upload_regions: crate::planning::serial_upload_regions(family.upload_bytes()),
+            mirrors_upload: family.mirrors_upload(),
+            committed_bytes: 0,
+            graphs: family.graphs(),
+        };
+        assert!(
+            crate::resources::serial_family_admitted(&family, &legacy_charge),
+            "port-matching family must be admitted even when workspace/sync bytes differ"
+        );
+
+        let mismatched_output = crate::NativeGraphCharge {
+            output_bytes: family.output_bytes() + 64,
+            ..legacy_charge.clone()
+        };
+        assert!(
+            !crate::resources::serial_family_admitted(&family, &mismatched_output),
+            "port-derived output_bytes mismatch must still be refused"
+        );
+
+        let arena = seismic::NativeExecutionArena::new(&charges, family.workspace_bytes().max(1))
+            .expect("arena sized from sealed family");
+        let pool = super::NativeGraphPool::new(
+            crate::ResourceDomainId::new("ex1-test").expect("domain"),
+            &family,
+            &legacy_charge,
+            None,
+            &arena,
+            &charges,
+            super::Outputs::Host,
+            1,
+        )
+        .expect("pool succeeds using sealed family workspace/sync bytes");
+        assert_eq!(pool.workspace_bytes, family.workspace_bytes());
+        assert_eq!(pool.sync_bytes, family.sync_bytes());
     }
 }

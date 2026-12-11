@@ -456,6 +456,18 @@ pub(crate) fn upload_bytes(
     stored: &Stored,
     bytes: Vec<u8>,
 ) -> Result<Vec<u8>, String> {
+    upload_bytes_with_readers(plan, stored, bytes, &crate::mesh::NoSourceReaders)
+}
+
+/// [`upload_bytes`], reading any companion sigmoid tensor, scale grid, or
+/// appended row parts through `readers` (keyed by each tensor's own
+/// [`magnitude_artifacts::FileSource`]).
+pub(crate) fn upload_bytes_with_readers(
+    plan: &crate::WeightPlan,
+    stored: &Stored,
+    bytes: Vec<u8>,
+    readers: &dyn crate::mesh::SourceReaders,
+) -> Result<Vec<u8>, String> {
     let shape = stored.shape();
     if let Some((plane, placement)) = placement(&plan.descriptor, shape, plan.source)? {
         return Ok(crate::progressive::plane(plane, &placement, &bytes));
@@ -496,19 +508,27 @@ pub(crate) fn upload_bytes(
                     plan.descriptor.name
                 )
             })?;
-            let companion_bytes = companion.read().map_err(|error| error.to_string())?;
+            let companion_bytes = companion
+                .read_with_readers(readers)
+                .map_err(|error| error.to_string())?;
             return transform_multiply_by_sigmoid(dtype, &bytes, companion.dtype, &companion_bytes);
         }
         _ => {}
     }
     let grid = stored
         .grid()
-        .map(|grid| grid.read().map_err(|error| error.to_string()))
+        .map(|grid| {
+            grid.read_with_readers(readers)
+                .map_err(|error| error.to_string())
+        })
         .transpose()?;
     let parts = stored
         .parts()
         .iter()
-        .map(|part| part.read().map_err(|error| error.to_string()))
+        .map(|part| {
+            part.read_with_readers(readers)
+                .map_err(|error| error.to_string())
+        })
         .collect::<Result<Vec<_>, _>>()?;
     let (descriptor, source, upload) = (&plan.descriptor, plan.source, plan.upload);
     let transformed = apply(descriptor, shape, bytes, grid.as_deref(), &parts)?;

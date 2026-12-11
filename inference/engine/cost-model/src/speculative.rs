@@ -311,7 +311,7 @@ mod tests {
     use super::*;
     use crate::census::{Kind, LaunchCounts};
     use crate::launch::LaunchPrices;
-    use seismic_measure::pricing::{Bytes, Flops, Format, HistoryFigure, HistoryLadder, Layout, Rates, Storage, Work};
+    use seismic_measure::pricing::{Bytes, DepthLadder, Flops, Format, HistoryFigure, Layout, Rates, Storage, Work};
 
     const BF16: Format = Format("bf16");
     const Q4K: Format = Format("q4k");
@@ -328,7 +328,7 @@ mod tests {
             history: vec![(
                 DENSE,
                 Ok(HistoryFigure {
-                    ladder: HistoryLadder::new(1024, [(1024, 10e-6), (4096, 30e-6)]),
+                    ladder: DepthLadder::new(1024, [(1024, 10e-6), (4096, 30e-6)]),
                     along: 300e9,
                     slowdown: 1.0,
                 }),

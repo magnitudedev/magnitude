@@ -238,7 +238,18 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                         features.allocation().graph_conditioning(batch.class().rows())
                     {
                         HeadConditioning::Features {
-                            current,
+                            current: crate::DeviceFeatures::graph(current),
+                            previous: None,
+                        }
+                    } else if features.allocation().tensor().is_ok_and(|tensor| {
+                        tensor
+                            .extents()
+                            .first()
+                            .is_some_and(|&r| r >= batch.class().rows() as u64)
+                    }) {
+                        HeadConditioning::Features {
+                            current: crate::DeviceFeatures::owned(features.clone())
+                                .expect("invariant violated: tensor presence verified above"),
                             previous: None,
                         }
                     } else {

@@ -4,7 +4,7 @@
 use crate::bank::{routed_padded_choices, routed_prompt_seconds};
 use crate::compute::launch_terms;
 use crate::*;
-use seismic_measure::pricing::{self, Bytes, Experts, Figures, Flops, Format, HistoryFigure, HistoryLadder, HistoryRead, Layout, PriceError, Pricing, Rates, Storage, Work};
+use seismic_measure::pricing::{self, Bytes, DepthLadder, Figures, Flops, Format, HistoryFigure, HistoryRead, Layout, PriceError, Pricing, Rates, RoutedSlabs, Storage, Work};
 
 const BF16: Format = Format("bf16");
 const Q4K: Format = Format("q4k");
@@ -36,7 +36,7 @@ fn figures() -> Figures {
             .collect(),
         flops: vec![(BF16, 20e12), (Q4K, 10e12)],
         history: vec![
-            (DENSE, Ok(HistoryFigure { ladder: HistoryLadder::new(1024, [(1024, 10e-6), (4096, 30e-6), (16384, 90e-6)]), along: 300e9, slowdown: 1.5 })),
+            (DENSE, Ok(HistoryFigure { ladder: DepthLadder::new(1024, [(1024, 10e-6), (4096, 30e-6), (16384, 90e-6)]), along: 300e9, slowdown: 1.5 })),
             (ROTATED, Err(PriceError::History("no native attention entry reads rotated history".into()))),
         ],
         launch: 5e-6,
@@ -65,7 +65,7 @@ fn attention() -> Work {
 
 fn routed() -> Work {
     Work {
-        experts: Some(Experts {
+        experts: Some(RoutedSlabs {
             experts: 128,
             selected: 8,
             slab_bytes: vec![Bytes { format: Q4K, bytes: 3_000_000 }],
@@ -234,7 +234,7 @@ mod front_pass {
             flops: formats.map(|(format, _)| (format, 20e12)).to_vec(),
             history: Vec::new(),
             launch: 12.3e-6,
-            decode: Some(pricing::DecodeLine { fixed: 0.25e-12, row: 0.31e-12 }),
+            decode: Some(pricing::RowSlopeLine { fixed: 0.25e-12, row: 0.31e-12 }),
         };
         Figures { rates, composition: Ok(1.), step_pipelined: 0., step_round_trip: 0. }
     }
@@ -249,7 +249,7 @@ mod front_pass {
     fn census() -> Census {
         let dense = [(36, 43.), (48, 15.8), (97, 3.35), (24, 17.), (97, 3.4)];
         let routed = Work {
-            experts: Some(Experts {
+            experts: Some(RoutedSlabs {
                 experts: 512,
                 selected: 10,
                 slab_bytes: vec![Bytes { format: EXPERT, bytes: 3_090_000 }],

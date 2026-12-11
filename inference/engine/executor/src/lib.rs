@@ -140,7 +140,8 @@ pub use kernel_cache::{
 };
 pub use lanes::ConditioningSlice;
 pub use lanes::{
-    FrontFeatures, FrontReads, HeadConditioning, HeadLaunchCore, HeadLaunchInputs, HeadState, ImportLaunchCore,
+    DeviceFeatures, FrontFeatures, FrontReads, HeadConditioning, HeadLaunchCore, HeadLaunchInputs,
+    HeadState, ImportLaunchCore,
     ImportLaunchInputs, ResidentWeightSlot, SlotGuess, StateLaunchCore, StateLaunchInputs, StateWork,
     TargetHistoryRead, TargetHostSlot, TargetLaunchCore, TargetLaunchInputs, TargetLaunchWorkspace, TargetReads,
     TargetSlot, TargetSlotsIter, TargetTokens, ValidatedHeadLaunch, ValidatedImportLaunch, ValidatedStateLaunch,
@@ -156,7 +157,8 @@ pub use native::pinned_tuning;
 pub use native::tuning_survey;
 pub use native::{
     AttestedPrograms, CatalogError, CatalogFailure, MIN_SAMPLE_SECONDS, NumericalProfile,
-    PinnedChoice, PointShape, QualificationCase, QualificationReport, ROTATION_LAYERS, Receipt,
+    PinnedChoice, PointShape, QualificationCase, QualificationReport,
+    ROTATION_LAYERS, Receipt,
     ReloadableComponents, ResolvedNumericalProfile, SEARCH_SETTINGS, SEARCH_VERSION,
     STANDARD_TUNING_BUDGET, SearchProgress, TRACE_SCHEMA, TUNING_CONTEXTS, TUNING_ROWS,
     TracedWork, TunedEntry, TuningContext, TuningEvent, TuningLimits, TuningObserver,

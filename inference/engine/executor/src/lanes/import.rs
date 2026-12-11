@@ -173,6 +173,9 @@ impl ValidatedImportLaunch {
             bytes: self.core.plan.source_bytes,
         }
     }
+    pub(crate) fn staged_bytes(&self) -> u64 {
+        self.workspace.staged_bytes()
+    }
     pub(crate) fn submission_parts_mut(
         &mut self,
     ) -> (

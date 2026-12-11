@@ -273,9 +273,17 @@ impl<'a> QualificationView<'a> {
         let mut rows = rows_store
             .logical_region(0)
             .map_err(|error| qualification("copy_rows", binding, error))?;
-        let from = Tensor::from_host(charges, Element::i32(), &[1], &1_i32.to_le_bytes())
+        let from_bytes: Vec<u8> = [1_i32, -1_i32]
+            .into_iter()
+            .flat_map(i32::to_le_bytes)
+            .collect();
+        let to_bytes: Vec<u8> = [0_i32, -1_i32]
+            .into_iter()
+            .flat_map(i32::to_le_bytes)
+            .collect();
+        let from = Tensor::from_host(charges, Element::i32(), &[2], &from_bytes)
             .map_err(|error| qualification("copy_rows", binding, error))?;
-        let to = Tensor::from_host(charges, Element::i32(), &[1], &0_i32.to_le_bytes())
+        let to = Tensor::from_host(charges, Element::i32(), &[2], &to_bytes)
             .map_err(|error| qualification("copy_rows", binding, error))?;
         let (_, copy) = self
             .programs

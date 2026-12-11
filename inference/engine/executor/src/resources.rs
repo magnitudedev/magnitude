@@ -27,14 +27,27 @@ pub enum PoolClass {
     Import { bytes: u64 },
 }
 
-/// One plan-backed source tensor owned through import completion: an upload
-/// of the weight's source bytes, which its importer fills
-/// ([`crate::programs::native_import::fill_staged_source`]) before binding it.
+/// Backing storage of an [`ImportWorkspaceLease`]. Making the staged vs.
+/// read-only mapped distinction structural prevents any import path from
+/// attempting a host write into an immutable whole-file mapping.
+enum ImportSourceStorage {
+    /// Writable upload buffer allocated from the upload window, filled from
+    /// disk before device submission.
+    Staged(Tensor),
+    /// Read-only zero-copy view sliced from a whole-file `ReadOnlyMappedRegion`;
+    /// already backed by warm OS page cache, never written by the host.
+    Mapped(Tensor),
+}
+
+/// One plan-backed source tensor owned through import completion: either a
+/// writable upload buffer filled by
+/// [`crate::programs::native_import::fill_staged_source`] or a read-only
+/// zero-copy view over a warm whole-file mapping.
 pub struct ImportWorkspaceLease {
     domain: ResourceDomainId,
     class: PoolClass,
     bytes: u64,
-    upload: Tensor,
+    source: ImportSourceStorage,
 }
 
 /// An upload of `weight`'s source bytes on `device`, not yet written.
@@ -96,10 +109,25 @@ impl ImportWorkspaceLease {
         self.bytes
     }
     pub fn source(&self) -> &Tensor {
-        &self.upload
+        match &self.source {
+            ImportSourceStorage::Staged(tensor) | ImportSourceStorage::Mapped(tensor) => tensor,
+        }
     }
-    pub fn upload_mut(&mut self) -> &mut Tensor {
-        &mut self.upload
+    /// Writable staging buffer for staged imports; `None` for read-only
+    /// zero-copy mapped imports (which require no host fill).
+    pub fn upload_mut(&mut self) -> Option<&mut Tensor> {
+        match &mut self.source {
+            ImportSourceStorage::Staged(tensor) => Some(tensor),
+            ImportSourceStorage::Mapped(_) => None,
+        }
+    }
+    /// Bytes charged against the transient upload window (`0` for zero-copy
+    /// whole-file mapped views).
+    pub fn staged_bytes(&self) -> u64 {
+        match &self.source {
+            ImportSourceStorage::Staged(_) => self.bytes,
+            ImportSourceStorage::Mapped(_) => 0,
+        }
     }
 }
 
@@ -659,7 +687,47 @@ impl ResourceAllocator {
                 bytes: weight.source_bytes,
             },
             bytes: weight.source_bytes,
-            upload,
+            source: ImportSourceStorage::Staged(upload),
+        })
+    }
+
+    /// Wrap an already-sliced read-only zero-copy tensor view over a warm
+    /// whole-file `ReadOnlyMappedRegion`. Consumes zero bytes from the
+    /// transient upload window; the view's backing allocation retains the
+    /// underlying `mmap` until all GPU submissions referencing it complete.
+    pub(crate) fn mapped_import_workspace(
+        execution: &ExecutionPlan,
+        weight: &WeightPlan,
+        device: &seismic::Device,
+        domain: ResourceDomainId,
+        mapped: Tensor,
+    ) -> Result<ImportWorkspaceLease, AllocationError> {
+        let invalid = |detail: &str| {
+            AllocationError::Plan(InvariantError {
+                context: "mapped import workspace",
+                detail: detail.into(),
+            })
+        };
+        if !execution.weights().any(|planned| planned == weight) {
+            return Err(invalid("weight is absent from the execution plan"));
+        }
+        let extents = source_extents(weight).map_err(|error| invalid(&error.to_string()))?;
+        if !mapped.belongs_to(device)
+            || mapped.element() != weight.upload
+            || mapped.extents() != extents
+            || mapped.byte_len() != weight.source_bytes
+        {
+            return Err(invalid(
+                "mapped source tensor differs from the admitted import contract",
+            ));
+        }
+        Ok(ImportWorkspaceLease {
+            domain,
+            class: PoolClass::Import {
+                bytes: weight.source_bytes,
+            },
+            bytes: weight.source_bytes,
+            source: ImportSourceStorage::Mapped(mapped),
         })
     }
 
@@ -684,16 +752,22 @@ impl ResourceAllocator {
             }));
         }
         let plan = execution.resources();
-        // The admitted charge was derived from a serial family's footprint.
-        let admitted = |family: &seismic::NativeGraphFamily, charge: &crate::NativeGraphCharge| {
-            family.workspace_bytes() == charge.workspace_bytes
-                && family.sync_bytes() == charge.sync_bytes
-                && family.output_bytes() == charge.output_bytes
-                && family.mirrors_upload() == charge.mirrors_upload
-                && crate::planning::serial_upload_regions(family.upload_bytes())
-                    == charge.upload_regions
-        };
-        let arena = seismic::NativeExecutionArena::new(charges, plan.arena_bytes()).map_err(AllocationError::Tensor)?;
+        // Size the shared startup execution arena directly from the sealed
+        // families bound to it (single owner) so 4-layer compiled graphs that
+        // require more scratch than legacy `.seismic` metadata never under-size
+        // the arena.
+        let arena_bytes = [
+            target_graphs.workspace_bytes(),
+            target_readout_graphs.family().workspace_bytes(),
+            target_readout_graphs.chunk_family().workspace_bytes(),
+            state_graphs.family().workspace_bytes(),
+        ]
+        .into_iter()
+        .chain(head_graphs.map(|graphs| graphs.family().workspace_bytes()))
+        .max()
+        .unwrap_or(0);
+        let arena = seismic::NativeExecutionArena::new(charges, arena_bytes)
+            .map_err(AllocationError::Tensor)?;
         // Start all pools with `decode_copies = 1` so optional 2nd decode
         // copies never precede mandatory startup allocations (weights, KV
         // floor, expert bank); `enable_decode_copies_if_headroom` upgrades
@@ -702,6 +776,7 @@ impl ResourceAllocator {
             domain.clone(),
             target_graphs.family(),
             plan.target_graph(),
+            Some(target_graphs.workspace_bytes()),
             &arena,
             charges,
             Outputs::Device,
@@ -709,8 +784,8 @@ impl ResourceAllocator {
         )?;
         let readout_charge = plan.target_readout_graph();
         let chunk_charge = plan.target_readout_chunk_graph();
-        if !admitted(target_readout_graphs.family(), readout_charge)
-            || !admitted(target_readout_graphs.chunk_family(), chunk_charge)
+        if !serial_family_admitted(target_readout_graphs.family(), readout_charge)
+            || !serial_family_admitted(target_readout_graphs.chunk_family(), chunk_charge)
         {
             return Err(AllocationError::Plan(InvariantError {
                 context: "resource allocator",
@@ -722,6 +797,7 @@ impl ResourceAllocator {
             domain.clone(),
             target_readout_graphs.family(),
             readout_charge,
+            None,
             &arena,
             charges,
             Outputs::Host,
@@ -731,21 +807,25 @@ impl ResourceAllocator {
             domain.clone(),
             target_readout_graphs.chunk_family(),
             chunk_charge,
+            None,
             &arena,
             charges,
             Outputs::Host,
             1,
         )?;
         let head_graph = match (head_graphs, plan.head_graph()) {
-            (Some(graphs), Some(charge)) if admitted(graphs.family(), charge) => Some(NativeGraphPool::new(
-                domain.clone(),
-                graphs.family(),
-                charge,
-                &arena,
-                charges,
-                Outputs::Host,
-                1,
-            )?),
+            (Some(graphs), Some(charge)) if serial_family_admitted(graphs.family(), charge) => {
+                Some(NativeGraphPool::new(
+                    domain.clone(),
+                    graphs.family(),
+                    charge,
+                    None,
+                    &arena,
+                    charges,
+                    Outputs::Host,
+                    1,
+                )?)
+            }
             (None, None) => None,
             _ => {
                 return Err(AllocationError::Plan(InvariantError {
@@ -755,7 +835,7 @@ impl ResourceAllocator {
             }
         };
         let vision_graph = match (vision_graphs, plan.vision_graph()) {
-            (Some(graphs), Some(charge)) if admitted(graphs.family(), charge) => {
+            (Some(graphs), Some(charge)) if serial_family_admitted(graphs.family(), charge) => {
                 Some(VisionGraphPool::new(domain.clone(), graphs.class_families()))
             }
             (None, None) => None,
@@ -767,7 +847,7 @@ impl ResourceAllocator {
             }
         };
         let state_charge = plan.state_graph();
-        if !admitted(state_graphs.family(), state_charge) {
+        if !serial_family_admitted(state_graphs.family(), state_charge) {
             return Err(AllocationError::Plan(InvariantError {
                 context: "resource allocator",
                 detail: "prepared state graph differs from admitted Seismic footprint".into(),
@@ -777,6 +857,7 @@ impl ResourceAllocator {
             domain.clone(),
             state_graphs.family(),
             state_charge,
+            None,
             &arena,
             charges,
             Outputs::Device,
@@ -797,4 +878,20 @@ impl ResourceAllocator {
         };
         Ok(allocated)
     }
+}
+
+/// Whether a sealed serial [`seismic::NativeGraphFamily`] matches its admitted
+/// [`crate::NativeGraphCharge`] on port-derived output and upload layout.
+///
+/// Workspace and sync bytes are owned directly by the sealed family (under
+/// compiled kernels may require different
+/// scratch/sync than legacy `.seismic` metadata) and are read from the family
+/// by [`ResourceAllocator::allocate`] and [`NativeGraphPool::new`].
+pub(crate) fn serial_family_admitted(
+    family: &seismic::NativeGraphFamily,
+    charge: &crate::NativeGraphCharge,
+) -> bool {
+    family.output_bytes() == charge.output_bytes
+        && family.mirrors_upload() == charge.mirrors_upload
+        && crate::planning::serial_upload_regions(family.upload_bytes()) == charge.upload_regions
 }

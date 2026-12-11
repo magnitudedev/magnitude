@@ -749,14 +749,6 @@ pub(crate) fn classify_platform(error: PlatformError) -> PlatformOutcome {
         PlatformError::Memory(MemoryPolicyError::Observation(error)) => {
             PlatformOutcome::MemoryObservationUnavailable(error.to_string())
         }
-        PlatformError::Policy { path, outcome } => {
-            PlatformOutcome::Unsupported(UnsupportedModel::reason(
-                UnsupportedReason::Backend {
-                    backend: path.to_string(),
-                },
-                format!("unsupported on the {path} backend: {outcome}"),
-            ))
-        }
         error @ (PlatformError::Memory(_)
         | PlatformError::Open(_)
         | PlatformError::Qualification(_)
