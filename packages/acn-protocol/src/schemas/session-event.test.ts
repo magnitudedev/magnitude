@@ -32,8 +32,24 @@ const settings = {
 // Each runtime event with the exact JSON it encodes to.
 const cases: ReadonlyArray<readonly [SessionEvent, unknown]> = [
   [
-    { _tag: "message_sent", time, messageId, text: "Hello" },
+    { _tag: "message_sent", time, messageId, text: "Hello", images: Option.none() },
     { type: "message_sent", time: epoch, messageId, text: "Hello" },
+  ],
+  [
+    {
+      _tag: "message_sent",
+      time,
+      messageId,
+      text: "What is this?",
+      images: Option.some([{ mediaType: "image/png" as const, width: 64, height: 32, data: "aGk=" }]),
+    },
+    {
+      type: "message_sent",
+      time: epoch,
+      messageId,
+      text: "What is this?",
+      images: [{ mediaType: "image/png", width: 64, height: 32, data: "aGk=" }],
+    },
   ],
   [
     {
