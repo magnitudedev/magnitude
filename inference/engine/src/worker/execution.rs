@@ -390,24 +390,93 @@ impl FeatureReader for HostFeatureReader<'_> {
     }
 }
 
+const MAX_SHARDED_PRESSURE_RECLAIMS: usize = 8;
+
+/// Attempt one step of VRAM/state pressure relief for a sharded worker
+/// operation (`step_tokens`, `step_verify`, `step_drafter`, `encode_vision`):
+///
+/// 1. Evict one idle unheld `prefix_cache` entry and synchronously shrink
+///    empty state pool blocks back to the device driver.
+/// 2. Otherwise invoke `executor.reclaim_under_pressure()` (evicting idle
+///    non-decode row classes, pipelined banks, empty state pools, and
+///    streamed expert bank slots). Continues across consecutive calls while
+///    `reclaim_under_pressure()` returns `> 0` bytes, and always permits the
+///    first pressure-reclaim retry even when `reclaim_under_pressure()`
+///    returns `0` (e.g. non-bank executors or transient driver blips).
+///
+/// Returns `true` iff the caller should retry the failed operation.
+fn try_relieve_sharded_pressure<E: ShardedExecutorOps>(
+    executor: &mut E,
+    prefix_cache: &mut PrefixCache<MeshCheckpoint>,
+    active: &VecDeque<Box<ShardedRequest>>,
+    req_held_ids: &BTreeSet<u64>,
+    rank0_only: bool,
+    pressure_reclaims: &mut usize,
+) -> bool {
+    let mut held = ShardedExecutionOwner::<E>::held_entries_with(prefix_cache, active, None);
+    held.extend(req_held_ids.iter().copied());
+    if prefix_cache.evict_one(&held) {
+        executor.reclaim_state_pools();
+        return true;
+    }
+    if *pressure_reclaims < MAX_SHARDED_PRESSURE_RECLAIMS {
+        let reclaimed = if rank0_only {
+            executor.reclaim_rank0_under_pressure()
+        } else {
+            executor.reclaim_under_pressure()
+        };
+        let first_attempt = *pressure_reclaims == 0;
+        *pressure_reclaims += 1;
+        return reclaimed > 0 || first_attempt;
+    }
+    false
+}
+
 /// Execute a batch of `Operation::Head` drafter transactions on rank 0 against
-/// `head_seq` and reconcile each outcome into `generation`.
+/// `head_seq` and reconcile each outcome into `generation`, retrying with
+/// prefix-cache eviction and progressive VRAM reclaim on recoverable
+/// allocation refusals (e.g. `provision sharded drafter head state`).
+#[allow(clippy::too_many_arguments)]
 fn run_sharded_head_operations<E: ShardedExecutorOps>(
     executor: &mut E,
+    prefix_cache: &mut PrefixCache<MeshCheckpoint>,
+    active: &VecDeque<Box<ShardedRequest>>,
+    req_held_ids: &BTreeSet<u64>,
     request_id: RequestId,
     head_seq_slot: &mut Option<magnitude_state::SequenceState>,
     generation: &mut Generation,
     operations: Vec<Operation>,
 ) -> Result<(), String> {
     for op in operations {
-        let head_seq = head_seq_slot
+        let mut cur_head_seq = head_seq_slot
             .take()
             .ok_or_else(|| "sharded drafter operation requires active head sequence".to_owned())?;
-        let (next_head_seq, outcome) = match executor.step_drafter(head_seq, &op) {
-            Ok(ok) => ok,
-            Err((seq_back, err)) => {
-                *head_seq_slot = seq_back;
-                return Err(err);
+        let mut pressure_reclaims = 0usize;
+        let (next_head_seq, outcome) = loop {
+            match executor.step_drafter(cur_head_seq, &op) {
+                Ok(ok) => break ok,
+                Err((Some(seq_back), err)) => {
+                    if !executor.is_quarantined()
+                        && is_sharded_state_pressure_error(&err)
+                        && try_relieve_sharded_pressure(
+                            executor,
+                            prefix_cache,
+                            active,
+                            req_held_ids,
+                            true,
+                            &mut pressure_reclaims,
+                        )
+                    {
+                        cur_head_seq = seq_back;
+                        continue;
+                    }
+                    *head_seq_slot = Some(seq_back);
+                    return Err(err);
+                }
+                Err((None, err)) => {
+                    *head_seq_slot = None;
+                    return Err(err);
+                }
             }
         };
         if let magnitude_executor::Outcome::Head { proposals, .. } = &outcome {
@@ -539,20 +608,17 @@ struct ShardedPrefixPlan {
     prompt_boundary_retained: bool,
 }
 
-/// Returns `true` when an error from `ShardedMeshExecutor` indicates KV/bank
-/// state capacity pressure that can be relieved by evicting idle entries from
-/// `prefix_cache`.
+/// Returns `true` when an error from `ShardedMeshExecutor` indicates VRAM or
+/// KV/bank state capacity pressure that can be relieved by evicting idle
+/// entries from `prefix_cache` and/or invoking `reclaim_under_pressure()`.
 fn is_sharded_state_pressure_error(err: &str) -> bool {
-    err.contains("mesh KV provision:")
+    magnitude_executor::mesh::sharded::streamed_reclaim_need_for_error(err).is_some()
+        || err.contains("mesh KV provision:")
         || err.contains("mesh tail relocation provision:")
         || err.contains("recurrent banks have live claims")
         || err.contains("state capacity requires")
         || err.contains("slab")
         || err.contains("exhausted")
-        || err.contains("the driver refused an allocation")
-        || err.contains("allocate output slot")
-        || err.contains("workspace arena")
-        || err.contains("out of memory")
         || err.contains("allocate sharded")
 }
 
@@ -1121,6 +1187,9 @@ pub(crate) trait ShardedExecutorOps {
     fn mesh_state_occupied_bytes(&self) -> u64;
     fn reclaim_state_pools(&mut self) -> u64;
     fn reclaim_under_pressure(&mut self) -> u64;
+    fn reclaim_rank0_under_pressure(&mut self) -> u64 {
+        self.reclaim_under_pressure()
+    }
     fn store_allocations(&self) -> Vec<magnitude_executor::StoreAllocation>;
     fn observe_memory(&self) -> Vec<magnitude_executor::platform::DomainReading>;
     fn poll_streamed_banks(
@@ -1237,6 +1306,9 @@ impl ShardedExecutorOps for ShardedMeshExecutor {
     }
     fn reclaim_under_pressure(&mut self) -> u64 {
         ShardedMeshExecutor::reclaim_under_pressure(self)
+    }
+    fn reclaim_rank0_under_pressure(&mut self) -> u64 {
+        ShardedMeshExecutor::reclaim_rank0_under_pressure(self)
     }
 
     fn store_allocations(&self) -> Vec<magnitude_executor::StoreAllocation> {
@@ -1687,7 +1759,7 @@ impl<E: ShardedExecutorOps> ShardedExecutionOwner<E> {
     ) -> Result<(MeshSequenceState, Generation, MethodEffects), (Generation, String)> {
         let verify_res = {
             let mut cur_seq = seq;
-            let mut reclaimed_pressure = false;
+            let mut pressure_reclaims = 0usize;
             loop {
                 match executor.step_verify_with_conditioning(
                     cur_seq,
@@ -1703,20 +1775,19 @@ impl<E: ShardedExecutorOps> ShardedExecutionOwner<E> {
                 ) {
                     Ok(ok) => break Ok(ok),
                     Err((seq_back, err)) => {
-                        if !executor.is_quarantined() && is_sharded_state_pressure_error(&err) {
-                            let mut held = Self::held_entries_with(prefix_cache, active, None);
-                            held.extend(req_held_ids.iter().copied());
-                            if prefix_cache.evict_one(&held) {
-                                executor.reclaim_state_pools();
-                                cur_seq = seq_back;
-                                continue;
-                            }
-                            if !reclaimed_pressure {
-                                reclaimed_pressure = true;
-                                executor.reclaim_under_pressure();
-                                cur_seq = seq_back;
-                                continue;
-                            }
+                        if !executor.is_quarantined()
+                            && is_sharded_state_pressure_error(&err)
+                            && try_relieve_sharded_pressure(
+                                executor,
+                                prefix_cache,
+                                active,
+                                req_held_ids,
+                                false,
+                                &mut pressure_reclaims,
+                            )
+                        {
+                            cur_seq = seq_back;
+                            continue;
                         }
                         break Err((seq_back, err));
                     }
@@ -1816,7 +1887,7 @@ impl<E: ShardedExecutorOps> ShardedExecutionOwner<E> {
     ) -> Result<(MeshSequenceState, Generation, MethodEffects), (Generation, String)> {
         let step_res = {
             let mut cur_seq = seq;
-            let mut reclaimed_pressure = false;
+            let mut pressure_reclaims = 0usize;
             loop {
                 match executor.step_tokens_with_work_recoverable(
                     cur_seq,
@@ -1828,20 +1899,19 @@ impl<E: ShardedExecutorOps> ShardedExecutionOwner<E> {
                 ) {
                     Ok(ok) => break Ok(ok),
                     Err((seq_back, err)) => {
-                        if !executor.is_quarantined() && is_sharded_state_pressure_error(&err) {
-                            let mut held = Self::held_entries_with(prefix_cache, active, None);
-                            held.extend(req_held_ids.iter().copied());
-                            if prefix_cache.evict_one(&held) {
-                                executor.reclaim_state_pools();
-                                cur_seq = seq_back;
-                                continue;
-                            }
-                            if !reclaimed_pressure {
-                                reclaimed_pressure = true;
-                                executor.reclaim_under_pressure();
-                                cur_seq = seq_back;
-                                continue;
-                            }
+                        if !executor.is_quarantined()
+                            && is_sharded_state_pressure_error(&err)
+                            && try_relieve_sharded_pressure(
+                                executor,
+                                prefix_cache,
+                                active,
+                                req_held_ids,
+                                false,
+                                &mut pressure_reclaims,
+                            )
+                        {
+                            cur_seq = seq_back;
+                            continue;
                         }
                         break Err((seq_back, err));
                     }
@@ -1899,12 +1969,26 @@ impl<E: ShardedExecutorOps> ShardedExecutionOwner<E> {
             return Err(UnloadCause::Shutdown);
         };
         if !effects.operations.is_empty() {
+            let req_held_ids: BTreeSet<u64> = if req.retain {
+                self.prefix_cache
+                    .held(
+                        req.source,
+                        PrefixPath::of(&req.generation),
+                        req.generation.resident_position(),
+                    )
+                    .collect()
+            } else {
+                BTreeSet::new()
+            };
             if let Some(est_s) = self.mean_head_round_s.filter(|&s| s > 0.0) {
                 executor.notify_draft_window(est_s);
             }
             let head_started = Instant::now();
             let head_res = run_sharded_head_operations(
                 &mut **executor,
+                &mut self.prefix_cache,
+                &self.active,
+                &req_held_ids,
                 req.id,
                 &mut req.head_seq,
                 &mut req.generation,
@@ -2458,6 +2542,9 @@ impl<E: ShardedExecutorOps> Driven for ShardedExecutionOwner<E> {
                 let head_started = Instant::now();
                 let head_res = run_sharded_head_operations(
                     &mut **executor,
+                    &mut self.prefix_cache,
+                    &self.active,
+                    &req_held_ids,
                     req.id,
                     &mut req.head_seq,
                     &mut generation,
@@ -2537,7 +2624,29 @@ impl<E: ShardedExecutorOps> Driven for ShardedExecutionOwner<E> {
                     ));
                     break;
                 };
-                match executor.encode_vision(prepared) {
+                let mut pressure_reclaims = 0usize;
+                let encode_res = loop {
+                    match executor.encode_vision(prepared) {
+                        Ok(bytes) => break Ok(bytes),
+                        Err(err) => {
+                            if !executor.is_quarantined()
+                                && is_sharded_state_pressure_error(&err)
+                                && try_relieve_sharded_pressure(
+                                    &mut **executor,
+                                    &mut self.prefix_cache,
+                                    &self.active,
+                                    &req_held_ids,
+                                    true,
+                                    &mut pressure_reclaims,
+                                )
+                            {
+                                continue;
+                            }
+                            break Err(err);
+                        }
+                    }
+                };
+                match encode_res {
                     Ok(bytes) => {
                         req.encoded_vision
                             .insert(span.identity.clone(), Arc::new(bytes));
@@ -5981,6 +6090,358 @@ mod tests {
             "transient completion must reclaim idle state pools"
         );
         assert_eq!(exec.mesh_state_occupied_bytes(), 0);
+    }
+
+    /// Regression test (T4 P=2 MTP VRAM refusal class):
+    /// 1. Multi-round `allocate output slot` driver refusal on `step_verify_with_conditioning`
+    ///    must progressively invoke `reclaim_under_pressure()` while it returns `> 0`
+    ///    bytes (never giving up after 1 fixed reclaim while evictable bank slots remain).
+    /// 2. `provision sharded drafter head state` driver refusal on `step_drafter` must
+    ///    preserve `head_seq`, invoke `reclaim_under_pressure()` progressively, and retry
+    ///    until the drafter succeeds and the request finishes cleanly.
+    #[test]
+    fn sharded_owner_recovers_from_multi_round_output_slot_and_drafter_head_vram_refusals() {
+        use magnitude_artifacts::InputLayout;
+        use magnitude_family_contracts::PreparedModelInput;
+        use magnitude_generation::{
+            EndOfGeneration, GenerationSeed, MethodChoice, Mtp, Options, Sampling, Shaping,
+        };
+        use magnitude_scheduler::publication::Publication;
+        use std::task::{Context, Poll, Waker};
+
+        assert!(is_sharded_state_pressure_error(
+            "allocate output slot: the driver refused an allocation of 14680064 bytes: the device has 12713984 of its 12450922496 bytes free"
+        ));
+        assert!(is_sharded_state_pressure_error(
+            "provision sharded drafter head state: the driver refused an allocation of 25165824 bytes: the device has 10616832 of its 12450922496 bytes free"
+        ));
+
+        struct MultiRoundPressureDrafterHarness {
+            inner: Box<magnitude_executor::ShardedMeshExecutor>,
+            head_store: std::rc::Rc<magnitude_state::StateStore>,
+            head_bindings: magnitude_state::StoreBindings,
+            remaining_verify_refusals: usize,
+            remaining_drafter_refusals: usize,
+            reclaim_pressure_calls: usize,
+            drafter_steps: usize,
+        }
+
+        impl MultiRoundPressureDrafterHarness {
+            fn new(inner: Box<magnitude_executor::ShardedMeshExecutor>) -> Self {
+                let catalog = seismic::Devices::discover(&[]).unwrap();
+                let (cpu, _) = seismic::testing::open_backend_tallied(
+                    &catalog,
+                    seismic::BackendName::Cpu,
+                    Default::default(),
+                )
+                .unwrap();
+                let charges = seismic::Charges::tally(&cpu);
+                let pool_charges = seismic::PoolCharges::one(&charges);
+                let granule = 64 * 1024u64;
+                let history_pool = seismic::Pool::open(
+                    &pool_charges,
+                    seismic::Contract::DeviceOnly,
+                    granule,
+                    granule * 16,
+                )
+                .expect("head pool");
+                let (head_store, head_bindings) = magnitude_state::StateStore::new(
+                    &charges,
+                    magnitude_state::StatePools {
+                        history: history_pool,
+                        recurrent: None,
+                    },
+                    256,
+                    256,
+                    Vec::new(),
+                    Vec::new(),
+                    magnitude_state::BankCapacity {
+                        active: 2,
+                        in_flight: 2,
+                        retained: 0,
+                    },
+                )
+                .expect("head store");
+                Self {
+                    inner,
+                    head_store,
+                    head_bindings,
+                    remaining_verify_refusals: 2,
+                    remaining_drafter_refusals: 2,
+                    reclaim_pressure_calls: 0,
+                    drafter_steps: 0,
+                }
+            }
+        }
+
+        impl ShardedExecutorOps for MultiRoundPressureDrafterHarness {
+            fn is_quarantined(&self) -> bool {
+                self.inner.is_quarantined()
+            }
+            fn hidden(&self) -> u64 {
+                self.inner.hidden()
+            }
+            fn supports_vision(&self) -> bool {
+                false
+            }
+            fn encode_vision(
+                &mut self,
+                _: &magnitude_family_contracts::PreparedVisionInput,
+            ) -> Result<Vec<u8>, String> {
+                Err("no vision".into())
+            }
+            fn supports_drafter(&self) -> bool {
+                true
+            }
+            fn drafter_domain_id(&self) -> Option<ResourceDomainId> {
+                Some(ResourceDomainId::new("pressure-drafter-rank-0").unwrap())
+            }
+            fn mesh_state_occupied_bytes(&self) -> u64 {
+                self.inner.mesh_state_occupied_bytes()
+            }
+            fn reclaim_state_pools(&mut self) -> u64 {
+                self.inner.reclaim_state_pools()
+            }
+            fn reclaim_under_pressure(&mut self) -> u64 {
+                self.reclaim_pressure_calls += 1;
+                let _ = self.inner.reclaim_under_pressure();
+                // Simulate evictable streamed expert bank returning 256 MiB per call.
+                256 << 20
+            }
+            fn store_allocations(&self) -> Vec<magnitude_executor::StoreAllocation> {
+                self.inner.store_allocations()
+            }
+            fn observe_memory(&self) -> Vec<magnitude_executor::platform::DomainReading> {
+                self.inner.observe_memory()
+            }
+            fn create_sequence(&mut self) -> Result<MeshSequenceState, String> {
+                self.inner.create_sequence()
+            }
+            fn create_head_sequence(&self) -> Result<magnitude_state::SequenceState, String> {
+                self.head_store.create().map_err(|e| e.to_string())
+            }
+            fn step_drafter(
+                &mut self,
+                head_seq: magnitude_state::SequenceState,
+                operation: &Operation,
+            ) -> Result<
+                (magnitude_state::SequenceState, magnitude_executor::Outcome),
+                (Option<magnitude_state::SequenceState>, String),
+            > {
+                if self.remaining_drafter_refusals > 0 {
+                    self.remaining_drafter_refusals -= 1;
+                    return Err((
+                        Some(head_seq),
+                        "provision sharded drafter head state: the driver refused an allocation of 25165824 bytes: the device has 10616832 of its 12450922496 bytes free".into(),
+                    ));
+                }
+                let Operation::Head {
+                    tokens,
+                    position,
+                    proposals,
+                    ..
+                } = operation
+                else {
+                    return Err((Some(head_seq), "expected Operation::Head".into()));
+                };
+                assert_eq!(head_seq.position(), *position);
+                let demands = head_seq.demands(tokens.len());
+                if let Err(e) = self.head_bindings.provision(&demands, 0) {
+                    return Err((Some(head_seq), e.to_string()));
+                }
+                let adv = magnitude_state::OwnedStateAdvance::begin(head_seq, tokens.len())
+                    .map_err(|(s, e)| (Some(s), e.to_string()))?;
+                let next_seq = match adv.commit(tokens.len()) {
+                    Ok(magnitude_state::OwnedAdvanceResolution::Committed(s)) => s,
+                    Ok(_) => unreachable!(),
+                    Err((s, e)) => return Err((Some(s), e.to_string())),
+                };
+                self.drafter_steps += 1;
+                let selected: Vec<magnitude_executor::Selected> = (0..proposals.len())
+                    .map(|k| {
+                        magnitude_executor::Selected::Token(TokenId(
+                            ((position + k) % 13 + 1) as u32,
+                        ))
+                    })
+                    .collect();
+                Ok((
+                    next_seq,
+                    magnitude_executor::Outcome::Head {
+                        proposals: selected,
+                        confidence: None,
+                    },
+                ))
+            }
+            fn reconcile_head_sequence(
+                &self,
+                head_seq: magnitude_state::SequenceState,
+                target_position: usize,
+            ) -> Result<magnitude_state::SequenceState, String> {
+                if head_seq.position() > target_position {
+                    head_seq.checkpoint().fork_at(target_position)
+                } else {
+                    Ok(head_seq)
+                }
+            }
+            fn step_verify_with_conditioning(
+                &mut self,
+                seq: MeshSequenceState,
+                tokens: &[i32],
+                coords: Option<&[[i32; 3]]>,
+                conditioning: Option<&[ConditioningOverlay<'_>]>,
+                committed: usize,
+                acceptable: usize,
+                out_rows: usize,
+                collect_full_logits: bool,
+                capture_features: bool,
+                launch_work: magnitude_executor::LaunchWork,
+            ) -> Result<
+                (
+                    magnitude_executor::mesh::sharded::MeshVerifyAdvance,
+                    magnitude_executor::MeshVerifyOutput,
+                ),
+                (MeshSequenceState, String),
+            > {
+                if self.remaining_verify_refusals > 0 {
+                    self.remaining_verify_refusals -= 1;
+                    return Err((
+                        seq,
+                        "allocate output slot: the driver refused an allocation of 14680064 bytes: the device has 12713984 of its 12450922496 bytes free".into(),
+                    ));
+                }
+                self.inner.step_verify_with_conditioning(
+                    seq,
+                    tokens,
+                    coords,
+                    conditioning,
+                    committed,
+                    acceptable,
+                    out_rows,
+                    collect_full_logits,
+                    capture_features,
+                    launch_work,
+                )
+            }
+            fn commit_verify(
+                &mut self,
+                adv: magnitude_executor::mesh::sharded::MeshVerifyAdvance,
+                accepted: usize,
+            ) -> Result<MeshSequenceState, String> {
+                self.inner.commit_verify(adv, accepted)
+            }
+            fn abort_verify(
+                &mut self,
+                adv: magnitude_executor::mesh::sharded::MeshVerifyAdvance,
+            ) -> MeshSequenceState {
+                self.inner.abort_verify(adv)
+            }
+            fn step_tokens_with_work_recoverable(
+                &mut self,
+                seq: MeshSequenceState,
+                tokens: &[i32],
+                coords: Option<&[[i32; 3]]>,
+                conditioning: Option<&[ConditioningOverlay<'_>]>,
+                collect_full_logits: bool,
+                launch_work: magnitude_executor::LaunchWork,
+            ) -> Result<
+                (MeshSequenceState, magnitude_executor::MeshStepOutput),
+                (MeshSequenceState, String),
+            > {
+                self.inner.step_tokens_with_work_recoverable(
+                    seq,
+                    tokens,
+                    coords,
+                    conditioning,
+                    collect_full_logits,
+                    launch_work,
+                )
+            }
+        }
+
+        let fixture = TestShardedMmFixture::new();
+        let harness = Box::new(MultiRoundPressureDrafterHarness::new(
+            fixture.build_executor(false, 256),
+        ));
+        let method = Arc::new(
+            Mtp::new("test-mtp-pressure", 2)
+                .unwrap()
+                .with_deferred_prefill_priming(32),
+        );
+        let service = ServiceLimits {
+            prefill: magnitude_scheduler::PrefillAllowance::Explicit(64),
+            decode_tokens: 16,
+            decode_share: 0.5,
+            locality_seconds: 1.0,
+            conversations: std::num::NonZeroUsize::MIN,
+        };
+        let mut owner = ShardedExecutionOwner::new(
+            harness,
+            method,
+            service,
+            Arc::new(TestShardedRecordingWakes),
+            16 << 20,
+            4,
+        );
+        let prompt: Vec<TokenId> = (1..=8).map(TokenId).collect();
+        let layout = InputLayout::new(prompt.len(), Vec::new()).unwrap();
+        let opts = Options {
+            vocabulary: 32,
+            max_tokens: 4,
+            context_limit: 256,
+            output_capacity: 32,
+            sampling: Sampling::Greedy,
+            shaping: Shaping {
+                temperature: 0.0,
+                ..Shaping::default()
+            },
+            suppressed_tokens: BTreeSet::new(),
+            stop_tokens: BTreeSet::new(),
+            seed: 0,
+            forced_quantum: 0,
+            method: MethodChoice::Mtp { proposals: 2 },
+            end_of_generation: EndOfGeneration::Stop,
+            reasoning_budget: None,
+        };
+        let seed = GenerationSeed::new(prompt, layout, opts, None).unwrap();
+        let WorkerReply::Admitted { mut receiver, .. } = owner
+            .command(
+                WorkerCommand::Admit(AdmitRequest {
+                    seed,
+                    input: PreparedModelInput::continuation_only(),
+                    retention: PrefixRetention::Transient,
+                    output_capacity: 16,
+                }),
+                0,
+            )
+            .unwrap()
+        else {
+            panic!("Admit must succeed");
+        };
+        let waker = Waker::from(Arc::new(TestShardedNoopWake));
+        let mut cx = Context::from_waker(&waker);
+        let mut emitted = Vec::new();
+        let mut finished = None;
+        for tick in 0..32 {
+            owner.run(tick).unwrap();
+            while let Poll::Ready(Some(item)) = receiver.poll_next(&mut cx) {
+                match item {
+                    Publication::Output(toks) => emitted.extend(toks),
+                    Publication::Completed { finish, .. } => finished = Some(finish),
+                    Publication::Failed(err) => panic!("unexpected failure: {err:?}"),
+                }
+            }
+            if finished.is_some() {
+                break;
+            }
+        }
+        assert_eq!(finished, Some(FinishReason::Length));
+        assert_eq!(emitted.len(), 4);
+        let exec = owner.executor.as_ref().unwrap();
+        assert_eq!(
+            exec.reclaim_pressure_calls, 4,
+            "must recover across 2 output-slot refusals + 2 drafter head-state refusals"
+        );
+        assert!(exec.drafter_steps >= 1, "drafter must run after recovery");
     }
 
     #[test]

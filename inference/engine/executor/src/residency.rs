@@ -2806,7 +2806,32 @@ impl<T: Clone> ComponentLoader<T> {
             })
         })
         .map_err(Rc::new);
-        *self.cached.borrow_mut() = Some(imported.clone());
+        match &imported {
+            Ok(_) => {
+                *self.cached.borrow_mut() = Some(imported.clone());
+            }
+            Err(err) => {
+                // Release any tensors already imported by this failed attempt so
+                // a partial load never leaks device VRAM across retries, and
+                // never poison `self.cached` on transient allocation, capacity,
+                // or submit refusals so a retry after VRAM reclaim can succeed.
+                let store = self.store.borrow();
+                store.changes.clone().change(|_| {
+                    store.resident.release(store.importer);
+                });
+                let transient = matches!(
+                    err.as_ref(),
+                    crate::ResidencyError::Import(
+                        WeightImportError::Refused { .. }
+                            | WeightImportError::Allocation(_)
+                            | WeightImportError::Submit(_)
+                    )
+                );
+                if !transient {
+                    *self.cached.borrow_mut() = Some(imported.clone());
+                }
+            }
+        }
         imported
     }
 }

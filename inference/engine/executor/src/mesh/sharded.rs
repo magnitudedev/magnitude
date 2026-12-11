@@ -13406,25 +13406,35 @@ impl ShardedMeshExecutor {
         let Some(bank) = rank.bank.as_ref() else {
             return 0;
         };
-        let mut reserve = 0u64;
-        if rank.graphs.is_empty() {
+        let class_reserve = bank
+            .plan()
+            .prefill_idle_class_bytes
+            .clamp(64 << 20, 512 << 20);
+        let has_non_decode_graph = rank.graphs.keys().any(|k| k.rows > 1);
+        let mut reserve = if rank.graphs.is_empty() {
             // Reserve room for Request 1's decode + grouped prefill row-class
             // workspaces and shared grouped split buffers (`SplitValues`), plus
             // uncharged recorded-graph driver pool headroom.
-            let class_reserve = bank
-                .plan()
-                .prefill_idle_class_bytes
-                .clamp(64 << 20, 512 << 20);
             let recorded_demand = crate::ResourcePlan::sharded_recorded_graph_demand(
                 &rank.definition.decoder,
                 rank.device.graph_cost(),
             )
             .map(|d| d.device.saturating_sub(rank.device.recorded_graph_bytes()))
             .unwrap_or(0);
-            reserve = reserve
-                .saturating_add(class_reserve)
-                .saturating_add(recorded_demand);
-        }
+            class_reserve.saturating_add(recorded_demand)
+        } else if !has_non_decode_graph {
+            // Only the `rows == 1` decode class is cached (e.g. after cold
+            // decode or after `reclaim_under_pressure` evicted non-decode
+            // classes): retain `class_reserve` so background bank growth does
+            // not reclaim the headroom needed by the next prefill/verify class.
+            class_reserve
+        } else {
+            // At least one non-decode class is already resident (evictable on
+            // shape switch); keep a modest transient step cushion for lazy
+            // verify readout / rank-0 feature extraction / output slots so
+            // background bank growth never drives free VRAM to single-digit MiB.
+            (class_reserve / 2).min(64 << 20)
+        };
         // Protect VRAM needed by any still-unbound lazy optional components
         // (rank-0 speculative drafter and/or vision encoder) so elastic
         // `ExpertBank` growth at load or during serving cannot starve their
@@ -13442,7 +13452,26 @@ impl ShardedMeshExecutor {
         // Always retain at least one startup KV slab cushion (up to 256 MiB)
         // against blocked-tail relocation / new-slab growth while streamed.
         let tail_cushion = startup_state.min(256 << 20);
-        reserve.saturating_add(unallocated_startup.max(tail_cushion))
+        // On rank 0 with a speculative drafter, also reserve a slab cushion for
+        // `head_bindings.provision` (allocated lazily on `Charges::tally` once
+        // the drafter is bound).
+        let head_state_cushion = if rank.drafter.is_some() {
+            let head_slab = rank
+                .state_plan
+                .head_state()
+                .map(|h| {
+                    h.startup_history_slab_bytes()
+                        .unwrap_or(0)
+                        .saturating_add(h.startup_bank_slab_bytes().unwrap_or(0))
+                })
+                .unwrap_or(0);
+            head_slab.clamp(32 << 20, 128 << 20)
+        } else {
+            0
+        };
+        reserve
+            .saturating_add(unallocated_startup.max(tail_cushion))
+            .saturating_add(head_state_cushion)
     }
 
     #[cfg(test)]
@@ -13516,6 +13545,121 @@ impl ShardedMeshExecutor {
         total_reclaimed
     }
 
+    /// Release idle pipelined banks, non-decode cached row classes (excluding
+    /// `keep_class`), and empty KV/recurrent/head state pool blocks on the
+    /// targeted rank (`Some(r)`) or across all ranks (`None`). Returns a
+    /// non-zero byte count whenever any idle cache or pool block was freed.
+    fn reclaim_idle_caches_in_scope(
+        &mut self,
+        rank_scope: Option<usize>,
+        keep_class: Option<ShardedClassKey>,
+    ) -> u64 {
+        let mut freed = 0u64;
+        let range = match rank_scope {
+            Some(r) if r < self.ranks.len() => r..r + 1,
+            Some(_) => 0..0,
+            None => 0..self.ranks.len(),
+        };
+        for rank in &mut self.ranks[range] {
+            if rank.pipelined_banks.take().is_some() {
+                freed = freed.saturating_add(1);
+            }
+            let evict_keys: Vec<ShardedClassKey> = rank
+                .graphs
+                .keys()
+                .copied()
+                .filter(|&k| k.rows != 1 && Some(k) != keep_class)
+                .collect();
+            for k in evict_keys {
+                if let Some(removed) = rank.graphs.remove(&k) {
+                    freed = freed.saturating_add(removed.workspace_arena.bytes().max(1));
+                }
+            }
+        }
+        freed.saturating_add(self.reclaim_state_pools())
+    }
+
+    /// Single-owner VRAM refusal relief for any runtime sharded allocation
+    /// (KV/recurrent state provision, blocked-tail relocation, row-class graph
+    /// / output-slot / verify-readout build, rank-0 feature extraction,
+    /// drafter bind/step, or vision bind/encode).
+    ///
+    /// Returns the total freed bytes (`> 0` iff progress was made and the
+    /// caller should retry). Non-VRAM errors and quarantined executors return
+    /// `0` immediately without disturbing caches or banks.
+    fn reclaim_for_vram_refusal(
+        &mut self,
+        scope: VramReclaimScope,
+        err: &str,
+        attempt: usize,
+    ) -> u64 {
+        if self.quarantined {
+            return 0;
+        }
+        let Some(need) = escalated_vram_reclaim_need(err, scope.min_reclaim_bytes, attempt) else {
+            return 0;
+        };
+        let freed_idle = self.reclaim_idle_caches_in_scope(scope.rank, scope.keep_class);
+        let freed_bank = if self.has_any_streamed_bank {
+            match scope.rank {
+                Some(r) => self.reclaim_streamed_bank_on_rank(r, need),
+                None => self.reclaim_streamed_banks_for(need),
+            }
+        } else {
+            0
+        };
+        freed_idle.saturating_add(freed_bank)
+    }
+
+    /// Execute `op` with progressive synchronous VRAM reclaim on recoverable
+    /// device allocation refusals until `op` succeeds, a non-VRAM error occurs,
+    /// or no evictable VRAM remains.
+    fn retry_with_vram_reclaim<T>(
+        &mut self,
+        scope: VramReclaimScope,
+        mut op: impl FnMut(&mut Self) -> Result<T, String>,
+    ) -> Result<T, String> {
+        for attempt in 0..=MAX_VRAM_RECLAIM_ATTEMPTS {
+            match op(self) {
+                Ok(val) => return Ok(val),
+                Err(err) => {
+                    if attempt == MAX_VRAM_RECLAIM_ATTEMPTS
+                        || self.reclaim_for_vram_refusal(scope, &err, attempt) == 0
+                    {
+                        return Err(err);
+                    }
+                }
+            }
+        }
+        unreachable!("loop always returns on attempt == MAX_VRAM_RECLAIM_ATTEMPTS")
+    }
+
+    /// Like [`Self::retry_with_vram_reclaim`] for operations that consume and
+    /// transactionally return a sequence state token `S` on pre-commit refusal.
+    /// Never retries when `op` returns `Err((None, err))`.
+    fn retry_stateful_with_vram_reclaim<S, T>(
+        &mut self,
+        scope: VramReclaimScope,
+        mut state: S,
+        mut op: impl FnMut(&mut Self, S) -> Result<T, (Option<S>, String)>,
+    ) -> Result<T, (Option<S>, String)> {
+        for attempt in 0..=MAX_VRAM_RECLAIM_ATTEMPTS {
+            match op(self, state) {
+                Ok(val) => return Ok(val),
+                Err((Some(state_back), err)) => {
+                    if attempt == MAX_VRAM_RECLAIM_ATTEMPTS
+                        || self.reclaim_for_vram_refusal(scope, &err, attempt) == 0
+                    {
+                        return Err((Some(state_back), err));
+                    }
+                    state = state_back;
+                }
+                Err((None, err)) => return Err((None, err)),
+            }
+        }
+        unreachable!("loop always returns on attempt == MAX_VRAM_RECLAIM_ATTEMPTS")
+    }
+
     /// Reclaim idle VRAM across all `P` ranks under memory pressure: drop idle
     /// pipelined prefill banks, evict non-decode (`rows != 1`) cached row
     /// classes (each releasing 100% of its isolated `Charges` device blocks),
@@ -13527,13 +13671,24 @@ impl ShardedMeshExecutor {
         if self.quarantined {
             return 0;
         }
-        for rank in self.ranks.iter_mut() {
-            rank.pipelined_banks = None;
-            rank.graphs.retain(|k, _| k.rows == 1);
-        }
-        let mut returned = self.reclaim_state_pools();
+        let mut returned = self.reclaim_idle_caches_in_scope(None, None);
         if self.has_any_streamed_bank {
             returned = returned.saturating_add(self.reclaim_streamed_banks_for(256 << 20));
+            let _ = self.poll_streamed_banks_inner(&|| crate::CompletionWake::new(|| {}), false);
+        }
+        returned
+    }
+
+    /// Reclaim idle VRAM on rank 0 only (for rank-0-resident drafter and vision
+    /// allocations), without needlessly shrinking peer ranks' streamed banks
+    /// when rank 0 is already at floor.
+    pub fn reclaim_rank0_under_pressure(&mut self) -> u64 {
+        if self.quarantined {
+            return 0;
+        }
+        let mut returned = self.reclaim_idle_caches_in_scope(Some(0), None);
+        if self.has_any_streamed_bank {
+            returned = returned.saturating_add(self.reclaim_streamed_bank_on_rank(0, 256 << 20));
             let _ = self.poll_streamed_banks_inner(&|| crate::CompletionWake::new(|| {}), false);
         }
         returned
@@ -14089,19 +14244,39 @@ impl ShardedMeshExecutor {
             .is_empty();
         let required_banks = if split && has_recurrent_state { 2 } else { 1 };
         let seq = if !seq.blocked_tails().is_empty() {
-            let devices: Vec<&Device> = self.ranks.iter().map(|r| &r.device).collect();
-            match relocate_mesh_blocked_tails(&mut self.mesh_state, &devices, seq) {
+            let scope = VramReclaimScope {
+                rank: None,
+                keep_class: None,
+                min_reclaim_bytes: 128 << 20,
+            };
+            match self.retry_stateful_with_vram_reclaim(scope, seq, |exec, s| {
+                let devices: Vec<&Device> = exec.ranks.iter().map(|r| &r.device).collect();
+                relocate_mesh_blocked_tails(&mut exec.mesh_state, &devices, s)
+                    .map_err(|(sb, e)| (Some(sb), e))
+            }) {
                 Ok(relocated) => relocated,
                 Err((seq_back, e)) => {
-                    return Err((seq_back, format!("mesh KV blocked-tail relocate: {e}")));
+                    return Err((
+                        seq_back.expect("blocked-tail relocate preserves seq"),
+                        format!("mesh KV blocked-tail relocate: {e}"),
+                    ));
                 }
             }
         } else {
             seq
         };
         let demands = seq.demands(tokens.len());
-        if let Err(e) = self.mesh_state.provision(&demands, required_banks) {
-            return Err((seq, format!("mesh KV provision: {e}")));
+        let provision_scope = VramReclaimScope {
+            rank: None,
+            keep_class: None,
+            min_reclaim_bytes: 128 << 20,
+        };
+        if let Err(e) = self.retry_with_vram_reclaim(provision_scope, |this| {
+            this.mesh_state
+                .provision(&demands, required_banks)
+                .map_err(|e| format!("mesh KV provision: {e}"))
+        }) {
+            return Err((seq, e));
         }
         let advance = match self.mesh_state.prepare_advance(seq, tokens.len()) {
             Ok(adv) => adv,
@@ -14285,8 +14460,14 @@ impl ShardedMeshExecutor {
         if !needs_bind {
             return Ok(());
         }
-        let first_attempt = {
-            let rank0 = self
+        let (_, vision_res, upload) = Self::rank_unbound_optional_component_bytes(&self.ranks[0]);
+        let scope = VramReclaimScope {
+            rank: Some(0),
+            keep_class: None,
+            min_reclaim_bytes: vision_res.saturating_add(upload).max(256 << 20),
+        };
+        self.retry_with_vram_reclaim(scope, |this| {
+            let rank0 = this
                 .ranks
                 .first_mut()
                 .ok_or("sharded mesh executor has no rank 0")?;
@@ -14295,30 +14476,7 @@ impl ShardedMeshExecutor {
                 .as_mut()
                 .ok_or("sharded mesh executor has no vision encoder loaded")?;
             vision.ensure_program_bound(&rank0.charges, &rank0.attested, &rank0.definition)
-        };
-        let Err(first_err) = first_attempt else {
-            return Ok(());
-        };
-        let (_, vision_res, upload) = Self::rank_unbound_optional_component_bytes(&self.ranks[0]);
-        let need = vision_res.saturating_add(upload).max(256 << 20);
-        if let Some(rank0) = self.ranks.first_mut() {
-            rank0.pipelined_banks = None;
-            rank0.graphs.retain(|k, _| k.rows == 1);
-        }
-        let freed_state = self.reclaim_state_pools();
-        let freed_bank = self.reclaim_streamed_bank_on_rank(0, need);
-        if freed_state == 0 && freed_bank == 0 {
-            return Err(first_err);
-        }
-        let rank0 = self
-            .ranks
-            .first_mut()
-            .ok_or("sharded mesh executor has no rank 0")?;
-        let vision = rank0
-            .vision
-            .as_mut()
-            .ok_or("sharded mesh executor has no vision encoder loaded")?;
-        vision.ensure_program_bound(&rank0.charges, &rank0.attested, &rank0.definition)
+        })
     }
 
     pub fn encode_vision(
@@ -14332,15 +14490,22 @@ impl ShardedMeshExecutor {
             );
         }
         self.ensure_vision_bound()?;
-        let rank0 = self
-            .ranks
-            .first_mut()
-            .ok_or("sharded mesh executor has no rank 0")?;
-        let vision = rank0
-            .vision
-            .as_mut()
-            .ok_or("sharded mesh executor has no vision encoder loaded")?;
-        vision.encode(&rank0.charges, &rank0.attested, &rank0.definition, prepared)
+        let scope = VramReclaimScope {
+            rank: Some(0),
+            keep_class: None,
+            min_reclaim_bytes: 128 << 20,
+        };
+        self.retry_with_vram_reclaim(scope, |this| {
+            let rank0 = this
+                .ranks
+                .first_mut()
+                .ok_or("sharded mesh executor has no rank 0")?;
+            let vision = rank0
+                .vision
+                .as_mut()
+                .ok_or("sharded mesh executor has no vision encoder loaded")?;
+            vision.encode(&rank0.charges, &rank0.attested, &rank0.definition, prepared)
+        })
     }
 
     /// True iff rank 0 carries an admitted speculative drafter runtime
@@ -14489,8 +14654,14 @@ impl ShardedMeshExecutor {
         if !needs_bind {
             return Ok(());
         }
-        let first_attempt = {
-            let rank0 = self
+        let (drafter_res, _, upload) = Self::rank_unbound_optional_component_bytes(&self.ranks[0]);
+        let scope = VramReclaimScope {
+            rank: Some(0),
+            keep_class: None,
+            min_reclaim_bytes: drafter_res.saturating_add(upload).max(256 << 20),
+        };
+        self.retry_with_vram_reclaim(scope, |this| {
+            let rank0 = this
                 .ranks
                 .first_mut()
                 .ok_or("sharded mesh executor has no rank 0")?;
@@ -14499,30 +14670,7 @@ impl ShardedMeshExecutor {
                 .as_mut()
                 .ok_or("sharded mesh executor has no drafter loaded")?;
             drafter.ensure_program_bound(&rank0.attested, &rank0.definition)
-        };
-        let Err(first_err) = first_attempt else {
-            return Ok(());
-        };
-        let (drafter_res, _, upload) = Self::rank_unbound_optional_component_bytes(&self.ranks[0]);
-        let need = drafter_res.saturating_add(upload).max(256 << 20);
-        if let Some(rank0) = self.ranks.first_mut() {
-            rank0.pipelined_banks = None;
-            rank0.graphs.retain(|k, _| k.rows == 1);
-        }
-        let freed_state = self.reclaim_state_pools();
-        let freed_bank = self.reclaim_streamed_bank_on_rank(0, need);
-        if freed_state == 0 && freed_bank == 0 {
-            return Err(first_err);
-        }
-        let rank0 = self
-            .ranks
-            .first_mut()
-            .ok_or("sharded mesh executor has no rank 0")?;
-        let drafter = rank0
-            .drafter
-            .as_mut()
-            .ok_or("sharded mesh executor has no drafter loaded")?;
-        drafter.ensure_program_bound(&rank0.attested, &rank0.definition)
+        })
     }
 
     pub fn step_drafter(
@@ -14543,21 +14691,23 @@ impl ShardedMeshExecutor {
         if let Err(e) = self.ensure_drafter_bound() {
             return Err((Some(head_seq), e));
         }
-        let Some(rank0) = self.ranks.first_mut() else {
-            return Err((Some(head_seq), "sharded mesh executor has no rank 0".into()));
+        let scope = VramReclaimScope {
+            rank: Some(0),
+            keep_class: None,
+            min_reclaim_bytes: 128 << 20,
         };
-        let Some(drafter) = rank0.drafter.as_mut() else {
-            return Err((
-                Some(head_seq),
-                "sharded mesh executor has no drafter loaded".into(),
-            ));
-        };
-        drafter.step(
-            &rank0.attested,
-            &rank0.definition,
-            head_seq,
-            operation,
-        )
+        self.retry_stateful_with_vram_reclaim(scope, head_seq, |this, seq| {
+            let Some(rank0) = this.ranks.first_mut() else {
+                return Err((Some(seq), "sharded mesh executor has no rank 0".into()));
+            };
+            let Some(drafter) = rank0.drafter.as_mut() else {
+                return Err((
+                    Some(seq),
+                    "sharded mesh executor has no drafter loaded".into(),
+                ));
+            };
+            drafter.step(&rank0.attested, &rank0.definition, seq, operation)
+        })
     }
 
     /// Reconcile rank 0's `head_seq` to `target_position` (truncating/forking
@@ -14879,30 +15029,18 @@ impl ShardedMeshExecutor {
                     chunk_size,
                     collect_full_logits,
                     |this, forked| {
-                        let first = {
-                            let devices: Vec<&Device> =
-                                this.ranks.iter().map(|r| &r.device).collect();
-                            relocate_mesh_blocked_tails(&mut this.mesh_state, &devices, forked)
+                        let scope = VramReclaimScope {
+                            rank: None,
+                            keep_class: None,
+                            min_reclaim_bytes: 128 << 20,
                         };
-                        match first {
-                            Ok(relocated) => Ok(relocated),
-                            Err((seq_back, err)) => {
-                                if this.has_any_streamed_bank {
-                                    if let Some(need) = streamed_reclaim_need_for_error(&err) {
-                                        if this.reclaim_streamed_banks_for(need) > 0 {
-                                            let devices: Vec<&Device> =
-                                                this.ranks.iter().map(|r| &r.device).collect();
-                                            return relocate_mesh_blocked_tails(
-                                                &mut this.mesh_state,
-                                                &devices,
-                                                seq_back,
-                                            );
-                                        }
-                                    }
-                                }
-                                Err((seq_back, err))
-                            }
-                        }
+                        this.retry_stateful_with_vram_reclaim(scope, forked, |exec, seq| {
+                            let devices: Vec<&Device> =
+                                exec.ranks.iter().map(|r| &r.device).collect();
+                            relocate_mesh_blocked_tails(&mut exec.mesh_state, &devices, seq)
+                                .map_err(|(s, e)| (Some(s), e))
+                        })
+                        .map_err(|(s, e)| (s.expect("blocked-tail relocate preserves seq"), e))
                     },
                     |this, cur_seq, chunk_tokens, chunk_coords, chunk_full_logits| {
                         let chunk_start = chunk_offset;
@@ -14986,84 +15124,64 @@ impl ShardedMeshExecutor {
         }
 
         let seq = if !seq.blocked_tails().is_empty() {
-            let first_res = {
-                let devices: Vec<&Device> = self.ranks.iter().map(|r| &r.device).collect();
-                relocate_mesh_blocked_tails(&mut self.mesh_state, &devices, seq)
+            let scope = VramReclaimScope {
+                rank: None,
+                keep_class: None,
+                min_reclaim_bytes: 128 << 20,
             };
-            match first_res {
+            match self.retry_stateful_with_vram_reclaim(scope, seq, |exec, s| {
+                let devices: Vec<&Device> = exec.ranks.iter().map(|r| &r.device).collect();
+                relocate_mesh_blocked_tails(&mut exec.mesh_state, &devices, s)
+                    .map_err(|(sb, e)| (Some(sb), e))
+            }) {
                 Ok(relocated) => relocated,
                 Err((seq_back, e)) => {
-                    if self.has_any_streamed_bank {
-                        if let Some(need) = streamed_reclaim_need_for_error(&e) {
-                            if self.reclaim_streamed_banks_for(need) > 0 {
-                                let retry_res = {
-                                    let devices: Vec<&Device> =
-                                        self.ranks.iter().map(|r| &r.device).collect();
-                                    relocate_mesh_blocked_tails(
-                                        &mut self.mesh_state,
-                                        &devices,
-                                        seq_back,
-                                    )
-                                };
-                                match retry_res {
-                                    Ok(relocated) => relocated,
-                                    Err((seq_back2, e2)) => {
-                                        return Err((
-                                            seq_back2,
-                                            format!("mesh KV blocked-tail relocate: {e2}"),
-                                        ));
-                                    }
-                                }
-                            } else {
-                                return Err((
-                                    seq_back,
-                                    format!("mesh KV blocked-tail relocate: {e}"),
-                                ));
-                            }
-                        } else {
-                            return Err((
-                                seq_back,
-                                format!("mesh KV blocked-tail relocate: {e}"),
-                            ));
-                        }
-                    } else {
-                        return Err((seq_back, format!("mesh KV blocked-tail relocate: {e}")));
-                    }
+                    return Err((
+                        seq_back.expect("blocked-tail relocate preserves seq"),
+                        format!("mesh KV blocked-tail relocate: {e}"),
+                    ));
                 }
             }
         } else {
             seq
         };
         let demands = seq.demands(tokens.len());
+        let provision_scope = VramReclaimScope {
+            rank: None,
+            keep_class: None,
+            min_reclaim_bytes: 128 << 20,
+        };
         if copy_engine_mode == Some(CopyEnginePrefillMode::TwoMicrobatch) && has_recurrent_state {
-            match self.mesh_state.provision(&demands, 2) {
-                Ok(()) => {}
-                Err(magnitude_state::Error::BanksExhausted { .. }) => {
-                    copy_engine_mode = Some(CopyEnginePrefillMode::Unsplit);
-                    realized_schedule_label = "1xM(recurrent-downgrade)";
-                    if let Err(e) = self.mesh_state.provision(&demands, 1) {
-                        return Err((seq, format!("mesh KV provision: {e}")));
+            let mut banks_exhausted = false;
+            let res2 = self.retry_with_vram_reclaim(provision_scope, |this| {
+                match this.mesh_state.provision(&demands, 2) {
+                    Ok(()) => Ok(()),
+                    Err(magnitude_state::Error::BanksExhausted { .. }) => {
+                        banks_exhausted = true;
+                        Err("banks exhausted".into())
                     }
+                    Err(e) => Err(format!("mesh KV provision: {e}")),
                 }
-                Err(e) => return Err((seq, format!("mesh KV provision: {e}"))),
-            }
-        } else if let Err(e) = self.mesh_state.provision(&demands, 1) {
-            let msg = format!("mesh KV provision: {e}");
-            if self.has_any_streamed_bank {
-                if let Some(need) = streamed_reclaim_need_for_error(&msg) {
-                    if self.reclaim_streamed_banks_for(need) > 0 {
-                        if let Err(e2) = self.mesh_state.provision(&demands, 1) {
-                            return Err((seq, format!("mesh KV provision: {e2}")));
-                        }
-                    } else {
-                        return Err((seq, msg));
-                    }
-                } else {
-                    return Err((seq, msg));
+            });
+            if banks_exhausted {
+                copy_engine_mode = Some(CopyEnginePrefillMode::Unsplit);
+                realized_schedule_label = "1xM(recurrent-downgrade)";
+                if let Err(e) = self.retry_with_vram_reclaim(provision_scope, |this| {
+                    this.mesh_state
+                        .provision(&demands, 1)
+                        .map_err(|e| format!("mesh KV provision: {e}"))
+                }) {
+                    return Err((seq, e));
                 }
-            } else {
-                return Err((seq, msg));
+            } else if let Err(e) = res2 {
+                return Err((seq, e));
             }
+        } else if let Err(e) = self.retry_with_vram_reclaim(provision_scope, |this| {
+            this.mesh_state
+                .provision(&demands, 1)
+                .map_err(|e| format!("mesh KV provision: {e}"))
+        }) {
+            return Err((seq, e));
         }
         let advance = match advance_mode {
             StepAdvanceMode::CommitAll => self.mesh_state.prepare_advance(seq, tokens.len()),
@@ -15130,74 +15248,56 @@ impl ShardedMeshExecutor {
             scored,
         };
 
-        let all_ranks_have_class = self
-            .ranks
-            .iter()
-            .all(|r| r.graphs.contains_key(&class_key));
-        let mut admit_res = admit_row_class(
-            &mut *self.ranks,
-            class_key,
-            all_ranks_have_class,
-            |ranks| {
-                for (r_idx, rank) in ranks.iter_mut().enumerate() {
-                    rank.ensure_graphs(class_key)?;
-                    if rank.bar.is_some() {
-                        let adv_bindings = advance.bindings(r_idx);
-                        rank.ensure_bar_row_class(class_key, &adv_bindings)?;
+        let row_class_scope = VramReclaimScope {
+            rank: None,
+            keep_class: None,
+            min_reclaim_bytes: 256 << 20,
+        };
+        let admit_res = self.retry_with_vram_reclaim(row_class_scope, |this| {
+            let all_ranks_have_class = this
+                .ranks
+                .iter()
+                .all(|r| r.graphs.contains_key(&class_key));
+            admit_row_class(
+                &mut *this.ranks,
+                class_key,
+                all_ranks_have_class,
+                |ranks| {
+                    for (r_idx, rank) in ranks.iter_mut().enumerate() {
+                        rank.ensure_graphs(class_key)?;
+                        if rank.bar.is_some() {
+                            let adv_bindings = advance.bindings(r_idx);
+                            rank.ensure_bar_row_class(class_key, &adv_bindings)?;
+                        }
                     }
-                }
-                Ok(())
-            },
-            |ranks| validate_rank_ffn_symmetry(ranks, class_key),
-            |ranks, key| {
-                for rank in ranks.iter_mut() {
-                    rank.graphs.remove(&key);
-                }
-            },
-        );
-        if let Err(ref e) = admit_res {
-            if self.has_any_streamed_bank {
-                if let Some(need) = streamed_reclaim_need_for_error(e) {
-                    if self.reclaim_streamed_banks_for(need) > 0 {
-                        let all_ranks_have_class_retry = self
-                            .ranks
-                            .iter()
-                            .all(|r| r.graphs.contains_key(&class_key));
-                        admit_res = admit_row_class(
-                            &mut *self.ranks,
-                            class_key,
-                            all_ranks_have_class_retry,
-                            |ranks| {
-                                for (r_idx, rank) in ranks.iter_mut().enumerate() {
-                                    rank.ensure_graphs(class_key)?;
-                                    if rank.bar.is_some() {
-                                        let adv_bindings = advance.bindings(r_idx);
-                                        rank.ensure_bar_row_class(class_key, &adv_bindings)?;
-                                    }
-                                }
-                                Ok(())
-                            },
-                            |ranks| validate_rank_ffn_symmetry(ranks, class_key),
-                            |ranks, key| {
-                                for rank in ranks.iter_mut() {
-                                    rank.graphs.remove(&key);
-                                }
-                            },
-                        );
+                    Ok(())
+                },
+                |ranks| validate_rank_ffn_symmetry(ranks, class_key),
+                |ranks, key| {
+                    for rank in ranks.iter_mut() {
+                        rank.graphs.remove(&key);
                     }
-                }
-            }
-        }
+                },
+            )
+        });
         if let Err(e) = admit_res {
             let seq_back = self.mesh_state.abort(advance);
             return Err((seq_back, e));
         }
         if out_rows > 1 {
-            for rank in self.ranks.iter_mut() {
-                if let Err(e) = rank.ensure_verify_readout(class_key) {
-                    let seq_back = self.mesh_state.abort(advance);
-                    return Err((seq_back, e));
+            let verify_scope = VramReclaimScope {
+                rank: None,
+                keep_class: Some(class_key),
+                min_reclaim_bytes: 128 << 20,
+            };
+            if let Err(e) = self.retry_with_vram_reclaim(verify_scope, |this| {
+                for rank in this.ranks.iter_mut() {
+                    rank.ensure_verify_readout(class_key)?;
                 }
+                Ok(())
+            }) {
+                let seq_back = self.mesh_state.abort(advance);
+                return Err((seq_back, e));
             }
         }
         let t1 = Instant::now();
@@ -16637,10 +16737,18 @@ impl ShardedMeshExecutor {
         let captured_features: Result<Option<crate::FeatureRows>, String> = if capture_features {
             let feature_exit = pre_collapse_rank0_residual
                 .as_ref()
-                .unwrap_or(&residual_tensors[0]);
-            self.ranks[0]
-                .extract_rank0_features(rows, feature_exit, &sublayer_taps)
-                .map(Some)
+                .unwrap_or(&residual_tensors[0])
+                .clone();
+            let feature_scope = VramReclaimScope {
+                rank: Some(0),
+                keep_class: Some(class_key),
+                min_reclaim_bytes: 128 << 20,
+            };
+            self.retry_with_vram_reclaim(feature_scope, |this| {
+                this.ranks[0]
+                    .extract_rank0_features(rows, &feature_exit, &sublayer_taps)
+                    .map(Some)
+            })
         } else {
             Ok(None)
         };
@@ -16935,20 +17043,23 @@ impl ShardedMeshExecutor {
             scored,
         };
 
-        for (r_idx, rank) in self.ranks.iter_mut().enumerate() {
-            if let Err(e) = rank.ensure_pipelined_banks(bank_key, split) {
-                let seq_back = self.mesh_state.abort(advance);
-                return Err((seq_back, e));
-            }
-            if rank.bar.is_some() {
-                let adv_bindings = advance.bindings(r_idx);
-                if let Err(e) =
-                    rank.ensure_pipelined_bar_row_class(batch_rows, segments, &adv_bindings)
-                {
-                    let seq_back = self.mesh_state.abort(advance);
-                    return Err((seq_back, e));
+        let pipelined_scope = VramReclaimScope {
+            rank: None,
+            keep_class: None,
+            min_reclaim_bytes: 256 << 20,
+        };
+        if let Err(e) = self.retry_with_vram_reclaim(pipelined_scope, |this| {
+            for (r_idx, rank) in this.ranks.iter_mut().enumerate() {
+                rank.ensure_pipelined_banks(bank_key, split)?;
+                if rank.bar.is_some() {
+                    let adv_bindings = advance.bindings(r_idx);
+                    rank.ensure_pipelined_bar_row_class(batch_rows, segments, &adv_bindings)?;
                 }
             }
+            Ok(())
+        }) {
+            let seq_back = self.mesh_state.abort(advance);
+            return Err((seq_back, e));
         }
         let t1 = Instant::now();
 
@@ -19436,32 +19547,67 @@ fn decode_rank_logits_into(
     Ok((best_val, best_idx))
 }
 
-/// Extract the exact byte demand from a driver allocation refusal message
-/// (`"the driver refused an allocation of <N> bytes"`), or `None` when the
-/// error is not a device allocation refusal.
-fn extract_refused_allocation_bytes(err: &str) -> Option<u64> {
-    const MARKER: &str = "the driver refused an allocation of ";
-    let after = err.split_once(MARKER)?.1;
-    let digits_end = after
-        .find(|c: char| !c.is_ascii_digit())
-        .unwrap_or(after.len());
-    after[..digits_end].parse::<u64>().ok()
+const MAX_VRAM_RECLAIM_ATTEMPTS: usize = 16;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct VramReclaimScope {
+    /// `Some(r)` to reclaim idle caches and streamed bank VRAM on rank `r`
+    /// only (rank-0 drafter, vision, or feature extraction); `None` across
+    /// all ranks.
+    rank: Option<usize>,
+    /// Active row class pinned by an in-progress step (never evicted during
+    /// reclaim).
+    keep_class: Option<ShardedClassKey>,
+    /// Minimum streamed-bank reclaim step on attempt 0.
+    min_reclaim_bytes: u64,
 }
 
-/// Reclaim target for a streamed-bank refusal error: when the error carries a
-/// driver allocation refusal (or OOM/workspace pressure), returns the exact
-/// refused bytes plus a 64 MiB block/fragmentation margin (floored at 128 MiB)
-/// so a single synchronous bank reclaim frees enough whole pool blocks.
-fn streamed_reclaim_need_for_error(err: &str) -> Option<u64> {
+fn escalated_vram_reclaim_need(err: &str, min_reclaim_bytes: u64, attempt: usize) -> Option<u64> {
+    let parsed = streamed_reclaim_need_for_error(err)?;
+    let base = parsed.max(min_reclaim_bytes);
+    Some(base.saturating_mul(1u64 << attempt.min(2)))
+}
+
+/// Extract the exact byte demand from a device allocation refusal or capacity
+/// error message (`"the driver refused an allocation of <N> bytes"` or
+/// `"allocation requires <N> bytes"`), or `None` when the error carries none.
+fn extract_refused_allocation_bytes(err: &str) -> Option<u64> {
+    for marker in [
+        "the driver refused an allocation of ",
+        "allocation requires ",
+    ] {
+        if let Some((_, after)) = err.split_once(marker) {
+            let digits_end = after
+                .find(|c: char| !c.is_ascii_digit())
+                .unwrap_or(after.len());
+            if let Ok(bytes) = after[..digits_end].parse::<u64>() {
+                return Some(bytes);
+            }
+        }
+    }
+    None
+}
+
+/// Single-owner reclaim target for a sharded device allocation refusal or OOM:
+/// when the error carries a driver refusal or capacity byte count, returns the
+/// refused bytes plus a 64 MiB block/fragmentation margin (floored at 128 MiB);
+/// for unquantified VRAM refusal errors returns a 256 MiB step; returns `None`
+/// for non-VRAM errors.
+pub fn streamed_reclaim_need_for_error(err: &str) -> Option<u64> {
     const MARGIN_BYTES: u64 = 64 << 20;
     const MIN_RECLAIM_BYTES: u64 = 128 << 20;
     if let Some(required) = extract_refused_allocation_bytes(err) {
         return Some(required.saturating_add(MARGIN_BYTES).max(MIN_RECLAIM_BYTES));
     }
-    if err.contains("out of memory")
+    if err.contains("the driver refused an allocation")
+        || err.contains("allocation failed:")
+        || err.contains("out of memory")
         || err.contains("allocate grouped split")
         || err.contains("workspace arena")
         || err.contains("allocate output slot")
+        || err.contains("provision sharded drafter head state")
+        || err.contains("sharded vision workspace growth:")
+        || err.contains("sharded vision output growth:")
     {
         return Some(256 << 20);
     }
@@ -27057,6 +27203,10 @@ mod tests {
                     after < before,
                     "rank {r_idx} deferred reserve must drop once graphs are allocated ({after} < {before})"
                 );
+                assert!(
+                    after >= (32 << 20),
+                    "rank {r_idx} must retain non-zero transient step cushion with prefill class cached ({after})"
+                );
             }
             let pre_reclaim_slots: Vec<(u64, u64)> = mesh
                 .ranks
@@ -27067,6 +27217,19 @@ mod tests {
                 })
                 .collect();
             let reclaimed_bytes = mesh.reclaim_under_pressure();
+            let post_reclaim_reserves: Vec<u64> = (0..mesh.ranks.len())
+                .map(|r| mesh.rank_device_growth_reserve(r, mesh.mesh_state.occupied_bytes()))
+                .collect();
+            for (r_idx, (&with_prefill, &after_evict)) in after_graph_reserves
+                .iter()
+                .zip(&post_reclaim_reserves)
+                .enumerate()
+            {
+                assert!(
+                    after_evict >= (64 << 20) && after_evict > with_prefill,
+                    "rank {r_idx} must restore prefill class reserve once non-decode graphs are evicted ({after_evict} > {with_prefill})"
+                );
+            }
             let post_reclaim_slots: Vec<u64> = mesh
                 .ranks
                 .iter()
@@ -29147,6 +29310,51 @@ mod tests {
             streamed_reclaim_need_for_error(split_err),
             Some(128 << 20)
         );
+
+        let output_slot_err = "allocate output slot: the driver refused an allocation of 14680064 bytes: the device has 12713984 of its 12450922496 bytes free";
+        assert_eq!(extract_refused_allocation_bytes(output_slot_err), Some(14_680_064));
+        assert_eq!(
+            streamed_reclaim_need_for_error(output_slot_err),
+            Some(128 << 20)
+        );
+
+        let drafter_err = "provision sharded drafter head state: the driver refused an allocation of 25165824 bytes: the device has 10616832 of its 12450922496 bytes free";
+        assert_eq!(extract_refused_allocation_bytes(drafter_err), Some(25_165_824));
+        assert_eq!(
+            streamed_reclaim_need_for_error(drafter_err),
+            Some(128 << 20)
+        );
+
+        let cap_err = "sharded drafter bind failed: allocation requires 335544320 bytes; 67108864 bytes available";
+        assert_eq!(extract_refused_allocation_bytes(cap_err), Some(335_544_320));
+        assert_eq!(
+            streamed_reclaim_need_for_error(cap_err),
+            Some(335_544_320 + (64 << 20))
+        );
+
+        assert_eq!(
+            streamed_reclaim_need_for_error("provision sharded drafter head state: allocation failed: out of space"),
+            Some(256 << 20)
+        );
+
+        // Escalation doubles reclaim step across consecutive retries up to 4x.
+        assert_eq!(
+            escalated_vram_reclaim_need(output_slot_err, 256 << 20, 0),
+            Some(256 << 20)
+        );
+        assert_eq!(
+            escalated_vram_reclaim_need(output_slot_err, 256 << 20, 1),
+            Some(512 << 20)
+        );
+        assert_eq!(
+            escalated_vram_reclaim_need(output_slot_err, 256 << 20, 2),
+            Some(1024 << 20)
+        );
+        assert_eq!(
+            escalated_vram_reclaim_need(output_slot_err, 256 << 20, 5),
+            Some(1024 << 20)
+        );
+        assert_eq!(escalated_vram_reclaim_need("unrelated error", 256 << 20, 0), None);
 
         assert_eq!(extract_refused_allocation_bytes("unrelated error"), None);
         assert_eq!(streamed_reclaim_need_for_error("unrelated error"), None);
