@@ -19,6 +19,7 @@ export interface UpdateCheck {
 }
 export class HostedUpdateCheckFailed extends Schema.TaggedError<HostedUpdateCheckFailed>()("HostedUpdateCheckFailed", {
   reason: Schema.Literal("request", "network", "response", "publisher"),
+  status: Schema.optional(Schema.Number),
 }) {}
 
 export interface HostedUpdateConnection {
@@ -83,7 +84,11 @@ export const checkHostedUpdate = (options: HostedUpdateConnection & {
     yield* Effect.logWarning("Hosted update check failed: proxy authentication required (HTTP 407)")
     return yield* new HostedUpdateCheckFailed({ reason: "network" })
   }
-  if (response.status !== 200) return yield* new HostedUpdateCheckFailed({ reason: "response" })
+  if (response.status === 401 || response.status === 403) {
+    yield* Effect.logWarning(`Hosted update check was rejected (HTTP ${response.status}): check the system clock (must be within 5 minutes) and VPN/proxy`)
+    return yield* new HostedUpdateCheckFailed({ reason: "response", status: response.status })
+  }
+  if (response.status !== 200) return yield* new HostedUpdateCheckFailed({ reason: "response", status: response.status })
   const bytes = yield* response.stream.pipe(Stream.runFoldEffect({ chunks: [] as Uint8Array[], size: 0 }, (state, chunk) => {
     const size = state.size + chunk.byteLength
     return size > 32 * 1024 ? new HostedUpdateCheckFailed({ reason: "response" })
