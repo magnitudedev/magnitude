@@ -1,12 +1,80 @@
 // attention_rel_bias (contract and portable body in attention.seismic):
 // attention with in-kernel relative-position bias, LSE-fused static/dynamic
 // per-token sinks, and optional output gate.
+//
+// Four launches:
+// - `attention_rel_bias_partial` (128 threads, 4 subgroups): decode / fallback
+//   split-K partial, 1 workgroup per (kv_head, part, row), sharing K/V and
+//   `rel_proj` across G query heads with barrier-free subgroup reductions.
+// - `attention_rel_bias_partial_verify` (64 threads, 2 subgroups): shared-KV
+//   split-K verify for M >= 2, W == 128, 16-bit A, packing up to 32 (row, head)
+//   pairs per workgroup over 32-key tiles via `lib/attention/flash.glsl`.
+// - `attention_rel_bias_merge` (64 threads): combines split-K partials, folds
+//   sinks and applies the output gate.
+// - `attention_rel_bias_prefill` (64 threads, 2 subgroups): 32-row x 32-key
+//   flash prefill for 16-bit A with W <= 128 and W % 16 == 0 (cooperative
+//   matrix WMMA under SEISMIC_HAS_MATRIX, FMA fallback otherwise), plus a
+//   barrier-free 2-subgroup fallback for F32 / wide / non-unit-stride tensors.
 #define KERNEL_A SEISMIC_ELEMENT_A
 #include "lib/core/activation.glsl"
 #include "lib/core/reduce.glsl"
+#include "lib/core/staging.glsl"
+#include "lib/attention/flash.glsl"
 #include <seismic/slab.glsl>
 
-#define REL_BIAS_MAX_REGS ((SEISMIC_CONST_REL_BIAS_MAX_WIDTH + 63) / 64)
+#define REL_BIAS_LOG2E 1.4426950408889634
+#define REL_BIAS_LN2 0.6931471805599453
+#define REL_BIAS_NEG_INF (-1.0 / 0.0)
+#define REL_BIAS_NEG_FINITE (-3.4028234e38)
+#define REL_BIAS_SUB_REGS ((SEISMIC_CONST_REL_BIAS_MAX_WIDTH + 31) / 32)
+#define REL_BIAS_MERGE_REGS ((SEISMIC_CONST_REL_BIAS_MAX_WIDTH + 63) / 64)
+
+// Shared-memory layout for `attention_rel_bias_partial` (128 threads, 4 subgroups).
+// Float offsets into `seismic_shared_f32`:
+//   [0, 64)      : per-subgroup (maximum_log2, denominator) stats
+//   [64, 64+4*W) : per-subgroup output accumulators for one head
+#define PART_SH_STATS_F 0u
+#define PART_SH_ACC_F 64u
+
+// Shared-memory layout for the 64-thread (BM=32, BN=32) flash engine used by
+// `attention_rel_bias_prefill` and `attention_rel_bias_partial_verify`.
+// Total footprint: 26,368 bytes (<= 26,624 B declared, <= 32 KiB floor, 2 WGs/CU on 64 KiB LDS).
+//   [0, 8704)      : KV tile (32 x (W+8) f16, W <= 128) OR RB_lookup (32 x 64 f32 = 8192 B)
+//   [8704, 17408)  : Q tile (32 x (W+8) f16)
+//   [17408, 21504) : flash.glsl per-subgroup scratch (2 x 512 f32)
+//   [21504, 22528) : RQ tile (32 x 16 f16, DR == 16)
+//   [22528, 24576) : RP tile (64 x 16 f16, DR == 16)
+//   [24576, 24832) : RP per-row f16 scale factors (64 f32)
+//   [24832, 26368) : 32-item metadata arrays (12 x 32 u32/f32)
+#define RB_SH_KV_H 0u
+#define RB_SH_KV_F 0u
+#define RB_SH_Q_H 4352u
+#define RB_SH_SCRATCH_F 4352u
+#define RB_SH_RQ_H 10752u
+#define RB_SH_RP_H 11264u
+#define RB_SH_RP_FACT_F 6144u
+#define RB_SH_Q_FACT_F 6208u
+#define RB_SH_RQ_FACT_F 6240u
+#define RB_SH_TOTAL_U 6272u
+#define RB_SH_ORD_U 6304u
+#define RB_SH_LO_U 6336u
+#define RB_SH_HI_U 6368u
+#define RB_SH_DOFF_U 6400u
+#define RB_SH_MAX2_F 6432u
+#define RB_SH_DENOM_F 6464u
+
+uint64_t rel_bias_split_parts() {
+    const uint64_t base = uint64_t(SEISMIC_CONST_REL_BIAS_PARTS);
+    return base;
+}
+
+bool rel_bias_unit_stride() {
+    return SEISMIC_QUERY_STRIDE_2 == 1ul
+        && SEISMIC_HISTORY_KEY_STRIDE_2 == 1ul
+        && SEISMIC_HISTORY_VALUE_STRIDE_2 == 1ul
+        && SEISMIC_KEY_STRIDE_2 == 1ul
+        && SEISMIC_VALUE_STRIDE_2 == 1ul;
+}
 
 float rel_bias_gated(float attended, float g, int gate_function) {
     if (gate_function != 0)
@@ -32,7 +100,7 @@ int rel_bias_total_keys(uint64_t row, uint64_t R) {
     return total;
 }
 
-void rel_bias_append_kv(uint64_t row, uint64_t kv_head, uint64_t W, uint tid) {
+void rel_bias_append_kv(uint64_t row, uint64_t kv_head, uint64_t W, uint tid, uint group_size) {
     const int dest = element_i32_index(SEISMIC_PTR(SEISMIC_BUFFER_DESTINATIONS), row * SEISMIC_DESTINATIONS_STRIDE_0);
     if (dest < 0)
         return;
@@ -43,194 +111,535 @@ void rel_bias_append_kv(uint64_t row, uint64_t kv_head, uint64_t W, uint tid) {
     const uint64_t val_buf = SEISMIC_PTR(SEISMIC_BUFFER_VALUE);
     const uint64_t k_base = row * SEISMIC_KEY_STRIDE_0 + kv_head * SEISMIC_KEY_STRIDE_1;
     const uint64_t v_base = row * SEISMIC_VALUE_STRIDE_0 + kv_head * SEISMIC_VALUE_STRIDE_1;
-    for (int r_i = 0; r_i < REL_BIAS_MAX_REGS; ++r_i) {
-        const uint64_t c = uint64_t(tid) + uint64_t(r_i) * 64ul;
-        if (c < W) {
-            out_put(hk, kv_head * SEISMIC_HISTORY_KEY_STRIDE_1 + c * SEISMIC_HISTORY_KEY_STRIDE_2,
+    const uint64_t hk_base = kv_head * SEISMIC_HISTORY_KEY_STRIDE_1;
+    const uint64_t hv_base = kv_head * SEISMIC_HISTORY_VALUE_STRIDE_1;
+    const uint W_u = uint(W);
+    const uint rounds = (W_u + group_size - 1u) / group_size;
+    for (uint iter = 0u; iter < rounds; ++iter) {
+        const uint c_u = tid + iter * group_size;
+        if (c_u < W_u) {
+            const uint64_t c = uint64_t(c_u);
+            out_put(hk, hk_base + c * SEISMIC_HISTORY_KEY_STRIDE_2,
                 element_at(ACTIVATION_A, key_buf, k_base + c * SEISMIC_KEY_STRIDE_2));
-            out_put(hv, kv_head * SEISMIC_HISTORY_VALUE_STRIDE_1 + c * SEISMIC_HISTORY_VALUE_STRIDE_2,
+            out_put(hv, hv_base + c * SEISMIC_HISTORY_VALUE_STRIDE_2,
                 element_at(ACTIVATION_A, val_buf, v_base + c * SEISMIC_VALUE_STRIDE_2));
         }
     }
 }
 
-void rel_bias_scan(
-    in float q_reg[REL_BIAS_MAX_REGS],
-    inout float acc[REL_BIAS_MAX_REGS],
-    inout float maximum,
-    inout float denominator,
-    uint64_t row, uint64_t q_head, uint64_t kv_head,
-    uint64_t W, uint64_t R, uint64_t EXT, uint64_t DR, uint64_t RE,
-    int total_keys, int lo_k, int hi_k, float scale, uint tid) {
+float rel_bias_vec4_dot(vec4 a, vec4 b) {
+    float s = seismic_fma_rn(a.x, b.x, 0.0);
+    s = seismic_fma_rn(a.y, b.y, s);
+    s = seismic_fma_rn(a.z, b.z, s);
+    s = seismic_fma_rn(a.w, b.w, s);
+    return s;
+}
+
+vec4 rel_bias_vec4_fma(float p, vec4 v, vec4 acc, float carry) {
+    return vec4(
+        seismic_fma_rn(p, v.x, acc.x * carry),
+        seismic_fma_rn(p, v.y, acc.y * carry),
+        seismic_fma_rn(p, v.z, acc.z * carry),
+        seismic_fma_rn(p, v.w, acc.w * carry));
+}
+
+// ---------------------------------------------------------------------------
+// Decode / generic split-K partial (`attention_rel_bias_partial`):
+// 1 workgroup per (kv_head, part, row), 128 threads = 4 subgroups.
+// Shares K/V and `rel_proj` across G query heads with zero barriers in the
+// key loop.
+
+void rel_bias_partial_128_fast(
+    uint64_t row, uint64_t kv_head, uint64_t part, uint64_t parts,
+    uint G_u, uint64_t R, uint64_t EXT, uint64_t DR, uint64_t RE,
+    int total_keys, int lo_k, int hi_k, float scale) {
+    const uint tid = SEISMIC_THREAD;
+    const uint sg = SEISMIC_SUBGROUP;
+    const uint lane = SEISMIC_LANE;
     const uint slab_rows = uint(SEISMIC_PARAM_SLAB_ROWS);
+    const uint DR_u = uint(DR);
     const uint64_t visible = SEISMIC_PTR(SEISMIC_BUFFER_VISIBLE);
     const uint64_t fresh = SEISMIC_PTR(SEISMIC_BUFFER_FRESH);
+    const uint64_t query_buf = SEISMIC_PTR(SEISMIC_BUFFER_QUERY);
     const uint64_t key_buf = SEISMIC_PTR(SEISMIC_BUFFER_KEY);
     const uint64_t val_buf = SEISMIC_PTR(SEISMIC_BUFFER_VALUE);
     const uint64_t rb_buf = SEISMIC_PTR(SEISMIC_BUFFER_REL_BIAS);
     const uint64_t rq_buf = SEISMIC_PTR(SEISMIC_BUFFER_REL_QUERY);
     const uint64_t rp_buf = SEISMIC_PTR(SEISMIC_BUFFER_REL_PROJ);
-    const uint64_t rb_base = row * SEISMIC_REL_BIAS_STRIDE_0 + q_head * SEISMIC_REL_BIAS_STRIDE_1;
-    const uint64_t rq_base = row * SEISMIC_REL_QUERY_STRIDE_0 + q_head * SEISMIC_REL_QUERY_STRIDE_1;
-    int ordinal = 0;
+    const uint64_t partials_out = SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_PARTIALS);
+    const uint64_t stats_out = SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_STATISTICS);
+    const Stored q_view = stored_at_buffer(ACTIVATION_A, query_buf);
+    const Stored k_view = stored_at_buffer(ACTIVATION_A, key_buf);
+    const Stored v_view = stored_at_buffer(ACTIVATION_A, val_buf);
+    const uint64_t c4 = uint64_t(lane) * 4ul;
 
-    for (uint64_t span = 0ul; span < R; ++span) {
-        const uint64_t sbase = row * SEISMIC_VISIBLE_STRIDE_0 + span * SEISMIC_VISIBLE_STRIDE_1;
-        const int lo = element_i32_index(visible, sbase);
-        const int hi = element_i32_index(visible, sbase + SEISMIC_VISIBLE_STRIDE_2);
-        if (hi <= lo || lo < 0)
-            continue;
-        const int span_len = hi - lo;
-        const int start = max(0, lo_k - ordinal);
-        const int end = min(span_len, hi_k - ordinal);
-        for (int idx = start; idx < end; ++idx) {
-            const uint tok = uint(lo + idx);
-            const Out hk = slab_out_row(SEISMIC_OUT_HISTORY_KEY, tok, slab_rows, SEISMIC_HISTORY_KEY_STRIDE_0);
-            const Out hv = slab_out_row(SEISMIC_OUT_HISTORY_VALUE, tok, slab_rows, SEISMIC_HISTORY_VALUE_STRIDE_0);
-            float dot = 0.0;
-            for (int r_i = 0; r_i < REL_BIAS_MAX_REGS; ++r_i) {
-                const uint64_t c = uint64_t(tid) + uint64_t(r_i) * 64ul;
-                if (c < W) {
-                    const float kv = out_at(hk, kv_head * SEISMIC_HISTORY_KEY_STRIDE_1 + c * SEISMIC_HISTORY_KEY_STRIDE_2);
-                    dot = seismic_fma_rn(q_reg[r_i], kv, dot);
-                }
+    for (uint h_base = 0u; h_base < G_u; h_base += 4u) {
+        const uint g_cnt = min(4u, G_u - h_base);
+        vec4 q_vec[4];
+        vec4 acc[4];
+        float m2[4];
+        float den[4];
+        float rq_r[4];
+        uint64_t rq_bases[4];
+        uint64_t rb_bases[4];
+
+        [[unroll]] for (uint h = 0u; h < 4u; ++h) {
+            acc[h] = vec4(0.0);
+            m2[h] = REL_BIAS_NEG_INF;
+            den[h] = 0.0;
+            rq_r[h] = 0.0;
+            if (h < g_cnt) {
+                const uint64_t qh = kv_head * uint64_t(G_u) + uint64_t(h_base + h);
+                const uint64_t q_base = row * SEISMIC_QUERY_STRIDE_0 + qh * SEISMIC_QUERY_STRIDE_1;
+                q_vec[h] = stored_load4(q_view, q_base + c4);
+                rq_bases[h] = row * SEISMIC_REL_QUERY_STRIDE_0 + qh * SEISMIC_REL_QUERY_STRIDE_1;
+                rb_bases[h] = row * SEISMIC_REL_BIAS_STRIDE_0 + qh * SEISMIC_REL_BIAS_STRIDE_1;
+                if (DR_u > 0u && DR_u <= 32u && lane < DR_u)
+                    rq_r[h] = element_at(ACTIVATION_A, rq_buf, rq_bases[h] + uint64_t(lane) * SEISMIC_REL_QUERY_STRIDE_2);
+            } else {
+                q_vec[h] = vec4(0.0);
+                rq_bases[h] = 0ul;
+                rb_bases[h] = 0ul;
             }
-            float score = reduce_group_sum(dot, 0u) * scale;
-            const int d = (total_keys - 1) - (ordinal + idx);
-            if (DR > 0ul) {
-                if (d >= 0 && uint64_t(d) < RE) {
-                    const uint64_t rp_base = uint64_t(d) * SEISMIC_REL_PROJ_STRIDE_0;
-                    float rb = 0.0;
-                    for (uint64_t k = 0ul; k < DR; ++k) {
-                        const float rv = element_at(ACTIVATION_A, rq_buf, rq_base + k * SEISMIC_REL_QUERY_STRIDE_2);
-                        const float pv = element_at(ACTIVATION_A, rp_buf, rp_base + k * SEISMIC_REL_PROJ_STRIDE_1);
-                        rb = seismic_fma_rn(rv, pv, rb);
-                    }
-                    score += rb;
-                }
-            } else if (EXT > 0ul && d >= 0 && uint64_t(d) < EXT) {
-                score += element_f32_at(rb_buf + (rb_base + uint64_t(d) * SEISMIC_REL_BIAS_STRIDE_2) * 4ul);
-            }
-            const float next = max(maximum, score);
-            const float p = exp(score - next);
-            const float carry = exp(maximum - next);
-            denominator = seismic_fma_rn(denominator, carry, p);
-            for (int r_i = 0; r_i < REL_BIAS_MAX_REGS; ++r_i) {
-                const uint64_t c = uint64_t(tid) + uint64_t(r_i) * 64ul;
-                if (c < W) {
-                    const float vv = out_at(hv, kv_head * SEISMIC_HISTORY_VALUE_STRIDE_1 + c * SEISMIC_HISTORY_VALUE_STRIDE_2);
-                    acc[r_i] = seismic_fma_rn(p, vv, acc[r_i] * carry);
-                }
-            }
-            maximum = next;
         }
-        ordinal += span_len;
-    }
 
-    const int flo = element_i32_index(fresh, row * SEISMIC_FRESH_STRIDE_0);
-    const int fhi = element_i32_index(fresh, row * SEISMIC_FRESH_STRIDE_0 + SEISMIC_FRESH_STRIDE_1);
-    if (fhi > flo && flo >= 0) {
-        const int span_len = fhi - flo;
-        const int start = max(0, lo_k - ordinal);
-        const int end = min(span_len, hi_k - ordinal);
-        for (int idx = start; idx < end; ++idx) {
-            const uint64_t tok = uint64_t(flo + idx);
-            if (tok >= SEISMIC_DIM_M)
-                continue;
-            const uint64_t k_base = tok * SEISMIC_KEY_STRIDE_0 + kv_head * SEISMIC_KEY_STRIDE_1;
-            const uint64_t v_base = tok * SEISMIC_VALUE_STRIDE_0 + kv_head * SEISMIC_VALUE_STRIDE_1;
-            float dot = 0.0;
-            for (int r_i = 0; r_i < REL_BIAS_MAX_REGS; ++r_i) {
-                const uint64_t c = uint64_t(tid) + uint64_t(r_i) * 64ul;
-                if (c < W) {
-                    const float kv = element_at(ACTIVATION_A, key_buf, k_base + c * SEISMIC_KEY_STRIDE_2);
-                    dot = seismic_fma_rn(q_reg[r_i], kv, dot);
+        if (lo_k < hi_k) {
+            int ordinal = 0;
+            for (uint64_t span = 0ul; span <= R; ++span) {
+                const bool is_fresh = (span == R);
+                int lo, hi;
+                if (!is_fresh) {
+                    const uint64_t sbase = row * SEISMIC_VISIBLE_STRIDE_0 + span * SEISMIC_VISIBLE_STRIDE_1;
+                    lo = element_i32_index(visible, sbase);
+                    hi = element_i32_index(visible, sbase + SEISMIC_VISIBLE_STRIDE_2);
+                } else {
+                    lo = element_i32_index(fresh, row * SEISMIC_FRESH_STRIDE_0);
+                    hi = element_i32_index(fresh, row * SEISMIC_FRESH_STRIDE_0 + SEISMIC_FRESH_STRIDE_1);
                 }
-            }
-            float score = reduce_group_sum(dot, 0u) * scale;
-            const int d = (total_keys - 1) - (ordinal + idx);
-            if (DR > 0ul) {
-                if (d >= 0 && uint64_t(d) < RE) {
-                    const uint64_t rp_base = uint64_t(d) * SEISMIC_REL_PROJ_STRIDE_0;
-                    float rb = 0.0;
-                    for (uint64_t k = 0ul; k < DR; ++k) {
-                        const float rv = element_at(ACTIVATION_A, rq_buf, rq_base + k * SEISMIC_REL_QUERY_STRIDE_2);
-                        const float pv = element_at(ACTIVATION_A, rp_buf, rp_base + k * SEISMIC_REL_PROJ_STRIDE_1);
-                        rb = seismic_fma_rn(rv, pv, rb);
+                if (hi <= lo || lo < 0)
+                    continue;
+                const int span_len = hi - lo;
+                const int start = max(0, lo_k - ordinal);
+                const int end = min(span_len, hi_k - ordinal);
+                if (start < end) {
+                    const uint sp_iters = (uint(end - start) + 3u) >> 2u;
+                    for (uint step = 0u; step < sp_iters; ++step) {
+                        const int idx = start + int(step * 4u + sg);
+                        bool valid = (idx < end);
+                        vec4 kv_v = vec4(0.0);
+                        vec4 vv_v = vec4(0.0);
+                        if (!is_fresh) {
+                            if (valid) {
+                                const uint tok = uint(lo + idx);
+                                const Out hk = slab_out_row(SEISMIC_OUT_HISTORY_KEY, tok, slab_rows, SEISMIC_HISTORY_KEY_STRIDE_0);
+                                const Out hv = slab_out_row(SEISMIC_OUT_HISTORY_VALUE, tok, slab_rows, SEISMIC_HISTORY_VALUE_STRIDE_0);
+                                kv_v = stored_load4(out_stored(hk, kv_head * SEISMIC_HISTORY_KEY_STRIDE_1), c4);
+                                vv_v = stored_load4(out_stored(hv, kv_head * SEISMIC_HISTORY_VALUE_STRIDE_1), c4);
+                            }
+                        } else {
+                            const uint64_t tok = uint64_t(lo + idx);
+                            valid = valid && (tok < SEISMIC_DIM_M);
+                            if (valid) {
+                                kv_v = stored_load4(k_view, tok * SEISMIC_KEY_STRIDE_0 + kv_head * SEISMIC_KEY_STRIDE_1 + c4);
+                                vv_v = stored_load4(v_view, tok * SEISMIC_VALUE_STRIDE_0 + kv_head * SEISMIC_VALUE_STRIDE_1 + c4);
+                            }
+                        }
+
+                        float dots[4];
+                        [[unroll]] for (uint h = 0u; h < 4u; ++h) {
+                            if (h < g_cnt)
+                                dots[h] = seismic_subgroup_sum_f32(rel_bias_vec4_dot(q_vec[h], kv_v));
+                            else
+                                dots[h] = 0.0;
+                        }
+
+                        float rbs[4] = float[4](0.0, 0.0, 0.0, 0.0);
+                        const int d = (total_keys - 1) - (ordinal + idx);
+                        if (DR_u > 0u) {
+                            const bool in_re = valid && d >= 0 && uint64_t(d) < RE;
+                            if (DR_u <= 32u) {
+                                const float rp_v = (in_re && lane < DR_u)
+                                    ? element_at(ACTIVATION_A, rp_buf,
+                                        uint64_t(d) * SEISMIC_REL_PROJ_STRIDE_0 + uint64_t(lane) * SEISMIC_REL_PROJ_STRIDE_1)
+                                    : 0.0;
+                                [[unroll]] for (uint h = 0u; h < 4u; ++h) {
+                                    if (h < g_cnt)
+                                        rbs[h] = seismic_subgroup_sum_f32(rq_r[h] * rp_v);
+                                }
+                            } else {
+                                float acc_rb[4] = float[4](0.0, 0.0, 0.0, 0.0);
+                                for (uint k0 = 0u; k0 < DR_u; k0 += 32u) {
+                                    const uint k = k0 + lane;
+                                    const bool in_k = in_re && (k < DR_u);
+                                    const float rp_v = in_k
+                                        ? element_at(ACTIVATION_A, rp_buf,
+                                            uint64_t(d) * SEISMIC_REL_PROJ_STRIDE_0 + uint64_t(k) * SEISMIC_REL_PROJ_STRIDE_1)
+                                        : 0.0;
+                                    [[unroll]] for (uint h = 0u; h < 4u; ++h) {
+                                        if (h < g_cnt && in_k) {
+                                            const float rq_v = element_at(ACTIVATION_A, rq_buf,
+                                                rq_bases[h] + uint64_t(k) * SEISMIC_REL_QUERY_STRIDE_2);
+                                            acc_rb[h] = seismic_fma_rn(rq_v, rp_v, acc_rb[h]);
+                                        }
+                                    }
+                                }
+                                [[unroll]] for (uint h = 0u; h < 4u; ++h) {
+                                    if (h < g_cnt)
+                                        rbs[h] = seismic_subgroup_sum_f32(acc_rb[h]);
+                                }
+                            }
+                        } else if (EXT > 0ul && valid && d >= 0 && uint64_t(d) < EXT) {
+                            [[unroll]] for (uint h = 0u; h < 4u; ++h) {
+                                if (h < g_cnt) {
+                                    rbs[h] = element_f32_at(rb_buf
+                                        + (rb_bases[h] + uint64_t(d) * SEISMIC_REL_BIAS_STRIDE_2) * 4ul);
+                                }
+                            }
+                        }
+
+                        if (valid) {
+                            [[unroll]] for (uint h = 0u; h < 4u; ++h) {
+                                if (h < g_cnt) {
+                                    const float score2 = (dots[h] * scale + rbs[h]) * REL_BIAS_LOG2E;
+                                    const float next = max(m2[h], score2);
+                                    const bool seen = next > REL_BIAS_NEG_FINITE;
+                                    const float carry = seen ? exp2(m2[h] - next) : 1.0;
+                                    const float p = seen ? exp2(score2 - next) : 0.0;
+                                    den[h] = seismic_fma_rn(den[h], carry, p);
+                                    acc[h] = rel_bias_vec4_fma(p, vv_v, acc[h], carry);
+                                    m2[h] = next;
+                                }
+                            }
+                        }
                     }
-                    score += rb;
                 }
-            } else if (EXT > 0ul && d >= 0 && uint64_t(d) < EXT) {
-                score += element_f32_at(rb_buf + (rb_base + uint64_t(d) * SEISMIC_REL_BIAS_STRIDE_2) * 4ul);
+                ordinal += span_len;
             }
-            const float next = max(maximum, score);
-            const float p = exp(score - next);
-            const float carry = exp(maximum - next);
-            denominator = seismic_fma_rn(denominator, carry, p);
-            for (int r_i = 0; r_i < REL_BIAS_MAX_REGS; ++r_i) {
-                const uint64_t c = uint64_t(tid) + uint64_t(r_i) * 64ul;
-                if (c < W) {
-                    const float vv = element_at(ACTIVATION_A, val_buf, v_base + c * SEISMIC_VALUE_STRIDE_2);
-                    acc[r_i] = seismic_fma_rn(p, vv, acc[r_i] * carry);
+        }
+
+        // Merge the 4 subgroups for each head in this chunk.
+        for (uint h = 0u; h < g_cnt; ++h) {
+            barrier();
+            if (lane == 0u) {
+                seismic_shared_f32[PART_SH_STATS_F + sg * 2u] = m2[h];
+                seismic_shared_f32[PART_SH_STATS_F + sg * 2u + 1u] = den[h];
+            }
+            const uint base = PART_SH_ACC_F + sg * 128u + lane * 4u;
+            seismic_shared_f32[base + 0u] = acc[h].x;
+            seismic_shared_f32[base + 1u] = acc[h].y;
+            seismic_shared_f32[base + 2u] = acc[h].z;
+            seismic_shared_f32[base + 3u] = acc[h].w;
+            barrier();
+
+            const float ms0 = seismic_shared_f32[PART_SH_STATS_F + 0u];
+            const float ds0 = seismic_shared_f32[PART_SH_STATS_F + 1u];
+            const float ms1 = seismic_shared_f32[PART_SH_STATS_F + 2u];
+            const float ds1 = seismic_shared_f32[PART_SH_STATS_F + 3u];
+            const float ms2 = seismic_shared_f32[PART_SH_STATS_F + 4u];
+            const float ds2 = seismic_shared_f32[PART_SH_STATS_F + 5u];
+            const float ms3 = seismic_shared_f32[PART_SH_STATS_F + 6u];
+            const float ds3 = seismic_shared_f32[PART_SH_STATS_F + 7u];
+            const float om = max(max(ms0, ms1), max(ms2, ms3));
+            const float w0 = ds0 > 0.0 ? exp2(ms0 - om) : 0.0;
+            const float w1 = ds1 > 0.0 ? exp2(ms1 - om) : 0.0;
+            const float w2 = ds2 > 0.0 ? exp2(ms2 - om) : 0.0;
+            const float w3 = ds3 > 0.0 ? exp2(ms3 - om) : 0.0;
+            const float od = seismic_fma_rn(ds3, w3, seismic_fma_rn(ds2, w2, seismic_fma_rn(ds1, w1, ds0 * w0)));
+
+            const uint64_t qh = kv_head * uint64_t(G_u) + uint64_t(h_base + h);
+            const uint64_t slot = (row * (SEISMIC_DIM_KV * uint64_t(G_u)) + qh) * parts + part;
+            if (tid == 0u) {
+                element_put(ELEMENT_F32, stats_out, slot * 2ul, om > REL_BIAS_NEG_FINITE ? om * REL_BIAS_LN2 : REL_BIAS_NEG_INF);
+                element_put(ELEMENT_F32, stats_out, slot * 2ul + 1ul, od);
+            }
+            float merged = seismic_shared_f32[PART_SH_ACC_F + 0u * 128u + tid] * w0;
+            merged = seismic_fma_rn(seismic_shared_f32[PART_SH_ACC_F + 1u * 128u + tid], w1, merged);
+            merged = seismic_fma_rn(seismic_shared_f32[PART_SH_ACC_F + 2u * 128u + tid], w2, merged);
+            merged = seismic_fma_rn(seismic_shared_f32[PART_SH_ACC_F + 3u * 128u + tid], w3, merged);
+            element_put(ELEMENT_F32, partials_out, slot * 128ul + uint64_t(tid), merged);
+        }
+    }
+}
+
+void rel_bias_partial_generic(
+    uint64_t row, uint64_t kv_head, uint64_t part, uint64_t parts,
+    uint G_u, uint64_t W, uint64_t R, uint64_t EXT, uint64_t DR, uint64_t RE,
+    int total_keys, int lo_k, int hi_k, float scale) {
+    const uint tid = SEISMIC_THREAD;
+    const uint sg = SEISMIC_SUBGROUP;
+    const uint lane = SEISMIC_LANE;
+    const uint slab_rows = uint(SEISMIC_PARAM_SLAB_ROWS);
+    const uint DR_u = uint(DR);
+    const uint W_u = uint(W);
+    const uint64_t visible = SEISMIC_PTR(SEISMIC_BUFFER_VISIBLE);
+    const uint64_t fresh = SEISMIC_PTR(SEISMIC_BUFFER_FRESH);
+    const uint64_t query_buf = SEISMIC_PTR(SEISMIC_BUFFER_QUERY);
+    const uint64_t key_buf = SEISMIC_PTR(SEISMIC_BUFFER_KEY);
+    const uint64_t val_buf = SEISMIC_PTR(SEISMIC_BUFFER_VALUE);
+    const uint64_t rb_buf = SEISMIC_PTR(SEISMIC_BUFFER_REL_BIAS);
+    const uint64_t rq_buf = SEISMIC_PTR(SEISMIC_BUFFER_REL_QUERY);
+    const uint64_t rp_buf = SEISMIC_PTR(SEISMIC_BUFFER_REL_PROJ);
+    const uint64_t partials_out = SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_PARTIALS);
+    const uint64_t stats_out = SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_STATISTICS);
+
+    for (uint h_base = 0u; h_base < G_u; h_base += 2u) {
+        const uint g_cnt = min(2u, G_u - h_base);
+        float q_reg[2][REL_BIAS_SUB_REGS];
+        float acc[2][REL_BIAS_SUB_REGS];
+        float m2[2] = float[2](REL_BIAS_NEG_INF, REL_BIAS_NEG_INF);
+        float den[2] = float[2](0.0, 0.0);
+        float rq_r[2] = float[2](0.0, 0.0);
+        uint64_t rq_bases[2] = uint64_t[2](0ul, 0ul);
+        uint64_t rb_bases[2] = uint64_t[2](0ul, 0ul);
+
+        [[unroll]] for (uint h = 0u; h < 2u; ++h) {
+            if (h < g_cnt) {
+                const uint64_t qh = kv_head * uint64_t(G_u) + uint64_t(h_base + h);
+                const uint64_t q_base = row * SEISMIC_QUERY_STRIDE_0 + qh * SEISMIC_QUERY_STRIDE_1;
+                rq_bases[h] = row * SEISMIC_REL_QUERY_STRIDE_0 + qh * SEISMIC_REL_QUERY_STRIDE_1;
+                rb_bases[h] = row * SEISMIC_REL_BIAS_STRIDE_0 + qh * SEISMIC_REL_BIAS_STRIDE_1;
+                if (DR_u > 0u && DR_u <= 32u && lane < DR_u)
+                    rq_r[h] = element_at(ACTIVATION_A, rq_buf, rq_bases[h] + uint64_t(lane) * SEISMIC_REL_QUERY_STRIDE_2);
+                for (int r_i = 0; r_i < REL_BIAS_SUB_REGS; ++r_i) {
+                    const uint64_t c = uint64_t(lane) + uint64_t(r_i) * 32ul;
+                    q_reg[h][r_i] = c < W ? element_at(ACTIVATION_A, query_buf, q_base + c * SEISMIC_QUERY_STRIDE_2) : 0.0;
+                    acc[h][r_i] = 0.0;
+                }
+            } else {
+                for (int r_i = 0; r_i < REL_BIAS_SUB_REGS; ++r_i) {
+                    q_reg[h][r_i] = 0.0;
+                    acc[h][r_i] = 0.0;
                 }
             }
-            maximum = next;
+        }
+
+        if (lo_k < hi_k) {
+            int ordinal = 0;
+            for (uint64_t span = 0ul; span <= R; ++span) {
+                const bool is_fresh = (span == R);
+                int lo, hi;
+                if (!is_fresh) {
+                    const uint64_t sbase = row * SEISMIC_VISIBLE_STRIDE_0 + span * SEISMIC_VISIBLE_STRIDE_1;
+                    lo = element_i32_index(visible, sbase);
+                    hi = element_i32_index(visible, sbase + SEISMIC_VISIBLE_STRIDE_2);
+                } else {
+                    lo = element_i32_index(fresh, row * SEISMIC_FRESH_STRIDE_0);
+                    hi = element_i32_index(fresh, row * SEISMIC_FRESH_STRIDE_0 + SEISMIC_FRESH_STRIDE_1);
+                }
+                if (hi <= lo || lo < 0)
+                    continue;
+                const int span_len = hi - lo;
+                const int start = max(0, lo_k - ordinal);
+                const int end = min(span_len, hi_k - ordinal);
+                if (start < end) {
+                    const uint sp_iters = (uint(end - start) + 3u) >> 2u;
+                    for (uint step = 0u; step < sp_iters; ++step) {
+                        const int idx = start + int(step * 4u + sg);
+                        bool valid = (idx < end);
+                        float kv_r[REL_BIAS_SUB_REGS];
+                        float vv_r[REL_BIAS_SUB_REGS];
+                        for (int r_i = 0; r_i < REL_BIAS_SUB_REGS; ++r_i) {
+                            kv_r[r_i] = 0.0;
+                            vv_r[r_i] = 0.0;
+                        }
+                        if (!is_fresh) {
+                            if (valid) {
+                                const uint tok = uint(lo + idx);
+                                const Out hk = slab_out_row(SEISMIC_OUT_HISTORY_KEY, tok, slab_rows, SEISMIC_HISTORY_KEY_STRIDE_0);
+                                const Out hv = slab_out_row(SEISMIC_OUT_HISTORY_VALUE, tok, slab_rows, SEISMIC_HISTORY_VALUE_STRIDE_0);
+                                const uint64_t hk_b = kv_head * SEISMIC_HISTORY_KEY_STRIDE_1;
+                                const uint64_t hv_b = kv_head * SEISMIC_HISTORY_VALUE_STRIDE_1;
+                                for (int r_i = 0; r_i < REL_BIAS_SUB_REGS; ++r_i) {
+                                    const uint64_t c = uint64_t(lane) + uint64_t(r_i) * 32ul;
+                                    if (c < W) {
+                                        kv_r[r_i] = out_at(hk, hk_b + c * SEISMIC_HISTORY_KEY_STRIDE_2);
+                                        vv_r[r_i] = out_at(hv, hv_b + c * SEISMIC_HISTORY_VALUE_STRIDE_2);
+                                    }
+                                }
+                            }
+                        } else {
+                            const uint64_t tok = uint64_t(lo + idx);
+                            valid = valid && (tok < SEISMIC_DIM_M);
+                            if (valid) {
+                                const uint64_t k_base = tok * SEISMIC_KEY_STRIDE_0 + kv_head * SEISMIC_KEY_STRIDE_1;
+                                const uint64_t v_base = tok * SEISMIC_VALUE_STRIDE_0 + kv_head * SEISMIC_VALUE_STRIDE_1;
+                                for (int r_i = 0; r_i < REL_BIAS_SUB_REGS; ++r_i) {
+                                    const uint64_t c = uint64_t(lane) + uint64_t(r_i) * 32ul;
+                                    if (c < W) {
+                                        kv_r[r_i] = element_at(ACTIVATION_A, key_buf, k_base + c * SEISMIC_KEY_STRIDE_2);
+                                        vv_r[r_i] = element_at(ACTIVATION_A, val_buf, v_base + c * SEISMIC_VALUE_STRIDE_2);
+                                    }
+                                }
+                            }
+                        }
+
+                        float dots[2] = float[2](0.0, 0.0);
+                        [[unroll]] for (uint h = 0u; h < 2u; ++h) {
+                            if (h < g_cnt) {
+                                float dsum = 0.0;
+                                for (int r_i = 0; r_i < REL_BIAS_SUB_REGS; ++r_i)
+                                    dsum = seismic_fma_rn(q_reg[h][r_i], kv_r[r_i], dsum);
+                                dots[h] = seismic_subgroup_sum_f32(dsum);
+                            }
+                        }
+
+                        float rbs[2] = float[2](0.0, 0.0);
+                        const int d = (total_keys - 1) - (ordinal + idx);
+                        if (DR_u > 0u) {
+                            const bool in_re = valid && d >= 0 && uint64_t(d) < RE;
+                            if (DR_u <= 32u) {
+                                const float rp_v = (in_re && lane < DR_u)
+                                    ? element_at(ACTIVATION_A, rp_buf,
+                                        uint64_t(d) * SEISMIC_REL_PROJ_STRIDE_0 + uint64_t(lane) * SEISMIC_REL_PROJ_STRIDE_1)
+                                    : 0.0;
+                                [[unroll]] for (uint h = 0u; h < 2u; ++h) {
+                                    if (h < g_cnt)
+                                        rbs[h] = seismic_subgroup_sum_f32(rq_r[h] * rp_v);
+                                }
+                            } else {
+                                float acc_rb[2] = float[2](0.0, 0.0);
+                                for (uint k0 = 0u; k0 < DR_u; k0 += 32u) {
+                                    const uint k = k0 + lane;
+                                    const bool in_k = in_re && (k < DR_u);
+                                    const float rp_v = in_k
+                                        ? element_at(ACTIVATION_A, rp_buf,
+                                            uint64_t(d) * SEISMIC_REL_PROJ_STRIDE_0 + uint64_t(k) * SEISMIC_REL_PROJ_STRIDE_1)
+                                        : 0.0;
+                                    [[unroll]] for (uint h = 0u; h < 2u; ++h) {
+                                        if (h < g_cnt && in_k) {
+                                            const float rq_v = element_at(ACTIVATION_A, rq_buf,
+                                                rq_bases[h] + uint64_t(k) * SEISMIC_REL_QUERY_STRIDE_2);
+                                            acc_rb[h] = seismic_fma_rn(rq_v, rp_v, acc_rb[h]);
+                                        }
+                                    }
+                                }
+                                [[unroll]] for (uint h = 0u; h < 2u; ++h) {
+                                    if (h < g_cnt)
+                                        rbs[h] = seismic_subgroup_sum_f32(acc_rb[h]);
+                                }
+                            }
+                        } else if (EXT > 0ul && valid && d >= 0 && uint64_t(d) < EXT) {
+                            [[unroll]] for (uint h = 0u; h < 2u; ++h) {
+                                if (h < g_cnt)
+                                    rbs[h] = element_f32_at(rb_buf
+                                        + (rb_bases[h] + uint64_t(d) * SEISMIC_REL_BIAS_STRIDE_2) * 4ul);
+                            }
+                        }
+
+                        if (valid) {
+                            [[unroll]] for (uint h = 0u; h < 2u; ++h) {
+                                if (h < g_cnt) {
+                                    const float score2 = (dots[h] * scale + rbs[h]) * REL_BIAS_LOG2E;
+                                    const float next = max(m2[h], score2);
+                                    const bool seen = next > REL_BIAS_NEG_FINITE;
+                                    const float carry = seen ? exp2(m2[h] - next) : 1.0;
+                                    const float p = seen ? exp2(score2 - next) : 0.0;
+                                    den[h] = seismic_fma_rn(den[h], carry, p);
+                                    for (int r_i = 0; r_i < REL_BIAS_SUB_REGS; ++r_i)
+                                        acc[h][r_i] = seismic_fma_rn(p, vv_r[r_i], acc[h][r_i] * carry);
+                                    m2[h] = next;
+                                }
+                            }
+                        }
+                    }
+                }
+                ordinal += span_len;
+            }
+        }
+
+        for (uint h = 0u; h < g_cnt; ++h) {
+            barrier();
+            if (lane == 0u) {
+                seismic_shared_f32[PART_SH_STATS_F + sg * 2u] = m2[h];
+                seismic_shared_f32[PART_SH_STATS_F + sg * 2u + 1u] = den[h];
+            }
+            for (int r_i = 0; r_i < REL_BIAS_SUB_REGS; ++r_i) {
+                const uint c = lane + uint(r_i) * 32u;
+                if (c < W_u)
+                    seismic_shared_f32[PART_SH_ACC_F + sg * W_u + c] = acc[h][r_i];
+            }
+            barrier();
+
+            const float ms0 = seismic_shared_f32[PART_SH_STATS_F + 0u];
+            const float ds0 = seismic_shared_f32[PART_SH_STATS_F + 1u];
+            const float ms1 = seismic_shared_f32[PART_SH_STATS_F + 2u];
+            const float ds1 = seismic_shared_f32[PART_SH_STATS_F + 3u];
+            const float ms2 = seismic_shared_f32[PART_SH_STATS_F + 4u];
+            const float ds2 = seismic_shared_f32[PART_SH_STATS_F + 5u];
+            const float ms3 = seismic_shared_f32[PART_SH_STATS_F + 6u];
+            const float ds3 = seismic_shared_f32[PART_SH_STATS_F + 7u];
+            const float om = max(max(ms0, ms1), max(ms2, ms3));
+            const float w0 = ds0 > 0.0 ? exp2(ms0 - om) : 0.0;
+            const float w1 = ds1 > 0.0 ? exp2(ms1 - om) : 0.0;
+            const float w2 = ds2 > 0.0 ? exp2(ms2 - om) : 0.0;
+            const float w3 = ds3 > 0.0 ? exp2(ms3 - om) : 0.0;
+            const float od = seismic_fma_rn(ds3, w3, seismic_fma_rn(ds2, w2, seismic_fma_rn(ds1, w1, ds0 * w0)));
+
+            const uint64_t qh = kv_head * uint64_t(G_u) + uint64_t(h_base + h);
+            const uint64_t slot = (row * (SEISMIC_DIM_KV * uint64_t(G_u)) + qh) * parts + part;
+            if (tid == 0u) {
+                element_put(ELEMENT_F32, stats_out, slot * 2ul, om > REL_BIAS_NEG_FINITE ? om * REL_BIAS_LN2 : REL_BIAS_NEG_INF);
+                element_put(ELEMENT_F32, stats_out, slot * 2ul + 1ul, od);
+            }
+            const uint c_rounds = (W_u + 127u) >> 7u;
+            for (uint ci = 0u; ci < c_rounds; ++ci) {
+                const uint c = tid + ci * 128u;
+                if (c < W_u) {
+                    float merged = seismic_shared_f32[PART_SH_ACC_F + 0u * W_u + c] * w0;
+                    merged = seismic_fma_rn(seismic_shared_f32[PART_SH_ACC_F + 1u * W_u + c], w1, merged);
+                    merged = seismic_fma_rn(seismic_shared_f32[PART_SH_ACC_F + 2u * W_u + c], w2, merged);
+                    merged = seismic_fma_rn(seismic_shared_f32[PART_SH_ACC_F + 3u * W_u + c], w3, merged);
+                    element_put(ELEMENT_F32, partials_out, slot * W + uint64_t(c), merged);
+                }
+            }
         }
     }
 }
 
 void attention_rel_bias_partial() {
-    const uint q_head_u = gl_WorkGroupID.x;
-    const uint64_t q_head = uint64_t(q_head_u);
+    const uint64_t kv_head = uint64_t(gl_WorkGroupID.x);
     const uint64_t part = uint64_t(gl_WorkGroupID.y);
     const uint64_t row = uint64_t(gl_WorkGroupID.z);
-    const uint tid = SEISMIC_THREAD;
     const uint G_u = uint(SEISMIC_DIM_G);
-    const uint64_t kv_head = uint64_t(q_head_u / G_u);
     const uint64_t W = SEISMIC_DIM_W;
     const uint64_t R = SEISMIC_DIM_R;
-    const uint64_t EXT = SEISMIC_DIM_EXT;
-    const uint64_t parts = uint64_t(SEISMIC_CONST_REL_BIAS_PARTS);
+    const uint64_t parts = rel_bias_split_parts();
     const float scale = element_word_f32(SEISMIC_PARAM_SCALE);
 
-    if (part == 0ul && (q_head_u % G_u) == 0u)
-        rel_bias_append_kv(row, kv_head, W, tid);
+    if (part == 0ul)
+        rel_bias_append_kv(row, kv_head, W, SEISMIC_THREAD, 128u);
 
     const int total_keys = rel_bias_total_keys(row, R);
     const int chunk = max(32, (total_keys + int(parts) - 1) / int(parts));
     const int lo_k = int(part) * chunk;
     const int hi_k = min(lo_k + chunk, total_keys);
 
-    float q_reg[REL_BIAS_MAX_REGS];
-    float acc[REL_BIAS_MAX_REGS];
-    const uint64_t query_buf = SEISMIC_PTR(SEISMIC_BUFFER_QUERY);
-    const uint64_t q_base = row * SEISMIC_QUERY_STRIDE_0 + q_head * SEISMIC_QUERY_STRIDE_1;
-    for (int r_i = 0; r_i < REL_BIAS_MAX_REGS; ++r_i) {
-        const uint64_t c = uint64_t(tid) + uint64_t(r_i) * 64ul;
-        q_reg[r_i] = c < W ? element_at(ACTIVATION_A, query_buf, q_base + c * SEISMIC_QUERY_STRIDE_2) : 0.0;
-        acc[r_i] = 0.0;
-    }
-    float maximum = -1.0 / 0.0;
-    float denominator = 0.0;
-
-    if (lo_k < hi_k) {
-        rel_bias_scan(q_reg, acc, maximum, denominator,
-            row, q_head, kv_head, W, R, EXT, SEISMIC_DIM_DR, SEISMIC_DIM_RE, total_keys, lo_k, hi_k, scale, tid);
+    if (lo_k >= hi_k) {
+        const uint64_t stats_out = SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_STATISTICS);
+        const uint g_rounds = (G_u + 127u) >> 7u;
+        for (uint gi = 0u; gi < g_rounds; ++gi) {
+            const uint h = SEISMIC_THREAD + gi * 128u;
+            if (h < G_u) {
+                const uint64_t qh = kv_head * uint64_t(G_u) + uint64_t(h);
+                const uint64_t slot = (row * (SEISMIC_DIM_KV * uint64_t(G_u)) + qh) * parts + part;
+                element_put(ELEMENT_F32, stats_out, slot * 2ul, REL_BIAS_NEG_INF);
+                element_put(ELEMENT_F32, stats_out, slot * 2ul + 1ul, 0.0);
+            }
+        }
+        return;
     }
 
-    const uint64_t partials_out = SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_PARTIALS);
-    const uint64_t stats_out = SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_STATISTICS);
-    const uint64_t slot = (row * (SEISMIC_DIM_KV * uint64_t(G_u)) + q_head) * parts + part;
-    if (tid == 0u) {
-        element_put(ELEMENT_F32, stats_out, slot * 2ul, maximum);
-        element_put(ELEMENT_F32, stats_out, slot * 2ul + 1ul, denominator);
-    }
-    for (int r_i = 0; r_i < REL_BIAS_MAX_REGS; ++r_i) {
-        const uint64_t c = uint64_t(tid) + uint64_t(r_i) * 64ul;
-        if (c < W)
-            element_put(ELEMENT_F32, partials_out, slot * W + c, acc[r_i]);
+    if (W == 128ul && rel_bias_unit_stride()) {
+        rel_bias_partial_128_fast(row, kv_head, part, parts, G_u, R,
+            SEISMIC_DIM_EXT, SEISMIC_DIM_DR, SEISMIC_DIM_RE, total_keys, lo_k, hi_k, scale);
+    } else {
+        rel_bias_partial_generic(row, kv_head, part, parts, G_u, W, R,
+            SEISMIC_DIM_EXT, SEISMIC_DIM_DR, SEISMIC_DIM_RE, total_keys, lo_k, hi_k, scale);
     }
 }
+
+// ---------------------------------------------------------------------------
+// Split-K merge (`attention_rel_bias_merge`): 64 threads per (q_head, row).
 
 void attention_rel_bias_merge() {
     const uint64_t q_head = uint64_t(gl_WorkGroupID.x);
@@ -240,7 +649,7 @@ void attention_rel_bias_merge() {
     const uint64_t W = SEISMIC_DIM_W;
     const uint U_u = uint(SEISMIC_DIM_U);
     const uint SK_u = uint(SEISMIC_DIM_SK);
-    const uint64_t parts = uint64_t(SEISMIC_CONST_REL_BIAS_PARTS);
+    const uint64_t parts = rel_bias_split_parts();
     const int gate_function = int(SEISMIC_PARAM_GATE_FUNCTION);
     const uint64_t base_slot = (row * (SEISMIC_DIM_KV * SEISMIC_DIM_G) + q_head) * parts;
 
@@ -249,23 +658,23 @@ void attention_rel_bias_merge() {
     const uint64_t partials_in = SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_PARTIALS);
     const uint64_t stats_in = SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_STATISTICS);
 
-    float overall_m = -1.0 / 0.0;
+    float overall_m = REL_BIAS_NEG_INF;
     for (uint64_t p = 0ul; p < parts; ++p)
         overall_m = max(overall_m, element_f32_at(stats_in + ((base_slot + p) * 2ul) * 4ul));
 
     float total = 0.0;
-    float acc[REL_BIAS_MAX_REGS];
-    for (int r_i = 0; r_i < REL_BIAS_MAX_REGS; ++r_i)
+    float acc[REL_BIAS_MERGE_REGS];
+    for (int r_i = 0; r_i < REL_BIAS_MERGE_REGS; ++r_i)
         acc[r_i] = 0.0;
 
     for (uint64_t p = 0ul; p < parts; ++p) {
         const float pm = element_f32_at(stats_in + ((base_slot + p) * 2ul) * 4ul);
         const float pl = element_f32_at(stats_in + ((base_slot + p) * 2ul + 1ul) * 4ul);
         if (pl > 0.0) {
-            const float w = exp(pm - overall_m);
+            const float w = exp2((pm - overall_m) * REL_BIAS_LOG2E);
             total = seismic_fma_rn(pl, w, total);
             const uint64_t p_off = (base_slot + p) * W;
-            for (int r_i = 0; r_i < REL_BIAS_MAX_REGS; ++r_i) {
+            for (int r_i = 0; r_i < REL_BIAS_MERGE_REGS; ++r_i) {
                 const uint64_t c = uint64_t(tid) + uint64_t(r_i) * 64ul;
                 if (c < W)
                     acc[r_i] = seismic_fma_rn(element_f32_at(partials_in + (p_off + c) * 4ul), w, acc[r_i]);
@@ -278,19 +687,19 @@ void attention_rel_bias_merge() {
         const float sink = element_f32_at(sinks_buf
             + (s_row * SEISMIC_SINKS_STRIDE_0 + q_head * SEISMIC_SINKS_STRIDE_1) * 4ul);
         if (sink > overall_m) {
-            const float rescale = overall_m > -3.4028234e38 ? exp(overall_m - sink) : 0.0;
+            const float rescale = overall_m > REL_BIAS_NEG_FINITE ? exp2((overall_m - sink) * REL_BIAS_LOG2E) : 0.0;
             total = total * rescale + 1.0;
-            for (int r_i = 0; r_i < REL_BIAS_MAX_REGS; ++r_i)
+            for (int r_i = 0; r_i < REL_BIAS_MERGE_REGS; ++r_i)
                 acc[r_i] *= rescale;
-        } else if (overall_m > -3.4028234e38) {
-            total += exp(sink - overall_m);
+        } else if (overall_m > REL_BIAS_NEG_FINITE) {
+            total += exp2((sink - overall_m) * REL_BIAS_LOG2E);
         }
     }
     const float denom = max(total, 1e-30);
     const Out result = out_offset(SEISMIC_RESULT_0_OUT,
         row * SEISMIC_RESULT_0_STRIDE_0 + q_head * SEISMIC_RESULT_0_STRIDE_1);
     const uint64_t g_base = row * SEISMIC_GATE_STRIDE_0 + q_head * SEISMIC_GATE_STRIDE_1;
-    for (int r_i = 0; r_i < REL_BIAS_MAX_REGS; ++r_i) {
+    for (int r_i = 0; r_i < REL_BIAS_MERGE_REGS; ++r_i) {
         const uint c_u = tid + uint(r_i) * 64u;
         const uint64_t c = uint64_t(c_u);
         if (c < W) {
@@ -304,75 +713,1078 @@ void attention_rel_bias_merge() {
     }
 }
 
-void attention_rel_bias_prefill() {
-    const uint q_head_u = gl_WorkGroupID.x;
-    const uint64_t q_head = uint64_t(q_head_u);
+// ---------------------------------------------------------------------------
+// 64-thread (BM=32, BN=32) flash engine for 16-bit activations with W <= 128
+// and W % 16 == 0, shared by `attention_rel_bias_prefill` and
+// `attention_rel_bias_partial_verify`.
+#if ELEMENT_KIND(SEISMIC_ELEMENT_A) != ELEMENT_F32
+
+void rel_bias_stage_kv_tile(
+    bool is_fresh, bool is_key, int t0, uint active_mask,
+    uint64_t kv_head, uint W_u, uint slab_rows) {
+    const uint pitch = flash_pitch(W_u);
+    const uint pieces = W_u >> 3u;
+    const uint64_t buf = is_key ? SEISMIC_PTR(SEISMIC_BUFFER_KEY) : SEISMIC_PTR(SEISMIC_BUFFER_VALUE);
+    const uint64_t s0 = is_key ? SEISMIC_KEY_STRIDE_0 : SEISMIC_VALUE_STRIDE_0;
+    const uint64_t s1 = is_key ? SEISMIC_KEY_STRIDE_1 : SEISMIC_VALUE_STRIDE_1;
+    const uint64_t hs0 = is_key ? SEISMIC_HISTORY_KEY_STRIDE_0 : SEISMIC_HISTORY_VALUE_STRIDE_0;
+    const uint64_t hs1 = is_key ? SEISMIC_HISTORY_KEY_STRIDE_1 : SEISMIC_HISTORY_VALUE_STRIDE_1;
+    const Stored fresh_view = stored_at_buffer(ACTIVATION_A, buf);
+
+    const uint total_items_kv = FLASH_KEYS * pieces;
+    const uint kv_rounds = (total_items_kv + 63u) >> 6u;
+    for (uint iter = 0u; iter < kv_rounds; ++iter) {
+        const uint item = SEISMIC_THREAD + iter * 64u;
+        if (item >= total_items_kv)
+            continue;
+        const uint k = item / pieces;
+        const uint c = (item % pieces) * 8u;
+        uvec4 bits = uvec4(0u);
+        if (((active_mask >> k) & 1u) != 0u) {
+            const uint tok = uint(t0 + int(k));
+            Stored src;
+            if (!is_fresh) {
+                const Out ho = is_key
+                    ? slab_out_row(SEISMIC_OUT_HISTORY_KEY, tok, slab_rows, hs0)
+                    : slab_out_row(SEISMIC_OUT_HISTORY_VALUE, tok, slab_rows, hs0);
+                src = out_stored(ho, kv_head * hs1 + uint64_t(c));
+            } else {
+                src = stored_offset(fresh_view, uint64_t(tok) * s0 + kv_head * s1 + uint64_t(c));
+            }
+            if (stored_aligned16(src)) {
+                bits = stored_uvec4_at(src, 0ul);
+                if (ACTIVATION_A == ELEMENT_BF16) {
+                    vec4 even, odd;
+                    element_split8(ELEMENT_BF16, bits, even, odd);
+                    bits = element_pack8(ELEMENT_F16, even, odd);
+                }
+            } else {
+                const vec4 v0 = stored_load4(src, 0ul);
+                const vec4 v1 = stored_load4(src, 4ul);
+                bits = uvec4(
+                    element_pack2(ELEMENT_F16, v0.x, v0.y),
+                    element_pack2(ELEMENT_F16, v0.z, v0.w),
+                    element_pack2(ELEMENT_F16, v1.x, v1.y),
+                    element_pack2(ELEMENT_F16, v1.z, v1.w));
+            }
+        }
+        seismic_shared_uvec4[(RB_SH_KV_H + k * pitch + c) >> 3u] = bits;
+    }
+}
+
+bool rel_bias_item_active(bool is_verify, uint base_id, uint limit, uint item) {
+    return (base_id + item) < limit;
+}
+
+uint rel_bias_item_row(bool is_verify, uint base_id, uint G_u, uint item) {
+    return is_verify ? ((base_id + item) / G_u) : (base_id + item);
+}
+
+uint rel_bias_item_qhead(bool is_verify, uint base_id, uint64_t kv_head, uint G_u, uint q_head_u, uint item) {
+    return is_verify ? (uint(kv_head) * G_u + ((base_id + item) % G_u)) : q_head_u;
+}
+
+#if (SEISMIC_HAS_MATRIX && SEISMIC_HAS_WIDE_ACCUMULATORS) || (!SEISMIC_HAS_MATRIX && SEISMIC_SUBGROUP_LANES == 32)
+#define RB_FLASH_EPILOGUE_WIN 128u
+#else
+#define RB_FLASH_EPILOGUE_WIN 64u
+#endif
+
+void rel_bias_store_flash_col(
+    bool is_verify, uint64_t r_idx, uint64_t q_h, uint col, uint W_u,
+    uint64_t part, uint64_t parts, uint U_u, int gate_function,
+    uint64_t gate_buf, uint64_t partials_out, float acc_val,
+    float sink_rescale, float denom) {
+    if (is_verify) {
+        const uint64_t slot = (r_idx * (SEISMIC_DIM_KV * SEISMIC_DIM_G) + q_h) * parts + part;
+        element_put(ELEMENT_F32, partials_out, slot * uint64_t(W_u) + uint64_t(col), acc_val);
+    } else {
+        float val = seismic_div_rn(acc_val * sink_rescale, denom);
+        if (U_u > 0u) {
+            const uint64_t g_base = r_idx * SEISMIC_GATE_STRIDE_0 + q_h * SEISMIC_GATE_STRIDE_1;
+            const float gv = element_at(ACTIVATION_A, gate_buf,
+                g_base + uint64_t(col % U_u) * SEISMIC_GATE_STRIDE_2);
+            val = rel_bias_gated(val, gv, gate_function);
+        }
+        const Out result = out_offset(SEISMIC_RESULT_0_OUT,
+            r_idx * SEISMIC_RESULT_0_STRIDE_0 + q_h * SEISMIC_RESULT_0_STRIDE_1);
+        out_put(result, uint64_t(col) * SEISMIC_RESULT_0_STRIDE_2, val);
+    }
+}
+
+void rel_bias_row_norm(
+    uint r_u, uint64_t q_h, uint item, uint SK_u, uint64_t sinks_buf,
+    out float sink_rescale, out float denom) {
+    const float m2 = seismic_shared_f32[RB_SH_MAX2_F + item];
+    float total = seismic_shared_f32[RB_SH_DENOM_F + item];
+    sink_rescale = 1.0;
+    if (SK_u > 0u) {
+        const uint64_t s_row = uint64_t(r_u % SK_u);
+        const float sink2 = element_f32_at(sinks_buf
+            + (s_row * SEISMIC_SINKS_STRIDE_0 + q_h * SEISMIC_SINKS_STRIDE_1) * 4ul) * REL_BIAS_LOG2E;
+        if (sink2 > m2) {
+            sink_rescale = m2 > REL_BIAS_NEG_FINITE ? exp2(m2 - sink2) : 0.0;
+            total = total * sink_rescale + 1.0;
+        } else if (m2 > REL_BIAS_NEG_FINITE) {
+            total += exp2(sink2 - m2);
+        }
+    }
+    denom = max(total, 1e-30);
+}
+
+void rel_bias_flash_tile(
+    bool is_verify, uint base_id, uint limit, uint q_head_u,
+    uint64_t kv_head, uint G_u, uint64_t part, uint64_t parts,
+    uint W_u, uint64_t R, uint64_t EXT, uint64_t DR, uint64_t RE,
+    float scale) {
+    const uint tid = SEISMIC_THREAD;
+    const uint sg = SEISMIC_SUBGROUP;
+    const uint lane = SEISMIC_LANE;
+    const uint pitch = flash_pitch(W_u);
+    const uint scratch = RB_SH_SCRATCH_F + sg * FLASH_SCRATCH_FLOATS;
+    const uint slab_rows = uint(SEISMIC_PARAM_SLAB_ROWS);
+    const uint DR_u = uint(DR);
+    const uint64_t visible = SEISMIC_PTR(SEISMIC_BUFFER_VISIBLE);
+    const uint64_t fresh = SEISMIC_PTR(SEISMIC_BUFFER_FRESH);
+    const uint64_t query_buf = SEISMIC_PTR(SEISMIC_BUFFER_QUERY);
+    const uint64_t rb_buf = SEISMIC_PTR(SEISMIC_BUFFER_REL_BIAS);
+    const uint64_t rq_buf = SEISMIC_PTR(SEISMIC_BUFFER_REL_QUERY);
+    const uint64_t rp_buf = SEISMIC_PTR(SEISMIC_BUFFER_REL_PROJ);
+    const Stored q_view = stored_at_buffer(ACTIVATION_A, query_buf);
+    const Stored rq_view = stored_at_buffer(ACTIVATION_A, rq_buf);
+    const Stored rp_view = stored_at_buffer(ACTIVATION_A, rp_buf);
+    const bool q_unit = (SEISMIC_QUERY_STRIDE_2 == 1ul);
+    const bool rq_unit = (SEISMIC_REL_QUERY_STRIDE_2 == 1ul);
+    const bool rp_unit = (SEISMIC_REL_PROJ_STRIDE_1 == 1ul);
+
+    // For verify split-K, count total 32-key union blocks across all spans first
+    // from read-only buffers alone so empty partitions exit immediately without
+    // staging Q/RQ or writing unused partials.
+    int blk_lo = 0;
+    int blk_hi = 0x7fffffff;
+    if (is_verify) {
+        int total_blocks = 0;
+        for (uint64_t span = 0ul; span <= R; ++span) {
+            const bool is_fresh = (span == R);
+            int u_lo = 0x7fffffff;
+            int u_hi = -1;
+            for (uint i = 0u; i < 32u; ++i) {
+                if (rel_bias_item_active(true, base_id, limit, i)) {
+                    const uint64_t r_idx = uint64_t(rel_bias_item_row(true, base_id, G_u, i));
+                    int lo, hi;
+                    if (!is_fresh) {
+                        const uint64_t sb = r_idx * SEISMIC_VISIBLE_STRIDE_0 + span * SEISMIC_VISIBLE_STRIDE_1;
+                        lo = element_i32_index(visible, sb);
+                        hi = element_i32_index(visible, sb + SEISMIC_VISIBLE_STRIDE_2);
+                    } else {
+                        lo = element_i32_index(fresh, r_idx * SEISMIC_FRESH_STRIDE_0);
+                        hi = min(element_i32_index(fresh, r_idx * SEISMIC_FRESH_STRIDE_0 + SEISMIC_FRESH_STRIDE_1),
+                            int(SEISMIC_DIM_M));
+                    }
+                    if (hi > lo && lo >= 0) {
+                        u_lo = min(u_lo, lo);
+                        u_hi = max(u_hi, hi);
+                    }
+                }
+            }
+            if (u_hi > u_lo)
+                total_blocks += (u_hi - u_lo + 31) >> 5;
+        }
+        const int chunk = max(1, (total_blocks + int(parts) - 1) / int(parts));
+        blk_lo = int(part) * chunk;
+        blk_hi = min(blk_lo + chunk, total_blocks);
+        if (blk_lo >= blk_hi) {
+            if (tid < 32u && rel_bias_item_active(true, base_id, limit, tid)) {
+                const uint64_t r_idx = uint64_t(rel_bias_item_row(true, base_id, G_u, tid));
+                const uint64_t q_h = uint64_t(rel_bias_item_qhead(true, base_id, kv_head, G_u, q_head_u, tid));
+                const uint64_t slot = (r_idx * (SEISMIC_DIM_KV * SEISMIC_DIM_G) + q_h) * parts + part;
+                const uint64_t stats_out = SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_STATISTICS);
+                element_put(ELEMENT_F32, stats_out, slot * 2ul, REL_BIAS_NEG_INF);
+                element_put(ELEMENT_F32, stats_out, slot * 2ul + 1ul, 0.0);
+            }
+            return;
+        }
+    }
+
+    // Phase 0 (shared writes only): stage Q[32, W], RQ[32, 16], and TOTAL_U.
+    const uint w_quads = W_u >> 2u;
+    for (uint r = 0u; r < 16u; ++r) {
+        const uint item = sg * 16u + r;
+        const bool act = rel_bias_item_active(is_verify, base_id, limit, item);
+        vec4 qv = vec4(0.0);
+        if (act && lane < w_quads) {
+            const uint64_t q_row = uint64_t(rel_bias_item_row(is_verify, base_id, G_u, item));
+            const uint64_t q_h = uint64_t(rel_bias_item_qhead(is_verify, base_id, kv_head, G_u, q_head_u, item));
+            const uint64_t qb = q_row * SEISMIC_QUERY_STRIDE_0 + q_h * SEISMIC_QUERY_STRIDE_1;
+            if (q_unit) {
+                qv = stored_load4(q_view, qb + uint64_t(lane) * 4ul);
+            } else {
+                const uint64_t c0 = uint64_t(lane) * 4ul;
+                qv = vec4(
+                    element_at(ACTIVATION_A, query_buf, qb + (c0 + 0ul) * SEISMIC_QUERY_STRIDE_2),
+                    element_at(ACTIVATION_A, query_buf, qb + (c0 + 1ul) * SEISMIC_QUERY_STRIDE_2),
+                    element_at(ACTIVATION_A, query_buf, qb + (c0 + 2ul) * SEISMIC_QUERY_STRIDE_2),
+                    element_at(ACTIVATION_A, query_buf, qb + (c0 + 3ul) * SEISMIC_QUERY_STRIDE_2));
+            }
+        }
+        const float lmax = max(max(abs(qv.x), abs(qv.y)), max(abs(qv.z), abs(qv.w)));
+        const int q_exp = staging_f16_exponent(seismic_subgroup_max_f32(lmax));
+        const float inv = ldexp(1.0, -q_exp);
+        if (lane < w_quads) {
+            const uint dst = (RB_SH_Q_H + item * pitch + lane * 4u) >> 1u;
+            seismic_shared_u32[dst + 0u] = element_pack2(ELEMENT_F16, qv.x * inv, qv.y * inv);
+            seismic_shared_u32[dst + 1u] = element_pack2(ELEMENT_F16, qv.z * inv, qv.w * inv);
+        }
+        if (lane == 0u)
+            seismic_shared_f32[RB_SH_Q_FACT_F + item] = ldexp(1.0, q_exp);
+    }
+
+    if (DR_u == 16u) {
+        for (uint r = 0u; r < 16u; ++r) {
+            const uint item = sg * 16u + r;
+            const bool act = rel_bias_item_active(is_verify, base_id, limit, item);
+            vec4 rqv = vec4(0.0);
+            if (act && lane < 4u) {
+                const uint64_t q_row = uint64_t(rel_bias_item_row(is_verify, base_id, G_u, item));
+                const uint64_t q_h = uint64_t(rel_bias_item_qhead(is_verify, base_id, kv_head, G_u, q_head_u, item));
+                const uint64_t rqb = q_row * SEISMIC_REL_QUERY_STRIDE_0 + q_h * SEISMIC_REL_QUERY_STRIDE_1;
+                if (rq_unit) {
+                    rqv = stored_load4(rq_view, rqb + uint64_t(lane) * 4ul);
+                } else {
+                    const uint64_t k0 = uint64_t(lane) * 4ul;
+                    rqv = vec4(
+                        element_at(ACTIVATION_A, rq_buf, rqb + (k0 + 0ul) * SEISMIC_REL_QUERY_STRIDE_2),
+                        element_at(ACTIVATION_A, rq_buf, rqb + (k0 + 1ul) * SEISMIC_REL_QUERY_STRIDE_2),
+                        element_at(ACTIVATION_A, rq_buf, rqb + (k0 + 2ul) * SEISMIC_REL_QUERY_STRIDE_2),
+                        element_at(ACTIVATION_A, rq_buf, rqb + (k0 + 3ul) * SEISMIC_REL_QUERY_STRIDE_2));
+                }
+            }
+            const float lmax = max(max(abs(rqv.x), abs(rqv.y)), max(abs(rqv.z), abs(rqv.w)));
+            const int rq_exp = staging_f16_exponent(seismic_subgroup_max_f32(lmax));
+            const float inv = ldexp(1.0, -rq_exp);
+            if (lane < 4u) {
+                const uint dst = (RB_SH_RQ_H + item * 16u + lane * 4u) >> 1u;
+                seismic_shared_u32[dst + 0u] = element_pack2(ELEMENT_F16, rqv.x * inv, rqv.y * inv);
+                seismic_shared_u32[dst + 1u] = element_pack2(ELEMENT_F16, rqv.z * inv, rqv.w * inv);
+            }
+            if (lane == 0u)
+                seismic_shared_f32[RB_SH_RQ_FACT_F + item] = ldexp(1.0, rq_exp);
+        }
+    }
+
+    if (tid < 32u) {
+        const bool act = rel_bias_item_active(is_verify, base_id, limit, tid);
+        const int tot = act ? rel_bias_total_keys(uint64_t(rel_bias_item_row(is_verify, base_id, G_u, tid)), R) : 0;
+        seismic_shared_u32[RB_SH_TOTAL_U + tid] = uint(tot);
+    }
+    barrier();
+
+    // Per-lane row coordinates for `flash_online` (lane owns item sg*16 + lane%16).
+    const uint lane_item = sg * 16u + (lane & 15u);
+    const uint lane_kbase = (lane >> 4u) * 16u;
+    const bool lane_act = rel_bias_item_active(is_verify, base_id, limit, lane_item);
+    const uint64_t lane_row = uint64_t(rel_bias_item_row(is_verify, base_id, G_u, lane_item));
+    const uint64_t lane_qh = uint64_t(rel_bias_item_qhead(is_verify, base_id, kv_head, G_u, q_head_u, lane_item));
+    const float lane_q_scale = seismic_shared_f32[RB_SH_Q_FACT_F + lane_item] * scale;
+    const float lane_rq_scale = DR_u == 16u ? seismic_shared_f32[RB_SH_RQ_FACT_F + lane_item] : 1.0;
+    const uint64_t lane_rq_base = lane_row * SEISMIC_REL_QUERY_STRIDE_0 + lane_qh * SEISMIC_REL_QUERY_STRIDE_1;
+    const uint64_t lane_rb_base = lane_row * SEISMIC_REL_BIAS_STRIDE_0 + lane_qh * SEISMIC_REL_BIAS_STRIDE_1;
+    barrier(); // Done reading Q_FACT / RQ_FACT before col0 writes ORD_U.
+
+    // One pass over keys per output column window (1 pass when FLASH_WINDOW >= W_u).
+    for (uint col0 = 0u; col0 < W_u; col0 += FLASH_WINDOW) {
+        if (tid < 32u)
+            seismic_shared_u32[RB_SH_ORD_U + tid] = 0u;
+        barrier();
+
+        flash_softmax sm = flash_softmax_start();
+        flash_output out_acc;
+        flash_output_clear(W_u, FLASH_WINDOW, out_acc);
+
+        int blk_cursor = 0;
+        for (uint64_t span = 0ul; span <= R; ++span) {
+            const bool is_fresh = (span == R);
+            // Read phase (zero shared stores): load TOTAL_U and ORD_U + visible/fresh bounds.
+            int eff_lo = 0;
+            int eff_hi = 0;
+            int span_len = 0;
+            int tot_t = 0;
+            int ord_t = 0;
+            if (tid < 32u) {
+                tot_t = int(seismic_shared_u32[RB_SH_TOTAL_U + tid]);
+                ord_t = int(seismic_shared_u32[RB_SH_ORD_U + tid]);
+                if (rel_bias_item_active(is_verify, base_id, limit, tid)) {
+                    const uint64_t r_idx = uint64_t(rel_bias_item_row(is_verify, base_id, G_u, tid));
+                    int lo, hi;
+                    if (!is_fresh) {
+                        const uint64_t sb = r_idx * SEISMIC_VISIBLE_STRIDE_0 + span * SEISMIC_VISIBLE_STRIDE_1;
+                        lo = element_i32_index(visible, sb);
+                        hi = element_i32_index(visible, sb + SEISMIC_VISIBLE_STRIDE_2);
+                        if (hi > lo && lo >= 0) {
+                            eff_lo = lo;
+                            eff_hi = hi;
+                            span_len = hi - lo;
+                        }
+                    } else {
+                        lo = element_i32_index(fresh, r_idx * SEISMIC_FRESH_STRIDE_0);
+                        hi = element_i32_index(fresh, r_idx * SEISMIC_FRESH_STRIDE_0 + SEISMIC_FRESH_STRIDE_1);
+                        if (hi > lo && lo >= 0) {
+                            eff_lo = lo;
+                            eff_hi = min(hi, int(SEISMIC_DIM_M));
+                            span_len = hi - lo;
+                        }
+                    }
+                }
+            }
+            barrier(); // Separate prior reads from stores of LO_U/HI_U/DOFF_U/ORD_U.
+
+            // Write phase (zero shared reads).
+            if (tid < 32u) {
+                seismic_shared_u32[RB_SH_LO_U + tid] = uint(eff_lo);
+                seismic_shared_u32[RB_SH_HI_U + tid] = uint(eff_hi);
+                seismic_shared_u32[RB_SH_DOFF_U + tid] = uint((tot_t - 1) - ord_t + eff_lo);
+                seismic_shared_u32[RB_SH_ORD_U + tid] = uint(ord_t + span_len);
+            }
+            barrier();
+
+            int u_lo = 0x7fffffff;
+            int u_hi = -1;
+            for (uint i = 0u; i < 32u; ++i) {
+                const int i_lo = int(seismic_shared_u32[RB_SH_LO_U + i]);
+                const int i_hi = int(seismic_shared_u32[RB_SH_HI_U + i]);
+                if (i_hi > i_lo) {
+                    u_lo = min(u_lo, i_lo);
+                    u_hi = max(u_hi, i_hi);
+                }
+            }
+            if (u_hi <= u_lo)
+                continue;
+
+            const int span_blocks = (u_hi - u_lo + 31) >> 5;
+            const int b_start = is_verify ? max(0, blk_lo - blk_cursor) : 0;
+            const int b_end = is_verify ? min(span_blocks, blk_hi - blk_cursor) : span_blocks;
+            blk_cursor += span_blocks;
+
+            const int lane_lo = int(seismic_shared_u32[RB_SH_LO_U + lane_item]);
+            const int lane_hi = int(seismic_shared_u32[RB_SH_HI_U + lane_item]);
+            const int lane_doff = int(seismic_shared_u32[RB_SH_DOFF_U + lane_item]);
+
+            for (int blk = b_start; blk < b_end; ++blk) {
+                const int t0 = u_lo + (blk << 5);
+
+                // Exact 32-bit active_mask + tight [d_min_tile, d_max_tile] computed
+                // uniformly across all 64 threads (zero shared stores before next barrier).
+                uint active_mask = 0u;
+                int d_min_tile = 0x7fffffff;
+                int d_max_tile = -0x7fffffff;
+                for (uint i = 0u; i < 32u; ++i) {
+                    const int i_lo = int(seismic_shared_u32[RB_SH_LO_U + i]);
+                    const int i_hi = int(seismic_shared_u32[RB_SH_HI_U + i]);
+                    const int ov_lo = max(i_lo, t0);
+                    const int ov_hi = min(i_hi, t0 + 32);
+                    if (ov_hi > ov_lo) {
+                        const uint lo_b = uint(ov_lo - t0);
+                        const uint cnt = uint(ov_hi - ov_lo);
+                        const uint bits = (cnt == 32u ? 0xffffffffu : ((1u << cnt) - 1u)) << lo_b;
+                        active_mask |= bits;
+                        const int i_doff = int(seismic_shared_u32[RB_SH_DOFF_U + i]);
+                        d_min_tile = min(d_min_tile, i_doff - (ov_hi - 1));
+                        d_max_tile = max(d_max_tile, i_doff - ov_lo);
+                    }
+                }
+                if (active_mask == 0u)
+                    continue;
+                barrier(); // Separate LO_U/HI_U/DOFF_U reads from K tile stores.
+
+                // Stage K[32, W] into RB_SH_KV_H and score S = Q K^T.
+                rel_bias_stage_kv_tile(is_fresh, true, t0, active_mask, kv_head, W_u, slab_rows);
+                barrier();
+
+                flash_scores_state sc;
+                flash_scores_clear(sc);
+                flash_scores_add_shared(RB_SH_Q_H + sg * 16u * pitch, pitch, W_u, RB_SH_KV_H, sc);
+                flash_scores_publish(sc, scratch);
+
+                float s[16];
+                flash_lane_scores(scratch, s);
+                barrier(); // RB_SH_KV is now free for RB_lookup or V staging.
+
+                // Add relative bias and mask out-of-range keys, converting scores to log2.
+                if (DR_u > 0u) {
+                    if (d_min_tile < int(RE) && d_max_tile >= 0) {
+                        const int d_lo = max(0, d_min_tile);
+                        const int d_hi = min(int(RE) - 1, d_max_tile);
+                        const int n_d = d_hi - d_lo + 1;
+#if SEISMIC_HAS_MATRIX
+                        if (DR_u == 16u && n_d <= 64) {
+                            // Stage n_d <= 64 rows of rel_proj[d_lo..] into RB_SH_RP_H (1 row per thread).
+                            vec4 p0 = vec4(0.0), p1 = vec4(0.0), p2 = vec4(0.0), p3 = vec4(0.0);
+                            if (int(tid) < n_d) {
+                                const uint64_t rpb = uint64_t(d_lo + int(tid)) * SEISMIC_REL_PROJ_STRIDE_0;
+                                if (rp_unit) {
+                                    p0 = stored_load4(rp_view, rpb + 0ul);
+                                    p1 = stored_load4(rp_view, rpb + 4ul);
+                                    p2 = stored_load4(rp_view, rpb + 8ul);
+                                    p3 = stored_load4(rp_view, rpb + 12ul);
+                                } else {
+                                    p0 = vec4(
+                                        element_at(ACTIVATION_A, rp_buf, rpb + 0ul * SEISMIC_REL_PROJ_STRIDE_1),
+                                        element_at(ACTIVATION_A, rp_buf, rpb + 1ul * SEISMIC_REL_PROJ_STRIDE_1),
+                                        element_at(ACTIVATION_A, rp_buf, rpb + 2ul * SEISMIC_REL_PROJ_STRIDE_1),
+                                        element_at(ACTIVATION_A, rp_buf, rpb + 3ul * SEISMIC_REL_PROJ_STRIDE_1));
+                                    p1 = vec4(
+                                        element_at(ACTIVATION_A, rp_buf, rpb + 4ul * SEISMIC_REL_PROJ_STRIDE_1),
+                                        element_at(ACTIVATION_A, rp_buf, rpb + 5ul * SEISMIC_REL_PROJ_STRIDE_1),
+                                        element_at(ACTIVATION_A, rp_buf, rpb + 6ul * SEISMIC_REL_PROJ_STRIDE_1),
+                                        element_at(ACTIVATION_A, rp_buf, rpb + 7ul * SEISMIC_REL_PROJ_STRIDE_1));
+                                    p2 = vec4(
+                                        element_at(ACTIVATION_A, rp_buf, rpb + 8ul * SEISMIC_REL_PROJ_STRIDE_1),
+                                        element_at(ACTIVATION_A, rp_buf, rpb + 9ul * SEISMIC_REL_PROJ_STRIDE_1),
+                                        element_at(ACTIVATION_A, rp_buf, rpb + 10ul * SEISMIC_REL_PROJ_STRIDE_1),
+                                        element_at(ACTIVATION_A, rp_buf, rpb + 11ul * SEISMIC_REL_PROJ_STRIDE_1));
+                                    p3 = vec4(
+                                        element_at(ACTIVATION_A, rp_buf, rpb + 12ul * SEISMIC_REL_PROJ_STRIDE_1),
+                                        element_at(ACTIVATION_A, rp_buf, rpb + 13ul * SEISMIC_REL_PROJ_STRIDE_1),
+                                        element_at(ACTIVATION_A, rp_buf, rpb + 14ul * SEISMIC_REL_PROJ_STRIDE_1),
+                                        element_at(ACTIVATION_A, rp_buf, rpb + 15ul * SEISMIC_REL_PROJ_STRIDE_1));
+                                }
+                            }
+                            const float m01 = max(max(max(abs(p0.x), abs(p0.y)), max(abs(p0.z), abs(p0.w))),
+                                                  max(max(abs(p1.x), abs(p1.y)), max(abs(p1.z), abs(p1.w))));
+                            const float m23 = max(max(max(abs(p2.x), abs(p2.y)), max(abs(p2.z), abs(p2.w))),
+                                                  max(max(abs(p3.x), abs(p3.y)), max(abs(p3.z), abs(p3.w))));
+                            const int rp_exp = staging_f16_exponent(max(m01, m23));
+                            const float inv = ldexp(1.0, -rp_exp);
+                            seismic_shared_f32[RB_SH_RP_FACT_F + tid] = ldexp(1.0, rp_exp);
+                            const uint rp_dst = (RB_SH_RP_H + tid * 16u) >> 3u;
+                            seismic_shared_uvec4[rp_dst + 0u] = uvec4(
+                                element_pack2(ELEMENT_F16, p0.x * inv, p0.y * inv),
+                                element_pack2(ELEMENT_F16, p0.z * inv, p0.w * inv),
+                                element_pack2(ELEMENT_F16, p1.x * inv, p1.y * inv),
+                                element_pack2(ELEMENT_F16, p1.z * inv, p1.w * inv));
+                            seismic_shared_uvec4[rp_dst + 1u] = uvec4(
+                                element_pack2(ELEMENT_F16, p2.x * inv, p2.y * inv),
+                                element_pack2(ELEMENT_F16, p2.z * inv, p2.w * inv),
+                                element_pack2(ELEMENT_F16, p3.x * inv, p3.y * inv),
+                                element_pack2(ELEMENT_F16, p3.z * inv, p3.w * inv));
+                            barrier();
+
+                            // Compute RB_lookup[32][64] = RQ[32, 16] @ RP[64, 16]^T into RB_SH_KV_F.
+                            MATRIX_FRAGMENT_A rq_frag;
+                            coopMatLoad(rq_frag, seismic_shared_f16, RB_SH_RQ_H + sg * 16u * 16u, 16u,
+                                gl_CooperativeMatrixLayoutRowMajor);
+                            const uint n_chunks = uint((n_d + 15) >> 4);
+                            for (uint b = 0u; b < n_chunks; ++b) {
+                                MATRIX_FRAGMENT_B rp_frag;
+                                coopMatLoad(rp_frag, seismic_shared_f16, RB_SH_RP_H + b * 16u * 16u, 16u,
+                                    gl_CooperativeMatrixLayoutColumnMajor);
+                                MATRIX_FRAGMENT_C rb_c = coopMatMulAdd(rq_frag, rp_frag, matrix_zero());
+                                coopMatStore(rb_c, seismic_shared_f32, RB_SH_KV_F + sg * 16u * 64u + b * 16u, 64u,
+                                    gl_CooperativeMatrixLayoutRowMajor);
+                            }
+                            subgroupMemoryBarrierShared();
+                            subgroupBarrier();
+
+                            [[unroll]] for (uint j = 0u; j < 16u; ++j) {
+                                const int kp = t0 + int(lane_kbase + j);
+                                if (lane_act && kp >= lane_lo && kp < lane_hi) {
+                                    float sc_v = s[j] * lane_q_scale;
+                                    const int d = lane_doff - kp;
+                                    if (d >= d_lo && d <= d_hi) {
+                                        const uint di = uint(d - d_lo);
+                                        sc_v += seismic_shared_f32[RB_SH_KV_F + lane_item * 64u + di]
+                                            * (lane_rq_scale * seismic_shared_f32[RB_SH_RP_FACT_F + di]);
+                                    }
+                                    s[j] = sc_v * REL_BIAS_LOG2E;
+                                } else {
+                                    s[j] = -FLASH_INF;
+                                }
+                            }
+                        } else
+#endif
+                        {
+                            // Exact fallback for !SEISMIC_HAS_MATRIX, DR != 16, or wide distance spread n_d > 64.
+                            [[unroll]] for (uint j = 0u; j < 16u; ++j) {
+                                const int kp = t0 + int(lane_kbase + j);
+                                if (lane_act && kp >= lane_lo && kp < lane_hi) {
+                                    float sc_v = s[j] * lane_q_scale;
+                                    const int d = lane_doff - kp;
+                                    if (d >= 0 && uint64_t(d) < RE) {
+                                        const uint64_t rpb = uint64_t(d) * SEISMIC_REL_PROJ_STRIDE_0;
+                                        float rb = 0.0;
+                                        if (DR_u == 16u) {
+                                            for (uint k2 = 0u; k2 < 16u; k2 += 2u) {
+                                                const vec2 rqv = seismic_unpack_f16x2(
+                                                    seismic_shared_u32[(RB_SH_RQ_H + lane_item * 16u + k2) >> 1u]);
+                                                const float p0 = element_at(ACTIVATION_A, rp_buf, rpb + uint64_t(k2) * SEISMIC_REL_PROJ_STRIDE_1);
+                                                const float p1 = element_at(ACTIVATION_A, rp_buf, rpb + uint64_t(k2 + 1u) * SEISMIC_REL_PROJ_STRIDE_1);
+                                                rb = seismic_fma_rn(rqv.x, p0, rb);
+                                                rb = seismic_fma_rn(rqv.y, p1, rb);
+                                            }
+                                            rb *= lane_rq_scale;
+                                        } else {
+                                            for (uint64_t k = 0ul; k < DR; ++k) {
+                                                const float rv = element_at(ACTIVATION_A, rq_buf, lane_rq_base + k * SEISMIC_REL_QUERY_STRIDE_2);
+                                                const float pv = element_at(ACTIVATION_A, rp_buf, rpb + k * SEISMIC_REL_PROJ_STRIDE_1);
+                                                rb = seismic_fma_rn(rv, pv, rb);
+                                            }
+                                        }
+                                        sc_v += rb;
+                                    }
+                                    s[j] = sc_v * REL_BIAS_LOG2E;
+                                } else {
+                                    s[j] = -FLASH_INF;
+                                }
+                            }
+                        }
+                    } else {
+                        // Entire 32-key tile is out of relative-bias range (far field): skip RB completely.
+                        [[unroll]] for (uint j = 0u; j < 16u; ++j) {
+                            const int kp = t0 + int(lane_kbase + j);
+                            s[j] = (lane_act && kp >= lane_lo && kp < lane_hi)
+                                ? (s[j] * lane_q_scale * REL_BIAS_LOG2E)
+                                : -FLASH_INF;
+                        }
+                    }
+                } else if (EXT > 0ul) {
+                    [[unroll]] for (uint j = 0u; j < 16u; ++j) {
+                        const int kp = t0 + int(lane_kbase + j);
+                        if (lane_act && kp >= lane_lo && kp < lane_hi) {
+                            float sc_v = s[j] * lane_q_scale;
+                            const int d = lane_doff - kp;
+                            if (d >= 0 && uint64_t(d) < EXT)
+                                sc_v += element_f32_at(rb_buf + (lane_rb_base + uint64_t(d) * SEISMIC_REL_BIAS_STRIDE_2) * 4ul);
+                            s[j] = sc_v * REL_BIAS_LOG2E;
+                        } else {
+                            s[j] = -FLASH_INF;
+                        }
+                    }
+                } else {
+                    [[unroll]] for (uint j = 0u; j < 16u; ++j) {
+                        const int kp = t0 + int(lane_kbase + j);
+                        s[j] = (lane_act && kp >= lane_lo && kp < lane_hi)
+                            ? (s[j] * lane_q_scale * REL_BIAS_LOG2E)
+                            : -FLASH_INF;
+                    }
+                }
+
+                const float alpha = flash_online(sm, s);
+                const uint p_half = flash_publish_probabilities(scratch, s);
+                flash_rescale(scratch, alpha, W_u, FLASH_WINDOW, out_acc);
+
+                barrier(); // Done reading RB_lookup from RB_SH_KV before staging V.
+                rel_bias_stage_kv_tile(is_fresh, false, t0, active_mask, kv_head, W_u, slab_rows);
+                barrier();
+
+                flash_accumulate(p_half, RB_SH_KV_H, W_u, FLASH_WINDOW, col0, out_acc);
+                barrier(); // Done reading V before next tile stages K.
+            }
+        }
+
+        // Publish per-item softmax state before `flash_output_value` remaps lanes.
+        barrier(); // Separate span reads from MAX2/DENOM stores when span loop did no blk work.
+        const float row_denom = flash_denominator(sm);
+        if (lane < 16u) {
+            const uint item = sg * 16u + lane;
+            seismic_shared_f32[RB_SH_MAX2_F + item] = sm.maximum;
+            seismic_shared_f32[RB_SH_DENOM_F + item] = row_denom;
+            if (is_verify && col0 == 0u && rel_bias_item_active(true, base_id, limit, item)) {
+                const uint64_t r_idx = uint64_t(rel_bias_item_row(true, base_id, G_u, item));
+                const uint64_t q_h = uint64_t(rel_bias_item_qhead(true, base_id, kv_head, G_u, q_head_u, item));
+                const uint64_t slot = (r_idx * (SEISMIC_DIM_KV * SEISMIC_DIM_G) + q_h) * parts + part;
+                const uint64_t stats_out = SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_STATISTICS);
+                element_put(ELEMENT_F32, stats_out, slot * 2ul,
+                    sm.maximum > REL_BIAS_NEG_FINITE ? sm.maximum * REL_BIAS_LN2 : REL_BIAS_NEG_INF);
+                element_put(ELEMENT_F32, stats_out, slot * 2ul + 1ul, row_denom);
+            }
+        }
+        subgroupMemoryBarrierShared();
+        subgroupBarrier();
+
+        const uint win_w = flash_window(W_u, FLASH_WINDOW);
+        const uint win_q = win_w >> 1u;
+        const uint U_u = uint(SEISMIC_DIM_U);
+        const uint SK_u = uint(SEISMIC_DIM_SK);
+        const int gate_function = int(SEISMIC_PARAM_GATE_FUNCTION);
+        const uint64_t gate_buf = SEISMIC_PTR(SEISMIC_BUFFER_GATE);
+        const uint64_t sinks_buf = SEISMIC_PTR(SEISMIC_BUFFER_SINKS);
+        const uint64_t partials_out = SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_PARTIALS);
+
+#if SEISMIC_HAS_MATRIX
+        // `flash_output_value` already indexes fragments through a constant `switch (q / 8u)`;
+        // keeping the loop rolled avoids unrolling 64 copies of the verify/prefill store path.
+        for (uint q = 0u; q < win_q; ++q) {
+            const float acc_val = flash_output_value(out_acc, scratch, q);
+            const uint local_r = flash_output_row(q);
+            const uint col = flash_output_column(W_u, FLASH_WINDOW, col0, q);
+            const uint item = sg * 16u + local_r;
+            if (rel_bias_item_active(is_verify, base_id, limit, item) && col < W_u) {
+                const uint r_u = rel_bias_item_row(is_verify, base_id, G_u, item);
+                const uint64_t q_h = uint64_t(rel_bias_item_qhead(is_verify, base_id, kv_head, G_u, q_head_u, item));
+                float sink_rescale = 1.0;
+                float denom = 1.0;
+                if (!is_verify)
+                    rel_bias_row_norm(r_u, q_h, item, SK_u, sinks_buf, sink_rescale, denom);
+                rel_bias_store_flash_col(is_verify, uint64_t(r_u), q_h, col, W_u,
+                    part, parts, U_u, gate_function, gate_buf, partials_out, acc_val, sink_rescale, denom);
+            }
+        }
+#else
+        // Unrolled with constant indices into `out_acc.c` (matching `prefill.glsl`)
+        // so non-matrix Wave32 (`FLASH_WINDOW == 256`, `float c[128]`) never spills.
+        const uint rq = lane % 4u;
+        const uint cq = lane / 4u;
+        const uint groups = win_w >> 4u;
+        [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+            const uint item = sg * 16u + rq + 4u * i;
+            if (rel_bias_item_active(is_verify, base_id, limit, item)) {
+                const uint r_u = rel_bias_item_row(is_verify, base_id, G_u, item);
+                const uint64_t q_h = uint64_t(rel_bias_item_qhead(is_verify, base_id, kv_head, G_u, q_head_u, item));
+                float sink_rescale = 1.0;
+                float denom = 1.0;
+                if (!is_verify)
+                    rel_bias_row_norm(r_u, q_h, item, SK_u, sinks_buf, sink_rescale, denom);
+                [[unroll]] for (uint g = 0u; g < RB_FLASH_EPILOGUE_WIN / 16u; ++g) {
+                    if (g >= groups)
+                        break;
+                    const uint at = 8u * g + 2u * i;
+                    const uint c0 = col0 + 16u * g + 2u * cq;
+                    if (c0 < W_u)
+                        rel_bias_store_flash_col(is_verify, uint64_t(r_u), q_h, c0, W_u,
+                            part, parts, U_u, gate_function, gate_buf, partials_out,
+                            out_acc.c[at], sink_rescale, denom);
+                    if (c0 + 1u < W_u)
+                        rel_bias_store_flash_col(is_verify, uint64_t(r_u), q_h, c0 + 1u, W_u,
+                            part, parts, U_u, gate_function, gate_buf, partials_out,
+                            out_acc.c[at + 1u], sink_rescale, denom);
+                }
+            }
+        }
+#endif
+        barrier();
+    }
+}
+#endif // ELEMENT_KIND(SEISMIC_ELEMENT_A) != ELEMENT_F32
+
+// ---------------------------------------------------------------------------
+// Shared-KV verify partial (`attention_rel_bias_partial_verify`):
+// M >= 2, M <= VERIFY_ROWS, W == 128, 16-bit A. 64 threads per WG.
+
+void rel_bias_partial_verify_strided(
+    uint64_t kv_head, uint64_t part, uint64_t parts, uint base_id, uint total_items,
+    uint G_u, uint64_t R, uint64_t EXT, uint64_t DR, uint64_t RE, float scale) {
+    const uint sg = SEISMIC_SUBGROUP;
+    const uint lane = SEISMIC_LANE;
+    const uint slab_rows = uint(SEISMIC_PARAM_SLAB_ROWS);
+    const uint DR_u = uint(DR);
+    const uint64_t visible = SEISMIC_PTR(SEISMIC_BUFFER_VISIBLE);
+    const uint64_t fresh = SEISMIC_PTR(SEISMIC_BUFFER_FRESH);
+    const uint64_t query_buf = SEISMIC_PTR(SEISMIC_BUFFER_QUERY);
+    const uint64_t key_buf = SEISMIC_PTR(SEISMIC_BUFFER_KEY);
+    const uint64_t val_buf = SEISMIC_PTR(SEISMIC_BUFFER_VALUE);
+    const uint64_t rb_buf = SEISMIC_PTR(SEISMIC_BUFFER_REL_BIAS);
+    const uint64_t rq_buf = SEISMIC_PTR(SEISMIC_BUFFER_REL_QUERY);
+    const uint64_t rp_buf = SEISMIC_PTR(SEISMIC_BUFFER_REL_PROJ);
+    const uint64_t partials_out = SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_PARTIALS);
+    const uint64_t stats_out = SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_STATISTICS);
+
+    // Workgroup-uniform item loop so every subgroup reduction stays uniform on
+    // both Wave32 and Wave64 hardware (where 64 threads form 1 hardware wave).
+    for (uint local_i = 0u; local_i < 32u; ++local_i) {
+        const uint item = base_id + local_i;
+        if (item >= total_items)
+            break;
+        const uint64_t row = uint64_t(item / G_u);
+        const uint64_t qh = kv_head * uint64_t(G_u) + uint64_t(item % G_u);
+        const uint64_t slot = (row * (SEISMIC_DIM_KV * uint64_t(G_u)) + qh) * parts + part;
+        const int total_keys = rel_bias_total_keys(row, R);
+        const int chunk = max(32, (total_keys + int(parts) - 1) / int(parts));
+        const int lo_k = int(part) * chunk;
+        const int hi_k = min(lo_k + chunk, total_keys);
+        if (lo_k >= hi_k) {
+            if (sg == 0u && lane == 0u) {
+                element_put(ELEMENT_F32, stats_out, slot * 2ul, REL_BIAS_NEG_INF);
+                element_put(ELEMENT_F32, stats_out, slot * 2ul + 1ul, 0.0);
+            }
+            continue;
+        }
+
+        const uint64_t q_base = row * SEISMIC_QUERY_STRIDE_0 + qh * SEISMIC_QUERY_STRIDE_1;
+        const uint64_t rq_base = row * SEISMIC_REL_QUERY_STRIDE_0 + qh * SEISMIC_REL_QUERY_STRIDE_1;
+        const uint64_t rb_base = row * SEISMIC_REL_BIAS_STRIDE_0 + qh * SEISMIC_REL_BIAS_STRIDE_1;
+        float q_reg[4];
+        float acc[4];
+        [[unroll]] for (uint r = 0u; r < 4u; ++r) {
+            q_reg[r] = element_at(ACTIVATION_A, query_buf, q_base + uint64_t(lane + r * 32u) * SEISMIC_QUERY_STRIDE_2);
+            acc[r] = 0.0;
+        }
+
+        float max2 = REL_BIAS_NEG_INF;
+        float denom = 0.0;
+        int ord = 0;
+
+        for (uint64_t span = 0ul; span <= R; ++span) {
+            const bool is_fresh = (span == R);
+            int lo, hi;
+            if (!is_fresh) {
+                const uint64_t sb = row * SEISMIC_VISIBLE_STRIDE_0 + span * SEISMIC_VISIBLE_STRIDE_1;
+                lo = element_i32_index(visible, sb);
+                hi = element_i32_index(visible, sb + SEISMIC_VISIBLE_STRIDE_2);
+            } else {
+                lo = element_i32_index(fresh, row * SEISMIC_FRESH_STRIDE_0);
+                hi = element_i32_index(fresh, row * SEISMIC_FRESH_STRIDE_0 + SEISMIC_FRESH_STRIDE_1);
+            }
+            const int cnt = max(0, hi - lo);
+            const int s_lo = max(lo_k, ord);
+            const int s_hi = min(hi_k, ord + cnt);
+            for (int k_ord = s_lo; k_ord < s_hi; ++k_ord) {
+                const int tok_i = lo + (k_ord - ord);
+                const uint tok_u = uint(tok_i);
+                const uint64_t tok = uint64_t(tok_u);
+                const bool valid = tok_i >= 0 && (!is_fresh || tok < SEISMIC_DIM_M);
+                float dot_part = 0.0;
+                float v_reg[4];
+                if (valid) {
+                    if (!is_fresh) {
+                        const Out hk = slab_out_row(SEISMIC_OUT_HISTORY_KEY, tok_u, slab_rows, SEISMIC_HISTORY_KEY_STRIDE_0);
+                        const Out hv = slab_out_row(SEISMIC_OUT_HISTORY_VALUE, tok_u, slab_rows, SEISMIC_HISTORY_VALUE_STRIDE_0);
+                        const Stored ks = out_stored(hk, kv_head * SEISMIC_HISTORY_KEY_STRIDE_1);
+                        const Stored vs = out_stored(hv, kv_head * SEISMIC_HISTORY_VALUE_STRIDE_1);
+                        [[unroll]] for (uint r = 0u; r < 4u; ++r) {
+                            const uint64_t c = uint64_t(lane + r * 32u);
+                            dot_part = seismic_fma_rn(q_reg[r], stored_at(ks, c * SEISMIC_HISTORY_KEY_STRIDE_2), dot_part);
+                            v_reg[r] = stored_at(vs, c * SEISMIC_HISTORY_VALUE_STRIDE_2);
+                        }
+                    } else {
+                        const uint64_t kb = tok * SEISMIC_KEY_STRIDE_0 + kv_head * SEISMIC_KEY_STRIDE_1;
+                        const uint64_t vb = tok * SEISMIC_VALUE_STRIDE_0 + kv_head * SEISMIC_VALUE_STRIDE_1;
+                        [[unroll]] for (uint r = 0u; r < 4u; ++r) {
+                            const uint64_t c = uint64_t(lane + r * 32u);
+                            dot_part = seismic_fma_rn(q_reg[r], element_at(ACTIVATION_A, key_buf, kb + c * SEISMIC_KEY_STRIDE_2), dot_part);
+                            v_reg[r] = element_at(ACTIVATION_A, val_buf, vb + c * SEISMIC_VALUE_STRIDE_2);
+                        }
+                    }
+                }
+                const float dot = seismic_subgroup_sum_f32(dot_part);
+
+                const int d = (total_keys - 1) - k_ord;
+                float rb = 0.0;
+                if (DR_u > 0u && valid && d >= 0 && uint64_t(d) < RE) {
+                    const uint64_t rp_base = uint64_t(d) * SEISMIC_REL_PROJ_STRIDE_0;
+                    float rb_part = 0.0;
+                    const uint dr_rounds = (DR_u + 31u) >> 5u;
+                    for (uint j = 0u; j < dr_rounds; ++j) {
+                        const uint col = lane + j * 32u;
+                        if (col < DR_u) {
+                            const float rqv = element_at(ACTIVATION_A, rq_buf, rq_base + uint64_t(col) * SEISMIC_REL_QUERY_STRIDE_2);
+                            const float rpv = element_at(ACTIVATION_A, rp_buf, rp_base + uint64_t(col) * SEISMIC_REL_PROJ_STRIDE_1);
+                            rb_part = seismic_fma_rn(rqv, rpv, rb_part);
+                        }
+                    }
+                    rb = seismic_subgroup_sum_f32(rb_part);
+                } else if (EXT > 0ul && valid && d >= 0 && uint64_t(d) < EXT) {
+                    rb = element_f32_at(rb_buf + (rb_base + uint64_t(d) * SEISMIC_REL_BIAS_STRIDE_2) * 4ul);
+                }
+
+                if (valid) {
+                    const float score2 = (dot * scale + rb) * REL_BIAS_LOG2E;
+                    const float nm = max(max2, score2);
+                    const float carry = max2 > REL_BIAS_NEG_FINITE ? exp2(max2 - nm) : 0.0;
+                    const float p = exp2(score2 - nm);
+                    denom = seismic_fma_rn(denom, carry, p);
+                    [[unroll]] for (uint r = 0u; r < 4u; ++r)
+                        acc[r] = seismic_fma_rn(p, v_reg[r], acc[r] * carry);
+                    max2 = nm;
+                }
+            }
+            ord += cnt;
+        }
+
+        if (sg == 0u) {
+            const uint64_t p_base = slot * 128ul;
+            [[unroll]] for (uint r = 0u; r < 4u; ++r)
+                element_put(ELEMENT_F32, partials_out, p_base + uint64_t(lane + r * 32u), acc[r]);
+            if (lane == 0u) {
+                element_put(ELEMENT_F32, stats_out, slot * 2ul, max2 > REL_BIAS_NEG_FINITE ? max2 * REL_BIAS_LN2 : REL_BIAS_NEG_INF);
+                element_put(ELEMENT_F32, stats_out, slot * 2ul + 1ul, denom);
+            }
+        }
+    }
+}
+
+void attention_rel_bias_partial_verify() {
+#if ELEMENT_KIND(SEISMIC_ELEMENT_A) != ELEMENT_F32
+    const uint64_t kv_head = uint64_t(gl_WorkGroupID.x);
+    const uint64_t part = uint64_t(gl_WorkGroupID.y);
+    const uint tile_z = gl_WorkGroupID.z;
     const uint tid = SEISMIC_THREAD;
     const uint G_u = uint(SEISMIC_DIM_G);
-    const uint64_t kv_head = uint64_t(q_head_u / G_u);
-    const uint64_t W = SEISMIC_DIM_W;
-    const uint64_t R = SEISMIC_DIM_R;
-    const uint64_t EXT = SEISMIC_DIM_EXT;
+    const uint total_items = uint(SEISMIC_DIM_M) * G_u;
+    const uint64_t parts = rel_bias_split_parts();
+    const float scale = element_word_f32(SEISMIC_PARAM_SCALE);
+
+    if (part == 0ul && tile_z == 0u) {
+        for (uint64_t r = 0ul; r < SEISMIC_DIM_M; ++r)
+            rel_bias_append_kv(r, kv_head, 128ul, tid, 64u);
+    }
+
+    if (!rel_bias_unit_stride()) {
+        rel_bias_partial_verify_strided(kv_head, part, parts, tile_z * 32u, total_items, G_u,
+            SEISMIC_DIM_R, SEISMIC_DIM_EXT, SEISMIC_DIM_DR, SEISMIC_DIM_RE, scale);
+        return;
+    }
+
+    rel_bias_flash_tile(true, tile_z * 32u, total_items, 0u, kv_head, G_u, part, parts,
+        128u, SEISMIC_DIM_R, SEISMIC_DIM_EXT, SEISMIC_DIM_DR, SEISMIC_DIM_RE, scale);
+#endif
+}
+
+// ---------------------------------------------------------------------------
+// Generic / F32 barrier-free 2-subgroup prefill fallback (64 threads per WG).
+
+void rel_bias_prefill_generic(
+    uint q_head_u, uint64_t kv_head, uint G_u,
+    uint64_t W, uint64_t R, uint64_t EXT, uint64_t DR, uint64_t RE,
+    float scale) {
+    const uint tid = SEISMIC_THREAD;
+    const uint sg = SEISMIC_SUBGROUP;
+    const uint lane = SEISMIC_LANE;
+    const uint slab_rows = uint(SEISMIC_PARAM_SLAB_ROWS);
+    const uint W_u = uint(W);
+    const uint DR_u = uint(DR);
     const uint U_u = uint(SEISMIC_DIM_U);
     const uint SK_u = uint(SEISMIC_DIM_SK);
-    const float scale = element_word_f32(SEISMIC_PARAM_SCALE);
     const int gate_function = int(SEISMIC_PARAM_GATE_FUNCTION);
+    const uint64_t q_head = uint64_t(q_head_u);
+    const uint64_t visible = SEISMIC_PTR(SEISMIC_BUFFER_VISIBLE);
+    const uint64_t fresh = SEISMIC_PTR(SEISMIC_BUFFER_FRESH);
     const uint64_t query_buf = SEISMIC_PTR(SEISMIC_BUFFER_QUERY);
+    const uint64_t key_buf = SEISMIC_PTR(SEISMIC_BUFFER_KEY);
+    const uint64_t val_buf = SEISMIC_PTR(SEISMIC_BUFFER_VALUE);
+    const uint64_t rb_buf = SEISMIC_PTR(SEISMIC_BUFFER_REL_BIAS);
+    const uint64_t rq_buf = SEISMIC_PTR(SEISMIC_BUFFER_REL_QUERY);
+    const uint64_t rp_buf = SEISMIC_PTR(SEISMIC_BUFFER_REL_PROJ);
     const uint64_t gate_buf = SEISMIC_PTR(SEISMIC_BUFFER_GATE);
     const uint64_t sinks_buf = SEISMIC_PTR(SEISMIC_BUFFER_SINKS);
 
-    for (uint row_u = gl_WorkGroupID.y; uint64_t(row_u) < SEISMIC_DIM_M; row_u += gl_NumWorkGroups.y) {
-        const uint64_t row = uint64_t(row_u);
-        if ((q_head_u % G_u) == 0u)
-            rel_bias_append_kv(row, kv_head, W, tid);
+    for (uint row0 = gl_WorkGroupID.y * 32u; uint64_t(row0) < SEISMIC_DIM_M; row0 += gl_NumWorkGroups.y * 32u) {
+        const uint tile_rows = uint(min(32ul, SEISMIC_DIM_M - uint64_t(row0)));
+        for (uint r = 0u; r < tile_rows; ++r) {
+            const uint row_u = row0 + r;
+            const uint64_t row = uint64_t(row_u);
+            if ((q_head_u % G_u) == 0u)
+                rel_bias_append_kv(row, kv_head, W, tid, 64u);
 
-        const int total_keys = rel_bias_total_keys(row, R);
-        float q_reg[REL_BIAS_MAX_REGS];
-        float acc[REL_BIAS_MAX_REGS];
-        const uint64_t q_base = row * SEISMIC_QUERY_STRIDE_0 + q_head * SEISMIC_QUERY_STRIDE_1;
-        for (int r_i = 0; r_i < REL_BIAS_MAX_REGS; ++r_i) {
-            const uint64_t c = uint64_t(tid) + uint64_t(r_i) * 64ul;
-            q_reg[r_i] = c < W ? element_at(ACTIVATION_A, query_buf, q_base + c * SEISMIC_QUERY_STRIDE_2) : 0.0;
-            acc[r_i] = 0.0;
-        }
-        float maximum = -1.0 / 0.0;
-        float denominator = 0.0;
+            const int total_keys = rel_bias_total_keys(row, R);
+            const uint64_t q_base = row * SEISMIC_QUERY_STRIDE_0 + q_head * SEISMIC_QUERY_STRIDE_1;
+            const uint64_t rq_base = row * SEISMIC_REL_QUERY_STRIDE_0 + q_head * SEISMIC_REL_QUERY_STRIDE_1;
+            const uint64_t rb_base = row * SEISMIC_REL_BIAS_STRIDE_0 + q_head * SEISMIC_REL_BIAS_STRIDE_1;
 
-        if (total_keys > 0) {
-            rel_bias_scan(q_reg, acc, maximum, denominator,
-                row, q_head, kv_head, W, R, EXT, SEISMIC_DIM_DR, SEISMIC_DIM_RE, total_keys, 0, total_keys, scale, tid);
-        }
-
-        float total = denominator;
-        if (SK_u > 0u) {
-            const uint64_t s_row = uint64_t(row_u % SK_u);
-            const float sink = element_f32_at(sinks_buf
-                + (s_row * SEISMIC_SINKS_STRIDE_0 + q_head * SEISMIC_SINKS_STRIDE_1) * 4ul);
-            if (sink > maximum) {
-                const float rescale = maximum > -3.4028234e38 ? exp(maximum - sink) : 0.0;
-                total = total * rescale + 1.0;
-                for (int r_i = 0; r_i < REL_BIAS_MAX_REGS; ++r_i)
-                    acc[r_i] *= rescale;
-            } else if (maximum > -3.4028234e38) {
-                total += exp(sink - maximum);
+            float q_reg[REL_BIAS_SUB_REGS];
+            float acc[REL_BIAS_SUB_REGS];
+            for (int r_i = 0; r_i < REL_BIAS_SUB_REGS; ++r_i) {
+                const uint64_t c = uint64_t(lane) + uint64_t(r_i) * 32ul;
+                q_reg[r_i] = c < W ? element_at(ACTIVATION_A, query_buf, q_base + c * SEISMIC_QUERY_STRIDE_2) : 0.0;
+                acc[r_i] = 0.0;
             }
-        }
-        const float denom = max(total, 1e-30);
-        const Out result = out_offset(SEISMIC_RESULT_0_OUT,
-            row * SEISMIC_RESULT_0_STRIDE_0 + q_head * SEISMIC_RESULT_0_STRIDE_1);
-        const uint64_t g_base = row * SEISMIC_GATE_STRIDE_0 + q_head * SEISMIC_GATE_STRIDE_1;
-        for (int r_i = 0; r_i < REL_BIAS_MAX_REGS; ++r_i) {
-            const uint c_u = tid + uint(r_i) * 64u;
-            const uint64_t c = uint64_t(c_u);
-            if (c < W) {
-                float val = seismic_div_rn(acc[r_i], denom);
-                if (U_u > 0u) {
-                    const float gv = element_at(ACTIVATION_A, gate_buf, g_base + uint64_t(c_u % U_u) * SEISMIC_GATE_STRIDE_2);
-                    val = rel_bias_gated(val, gv, gate_function);
+            const float rq_r = (DR_u > 0u && DR_u <= 32u && lane < DR_u)
+                ? element_at(ACTIVATION_A, rq_buf, rq_base + uint64_t(lane) * SEISMIC_REL_QUERY_STRIDE_2)
+                : 0.0;
+            float m2 = REL_BIAS_NEG_INF;
+            float den = 0.0;
+
+            if (total_keys > 0) {
+                int ordinal = 0;
+                for (uint64_t span = 0ul; span <= R; ++span) {
+                    const bool is_fresh = (span == R);
+                    int lo, hi;
+                    if (!is_fresh) {
+                        const uint64_t sb = row * SEISMIC_VISIBLE_STRIDE_0 + span * SEISMIC_VISIBLE_STRIDE_1;
+                        lo = element_i32_index(visible, sb);
+                        hi = element_i32_index(visible, sb + SEISMIC_VISIBLE_STRIDE_2);
+                    } else {
+                        lo = element_i32_index(fresh, row * SEISMIC_FRESH_STRIDE_0);
+                        hi = element_i32_index(fresh, row * SEISMIC_FRESH_STRIDE_0 + SEISMIC_FRESH_STRIDE_1);
+                    }
+                    if (hi <= lo || lo < 0)
+                        continue;
+                    const int span_len = hi - lo;
+                    const uint sp_iters = (uint(span_len) + 1u) >> 1u;
+                    for (uint step = 0u; step < sp_iters; ++step) {
+                        const int idx = int(step * 2u + sg);
+                        bool valid = (idx < span_len);
+                        float kv_r[REL_BIAS_SUB_REGS];
+                        float vv_r[REL_BIAS_SUB_REGS];
+                        for (int r_i = 0; r_i < REL_BIAS_SUB_REGS; ++r_i) {
+                            kv_r[r_i] = 0.0;
+                            vv_r[r_i] = 0.0;
+                        }
+                        if (!is_fresh) {
+                            if (valid) {
+                                const uint tok = uint(lo + idx);
+                                const Out hk = slab_out_row(SEISMIC_OUT_HISTORY_KEY, tok, slab_rows, SEISMIC_HISTORY_KEY_STRIDE_0);
+                                const Out hv = slab_out_row(SEISMIC_OUT_HISTORY_VALUE, tok, slab_rows, SEISMIC_HISTORY_VALUE_STRIDE_0);
+                                const uint64_t hk_b = kv_head * SEISMIC_HISTORY_KEY_STRIDE_1;
+                                const uint64_t hv_b = kv_head * SEISMIC_HISTORY_VALUE_STRIDE_1;
+                                for (int r_i = 0; r_i < REL_BIAS_SUB_REGS; ++r_i) {
+                                    const uint64_t c = uint64_t(lane) + uint64_t(r_i) * 32ul;
+                                    if (c < W) {
+                                        kv_r[r_i] = out_at(hk, hk_b + c * SEISMIC_HISTORY_KEY_STRIDE_2);
+                                        vv_r[r_i] = out_at(hv, hv_b + c * SEISMIC_HISTORY_VALUE_STRIDE_2);
+                                    }
+                                }
+                            }
+                        } else {
+                            const uint64_t tok = uint64_t(lo + idx);
+                            valid = valid && (tok < SEISMIC_DIM_M);
+                            if (valid) {
+                                const uint64_t kb = tok * SEISMIC_KEY_STRIDE_0 + kv_head * SEISMIC_KEY_STRIDE_1;
+                                const uint64_t vb = tok * SEISMIC_VALUE_STRIDE_0 + kv_head * SEISMIC_VALUE_STRIDE_1;
+                                for (int r_i = 0; r_i < REL_BIAS_SUB_REGS; ++r_i) {
+                                    const uint64_t c = uint64_t(lane) + uint64_t(r_i) * 32ul;
+                                    if (c < W) {
+                                        kv_r[r_i] = element_at(ACTIVATION_A, key_buf, kb + c * SEISMIC_KEY_STRIDE_2);
+                                        vv_r[r_i] = element_at(ACTIVATION_A, val_buf, vb + c * SEISMIC_VALUE_STRIDE_2);
+                                    }
+                                }
+                            }
+                        }
+
+                        float dsum = 0.0;
+                        for (int r_i = 0; r_i < REL_BIAS_SUB_REGS; ++r_i)
+                            dsum = seismic_fma_rn(q_reg[r_i], kv_r[r_i], dsum);
+                        const float dot = seismic_subgroup_sum_f32(dsum);
+
+                        float rb = 0.0;
+                        const int d = (total_keys - 1) - (ordinal + idx);
+                        if (DR_u > 0u) {
+                            const bool in_re = valid && d >= 0 && uint64_t(d) < RE;
+                            if (DR_u <= 32u) {
+                                const float rp_v = (in_re && lane < DR_u)
+                                    ? element_at(ACTIVATION_A, rp_buf,
+                                        uint64_t(d) * SEISMIC_REL_PROJ_STRIDE_0 + uint64_t(lane) * SEISMIC_REL_PROJ_STRIDE_1)
+                                    : 0.0;
+                                rb = seismic_subgroup_sum_f32(rq_r * rp_v);
+                            } else {
+                                float acc_rb = 0.0;
+                                for (uint k0 = 0u; k0 < DR_u; k0 += 32u) {
+                                    const uint k = k0 + lane;
+                                    if (in_re && k < DR_u) {
+                                        const float rv = element_at(ACTIVATION_A, rq_buf, rq_base + uint64_t(k) * SEISMIC_REL_QUERY_STRIDE_2);
+                                        const float pv = element_at(ACTIVATION_A, rp_buf,
+                                            uint64_t(d) * SEISMIC_REL_PROJ_STRIDE_0 + uint64_t(k) * SEISMIC_REL_PROJ_STRIDE_1);
+                                        acc_rb = seismic_fma_rn(rv, pv, acc_rb);
+                                    }
+                                }
+                                rb = seismic_subgroup_sum_f32(acc_rb);
+                            }
+                        } else if (EXT > 0ul && valid && d >= 0 && uint64_t(d) < EXT) {
+                            rb = element_f32_at(rb_buf + (rb_base + uint64_t(d) * SEISMIC_REL_BIAS_STRIDE_2) * 4ul);
+                        }
+
+                        if (valid) {
+                            const float score2 = (dot * scale + rb) * REL_BIAS_LOG2E;
+                            const float next = max(m2, score2);
+                            const bool seen = next > REL_BIAS_NEG_FINITE;
+                            const float carry = seen ? exp2(m2 - next) : 1.0;
+                            const float p = seen ? exp2(score2 - next) : 0.0;
+                            den = seismic_fma_rn(den, carry, p);
+                            for (int r_i = 0; r_i < REL_BIAS_SUB_REGS; ++r_i)
+                                acc[r_i] = seismic_fma_rn(p, vv_r[r_i], acc[r_i] * carry);
+                            m2 = next;
+                        }
+                    }
+                    ordinal += span_len;
                 }
-                out_put(result, c * SEISMIC_RESULT_0_STRIDE_2, val);
             }
+
+            // Merge the 2 subgroups in shared memory.
+            barrier();
+            if (lane == 0u) {
+                seismic_shared_f32[PART_SH_STATS_F + sg * 2u] = m2;
+                seismic_shared_f32[PART_SH_STATS_F + sg * 2u + 1u] = den;
+            }
+            for (int r_i = 0; r_i < REL_BIAS_SUB_REGS; ++r_i) {
+                const uint c = lane + uint(r_i) * 32u;
+                if (c < W_u)
+                    seismic_shared_f32[PART_SH_ACC_F + sg * W_u + c] = acc[r_i];
+            }
+            barrier();
+
+            const float ms0 = seismic_shared_f32[PART_SH_STATS_F + 0u];
+            const float ds0 = seismic_shared_f32[PART_SH_STATS_F + 1u];
+            const float ms1 = seismic_shared_f32[PART_SH_STATS_F + 2u];
+            const float ds1 = seismic_shared_f32[PART_SH_STATS_F + 3u];
+            const float om = max(ms0, ms1);
+            const float w0 = ds0 > 0.0 ? exp2(ms0 - om) : 0.0;
+            const float w1 = ds1 > 0.0 ? exp2(ms1 - om) : 0.0;
+            float total = seismic_fma_rn(ds1, w1, ds0 * w0);
+
+            float sink_rescale = 1.0;
+            if (SK_u > 0u) {
+                const uint64_t s_row = uint64_t(row_u % SK_u);
+                const float sink2 = element_f32_at(sinks_buf
+                    + (s_row * SEISMIC_SINKS_STRIDE_0 + q_head * SEISMIC_SINKS_STRIDE_1) * 4ul) * REL_BIAS_LOG2E;
+                if (sink2 > om) {
+                    sink_rescale = om > REL_BIAS_NEG_FINITE ? exp2(om - sink2) : 0.0;
+                    total = total * sink_rescale + 1.0;
+                } else if (om > REL_BIAS_NEG_FINITE) {
+                    total += exp2(sink2 - om);
+                }
+            }
+            const float denom = max(total, 1e-30);
+            const Out result = out_offset(SEISMIC_RESULT_0_OUT,
+                row * SEISMIC_RESULT_0_STRIDE_0 + q_head * SEISMIC_RESULT_0_STRIDE_1);
+            const uint64_t g_base = row * SEISMIC_GATE_STRIDE_0 + q_head * SEISMIC_GATE_STRIDE_1;
+            const uint c_rounds = (W_u + 63u) >> 6u;
+            for (uint ci = 0u; ci < c_rounds; ++ci) {
+                const uint c_u = tid + ci * 64u;
+                if (c_u < W_u) {
+                    const float merged = seismic_fma_rn(
+                        seismic_shared_f32[PART_SH_ACC_F + W_u + c_u], w1,
+                        seismic_shared_f32[PART_SH_ACC_F + c_u] * w0) * sink_rescale;
+                    float val = seismic_div_rn(merged, denom);
+                    if (U_u > 0u) {
+                        const float gv = element_at(ACTIVATION_A, gate_buf,
+                            g_base + uint64_t(c_u % U_u) * SEISMIC_GATE_STRIDE_2);
+                        val = rel_bias_gated(val, gv, gate_function);
+                    }
+                    out_put(result, uint64_t(c_u) * SEISMIC_RESULT_0_STRIDE_2, val);
+                }
+            }
+            barrier();
         }
-        barrier();
     }
+}
+
+// ---------------------------------------------------------------------------
+// Prefill (`attention_rel_bias_prefill`): 64 threads per (q_head, 32-row tile).
+
+void attention_rel_bias_prefill() {
+    const uint q_head_u = gl_WorkGroupID.x;
+    const uint G_u = uint(SEISMIC_DIM_G);
+    const uint64_t kv_head = uint64_t(q_head_u / G_u);
+    const uint64_t W = SEISMIC_DIM_W;
+    const uint W_u = uint(W);
+    const float scale = element_word_f32(SEISMIC_PARAM_SCALE);
+
+#if ELEMENT_KIND(SEISMIC_ELEMENT_A) != ELEMENT_F32
+    if (W_u >= 16u && W_u <= 128u && (W_u & 15u) == 0u && (W_u <= 64u || (W_u & 63u) == 0u) && rel_bias_unit_stride()) {
+        const uint tid = SEISMIC_THREAD;
+        const uint M_u = uint(SEISMIC_DIM_M);
+        for (uint row0 = gl_WorkGroupID.y * 32u; row0 < M_u; row0 += gl_NumWorkGroups.y * 32u) {
+            const uint tile_rows = min(32u, M_u - row0);
+            if ((q_head_u % G_u) == 0u) {
+                for (uint r = 0u; r < tile_rows; ++r)
+                    rel_bias_append_kv(uint64_t(row0 + r), kv_head, W, tid, 64u);
+            }
+            rel_bias_flash_tile(false, row0, M_u, q_head_u, kv_head, G_u, 0ul, 1ul,
+                W_u, SEISMIC_DIM_R, SEISMIC_DIM_EXT, SEISMIC_DIM_DR, SEISMIC_DIM_RE, scale);
+        }
+        return;
+    }
+#endif
+
+    rel_bias_prefill_generic(q_head_u, kv_head, G_u, W, SEISMIC_DIM_R,
+        SEISMIC_DIM_EXT, SEISMIC_DIM_DR, SEISMIC_DIM_RE, scale);
 }

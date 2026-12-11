@@ -591,7 +591,7 @@ fn attention_rel_bias_partition_doubling_scoped_to_cuda_verify() {
     let cuda_m4_total: u64 = cuda_m4.scratch.iter().map(|s| s.bytes).sum();
     assert_eq!(cuda_m4_total, 4 * 199_680 * 2);
 
-    // Check Vulkan partial launch threadgroups at M=1, KV=8, G=3: 24 * 16 * 1 = 384 workgroups.
+    // Check Vulkan partial launch threadgroups at M=1, KV=8, G=3: 8 * 16 * 1 = 128 workgroups (KV-shared across G).
     let vk_impl = seismic::generated::native_implementation_for_backend::<attention_rel_bias::Entry>(
         BackendName::Vulkan,
     )
@@ -611,7 +611,7 @@ fn attention_rel_bias_partition_doubling_scoped_to_cuda_verify() {
         .iter()
         .map(|e| e.evaluate(&dim_lookup(&m1_dims), &no_params).unwrap())
         .product();
-    assert_eq!(wg_m1, 384, "Vulkan M=1 partial workgroups must be 384");
+    assert_eq!(wg_m1, 128, "Vulkan M=1 KV-shared partial workgroups must be 128");
 
     // Check CUDA partial_verify launch y-extent at M=4 is 32, and M=1 partial launch y-extent is 16.
     let cuda_impl =
