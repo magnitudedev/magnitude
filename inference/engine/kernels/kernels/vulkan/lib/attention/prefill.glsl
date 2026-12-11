@@ -153,7 +153,7 @@ uint prefill_round_tiles(uint parts) {
 #if SEISMIC_HAS_MATRIX
     const uint64_t per_unit = 2097152ul;
 #else
-    const uint64_t per_unit = 262144ul;
+    const uint64_t per_unit = 1048576ul;
 #endif
     const uint64_t budget = uint64_t(SEISMIC_DEVICE_UNITS) * per_unit;
     const uint64_t passes = uint64_t((ATTENTION_W + PREFILL_WINDOW - 1u) / PREFILL_WINDOW);

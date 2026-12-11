@@ -2389,9 +2389,16 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         self.drafter_yield.is_yielded()
     }
 
-    /// Evaluate runtime drafter memory yield between flights (both Trigger A
-    /// sustained plain decode and Trigger B memory-rent counterfactual) for
-    /// partial expert banks (`!whole_at(slots)`).
+    /// Evaluate runtime drafter yield between flights:
+    /// - **Trigger A (all loads — dense, whole-bank MoE, and partial-bank MoE):**
+    ///   when adaptive draft control proves sustained plain decode
+    ///   (`plain_streak >= RUNTIME_YIELD_PLAIN_STREAK`), yield the drafter
+    ///   (park to host RAM on discrete GPUs or unload on UMA) so prefill skips
+    ///   target feature fusion and head KV injection (`suppresses_head_work()`)
+    ///   and the freed VRAM/UMA returns to KV/prefix caches or expert-bank growth.
+    /// - **Trigger B (partial expert banks only):** memory-rent counterfactual
+    ///   checking whether growing the expert bank into the drafter's footprint
+    ///   beats active drafting.
     ///
     /// Returns whether the drafter is currently runtime-yielded so the owner
     /// can propagate the flag into active generations (`DraftLoad` / `FrontState`).
@@ -2404,16 +2411,12 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         if self.head_component.loader().is_none() {
             return Ok(false);
         }
-        let Some(bank) = self.family.expert_bank() else {
-            return Ok(false);
-        };
-        let Some(plan) = self.expert_bank_plan() else {
-            return Ok(false);
-        };
-        let current_slots = bank.slots();
-        let bank_regime_epoch = bank.regime_epoch();
-        let structural_epoch = bank.structural_regime_epoch();
-        let cover_reading = bank.cover().reading;
+        let bank_info = self.family.expert_bank().zip(self.expert_bank_plan());
+        let current_slots = bank_info.map_or(0, |(bank, _)| bank.slots());
+        let bank_regime_epoch = bank_info.map_or(0, |(bank, _)| bank.regime_epoch());
+        let structural_epoch = bank_info.map_or(0, |(bank, _)| bank.structural_regime_epoch());
+        let cover_reading = bank_info.is_some_and(|(bank, _)| bank.cover().reading);
+        let partial_bank = bank_info.is_some_and(|(bank, plan)| !plan.whole_at(bank.slots()));
         let decode_steps = self.served.borrow().decode_steps;
 
         if self.drafter_yield.yielded {
@@ -2471,9 +2474,9 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             return Ok(self.drafter_yield.yielded);
         }
 
-        // Only yield while the drafter is resident, the expert bank is partial,
-        // and initial SSD cover reads are not actively warming the bank.
-        if !self.head_component.is_bound_or_idle() || plan.whole_at(current_slots) || cover_reading {
+        // Only yield while the drafter is resident and initial SSD cover reads
+        // are not actively warming an expert bank.
+        if !self.head_component.is_bound_or_idle() || cover_reading {
             return Ok(false);
         }
         // Only yield between unchained flights so no active chain holds head bindings.
@@ -2515,8 +2518,9 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             }
         };
 
-        // Trigger A: sustained plain decode on a partial bank -> yield drafter
-        // immediately so the elastic bank expands into its VRAM/UMA.
+        // Trigger A: sustained plain decode -> yield drafter so prefill skips
+        // target feature fusion and head KV injection and freed VRAM/UMA serves
+        // KV/prefix caches or elastic expert-bank growth.
         // Require at least `RUNTIME_YIELD_PLAIN_STREAK` fresh decode steps
         // since the last re-probe window opened so plain steps accumulated
         // while yielded never immediately re-trigger a yield before probing.
@@ -2534,10 +2538,11 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                 self.drafter_yield.counterfactual = None;
                 tracing::info!(
                     plain_streak = signal.plain_streak,
+                    partial_bank,
                     slots = current_slots,
                     freed_bytes,
                     next_reprobe_at_steps = self.drafter_yield.next_reprobe_at_steps,
-                    "runtime-yielded drafter after sustained plain decode to grow expert bank"
+                    "runtime-yielded drafter after sustained plain decode"
                 );
                 return Ok(true);
             }
@@ -2548,6 +2553,9 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         // bank, check whether handing the drafter's footprint to the expert
         // bank is predicted (via `decode_price()`) to beat active drafting by
         // at least 5%.
+        let Some((bank, plan)) = bank_info.filter(|_| partial_bank) else {
+            return Ok(false);
+        };
         if signal.draft_streak >= RUNTIME_YIELD_DRAFT_STREAK
             && self.drafter_yield.counterfactual_rejected_epoch != Some(bank_regime_epoch)
         {

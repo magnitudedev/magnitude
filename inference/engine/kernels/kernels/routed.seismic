@@ -796,7 +796,8 @@ projection routed for vulkan:
     let GATHERED_SUMMED_SHARED = 256 + 32 * SUMMED_GLOBALS + min(8 * ceil_div(most(W, WIDTH), 32), 288) * 72 for summed
     let ROW_TILES = STACKED * B * ceil_div(T, TILE_M) + (1 - STACKED) * ceil_div(M, TILE_M) for grouped
     let GEMM_THREADS = TILE_M * TILE_N * 32 / (SUB_M * SUB_N) for grouped
-    let GEMM_REGION = (TILE_M + TILE_N) * (80 + 64 * device.matrix) for grouped
+    let GEMM_WIDE_K = min(1, device.shared_bytes_per_group / ((TILE_M + TILE_N) * 144)) for grouped
+    let GEMM_REGION = (TILE_M + TILE_N) * (80 + 64 * GEMM_WIDE_K) for grouped
     let TABLE_SUM = sum(W, form(W, TABLE)) for grouped
     let TABLE_REGION = min(1, TABLE_SUM) * (8 * ceil_div(TABLE_SUM, 8) + 4) for grouped
     let GEMM_HELD = GEMM_REGION + TABLE_REGION * (1 - min(1, 16 * ceil_div(GEMM_REGION + TABLE_REGION, 16) / (device.shared_bytes_per_group + 1))) for grouped

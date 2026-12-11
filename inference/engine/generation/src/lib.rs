@@ -1331,6 +1331,15 @@ impl Generation {
     /// decoding in front passes, the chunk ending the prompt then enters its
     /// selection with its boundary feature, right past that entry
     /// ([`ChainEntry`]).
+    /// Whether prompt prefill skips drafter feature fusion and head KV
+    /// injection: either the drafter is runtime-yielded, or this is a
+    /// non-reusable single-token completion (`max_tokens <= 1`) that finishes
+    /// on the closing prefill chunk and can never enter a decode/draft round.
+    fn suppresses_prefill_head(&self) -> bool {
+        self.method.suppresses_head_work()
+            || (!self.reusable_prefixes() && self.options.max_tokens <= 1)
+    }
+
     fn prefill_round(
         &self,
         position: usize,
@@ -1338,7 +1347,7 @@ impl Generation {
         drafter: Option<usize>,
     ) -> Result<RoundState, String> {
         let mut requirements = self.method_factory.requires();
-        if self.method.suppresses_head_work() {
+        if self.suppresses_prefill_head() {
             requirements.prefill_demand = Demand::NONE;
             requirements.closing_demand = Demand::NONE;
             requirements.head = false;
@@ -1811,19 +1820,23 @@ impl Generation {
                 if round.forward().demand.contains(Demand::FEATURES) && features.is_none() {
                     return Err("prompt chunk demanded target features it did not return".into());
                 }
-                method.prime(
-                    request,
-                    &acceptance.inputs,
-                    acceptance.emitted.first().copied(),
-                    features,
-                    self.priming_horizon(self.resident_position + acceptance.committed_rows),
-                    round
-                        .forward()
-                        .prime
-                        .as_ref()
-                        .map(|prime| prime.tokens.len()),
-                    reader,
-                )?
+                if !self.method.suppresses_head_work() && self.suppresses_prefill_head() {
+                    MethodEffects::default()
+                } else {
+                    method.prime(
+                        request,
+                        &acceptance.inputs,
+                        acceptance.emitted.first().copied(),
+                        features,
+                        self.priming_horizon(self.resident_position + acceptance.committed_rows),
+                        round
+                            .forward()
+                            .prime
+                            .as_ref()
+                            .map(|prime| prime.tokens.len()),
+                        reader,
+                    )?
+                }
             }
             MethodUpdate::Observe => {
                 let next = *acceptance
@@ -2894,5 +2907,115 @@ mod seal_front_pass_real_pricing_tests {
             1,
             "trailing Verify(1) grant must draft 1 proposal, never 0"
         );
+    }
+
+    /// Regression for #517: non-reusable single-token completions
+    /// (`max_tokens <= 1`, `PrefixReuse::Transient`) can never enter a decode
+    /// or draft round, so prompt prefill must skip drafter `Demand::FEATURES`
+    /// fusion and `Operation::Head` priming. Reusable prefixes or
+    /// `max_tokens > 1` must still demand features and prime the drafter.
+    #[test]
+    fn non_reusable_single_token_prefill_suppresses_dflash_head_work() {
+        struct FailingReader;
+        impl FeatureReader for FailingReader {
+            fn read(
+                &mut self,
+                _span: &magnitude_executor::FeatureSpan,
+            ) -> Result<magnitude_executor::FeatureRows, String> {
+                Err("suppressed prefill must never read target features".into())
+            }
+        }
+
+        let make_dflash_gen = |max_tokens: usize, reusable: bool| {
+            let options = Options {
+                max_tokens,
+                output_capacity: max_tokens.max(1),
+                context_limit: 512,
+                vocabulary: 1024,
+                stop_tokens: BTreeSet::new(),
+                suppressed_tokens: BTreeSet::new(),
+                sampling: Sampling::Greedy,
+                shaping: Shaping {
+                    temperature: 0.0,
+                    ..Shaping::default()
+                },
+                seed: 0,
+                forced_quantum: 0,
+                method: MethodChoice::DFlash { proposals: 3 },
+                end_of_generation: EndOfGeneration::default(),
+                reasoning_budget: None,
+            };
+            let method = Arc::new(DFlash::new("dflash-test", 3).unwrap().adaptive());
+            let mut generation = Generation::new_with_method(
+                vec![TokenId(1), TokenId(2), TokenId(3), TokenId(4)],
+                InputLayout::new(4, Vec::new()).unwrap(),
+                options,
+                None,
+                method,
+            )
+            .unwrap();
+            generation
+                .set_prefix_reuse(if reusable {
+                    PrefixReuse::Reusable { partition: None }
+                } else {
+                    PrefixReuse::Transient
+                })
+                .unwrap();
+            generation.resume_at(None).unwrap();
+            generation
+        };
+
+        // 1. Transient max_tokens = 1: suppresses prefill feature demand and head priming.
+        let transient_one = make_dflash_gen(1, false);
+        let Ok(RoundStart::Target(started)) =
+            transient_one.start_round(RequestId(1), 2, FrontGrant::Plain)
+        else {
+            panic!("expected first prefill chunk");
+        };
+        assert_eq!(started.round_forward().demand, Demand::NONE);
+        assert!(started.round_forward().prime.is_none());
+        let transition = started
+            .prepare_round_transition(RequestId(1), &[], Vec::new(), None, &mut FailingReader)
+            .unwrap();
+        let (transient_one, effects) = started.commit(transition);
+        assert!(effects.operations.is_empty());
+
+        let Ok(RoundStart::Target(closing)) =
+            transient_one.start_round(RequestId(1), 2, FrontGrant::Plain)
+        else {
+            panic!("expected closing prefill chunk");
+        };
+        assert!(!closing.round_forward().demand.contains(Demand::FEATURES));
+        assert!(closing.round_forward().prime.is_none());
+        let closing_transition = closing
+            .prepare_round_transition(
+                RequestId(1),
+                &[TokenId(9)],
+                Vec::new(),
+                None,
+                &mut FailingReader,
+            )
+            .unwrap();
+        let (done, closing_effects) = closing.commit(closing_transition);
+        assert!(closing_effects.operations.is_empty());
+        assert_eq!(done.finish_reason(), Some(FinishReason::Length));
+
+        // 2. Reusable prefix with max_tokens = 1: still demands features for checkpointing.
+        let reusable_one = make_dflash_gen(1, true);
+        let Ok(RoundStart::Target(started)) =
+            reusable_one.start_round(RequestId(2), 2, FrontGrant::Plain)
+        else {
+            panic!("expected reusable prefill chunk");
+        };
+        assert!(started.round_forward().demand.contains(Demand::FEATURES));
+
+        // 3. Transient with max_tokens = 8: still demands features for subsequent draft rounds.
+        let transient_multi = make_dflash_gen(8, false);
+        let Ok(RoundStart::Target(started)) =
+            transient_multi.start_round(RequestId(3), 2, FrontGrant::Plain)
+        else {
+            panic!("expected multi-token prefill chunk");
+        };
+        assert!(started.round_forward().demand.contains(Demand::FEATURES));
     }
 }

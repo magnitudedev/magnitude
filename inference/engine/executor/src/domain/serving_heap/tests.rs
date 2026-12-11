@@ -3817,3 +3817,70 @@ fn plain_continuation_not_blocked_on_non_fronting_drafter() {
     drop(domain);
     let _ = std::fs::remove_dir_all(directory);
 }
+
+/// Regression for #517: runtime drafter Trigger A (sustained plain decode) must
+/// also fire on dense models (`expert_bank().is_none()`), parking/unloading the
+/// drafter so subsequent prefills skip target feature fusion and head KV
+/// injection, and re-opening at idle once the backed-off re-probe interval
+/// elapses.
+#[test]
+fn dense_model_trigger_a_yields_drafter_and_reprobes_at_idle() {
+    use super::{DrafterYieldSignal, RUNTIME_YIELD_PLAIN_STREAK, RUNTIME_YIELD_REPROBE_BASE_STEPS};
+    use crate::domain::{ProgramFamily, ReservationLane};
+
+    let (directory, _, mut domain, mut bindings) =
+        crate::domain::fixtures::loaded::drafted_with_vision("dense-trigger-a-yield");
+
+    assert!(domain.family.expert_bank().is_none(), "fixture must be a dense model without an expert bank");
+    domain.bind_component(ReservationLane::Head).unwrap();
+    assert!(domain.head_component.is_bound_or_idle());
+    assert!(!domain.drafter_is_runtime_yielded());
+
+    // Below the streak threshold, the drafter stays resident.
+    domain.served.borrow_mut().decode_steps = RUNTIME_YIELD_PLAIN_STREAK;
+    let below = DrafterYieldSignal {
+        plain_streak: RUNTIME_YIELD_PLAIN_STREAK - 1,
+        draft_streak: 0,
+        draft_tps: None,
+        plain_seconds: None,
+    };
+    assert!(
+        !domain.evaluate_drafter_yield(&mut bindings, Some(below), None).unwrap(),
+        "plain streak below threshold must not yield drafter"
+    );
+    assert!(domain.head_component.is_bound_or_idle());
+
+    // Sustained plain decode yields the drafter on dense models too.
+    let sustained = DrafterYieldSignal {
+        plain_streak: RUNTIME_YIELD_PLAIN_STREAK,
+        draft_streak: 0,
+        draft_tps: None,
+        plain_seconds: None,
+    };
+    assert!(
+        domain.evaluate_drafter_yield(&mut bindings, Some(sustained), None).unwrap(),
+        "Trigger A must yield the drafter on dense models once plain_streak reaches threshold"
+    );
+    assert!(domain.drafter_is_runtime_yielded());
+    assert!(
+        !domain.head_component.is_bound_or_idle(),
+        "yielded drafter must be parked or unloaded, not resident"
+    );
+    assert_eq!(domain.head_component.parked_bytes(), 0);
+
+    // Before the re-probe interval elapses, idle check keeps the drafter yielded.
+    domain.maybe_open_drafter_reprobe_at_idle();
+    assert!(domain.drafter_is_runtime_yielded());
+
+    // Once `decode_steps` reaches the backed-off re-probe window at idle, the
+    // yield clears so the next request can re-probe drafting.
+    domain.served.borrow_mut().decode_steps += RUNTIME_YIELD_REPROBE_BASE_STEPS;
+    domain.maybe_open_drafter_reprobe_at_idle();
+    assert!(
+        !domain.drafter_is_runtime_yielded(),
+        "idle re-probe window must clear runtime yield once decode_steps elapses"
+    );
+
+    drop(domain);
+    let _ = std::fs::remove_dir_all(directory);
+}

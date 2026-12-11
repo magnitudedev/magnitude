@@ -18272,7 +18272,8 @@ fn vulkan_routed_experts_filters_skipped_experts_and_subtiles() {
         [[("H", h), ("F", f), ("LB", 0)].as_slice(), &block.routed.expansion_statics()].concat();
     let imp = gated_entry.offered(&device).unwrap().expect("Vulkan routed_experts offered");
     let props = device.properties();
-    let gemm_128_region = (128 + 128) * (80 + 64 * props.value("matrix"));
+    let gemm_128_wide = u64::from((128 + 128) * 144 <= props.value("shared_bytes_per_group"));
+    let gemm_128_region = (128 + 128) * (80 + 64 * gemm_128_wide);
     if props.value("shared_bytes_per_group") >= gemm_128_region && props.value("max_group_threads") >= 512 {
         let def_128 = declared::declared_at(
             &device,
