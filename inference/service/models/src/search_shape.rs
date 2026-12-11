@@ -12,10 +12,11 @@
 //! header reader, header bytes only. The shape comes from metadata alone, never tensor types. It is
 //! the engine's `ModelFingerprint` without the token table digest, and a result is a variant of the first
 //! catalog model (in catalog order) whose fingerprint has the same shape. The engine judges the
-//! header search holds ([`HeaderVerdicts`]): the whole header when it was read, else the prefix's
-//! leading metadata, which settles the architecture and the tokenizer it declares but nothing the
-//! tensor directory decides. What a repository's commit holds is cached, so it is read once per
-//! engine build.
+//! header search holds ([`HeaderVerdicts`]): the whole header when a single-file model's whole
+//! header was read, else its leading metadata (including for split GGUFs, whose first shard lacks
+//! sibling shards' tensors), which settles the architecture and the tokenizer it declares while
+//! leaving tensor-directory checks to full inspection. What a repository's commit holds is cached,
+//! so it is read once per engine build.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -46,7 +47,7 @@ pub const MAX_MODEL_FILE_READS: usize = 3;
 const MODEL_READ_TIMEOUT: Duration = Duration::from_secs(15);
 /// Versions the cached outcome: a change to how the model file is found or what is kept of it
 /// drops older entries.
-const CACHE_VERSION: &str = "model-file.v8";
+const CACHE_VERSION: &str = "model-file.v9";
 const TOKENS_KEY: &str = "tokenizer.ggml.tokens";
 
 /// Each catalog model's shape fingerprint, as its first variant's model ID, in catalog order.
@@ -470,6 +471,7 @@ async fn read_repository_model(
         // in the prefix, when it is a catalog model's, or when no catalog model is even of its
         // architecture, width and vocabulary; otherwise (no shape yet, or a near miss) the whole
         // header is read.
+        let single_file = group.files.len() == 1;
         let prefix_shape = ModelShape::from_header_prefix(&prefix);
         let walked = walk(&prefix);
         let complete = matches!(walked, Ok(Walk::Complete(_)));
@@ -485,7 +487,7 @@ async fn read_repository_model(
             _ => true,
         };
         let (shape, whole) = match settled {
-            true => (prefix_shape, complete),
+            true => (prefix_shape, complete && single_file),
             false => {
                 // The header's metadata only: the remote reader walks the tensor directory's
                 // layout but never judges its tensor types, which inspection decides. The
@@ -515,7 +517,7 @@ async fn read_repository_model(
                         let header = Arc::new(header);
                         return Ok(RepositoryModel::Model {
                             shape: ModelShape::from_header_prefix(&header),
-                            unsupported: header_refusal(verdicts, &header, true),
+                            unsupported: header_refusal(verdicts, &header, single_file),
                             architecture,
                             base_repositories,
                         });
@@ -547,8 +549,9 @@ async fn read_repository_model(
     }
 }
 
-/// The engine's refusal of the header search holds: the whole header when `prefix` is all of it
-/// (`whole`, and it parses through its tensor directory), else its leading metadata entries.
+/// The engine's refusal of the header search holds: the whole header when `prefix` is all of a
+/// single-file model (`whole`, and it parses through its tensor directory without declaring
+/// additional split shards), else its leading metadata entries.
 fn header_refusal(
     verdicts: &dyn HeaderVerdicts,
     prefix: &Arc<Vec<u8>>,
@@ -558,7 +561,16 @@ fn header_refusal(
         .then(|| read_header(Arc::clone(prefix)).ok())
         .flatten()
     {
-        return verdicts.refusal(&directory, HeaderExtent::Whole);
+        let split = directory
+            .value("split.count")
+            .and_then(Value::unsigned)
+            .is_some_and(|count| count > 1);
+        let extent = if split {
+            HeaderExtent::Leading
+        } else {
+            HeaderExtent::Whole
+        };
+        return verdicts.refusal(&directory, extent);
     }
     prefix_metadata(prefix)
         .map(|(directory, _)| verdicts.refusal(&directory, HeaderExtent::Leading))
