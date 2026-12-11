@@ -1,8 +1,9 @@
 import { Rpc } from "@effect/rpc"
-import { Schema } from "effect"
+import { Option, Schema } from "effect"
 import { replaySafe } from "../transport/recovery"
 import { ServableModelsUnavailable } from "../errors"
 import { optional } from "../schemas/codec"
+import { ChatImageUploads } from "../schemas/attachments"
 import { MessageId, SessionId } from "../schemas/identifier"
 import {
   ChatBusy,
@@ -77,12 +78,16 @@ const distinct = (ids: ReadonlyArray<MessageId>) => new Set(ids).size === ids.le
 export const ChatMessagePayload = Schema.Struct({
   chatId,
   messageId,
-  text: Schema.String.pipe(
-    Schema.maxLength(1_048_576),
-    Schema.filter((text) => text.trim().length > 0 || "Enter a message first.")
-  ),
+  text: Schema.String.pipe(Schema.maxLength(1_048_576)),
+  /** The images the message carries, scaled by the composer so a message's log stays small. */
+  uploads: optional(ChatImageUploads),
   ...response,
-}).pipe(Schema.filter((payload) => distinct([payload.messageId, payload.responseId])))
+}).pipe(
+  Schema.filter((payload) => distinct([payload.messageId, payload.responseId])),
+  Schema.filter((payload) =>
+    payload.text.trim().length > 0 || Option.exists(payload.uploads, (uploads) => uploads.length > 0) || "Enter a message first."
+  )
+)
 export type ChatMessagePayload = typeof ChatMessagePayload.Type
 
 export const ChatRetryPayload = Schema.Struct({
