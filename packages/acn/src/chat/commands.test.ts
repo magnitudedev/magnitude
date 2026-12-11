@@ -31,6 +31,7 @@ const message = (ids: { readonly messageId: MessageId; readonly responseId: Mess
   chatId,
   ...ids,
   text: "Hi",
+  uploads: Option.none(),
   model,
   reasoningEffort: Option.none(),
   settings,
