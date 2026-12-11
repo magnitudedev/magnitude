@@ -130,8 +130,8 @@ pub use domain::{
 #[cfg(any(test, feature = "fixtures"))]
 pub use domain::{SlotRelease, StateShrink, StateYield};
 pub use error::{
-    CapacityError, DeviceError, InvariantError, PlanError, ResourceKind, SubmitError,
-    UnstreamedExperts, WeightReadError,
+    CapacityError, DeviceError, InvariantError, PlanError, ResourceKind, ResourceMeasure,
+    SubmitError, UnstreamedExperts, WeightReadError,
 };
 pub use execution_path::ExecutionPath;
 pub use inventory::kernel_inventory;

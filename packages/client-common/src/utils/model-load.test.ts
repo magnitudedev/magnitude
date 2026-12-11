@@ -4,6 +4,7 @@ import type { LocalInferenceHardware, ModelLoadDevice, ModelOptimizationProgress
 import {
   modelOptimizationPendingIdle,
   MEMORY_SHORTAGE_TITLE,
+  memoryShortageTitle,
   describeMemoryShortage,
   describeModelLoadFailure,
   modelFailureLabel,
@@ -53,9 +54,31 @@ describe("model optimization wording", () => {
 })
 
 describe("memory shortage and stop wording", () => {
-  it("states a shortage with its two figures", () => {
+  it("states a shortage with its two figures and names the failing memory domain when known", () => {
     const blocked = describeMemoryShortage({ _tag: "Blocked", requiredBytes: 30 * 2 ** 30, availableBytes: 24 * 2 ** 30 })
     expect(blocked).toBe("This model needs 32.3 GB and 25.8 GB is available. Quit apps you aren’t using, or choose a smaller model.")
+
+    const vram = {
+      _tag: "Blocked" as const,
+      requiredBytes: 12_701_536_596,
+      availableBytes: 10_595_991_552,
+      domain: "gpu_memory" as const,
+    }
+    expect(memoryShortageTitle(vram)).toBe("Not enough GPU memory right now")
+    expect(describeMemoryShortage(vram)).toBe(
+      "This model needs 12.8 GB of GPU memory (VRAM) and 10.6 GB is available. Close other apps or services using the GPU, or choose a smaller model.",
+    )
+
+    const ram = {
+      _tag: "Blocked" as const,
+      requiredBytes: 30 * 2 ** 30,
+      availableBytes: 24 * 2 ** 30,
+      domain: "system_memory" as const,
+    }
+    expect(memoryShortageTitle(ram)).toBe("Not enough system memory right now")
+    expect(describeMemoryShortage(ram)).toBe(
+      "This model needs 32.3 GB of system memory and 25.8 GB is available. Quit apps you aren’t using, or choose a smaller model.",
+    )
   })
 
   it("describes a shortage in the user's terms and any other failure by its code, never by the service's message", () => {
@@ -63,8 +86,16 @@ describe("memory shortage and stop wording", () => {
       _tag: "MemoryShortage", code: "memory_shortage", message: "private bytes", retryable: true,
       shortage: { _tag: "Blocked", requiredBytes: 30 * 2 ** 30, availableBytes: 24 * 2 ** 30 },
     })).toBe(`${MEMORY_SHORTAGE_TITLE}. This model needs 32.3 GB and 25.8 GB is available. Quit apps you aren’t using, or choose a smaller model.`)
+    expect(describeModelLoadFailure({
+      _tag: "MemoryShortage", code: "memory_shortage", message: "private bytes", retryable: true,
+      shortage: { _tag: "Blocked", requiredBytes: 12_701_536_596, availableBytes: 10_595_991_552, domain: "gpu_memory" },
+    })).toBe(
+      "Not enough GPU memory right now. This model needs 12.8 GB of GPU memory (VRAM) and 10.6 GB is available. Close other apps or services using the GPU, or choose a smaller model.",
+    )
     expect(describeModelLoadFailure({ code: "worker_exited", message: "the worker exited", retryable: true }))
       .toBe("The model’s engine stopped unexpectedly. Try again, or choose another model.")
+    expect(describeModelLoadFailure({ code: "overloaded", message: "raw capacity text", retryable: true }))
+      .toBe("The inference engine is busy with other work. Try again in a moment.")
   })
 
   it("says a model couldn't load only when its failure is one only a load can end in", () => {

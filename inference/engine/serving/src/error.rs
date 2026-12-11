@@ -472,4 +472,18 @@ mod tests {
         assert_eq!(unsupported.body.code, "unsupported_model");
         assert!(!unsupported.body.retryable);
     }
+
+    #[test]
+    fn overloaded_request_is_503_without_bytes_wording() {
+        let api = ApiError::from(ServingError::Request(RequestError::Overloaded));
+        assert_eq!(api.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(api.body.code, "overloaded");
+        assert!(api.body.retryable);
+        assert!(api.body.message.starts_with(TRANSIENT_UNAVAILABLE));
+        assert!(
+            !api.body.message.contains("bytes"),
+            "overloaded error must never mention bytes: {}",
+            api.body.message
+        );
+    }
 }

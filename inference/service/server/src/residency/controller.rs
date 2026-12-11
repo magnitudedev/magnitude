@@ -996,11 +996,12 @@ fn preview_failure<S: StoredRecords>(
         PreviewError::MemoryObservationUnavailable { .. } => ("memory_observation_unavailable", true),
         PreviewError::InsufficientMemory { store, memory } => {
             return ModelOperationFailure::MemoryShortage {
-                store: store.clone(),
                 shortage: MemoryShortage::Blocked {
                     required_bytes: memory.required,
                     available_bytes: memory.available,
+                    domain: Some(super::memory_shortage_domain(store)),
                 },
+                store: store.clone(),
             };
         }
         PreviewError::WeightBound(bound) => return ModelOperationFailure::WeightBound(*bound),
@@ -1027,11 +1028,12 @@ fn load_failure<S: StoredRecords>(
     let code = match &error {
         LoadError::InsufficientMemory { store, memory, .. } => {
             return ModelOperationFailure::MemoryShortage {
-                store: store.clone(),
                 shortage: MemoryShortage::Blocked {
                     required_bytes: memory.required,
                     available_bytes: memory.available,
+                    domain: Some(super::memory_shortage_domain(store)),
                 },
+                store: store.clone(),
             };
         }
         LoadError::WeightBound(bound) => return ModelOperationFailure::WeightBound(*bound),

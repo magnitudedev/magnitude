@@ -28,7 +28,7 @@ describe("inference residency projection", () => {
     })
   })
 
-  it("carries a memory shortage with its form", () => {
+  it("carries a memory shortage with its form and optional memory domain", () => {
     const failed = (shortage: unknown) => projectInferenceResidency(instance({
       _tag: "Failed",
       failure: { _tag: "MemoryShortage", code: "memory_shortage", message: "short", retryable: true, shortage },
@@ -38,6 +38,23 @@ describe("inference residency projection", () => {
       failure: {
         _tag: "MemoryShortage", code: "memory_shortage", message: "short", retryable: true,
         shortage: { _tag: "Blocked", requiredBytes: 30, availableBytes: 24 },
+      },
+    })
+    expect(failed({
+      _tag: "Blocked",
+      requiredBytes: 12_701_536_596,
+      availableBytes: 10_595_991_552,
+      domain: "gpu_memory",
+    })).toEqual({
+      _tag: "Failed",
+      failure: {
+        _tag: "MemoryShortage", code: "memory_shortage", message: "short", retryable: true,
+        shortage: {
+          _tag: "Blocked",
+          requiredBytes: 12_701_536_596,
+          availableBytes: 10_595_991_552,
+          domain: "gpu_memory",
+        },
       },
     })
   })

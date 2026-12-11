@@ -254,10 +254,11 @@ impl CapacityError {
 
 impl fmt::Display for CapacityError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let unit = self.resource.measure().label(self.required);
         write!(
             formatter,
-            "{:?} requires {} units; {} available",
-            self.resource, self.required, self.available
+            "{:?} requires {} {}; {} available",
+            self.resource, self.required, unit, self.available
         )
     }
 }
@@ -383,6 +384,41 @@ impl From<seismic::CallError> for SubmitError {
     }
 }
 
+/// Unit in which a [`ResourceKind`] capacity shortage is measured.
+///
+/// Every [`ResourceKind`] explicitly declares whether it counts memory bytes or
+/// discrete execution slots/rows/banks so non-byte resources can never be
+/// misclassified as insufficient memory or formatted as `"bytes"`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResourceMeasure {
+    Bytes,
+    Count {
+        singular: &'static str,
+        plural: &'static str,
+    },
+}
+
+impl ResourceMeasure {
+    pub const fn label(self, amount: u64) -> &'static str {
+        match self {
+            Self::Bytes => {
+                if amount == 1 {
+                    "byte"
+                } else {
+                    "bytes"
+                }
+            }
+            Self::Count { singular, plural } => {
+                if amount == 1 {
+                    singular
+                } else {
+                    plural
+                }
+            }
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ResourceKind {
     DeviceMemory,
@@ -397,6 +433,37 @@ pub enum ResourceKind {
     Workspace,
     Output,
     Feature,
+}
+
+impl ResourceKind {
+    /// Whether this resource is measured in bytes of memory or in discrete
+    /// execution slots/counts. Exhaustive by construction so any future variant
+    /// must declare its measure.
+    pub const fn measure(self) -> ResourceMeasure {
+        match self {
+            Self::DeviceMemory | Self::HostStaging | Self::RequestState => ResourceMeasure::Bytes,
+            Self::StateRows => ResourceMeasure::Count {
+                singular: "state row",
+                plural: "state rows",
+            },
+            Self::RecurrentBanks => ResourceMeasure::Count {
+                singular: "recurrent bank",
+                plural: "recurrent banks",
+            },
+            Self::Workspace => ResourceMeasure::Count {
+                singular: "workspace slot",
+                plural: "workspace slots",
+            },
+            Self::Output => ResourceMeasure::Count {
+                singular: "output slot",
+                plural: "output slots",
+            },
+            Self::Feature => ResourceMeasure::Count {
+                singular: "feature slot",
+                plural: "feature slots",
+            },
+        }
+    }
 }
 
 impl fmt::Display for SubmitError {
@@ -508,5 +575,35 @@ mod tests {
             ))
         );
         assert!(matches!(lost, SubmitError::Device(DeviceError::Lost(_))));
+    }
+
+    #[test]
+    fn resource_kind_measure_separates_bytes_from_execution_counts() {
+        for byte_kind in [
+            ResourceKind::DeviceMemory,
+            ResourceKind::HostStaging,
+            ResourceKind::RequestState,
+        ] {
+            assert_eq!(byte_kind.measure(), ResourceMeasure::Bytes);
+            let err = CapacityError::new(byte_kind, 4096, 1024);
+            assert!(err.to_string().contains("4096 bytes"), "{err}");
+        }
+
+        for (count_kind, expected_plural) in [
+            (ResourceKind::Output, "output slots"),
+            (ResourceKind::Workspace, "workspace slots"),
+            (ResourceKind::StateRows, "state rows"),
+            (ResourceKind::RecurrentBanks, "recurrent banks"),
+            (ResourceKind::Feature, "feature slots"),
+        ] {
+            assert!(matches!(count_kind.measure(), ResourceMeasure::Count { .. }));
+            let err = CapacityError::new(count_kind, 2, 1);
+            let formatted = err.to_string();
+            assert!(
+                formatted.contains(&format!("2 {expected_plural}")),
+                "expected {expected_plural:?} in {formatted:?}"
+            );
+            assert!(!formatted.contains("bytes"), "must not say bytes: {formatted}");
+        }
     }
 }

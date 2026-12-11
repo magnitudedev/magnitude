@@ -62,11 +62,21 @@ impl std::fmt::Display for RequestError {
         match self {
             Self::Input(reason) => write!(formatter, "invalid input: {reason}"),
             Self::State(error) => write!(formatter, "state failure: {error}"),
-            Self::Capacity(capacity) => write!(
-                formatter,
-                "{:?} capacity exhausted: {} required, {} available",
-                capacity.resource, capacity.required, capacity.available
-            ),
+            Self::Capacity(capacity) => match capacity.resource {
+                CapacityResource::Execution(kind) => {
+                    let unit = kind.measure().label(capacity.required);
+                    write!(
+                        formatter,
+                        "{kind:?} capacity exhausted: {} {unit} required, {} available",
+                        capacity.required, capacity.available
+                    )
+                }
+                ref other => write!(
+                    formatter,
+                    "{other:?} capacity exhausted: {} required, {} available",
+                    capacity.required, capacity.available
+                ),
+            },
             Self::ContextExceedsMemory { required, available } => write!(
                 formatter,
                 "the request's context needs {required} bytes of memory, past the {available} the loaded model can give it"

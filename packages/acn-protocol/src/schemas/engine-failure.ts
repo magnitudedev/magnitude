@@ -27,6 +27,7 @@ const sentences: ReadonlyMap<string, string> = new Map(Object.entries({
   unsupported_model: "Magnitude can’t run this model yet. Choose another model.",
   device_lost: "The device running the model stopped working. Try again; if it keeps happening, restart Magnitude.",
   device_unavailable: "The device the model runs on isn’t available. Restart Magnitude, then try again.",
+  overloaded: "The inference engine is busy with other work. Try again in a moment.",
   prices_pending: "Magnitude is still measuring this computer. Try again in a moment.",
   backend_error: "The inference engine hit an error. Try again, or choose another model.",
   invalid_request: "The inference engine refused this request as invalid. Try again, or check this model’s settings in Settings → Chat.",

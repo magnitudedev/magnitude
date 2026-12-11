@@ -15,7 +15,7 @@ use magnitude_serving::source::ModelLoadDetails;
 
 use magnitude_service_contracts::InventoryError;
 use magnitude_service_contracts::models::{
-    MemoryShortage, ModelId, ModelInstance, ModelInstanceAllocation, ModelInstanceFailure,
+    MemoryShortage, MemoryShortageDomain, ModelId, ModelInstance, ModelInstanceAllocation, ModelInstanceFailure,
     ModelInstanceId, ModelInstanceLifecycle, ModelInstancesInvalidation, ModelInstancesSnapshot,
     ModelLoadDevice, ModelLoadPlan,
     LoadedPackages, ModelLoadStage, ModelPackageId, ModelReleaseReason, ModelServingConfiguration,
@@ -603,19 +603,67 @@ pub enum ModelOperationFailure {
     WeightBound(magnitude_engine::error::WeightBoundBelowWeights),
 }
 
-fn memory_shortage_message(store: &seismic::StoreIdentity, shortage: &MemoryShortage) -> String {
-    let domain = match store {
-        seismic::StoreIdentity::HostRam => "host RAM",
-        seismic::StoreIdentity::DeviceMemory(_) => "GPU memory (VRAM)",
-        seismic::StoreIdentity::Volume(_) => "storage",
+pub(super) fn memory_shortage_domain(store: &seismic::StoreIdentity) -> MemoryShortageDomain {
+    match store {
+        seismic::StoreIdentity::HostRam => MemoryShortageDomain::SystemMemory,
+        seismic::StoreIdentity::DeviceMemory(_) => MemoryShortageDomain::GpuMemory,
+        seismic::StoreIdentity::Volume(_) => MemoryShortageDomain::Storage,
+    }
+}
+
+/// Format a byte count in decimal MB/GB/TB/PB with 1 decimal digit (trimming
+/// `.0`), matching `packages/client-common/src/utils/format-bytes.ts`'s
+/// `formatMemorySize`.
+fn format_memory_size(bytes: u64, round_up: bool) -> String {
+    const UNITS: [&str; 4] = ["MB", "GB", "TB", "PB"];
+    let mut amount = bytes as f64 / 1_000_000.0;
+    let mut unit_index = 0usize;
+    while amount >= 1000.0 && unit_index < UNITS.len() - 1 {
+        amount /= 1000.0;
+        unit_index += 1;
+    }
+    let scale = 10.0;
+    let mut rounded = if round_up {
+        (amount * scale).ceil() / scale
+    } else {
+        (amount * scale).round() / scale
     };
+    if rounded >= 1000.0 && unit_index < UNITS.len() - 1 {
+        amount = rounded / 1000.0;
+        unit_index += 1;
+        rounded = if round_up {
+            (amount * scale).ceil() / scale
+        } else {
+            (amount * scale).round() / scale
+        };
+    }
+    let fixed = format!("{rounded:.1}");
+    let trimmed = fixed.strip_suffix(".0").unwrap_or(&fixed);
+    format!("{trimmed} {}", UNITS[unit_index])
+}
+
+fn memory_shortage_message(store: &seismic::StoreIdentity, shortage: &MemoryShortage) -> String {
     match shortage {
         MemoryShortage::Blocked {
             required_bytes,
             available_bytes,
-        } => format!(
-            "not enough {domain} right now: the model requires {required_bytes} bytes and {available_bytes} bytes are available"
-        ),
+            domain,
+        } => {
+            let domain = domain.unwrap_or_else(|| memory_shortage_domain(store));
+            let required = format_memory_size(*required_bytes, true);
+            let available = format_memory_size(*available_bytes, false);
+            match domain {
+                MemoryShortageDomain::GpuMemory => format!(
+                    "Not enough GPU memory (VRAM) right now. This model needs {required} of GPU memory (VRAM) and {available} is available. Close other apps or services using the GPU, or choose a smaller model."
+                ),
+                MemoryShortageDomain::SystemMemory => format!(
+                    "Not enough system memory right now. This model needs {required} of system memory and {available} is available. Quit apps you aren't using, or choose a smaller model."
+                ),
+                MemoryShortageDomain::Storage => format!(
+                    "Not enough storage right now. This model needs {required} of storage and {available} is available. Free up disk space, or choose a smaller model."
+                ),
+            }
+        }
     }
 }
 
@@ -2103,28 +2151,44 @@ mod tests {
 
     #[test]
     fn a_memory_shortage_keeps_its_kind_store_and_is_retryable() {
-        let shortage = MemoryShortage::Blocked {
-            required_bytes: 10,
-            available_bytes: 8,
-        };
-        for (store, expected_domain) in [
-            (seismic::StoreIdentity::HostRam, "host RAM"),
+        for (store, expected_domain, expected_phrase) in [
+            (
+                seismic::StoreIdentity::HostRam,
+                MemoryShortageDomain::SystemMemory,
+                "system memory",
+            ),
             (
                 seismic::StoreIdentity::DeviceMemory(seismic::PhysicalIdentity::Uuid([9; 16])),
+                MemoryShortageDomain::GpuMemory,
                 "GPU memory (VRAM)",
             ),
         ] {
+            let shortage = MemoryShortage::Blocked {
+                required_bytes: 12_701_536_596,
+                available_bytes: 10_595_991_552,
+                domain: Some(expected_domain),
+            };
             let failure = ModelOperationFailure::MemoryShortage {
                 store: store.clone(),
                 shortage: shortage.clone(),
             };
             assert_eq!(failure.code(), MEMORY_SHORTAGE_FAILURE_CODE);
             assert!(failure.retryable());
+            let message = failure.message();
             assert!(
-                failure.message().contains(expected_domain),
-                "expected {expected_domain:?} in {:?}",
-                failure.message()
+                message.contains(expected_phrase),
+                "expected {expected_phrase:?} in {message:?}"
             );
+            assert!(
+                message.contains("12.8 GB") && message.contains("10.6 GB"),
+                "expected human-readable sizes in {message:?}"
+            );
+            if expected_domain == MemoryShortageDomain::GpuMemory {
+                assert!(
+                    message.contains("using the GPU"),
+                    "GPU shortage must hint about other GPU apps/services: {message:?}"
+                );
+            }
             assert_eq!(
                 failure.into_instance_failure(),
                 ModelInstanceFailure::MemoryShortage {

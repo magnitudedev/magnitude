@@ -92,12 +92,17 @@ export const ModelFailureSchema = Schema.Struct({
 })
 export type ModelFailure = typeof ModelFailureSchema.Type
 
+/** Which memory domain could not admit a model load. */
+export const MemoryShortageDomainSchema = Schema.Literal("gpu_memory", "system_memory", "storage")
+export type MemoryShortageDomain = typeof MemoryShortageDomainSchema.Type
+
 /** Why a model that fits the machine could not be given its memory. */
 export const MemoryShortageSchema = Schema.Union(
   /** Memory that cannot be moved is in the way. `availableBytes` is what a load may claim. */
   Schema.TaggedStruct("Blocked", {
     requiredBytes: NonNegativeSafeInteger,
     availableBytes: NonNegativeSafeInteger,
+    domain: Schema.optional(MemoryShortageDomainSchema),
   }),
 )
 export type MemoryShortage = typeof MemoryShortageSchema.Type

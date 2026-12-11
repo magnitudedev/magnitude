@@ -18,6 +18,18 @@ describe("desktop failure presentation", () => {
     expect(html).not.toMatch(/PRIVATE|bytes|32358673408|title=|<details/)
     expect(html.match(/role="alert"/g)).toHaveLength(1)
   })
+  it("names GPU VRAM and hints about other GPU apps when a GPU memory shortage occurs", () => {
+    const vram = shortage({
+      _tag: "Blocked",
+      requiredBytes: 12_701_536_596,
+      availableBytes: 10_595_991_552,
+      domain: "gpu_memory",
+    })
+    const html = renderToStaticMarkup(<ModelLoadNotice failure={vram} />)
+    expect(html).toContain("Not enough GPU memory right now")
+    expect(html).toContain("This model needs 12.8 GB of GPU memory (VRAM) and 10.6 GB is available. Close other apps or services using the GPU, or choose a smaller model.")
+    expect(html).not.toMatch(/PRIVATE|bytes|12701536596/)
+  })
   it("marks a failed row with a labelled amber indicator instead of an alert", () => {
     const html = renderToStaticMarkup(<ModelLoadFailureIndicator failure={memory} />)
     expect(html).toContain('aria-label="Not enough memory right now"')

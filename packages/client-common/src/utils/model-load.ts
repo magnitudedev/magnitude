@@ -16,9 +16,31 @@ import { formatMemorySize } from "./format-bytes"
 
 export const MEMORY_SHORTAGE_TITLE = "Not enough memory right now"
 
+/** Title naming the memory domain that ran short when known. */
+export const memoryShortageTitle = (shortage: MemoryShortage): string => {
+  switch (shortage.domain) {
+    case "gpu_memory": return "Not enough GPU memory right now"
+    case "system_memory": return "Not enough system memory right now"
+    case "storage": return "Not enough storage right now"
+    default: return MEMORY_SHORTAGE_TITLE
+  }
+}
+
 /** What a memory shortage means for the user and what they can do about it. */
-export const describeMemoryShortage = (shortage: MemoryShortage): string =>
-  `This model needs ${formatMemorySize(shortage.requiredBytes, { rounding: "up" })} and ${formatMemorySize(shortage.availableBytes)} is available. Quit apps you aren’t using, or choose a smaller model.`
+export const describeMemoryShortage = (shortage: MemoryShortage): string => {
+  const required = formatMemorySize(shortage.requiredBytes, { rounding: "up" })
+  const available = formatMemorySize(shortage.availableBytes)
+  switch (shortage.domain) {
+    case "gpu_memory":
+      return `This model needs ${required} of GPU memory (VRAM) and ${available} is available. Close other apps or services using the GPU, or choose a smaller model.`
+    case "system_memory":
+      return `This model needs ${required} of system memory and ${available} is available. Quit apps you aren’t using, or choose a smaller model.`
+    case "storage":
+      return `This model needs ${required} of storage and ${available} is available. Free up disk space, or choose a smaller model.`
+    default:
+      return `This model needs ${required} and ${available} is available. Quit apps you aren’t using, or choose a smaller model.`
+  }
+}
 
 /** The failure codes only loading a model can end in: its files, its fit, its memory or its worker's start. */
 const LOAD_ONLY_FAILURES: ReadonlySet<string> = new Set([
@@ -38,7 +60,7 @@ export const modelFailureLabel = (failure: ModelInstanceFailure): string =>
 /** A load failure in the user's terms: a shortage is described, anything else in a sentence from its code; the service's message is diagnostic text for reports. */
 export const describeModelLoadFailure = (failure: ModelInstanceFailure): string =>
   "_tag" in failure
-    ? `${MEMORY_SHORTAGE_TITLE}. ${describeMemoryShortage(failure.shortage)}`
+    ? `${memoryShortageTitle(failure.shortage)}. ${describeMemoryShortage(failure.shortage)}`
     : engineFailureSentence(failure.code)
 
 /** Whether the model was loaded and the machine running low on memory stopped it. */

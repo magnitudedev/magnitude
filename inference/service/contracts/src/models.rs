@@ -28,7 +28,7 @@ pub use schema::{
     LocalModelFile, LocalModelHash, LocalModelLabel, LocalModelOrigin, LocalModelPart,
     LocalModelRemoval, LocalModelState, LocalModelsConfiguration, LocalModelsResponse,
     MeasurementPhase, MeasurementProgress, MeasurementState, MemoryAssessment, MemoryBreakdown,
-    MemoryShortage, ModelAssessment, ModelAssessmentDomainSnapshot, ModelAssessmentEntry,
+    MemoryShortage, MemoryShortageDomain, ModelAssessment, ModelAssessmentDomainSnapshot, ModelAssessmentEntry,
     ModelAssessmentEntryState, ModelAssessmentId, ModelAssessmentProfile, ModelAssessmentSubject,
     ModelAssessmentsSnapshot, ModelBundleInput, ModelCandidate, ModelCapabilities, ModelDeveloper,
     ModelDownload, ModelDownloadId, ModelDownloadState, ModelDownloadsResponse, ModelFailure,
@@ -299,6 +299,19 @@ mod schema {
         },
     }
 
+    /// Which memory domain could not admit a model load.
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum MemoryShortageDomain {
+        /// Dedicated GPU memory (VRAM).
+        GpuMemory,
+        /// Host system RAM (or unified memory).
+        SystemMemory,
+        /// Local storage volume.
+        Storage,
+    }
+
     /// Why a model that fits the machine could not be given its memory.
     #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -311,6 +324,9 @@ mod schema {
         Blocked {
             required_bytes: u64,
             available_bytes: u64,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            #[cfg_attr(feature = "openapi", schema(nullable = false))]
+            domain: Option<MemoryShortageDomain>,
         },
     }
 

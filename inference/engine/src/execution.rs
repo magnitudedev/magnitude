@@ -66,9 +66,9 @@ fn catalog_load_error(device: &seismic::Device, error: magnitude_executor::Catal
     LoadError::from(classify_catalog(error))
 }
 
-fn open_pool_error(error: OpenPoolError) -> LoadError {
+fn open_pool_error(error: OpenPoolError, ledgers: &DeviceLedgers) -> LoadError {
     match error {
-        OpenPoolError::Short { purpose, short } => refused(&purpose, short),
+        OpenPoolError::Short { purpose, short } => refused(&purpose, short, ledgers),
         OpenPoolError::Internal(reason) => internal(reason),
     }
 }
@@ -1540,7 +1540,7 @@ fn load_sharded_rank(
             .map_err(internal)?;
     }
     let pools = LoadPools::open_at(&device, &ledgers, Some(&reading), &execution_plan)
-        .map_err(open_pool_error)?;
+        .map_err(|error| open_pool_error(error, &ledgers))?;
     let domain_id = ResourceDomainId::new(format!("sharded-rank-{rank}")).map_err(internal)?;
     let vision = if vision_enabled {
         let vision_store = ResidencyStore::for_component(
@@ -1627,7 +1627,7 @@ fn load_sharded_rank(
                 },
             )
         })
-        .map_err(|short| refused("sharded host tables", short))?;
+        .map_err(|short| refused("sharded host tables", short, &ledgers))?;
     let resident = if let Some(bank) = execution_plan.load().expert_bank().cloned() {
         device.release_formation_cache();
         let _ = seismic::return_freed_pages();
@@ -1666,7 +1666,7 @@ fn load_sharded_rank(
                             },
                         )
                     })
-                    .map_err(|short| refused("sharded state startup", short))
+                    .map_err(|short| refused("sharded state startup", short, &ledgers))
             })
             .transpose()?;
         // Reserve recorded-graph driver pool headroom (sublayer `SlotGraphs`,
@@ -1694,7 +1694,7 @@ fn load_sharded_rank(
                             recorded_graphs_demand,
                         )
                     })
-                    .map_err(|short| refused("sharded recorded graphs", short))
+                    .map_err(|short| refused("sharded recorded graphs", short, &ledgers))
             })
             .transpose()?;
         let demand_for = |load: &ModelLoadPlan, slots: u64, host_slots: u64| -> Result<ClaimDemand, LoadError> {
@@ -1754,7 +1754,7 @@ fn load_sharded_rank(
                 }
                 match fitted {
                     Some(ok) => ok,
-                    None => return Err(refused("sharded banked weights", last_short)),
+                    None => return Err(refused("sharded banked weights", last_short, &ledgers)),
                 }
             }
         };
@@ -3330,7 +3330,7 @@ fn import_target(
             let demand = ClaimDemand { device: slot, ..ClaimDemand::default() };
             startup.ledgers.claim_request_slot_at(&keeping.claims(), &startup.reading, startup.reader.device(), demand)
         })
-        .map_err(|short| refused("one request's opening", short))?;
+        .map_err(|short| refused("one request's opening", short, &startup.ledgers))?;
     let target_binding_constants = magnitude_executor::device_claim_bytes_for_allocations(
         device.backend(),
         target_graphs.binding_constant_allocations().map_err(internal)?,
@@ -3383,7 +3383,7 @@ fn import_target(
     // their first slabs (and any first-block rounding in the state pool) so
     // `claim_target_import` sizes the expert bank to what they actually leave.
     let pools = LoadPools::open_at(&device, &startup.ledgers, Some(&startup.reading), &execution_plan)
-        .map_err(open_pool_error)?;
+        .map_err(|error| open_pool_error(error, &startup.ledgers))?;
     let target_state = state_tables.allocate(&device, |charges| plan.allocate_target_state(charges, pools.state_pools())).map_err(internal)?;
     let head_state = plan
         .head_state()
@@ -3606,7 +3606,7 @@ fn assemble_domain(
                         CommittedKind::Component,
                         ClaimDemand { device: head_weights, ..ClaimDemand::default() },
                     )
-                    .map_err(|short| refused("the drafter head weights", short))?;
+                    .map_err(|short| refused("the drafter head weights", short, &startup.ledgers))?;
                 let upload = startup
                     .ledgers
                     .claim_at(
@@ -3616,7 +3616,7 @@ fn assemble_domain(
                         CommittedKind::Upload,
                         ClaimDemand { device: head_peak, staged: head_peak, ..ClaimDemand::default() },
                     )
-                    .map_err(|short| refused("the drafter head upload", short))?;
+                    .map_err(|short| refused("the drafter head upload", short, &startup.ledgers))?;
                 loader
                     .import(weights, upload)
                     .map(|_| ())
@@ -3635,7 +3635,7 @@ fn assemble_domain(
                         demand,
                     )
                 })
-                .map_err(|short| refused("one request's opening", short))?;
+                .map_err(|short| refused("one request's opening", short, &startup.ledgers))?;
             (None, reclaimed_slot)
         }
         _ => (drafter_reserve, request_slot),
@@ -3973,7 +3973,7 @@ fn measure_tier_copy(
     ledgers.changes().back(|_| {
         let measurement = ledgers
             .claim_measurement(device, demand)
-            .map_err(|short| refused("the transfer queue's line", short))?;
+            .map_err(|short| refused("the transfer queue's line", short, ledgers))?;
         crate::worker::measure::measure_in_process(measurement.charges(), &store, &requests)
             .map_err(|error| internal(format!("the transfer queue's line: {error}")))
     })
@@ -4799,7 +4799,7 @@ impl Startup {
         self.ledgers
             .changes()
             .change(|keeping| self.ledgers.claim_at(&keeping.claims(), &self.reading, device, kind, demand))
-            .map_err(|short| refused(purpose, short))
+            .map_err(|short| refused(purpose, short, &self.ledgers))
     }
 
     /// [`Self::claim`] of `bytes` of device storage.
@@ -4916,7 +4916,7 @@ impl Startup {
                 );
                 Ok(Imported::Fitted(slots, host_slots, held))
             }
-            Err(short) => Err(refused(PURPOSE, short)),
+            Err(short) => Err(refused(PURPOSE, short, &self.ledgers)),
         }
     }
 
@@ -5069,7 +5069,7 @@ impl Startup {
                 }
                 match fitted {
                     Some(imported) => imported,
-                    None => return Err(refused(PURPOSE, last_short)),
+                    None => return Err(refused(PURPOSE, last_short, &self.ledgers)),
                 }
             }
         };
@@ -5084,22 +5084,30 @@ impl Startup {
 fn domain_refused(error: magnitude_executor::DomainError, ledgers: &DeviceLedgers) -> LoadError {
     use magnitude_executor::{DomainError, ResourceKind};
     let store = |resource| match resource {
-        ResourceKind::DeviceMemory => Some(ledgers.device().store()),
+        ResourceKind::DeviceMemory | ResourceKind::RequestState => Some(ledgers.device().store()),
         ResourceKind::HostStaging => Some(ledgers.host().store()),
-        _ => None,
+        ResourceKind::StateRows
+        | ResourceKind::RecurrentBanks
+        | ResourceKind::Workspace
+        | ResourceKind::Output
+        | ResourceKind::Feature => None,
     };
     match error {
         DomainError::Capacity(error) => match store(error.resource) {
-            Some(store) => refused("the executor domain", Short { store, required: error.required, over: error.lacks() }),
-            None => internal(format!("the executor domain: {:?} requires {} units; {} available", error.resource, error.required, error.available)),
+            Some(store) => refused(
+                "the executor domain",
+                Short { store, required: error.required, over: error.lacks() },
+                ledgers,
+            ),
+            None => internal(format!("the executor domain: {error}")),
         },
         error => internal(error.to_string()),
     }
 }
 
 /// The target import's failure: an allocation its store had no room for
-/// is that store's [`Short`], refused as a startup allocation is
-/// ([`refused`]); anything else is internal.
+/// is that store's [`Short`], reported as cumulative load demand against
+/// the store's physically available memory; anything else is internal.
 fn import_refused(error: &magnitude_executor::ResidencyError, device: &seismic::Device, ledgers: &DeviceLedgers) -> LoadError {
     use magnitude_executor::{ResidencyError, WeightImportError};
     match error {
@@ -5123,19 +5131,63 @@ fn import_refused(error: &magnitude_executor::ResidencyError, device: &seismic::
                 allocatable = estimate.allocatable(),
                 "the target import was refused: the ledger's figures at the refusal",
             );
-            refused(
-                "target import",
-                Short { store: ledger.store(), required, over: required.saturating_sub(available) },
-            )
+            // Physical allocations during target import run inside an already-
+            // committed `Held` claim: report the model's total committed/needed
+            // bytes in this store against what this store actually provided
+            // (already allocated + remaining driver room), never just one
+            // incremental block with `0` available.
+            let allocated = estimate.allocated();
+            let total_required = estimate.committed().max(allocated.saturating_add(required));
+            let total_available = allocated
+                .saturating_add(available)
+                .min(total_required.saturating_sub(required.saturating_sub(available)));
+            LoadError::InsufficientMemory {
+                purpose: "target import".to_owned(),
+                store: ledger.store(),
+                memory: InsufficientMemory {
+                    required: total_required,
+                    available: total_available,
+                },
+            }
         }
         error => internal(error.to_string()),
     }
 }
 
+fn ledger_for<'a>(
+    ledgers: &'a DeviceLedgers,
+    store: &seismic::StoreIdentity,
+) -> Option<&'a magnitude_executor::memory::ledger::Ledger> {
+    if ledgers.device().store() == *store {
+        Some(ledgers.device())
+    } else if ledgers.host().store() == *store {
+        Some(ledgers.host())
+    } else {
+        None
+    }
+}
+
 /// A startup allocation `short` refused, for `purpose`.
-fn refused(purpose: &str, short: Short) -> LoadError {
-    let available = short.available();
-    LoadError::InsufficientMemory { purpose: purpose.to_owned(), store: short.store, memory: InsufficientMemory { required: short.required, available } }
+///
+/// Reports the load's cumulative demand in `short.store` (already-held bytes
+/// plus the refused incremental claim) against the store's effective available
+/// memory for the load, preserving the exact shortfall `short.over`.
+fn refused(purpose: &str, short: Short, ledgers: &DeviceLedgers) -> LoadError {
+    let held = ledger_for(ledgers, &short.store).map_or(0, |ledger| {
+        let estimate = ledger.estimate();
+        estimate
+            .committed()
+            .saturating_add(estimate.cache())
+            .saturating_add(estimate.shed())
+            .max(estimate.allocated())
+    });
+    let required = held.saturating_add(short.required);
+    let available = required.saturating_sub(short.over);
+    LoadError::InsufficientMemory {
+        purpose: purpose.to_owned(),
+        store: short.store,
+        memory: InsufficientMemory { required, available },
+    }
 }
 
 /// Run one throwaway single-row forward before readiness, so a broken device
@@ -7564,5 +7616,49 @@ mod tests {
                 ClaimDemand { device: head_upload_peak, ..ClaimDemand::default() },
             )
             .expect("Phase B1b head upload fits once target upload window is released");
+    }
+
+    /// Regression for #504: when startup has already claimed/held memory in a
+    /// store (e.g. 10.6 GB out of a 10.6 GB budget while another process uses
+    /// VRAM) and a subsequent incremental 541.1 MB claim is refused, the
+    /// resulting `LoadError::InsufficientMemory` must report the load's total
+    /// demand vs the store's actual available memory rather than the misleading
+    /// incremental figures (`541.1 MB required / 0 MB available`).
+    #[test]
+    fn incremental_startup_shortage_reports_cumulative_load_demand_and_store_budget() {
+        let catalog = Rc::new(Devices::discover(&[]).unwrap());
+        let opened = catalog.open_backend(BackendName::Cpu).unwrap();
+
+        let total_vram: u64 = 16_000_000_000;
+        let available_vram: u64 = 10_595_991_552;
+        let incremental_claim: u64 = 541_100_000;
+
+        let startup = startup_with_scripted_room(catalog, &opened, total_vram, available_vram);
+        let _weights = startup
+            .claim(
+                "target import",
+                ClaimDemand { device: available_vram, ..ClaimDemand::default() },
+            )
+            .expect("initial claim filling the available budget succeeds");
+
+        let err = match startup.claim_as(
+            "recorded graphs",
+            CommittedKind::Arena,
+            ClaimDemand { device: incremental_claim, ..ClaimDemand::default() },
+        ) {
+            Err(err) => err,
+            Ok(_) => panic!("incremental claim beyond budget must fail with InsufficientMemory"),
+        };
+
+        match err {
+            LoadError::InsufficientMemory { memory, .. } => {
+                assert_eq!(
+                    (memory.required, memory.available),
+                    (available_vram + incremental_claim, available_vram),
+                    "must report cumulative demand vs store budget, not incremental {incremental_claim} / 0"
+                );
+            }
+            other => panic!("expected LoadError::InsufficientMemory, got {other:?}"),
+        }
     }
 }

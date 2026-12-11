@@ -7652,6 +7652,9 @@
                 "format": "int64",
                 "minimum": 0
               },
+              "domain": {
+                "$ref": "#/components/schemas/MemoryShortageDomain"
+              },
               "_tag": {
                 "type": "string",
                 "enum": [
@@ -7662,6 +7665,15 @@
           }
         ],
         "description": "Why a model that fits the machine could not be given its memory."
+      },
+      "MemoryShortageDomain": {
+        "type": "string",
+        "description": "Which memory domain could not admit a model load.",
+        "enum": [
+          "gpu_memory",
+          "system_memory",
+          "storage"
+        ]
       },
       "Message": {
         "type": "object",

@@ -2210,12 +2210,20 @@ export type MemoryDomainIdEncoded = S.Schema.Encoded<typeof MemoryDomainId>
 export const MemoryShortage = S.extend(
   S.TaggedStruct("Blocked", {
     availableBytes: S.Number.pipe(S.int(), S.greaterThanOrEqualTo(0)),
+    domain: S.optionalWith(
+      S.suspend((): S.Schema<MemoryShortageDomain, MemoryShortageDomainEncoded> => MemoryShortageDomain),
+      { exact: true, as: "Option" },
+    ),
     requiredBytes: S.Number.pipe(S.int(), S.greaterThanOrEqualTo(0)),
   }),
   S.Record({ key: S.String, value: JsonValue }),
 )
 export type MemoryShortage = S.Schema.Type<typeof MemoryShortage>
 export type MemoryShortageEncoded = S.Schema.Encoded<typeof MemoryShortage>
+
+export const MemoryShortageDomain = S.Union(S.Literal("gpu_memory"), S.Literal("system_memory"), S.Literal("storage"))
+export type MemoryShortageDomain = S.Schema.Type<typeof MemoryShortageDomain>
+export type MemoryShortageDomainEncoded = S.Schema.Encoded<typeof MemoryShortageDomain>
 
 export const Message = S.Struct({
   content: S.suspend((): S.Schema<Content, ContentEncoded> => Content),

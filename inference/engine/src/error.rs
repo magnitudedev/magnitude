@@ -541,10 +541,15 @@ impl From<magnitude_scheduler::publication::RequestError> for RequestError {
             }),
             Scheduled::State(error) => Self::internal(error.to_string()),
             Scheduled::Capacity(capacity) => match capacity.resource {
-                CapacityResource::Execution(_) => Self::InsufficientMemory(InsufficientMemory {
-                    required: capacity.required,
-                    available: capacity.available,
-                }),
+                CapacityResource::Execution(resource) => match resource.measure() {
+                    magnitude_executor::ResourceMeasure::Bytes => {
+                        Self::InsufficientMemory(InsufficientMemory {
+                            required: capacity.required,
+                            available: capacity.available,
+                        })
+                    }
+                    magnitude_executor::ResourceMeasure::Count { .. } => Self::Overloaded,
+                },
                 CapacityResource::LiveSequence
                 | CapacityResource::SubmittedSuccessor
                 | CapacityResource::BranchCheckpoint
@@ -1040,5 +1045,58 @@ mod tests {
             }
         );
         assert!(error.retryable());
+    }
+
+    /// Regression for #516: non-byte execution capacities (`Output`, `Workspace`,
+    /// `StateRows`, `RecurrentBanks`, `Feature`) must classify as `Overloaded`,
+    /// never as `InsufficientMemory` (which formats counts as `"bytes"`).
+    #[test]
+    fn non_byte_execution_capacity_never_formats_as_bytes() {
+        use magnitude_executor::ResourceKind;
+        use magnitude_scheduler::publication::{CapacityResource, ServiceCapacityError};
+
+        for resource in [
+            ResourceKind::Output,
+            ResourceKind::Workspace,
+            ResourceKind::StateRows,
+            ResourceKind::RecurrentBanks,
+            ResourceKind::Feature,
+        ] {
+            let scheduled = Scheduled::Capacity(ServiceCapacityError {
+                resource: CapacityResource::Execution(resource),
+                required: 2,
+                available: 1,
+            });
+            let error = RequestError::from(scheduled);
+            assert_eq!(
+                error,
+                RequestError::Overloaded,
+                "{resource:?} capacity refusal must map to Overloaded, not InsufficientMemory (got: {error})"
+            );
+            assert!(
+                !error.to_string().contains("bytes"),
+                "{resource:?} display must never claim bytes: {error}"
+            );
+        }
+
+        // Byte-measured memory capacities still surface as `InsufficientMemory`.
+        for resource in [
+            ResourceKind::DeviceMemory,
+            ResourceKind::HostStaging,
+            ResourceKind::RequestState,
+        ] {
+            let scheduled = Scheduled::Capacity(ServiceCapacityError {
+                resource: CapacityResource::Execution(resource),
+                required: 12_701_536_596,
+                available: 10_595_991_552,
+            });
+            assert_eq!(
+                RequestError::from(scheduled),
+                RequestError::InsufficientMemory(InsufficientMemory {
+                    required: 12_701_536_596,
+                    available: 10_595_991_552,
+                })
+            );
+        }
     }
 }

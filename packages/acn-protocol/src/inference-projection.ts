@@ -5,6 +5,7 @@ import {
   LocalInferenceMemoryDomainIdSchema,
   type GpuInterconnect,
   type LocalModelPlacement,
+  type MemoryShortage,
   type ModelInstanceAllocation,
   type ModelLoadDevice,
   type ModelLoadPlan,
@@ -114,6 +115,16 @@ export const projectInferenceLoadPlan = (
   }
 }
 
+const projectMemoryShortage = (shortage: InferenceSchema.MemoryShortage): MemoryShortage => {
+  const domain = Option.getOrUndefined(shortage.domain ?? Option.none())
+  return {
+    _tag: "Blocked",
+    requiredBytes: shortage.requiredBytes,
+    availableBytes: shortage.availableBytes,
+    ...(domain !== undefined ? { domain } : {}),
+  }
+}
+
 export const projectInferenceResidency = (
   instance: InferenceSchema.ModelInstance,
 ): ModelResidency => {
@@ -146,7 +157,13 @@ export const projectInferenceResidency = (
     case "Failed": return {
       _tag: "Failed",
       failure: instance.lifecycle.failure._tag === "MemoryShortage"
-        ? { ...instance.lifecycle.failure, code: "memory_shortage" }
+        ? {
+            _tag: "MemoryShortage",
+            code: "memory_shortage",
+            message: instance.lifecycle.failure.message,
+            retryable: instance.lifecycle.failure.retryable,
+            shortage: projectMemoryShortage(instance.lifecycle.failure.shortage),
+          }
         : {
             code: instance.lifecycle.failure.code,
             message: instance.lifecycle.failure.message,
