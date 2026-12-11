@@ -88,7 +88,7 @@ export const Transcript = ChatEngine.Projection.singleton({
   initial: [] as ReadonlyArray<ChatMessage>,
   handlers: (on) => [
     on.event("message_sent", ({ event, state }) =>
-      Projection.set<ReadonlyArray<ChatMessage>>(Arr.append(state, { _tag: "user", id: event.messageId, text: event.text, time: event.time }))),
+      Projection.set<ReadonlyArray<ChatMessage>>(Arr.append(state, { _tag: "user", id: event.messageId, text: event.text, time: event.time, images: event.images }))),
     on.event("response_started", ({ event, state }) => {
       const message: ChatMessage = {
         _tag: "assistant",
