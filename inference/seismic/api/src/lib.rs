@@ -493,11 +493,11 @@ pub use seismic_runtime::native::{
 };
 pub use seismic_topology::{
     mirrors_upload_to_device, AccessPath, AccessPathId, AllocationLimit, Availability, CacheSize,
-    Contract, DeviceMemory, DeviceTopology, Diagnostic, DiagnosticSource, Executor, ExecutorId,
-    ExecutorKind, ExecutorSelector, Grant, GrantKind, Host, HostReads, Identity, InterconnectKind,
-    Kind, KindId, KindMemory, Limits, NativeKind, PhysicalDevice, PhysicalDeviceId,
-    PhysicalIdentity, Reach, Reported, ReportedBy, Revision, Store, StoreId, StoreIdentity,
-    StoreKind, TransferPath, TransferPathId, VolumeId,
+    Contract, DeviceMemory, DeviceTopology, Diagnostic, DiagnosticSource, DrmMemory, Executor,
+    ExecutorId, ExecutorKind, ExecutorSelector, Grant, GrantKind, Host, HostReads, Identity,
+    InterconnectKind, Kind, KindId, KindMemory, Limits, NativeKind, PhysicalDevice,
+    PhysicalDeviceId, PhysicalIdentity, Reach, Reported, ReportedBy, Revision, Store, StoreId,
+    StoreIdentity, StoreKind, TransferPath, TransferPathId, VolumeId,
 };
 mod measurer;
 pub use measurer::{KernelIdentity, Measurer, PointKey, PointSubject};

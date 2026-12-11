@@ -13,7 +13,7 @@ mod volume;
 pub(crate) use policy::domain_readings;
 pub use policy::{
     DemandFit, DomainReading, DomainRole, Fit, FitMode, FitRefusal, MemoryConstraint, MemoryPolicyError,
-    PlacementFit, ReleaseRate, StorageDemand, StoreFit, observe_domains,
+    PlacementFit, ReleaseRate, StorageDemand, StoreFit, is_unified_host, observe_domains,
 };
 pub use volume::{VolumeReserve, VolumeReserves};
 pub use qualification::{

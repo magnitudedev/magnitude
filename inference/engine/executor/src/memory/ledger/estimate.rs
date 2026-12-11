@@ -1700,16 +1700,19 @@ impl State {
     /// macOS and dedicated Linux cgroups) so model opens never fail while
     /// gigabytes of cold app pages can be compressed/swapped. Left out (`0`)
     /// when `harm.is_none()` (shared multi-tenant Linux cgroup where other
-    /// processes' inactive anon cannot be isolated). Where the OS isolates the
-    /// process's own cold pages (`own_cold = Some`), others' alone; where it
-    /// does not (`own_cold = None`), subtract only our own unwired idle caches
-    /// (`Prefix`, idle `Drafter`, idle `Vision`, `Spare`) bounded by our pageable
-    /// allocation, never active `Load`/`State`/`Bank` weights or KV reservations.
+    /// processes' inactive anon cannot be isolated) or on unwired unified GPU
+    /// host stores (`StoreReserveKind::UnwiredUnified`), where pushing
+    /// anonymous pages to swap triggers Linux TTM / WDDM swap-out hangs (#492).
+    /// Where the OS isolates the process's own cold pages (`own_cold = Some`),
+    /// others' alone; where it does not (`own_cold = None`), subtract only our
+    /// own unwired idle caches (`Prefix`, idle `Drafter`, idle `Vision`,
+    /// `Spare`) bounded by our pageable allocation, never active
+    /// `Load`/`State`/`Bank` weights or KV reservations.
     fn cold_supply(&self, reading: &Reading, figures: seismic::Supply) -> u64 {
         let Some(paging) = reading.paging() else {
             return figures.cold_reclaimable;
         };
-        if paging.harm.is_none() {
+        if paging.harm.is_none() || reading.reserve_policy_spec(u64::MAX).is_unwired_unified() {
             return 0;
         }
         match paging.own_cold {

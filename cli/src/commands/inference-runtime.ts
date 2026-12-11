@@ -253,9 +253,13 @@ export function renderRecommendations({
     "",
     HUGGING_FACE_HINT,
   ].join("\n"))
+  const hardwareMemory = hardware.unifiedGpuCapacityBytes !== undefined
+    && hardware.unifiedGpuCapacityBytes < hardware.totalSystemMemoryBytes
+    ? `${formatMemoryCapacity(hardware.totalSystemMemoryBytes)} (${formatMemoryCapacity(hardware.unifiedGpuCapacityBytes)} GPU)`
+    : formatMemoryCapacity(hardware.totalSystemMemoryBytes)
   return ensureTrailingNewline([
     `Recommended for this computer${scope}`,
-    `${system} - ${formatMemoryCapacity(hardware.totalSystemMemoryBytes)}`,
+    `${system} - ${hardwareMemory}`,
     "",
     recommended.map(renderRecommendation(hardware)).join("\n\n"),
     ...(notice.length > 0 ? ["", ...notice] : []),

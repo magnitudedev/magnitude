@@ -157,11 +157,27 @@ export const deriveHardwareMemoryView = (
   modelAllocation: Option.Option<ModelInstanceAllocation>,
   options: HardwareMemoryViewOptions = {},
 ): HardwareMemoryView => {
-  const allocations = new Map(Option.match(modelAllocation, {
-    onNone: () => [],
-    onSome: ({ memoryDomains }) =>
-      memoryDomains.map((domain) => [domain.memoryDomainId, domain] as const),
-  }))
+  const knownDomainIds = new Set(hardware.memoryDomains.map((domain) => domain.memoryDomainId))
+  const unifiedDomainId = hardware.memoryDomains.find((domain) => domain.kind === "UnifiedMemory")?.memoryDomainId
+  const allocations = new Map<LocalInferenceMemoryDomainId, ModelInstanceAllocation["memoryDomains"][number]>()
+  if (Option.isSome(modelAllocation)) {
+    for (const domain of modelAllocation.value.memoryDomains) {
+      // On Windows/Linux APUs with BIOS carve-outs, the runtime ledger names the
+      // primary unified store after the carve-out device identity while hardware
+      // projection collapses it into the single UnifiedMemory domain.
+      const targetId = knownDomainIds.has(domain.memoryDomainId)
+        ? domain.memoryDomainId
+        : unifiedDomainId ?? domain.memoryDomainId
+      const existing = allocations.get(targetId)
+      allocations.set(targetId, existing === undefined ? { ...domain, memoryDomainId: targetId } : {
+        memoryDomainId: targetId,
+        modelBytes: existing.modelBytes + domain.modelBytes,
+        contextBytes: existing.contextBytes + domain.contextBytes,
+        computeBytes: existing.computeBytes + domain.computeBytes,
+        auxiliaryBytes: existing.auxiliaryBytes + domain.auxiliaryBytes,
+      })
+    }
+  }
   const explicitFallbackIds = Option.isSome(modelAllocation)
     ? []
     : options.participatingDomainIds ?? []

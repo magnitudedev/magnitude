@@ -325,4 +325,4 @@ mod topology;
 mod tests;
 
 pub(crate) use memory::{reset_sample_history, sample};
-pub(crate) use topology::{device_node, firmware, pin, place_process, processors};
+pub(crate) use topology::{device_drm_memory, device_node, firmware, pin, place_process, processors};

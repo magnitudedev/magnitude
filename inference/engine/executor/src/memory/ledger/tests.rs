@@ -1989,15 +1989,41 @@ fn linux_unified_host_prices_cuda_and_vulkan_grants_without_wired_figures() {
         "without PSI harm monitoring, Linux retains clean page cache while withholding cold_reclaimable (#418)"
     );
 
-    // With PSI harm monitoring (`harm: Some(...)`, as on GB10 Linux), cold_reclaimable is also usable (`120 GB`).
+    // Issue #492: even with PSI harm monitoring (`harm: Some(...)`, as on GB10 Linux),
+    // unwired UMA (`HostLimit` / `HostBudget`) excludes swap-backed `cold_reclaimable`
+    // (`116 GB`, not `120 GB`) so mandatory admissions never push anonymous pages to
+    // swap and trigger TTM hangs, while plain CPU (`DeviceGrant::Host`) still includes
+    // monitored `cold_reclaimable` (`120 GB`).
     let mut monitored_gb10 = linux_gb10.clone();
     monitored_gb10.harm = Some(seismic::Harm { machine: 0, own: 0 });
     let monitored_scope = Ledgers::new();
-    let monitored_sample = Sample::scripted(monitored_scope.changes(), monitored_gb10);
-    let (_, monitored_reading) = DeviceLedgers::unified_in(&monitored_scope, shape())
+    let monitored_sample = Sample::scripted(monitored_scope.changes(), monitored_gb10.clone());
+    let (monitored_ledgers, monitored_reading) = DeviceLedgers::unified_in(&monitored_scope, shape())
         .read_granted(&monitored_sample, DeviceGrant::HostLimit { limit: seismic::fixtures::GB10_CUDA_TOTAL, dedicated: 0 });
     assert_eq!(monitored_reading.device.wired_limit(), None);
-    assert_eq!(monitored_reading.device.budget(), 120 * GB, "monitored Linux host supply includes clean cache and cold_reclaimable");
+    assert_eq!(
+        monitored_reading.device.budget(),
+        116 * GB,
+        "unwired UMA excludes swap-backed cold_reclaimable even when PSI harm is monitored (#492)"
+    );
+    // Mandatory Load admission must refuse bytes that would consume swap-backed cold_reclaimable.
+    assert!(
+        monitored_ledgers
+            .device()
+            .change(|keeping| monitored_ledgers.device().claim_at(&keeping.claims(), None, CommittedKind::Load, 118 * GB))
+            .is_err(),
+        "unwired UMA mandatory Load must not admit into swap-backed cold_reclaimable"
+    );
+
+    let monitored_cpu_scope = Ledgers::new();
+    let monitored_cpu_sample = Sample::scripted(monitored_cpu_scope.changes(), monitored_gb10);
+    let (_, monitored_cpu_reading) = DeviceLedgers::unified_in(&monitored_cpu_scope, shape())
+        .read_granted(&monitored_cpu_sample, DeviceGrant::Host);
+    assert_eq!(
+        monitored_cpu_reading.device.budget(),
+        120 * GB,
+        "monitored plain CPU host supply still includes clean cache and cold_reclaimable"
+    );
 
     // Unified Vulkan on GB10: `path.grant()` is `VulkanHeaps` (`GB10_VULKAN_HEAP` < `112 GB` supply).
     let vulkan_scope = Ledgers::new();
@@ -3088,8 +3114,8 @@ fn bank_growth_room_partial_prefix_boundary_and_unwired_uma_zero_growth() {
         "7 x 1 MiB prefix units at 3 MiB below reserve fund 4 MiB growth and must charge all 7 MiB"
     );
 
-    // Unwired UMA store: nominal free supply exists via `cold_reclaimable`
-    // (8 GB), while `immediate_supply` is 0 and `cache_reserve` is 2 GB.
+    // Unwired UMA store: `cold_reclaimable` (8 GB) is excluded even for mandatory
+    // admission (#492), while `immediate_supply` is 0 and `cache_reserve` is 2 GB.
     let (_uma_scope, uma, _uma_pool) = host();
     let mut uma_clock = Clock::new();
     let base = host_sample(64 * GB, 0);
@@ -3109,7 +3135,7 @@ fn bank_growth_room_partial_prefix_boundary_and_unwired_uma_zero_growth() {
     );
     let uma_est = uma.estimate();
     assert!(uma_est.is_unwired_unified_host(), "configured as unwired unified host");
-    assert!(uma_est.free() > 0, "nominal free() is non-zero via cold_reclaimable");
+    assert_eq!(uma_est.free(), 0, "unwired UMA free() excludes swap-backed cold_reclaimable (#492)");
     assert_eq!(
         uma_est.bank_growth_room(0, false, 0),
         0,

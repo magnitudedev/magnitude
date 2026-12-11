@@ -41,12 +41,17 @@ export const describeLocalHardware = (
         ...(activeDiscrete.length > 1 && interconnect !== null ? [interconnect] : []),
       ].join(" · ")
     : null
+  const memoryLabel = roles.unifiedMemory
+    && hardware.unifiedGpuCapacityBytes !== undefined
+    && hardware.unifiedGpuCapacityBytes < hardware.totalSystemMemoryBytes
+    ? `${formatMemoryCapacity(hardware.totalSystemMemoryBytes)} unified memory (${formatMemoryCapacity(hardware.unifiedGpuCapacityBytes)} GPU)`
+    : `${formatMemoryCapacity(hardware.totalSystemMemoryBytes)} ${roles.unifiedMemory ? "unified" : "system"} memory`
   return {
     system: {
       name: roles.machineName,
       details: [
         `${hardware.platform === "MacOS" ? "macOS" : hardware.platform} · ${hardware.architecture === "Arm64" ? "ARM64" : "x86-64"} · CPU inference on ${count(hardware.cpuPoolCores, "core")}, ${count(hardware.logicalCpus, "logical CPU")}`,
-        `${formatMemoryCapacity(hardware.totalSystemMemoryBytes)} ${roles.unifiedMemory ? "unified" : "system"} memory${unifiedGpu === undefined ? "" : ` · ${formatLocalInferenceBackend(unifiedGpu.backend)} GPU acceleration · in use`}`,
+        `${memoryLabel}${unifiedGpu === undefined ? "" : ` · ${formatLocalInferenceBackend(unifiedGpu.backend)} GPU acceleration · in use`}`,
         ...(poolLine !== null ? [poolLine] : []),
         ...(hardware.gpuUnusedReason !== undefined && !roles.devices.some(({ role }) => role._tag === "InUse")
           ? [`GPU unavailable: ${hardware.gpuUnusedReason}`]

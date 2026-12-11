@@ -140,7 +140,9 @@ pub fn reported_by(by: ReportedBy) -> HardwareReportedBy {
         ReportedBy::VulkanHeapsBeyondDedicated => HardwareReportedBy::VulkanHeapsBeyondDedicated,
         ReportedBy::VulkanMaxAllocation => HardwareReportedBy::VulkanMaxAllocation,
         ReportedBy::CudaTotalBeyondDedicated => HardwareReportedBy::CudaTotalBeyondDedicated,
-        ReportedBy::DxgiDedicatedMemory => HardwareReportedBy::DxgiDedicatedMemory,
+        ReportedBy::DxgiDedicatedMemory | ReportedBy::LinuxDrmVramTotal => {
+            HardwareReportedBy::DxgiDedicatedMemory
+        }
         ReportedBy::FilesystemSize => HardwareReportedBy::FilesystemSize,
         ReportedBy::FilesystemAvailable => HardwareReportedBy::FilesystemAvailable,
     }

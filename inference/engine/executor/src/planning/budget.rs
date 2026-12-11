@@ -17,7 +17,7 @@ use super::{AssessmentFit, AssessmentFitVerdict, AssessmentMemoryCharge, Executi
 use crate::assessment::DomainFit;
 use crate::memory::headroom::{StoreHeadroomInput, StoreReservePolicy};
 use crate::memory::ledger::{DeviceLedgers, DeviceReading};
-use crate::platform::{DomainRole, Fit, FitMode, SelectedDevice};
+use crate::platform::{DomainRole, Fit, FitMode, SelectedDevice, is_unified_host};
 use crate::PlanError;
 use seismic::{Contract, DeviceTopology, Executor, Status, StoreId};
 use serde::{Deserialize, Serialize};
@@ -171,7 +171,7 @@ impl MemoryBudget {
     ) -> Self {
         let at = reading.room_after(ledgers);
         let host_ram = topology.host_ram().id();
-        let unified_host = DomainRole::of(topology, executor, host_ram) == DomainRole::Allocation;
+        let unified_host = is_unified_host(topology, executor);
         let device_path = (!unified_host).then(|| {
             executor
                 .paths(Contract::DeviceOnly)
@@ -383,7 +383,7 @@ impl MemoryBudget {
     ) -> Result<Self, PlanError> {
         let fit = Fit::new(topology, status);
         let host_ram = topology.host_ram().id();
-        let unified_host = DomainRole::of(topology, executor, host_ram) == DomainRole::Allocation;
+        let unified_host = is_unified_host(topology, executor);
         let device_placement = fit
             .placement(executor, Contract::DeviceOnly)
             .map_err(|error| PlanError::ResourcePlanning(error.to_string()))?;
@@ -399,14 +399,27 @@ impl MemoryBudget {
                     PlanError::ResourcePlanning("executor has no device storage path".into())
                 })?
         };
+        let os_ram = status
+            .sample
+            .host
+            .total
+            .min(topology.host_ram().capacity().value);
         let (device_policy, dedicated) = StoreReservePolicy::from_executor(
             topology,
             executor,
             &status.sample.host,
             device_placement.stable_bytes,
         );
-        let wired_reserve = device_policy.wired_execution_reserve();
-        let device_capacity = device_placement.stable_bytes.saturating_sub(wired_reserve);
+        let pre_cache_capacity = device_policy.static_pre_cache_capacity(
+            device_placement.stable_bytes,
+            os_ram,
+            dedicated,
+        );
+        let static_device_capacity = device_policy.static_capacity(
+            device_placement.stable_bytes,
+            os_ram,
+            dedicated,
+        );
         let host_fit_opt = if !unified_host || device_policy.is_wired_unified() {
             Some(
                 fit.store(host_ram)
@@ -425,17 +438,24 @@ impl MemoryBudget {
         let device_headroom = match mode {
             FitMode::Stable => {
                 let immediate_budget = if device_policy.is_wired_unified() {
-                    host_fit_opt.map_or(device_capacity, |h| h.capacity_bytes)
+                    host_fit_opt.map_or(pre_cache_capacity, |h| h.capacity_bytes)
                 } else {
-                    device_capacity
+                    pre_cache_capacity
+                };
+                let grant = if device_policy.is_unwired_unified() {
+                    Some(device_placement.stable_bytes)
+                } else if unified_host {
+                    Some(pre_cache_capacity)
+                } else {
+                    None
                 };
                 device_policy.compute(StoreHeadroomInput {
                     total: device_placement.stable_bytes,
-                    capacity: device_capacity,
-                    budget: device_capacity,
+                    capacity: static_device_capacity,
+                    budget: pre_cache_capacity,
                     immediate_budget,
                     others: 0,
-                    grant: unified_host.then_some(device_capacity),
+                    grant,
                     unit: 0,
                     guarantee: 0,
                     cap: None,
@@ -456,7 +476,7 @@ impl MemoryBudget {
                             let reserve = status.sample.host.reclaim_band.min(limit);
                             limit.saturating_sub(wired.wire_count).saturating_sub(reserve)
                         }
-                        None => device_capacity,
+                        None => static_device_capacity,
                     })
                 } else if device_policy.is_unwired_unified() {
                     let grant_left = executor
@@ -477,7 +497,12 @@ impl MemoryBudget {
                 } else {
                     None
                 };
-                let mut live_budget = device_placement.ceiling_bytes.min(device_capacity);
+                let live_ceiling_cap = if device_policy.is_unwired_unified() {
+                    device_placement.stable_bytes
+                } else {
+                    static_device_capacity
+                };
+                let mut live_budget = device_placement.ceiling_bytes.min(live_ceiling_cap);
                 if let Some(grant) = live_grant {
                     live_budget = live_budget.min(grant);
                 }
@@ -487,11 +512,11 @@ impl MemoryBudget {
                     live_budget
                 };
                 device_policy.compute(StoreHeadroomInput {
-                    total: device_capacity,
-                    capacity: device_capacity,
+                    total: live_ceiling_cap,
+                    capacity: static_device_capacity,
                     budget: live_budget,
                     immediate_budget,
-                    others: device_capacity.saturating_sub(live_budget),
+                    others: live_ceiling_cap.saturating_sub(live_budget),
                     grant: live_grant,
                     unit: 0,
                     guarantee: 0,
@@ -501,15 +526,13 @@ impl MemoryBudget {
                 })
             }
         };
-        let device_available = match mode {
-            FitMode::Stable => device_headroom.resident_budget,
-            FitMode::Live => {
-                if device_policy.is_unwired_unified() {
-                    device_headroom.elastic_bank_budget
-                } else {
-                    device_headroom.resident_budget
-                }
+        let device_available = device_headroom.resident_budget;
+        let device_capacity = match mode {
+            FitMode::Stable => static_device_capacity,
+            FitMode::Live if device_policy.is_unwired_unified() => {
+                static_device_capacity.max(device_available)
             }
+            FitMode::Live => static_device_capacity,
         };
         let device = StoreBudget {
             store: Some(device_store),
@@ -1488,11 +1511,18 @@ mod elastic_bank_budget_tests {
         assert!(expected_uma_reserve > 0);
 
         let gb10_stable = MemoryBudget::stable(&gb10, gb10_cuda, &gb10_status).unwrap();
+        let gb10_os_ram = (128 * GIB).min(gb10.host_ram().capacity().value);
+        let gb10_os_reserve = crate::memory::headroom::unwired_uma_os_reserve(gb10_os_ram);
+        let expected_gb10_static = gb10_os_ram
+            .saturating_sub(gb10_os_reserve)
+            .saturating_sub(expected_uma_reserve);
+        assert_eq!(gb10_stable.device.capacity, expected_gb10_static);
         assert_eq!(gb10_stable.device.available, gb10_stable.device.capacity);
+        assert!(!gb10_stable.live_below_capacity());
         assert_eq!(
             gb10_stable.for_elastic_bank().device.available,
-            gb10_stable.device.capacity - expected_uma_reserve,
-            "Unwired UMA stable.for_elastic_bank must deduct unified_gpu_bank_reserve"
+            expected_gb10_static,
+            "Unwired UMA stable budget already deducts OS headroom + unified_gpu_bank_reserve"
         );
 
         let gb10_live_status = MemoryBudget::live_status(&gb10, gb10_cuda, &gb10_status).unwrap();
@@ -1745,5 +1775,149 @@ mod elastic_bank_budget_tests {
         assert_eq!(fit.verdict, AssessmentFitVerdict::Fits);
         // VRAM remains completely untouched by host credit.
         assert_eq!(split.credited_for(&charge).device.available, 24 * GIB);
+    }
+
+    /// Issue #492 regressions (Bug 1 + Bug 3):
+    /// 1. Static `MemoryBudget::stable` on unwired APUs deducts OS headroom +
+    ///    `cache_reserve`, respects Linux `amdgpu` DRM `vram_total + gtt_total`,
+    ///    preserves BIOS carve-outs (never clamping 64 GiB carve-out to MemTotal),
+    ///    and keeps `UnwiredUnified` structural even when `reclaim_band == 0`.
+    /// 2. Windows APU with `dedicated >= raw_total` (only a `DeviceMemory` path
+    ///    in `host_class_paths`) stays structurally unified across `StoreReservePolicy`,
+    ///    `MemoryBudget::stable`, and `AssessmentMemoryCharge::store_demands` with
+    ///    zero split-brain against `DeviceLedgers`.
+    #[test]
+    fn issue_492_apu_static_headroom_drm_aperture_and_windows_dedicated_ge_total_stay_unified() {
+        use std::time::{Duration, Instant, SystemTime};
+        const MIB: u64 = 1 << 20;
+        const GIB: u64 = 1 << 30;
+        let now = Instant::now();
+        let make_status = |total: u64, free: u64, exec_id: seismic::ExecutorId| seismic::Status {
+            sample: seismic::Sample {
+                taken: SystemTime::now(),
+                host: seismic::HostSample {
+                    at: now,
+                    page_bytes: 4096,
+                    total,
+                    supply: seismic::Supply {
+                        free_beyond_target: i64::try_from(free).unwrap(),
+                        clean_cache: 0,
+                        cold_reclaimable: 0,
+                    },
+                    reclaim_band: 0, // zero reclaim_band must still classify as UnwiredUnified!
+                    counted: seismic::Counted { at: now, lag: Duration::ZERO },
+                    cold: seismic::ColdPages::default(),
+                    evicted_anon: 0,
+                    own_reclaimed: None,
+                    wired: None,
+                    harm: None,
+                    pressure: None,
+                    lag: seismic::Lag { release: Duration::ZERO, growth: Duration::ZERO },
+                },
+                volumes: Vec::new(),
+                executors: vec![exec_id],
+                grants: Vec::new(),
+            },
+            runtime: seismic::RuntimeStatus::default(),
+        };
+
+        // 1. 32 GiB Linux APU with 512 MiB BIOS carve-out + 15.75 GiB GTT aperture:
+        //    stable budget must stay below 16.25 GiB (minus cache_reserve), NOT 31.5 GiB!
+        let os_ram_32 = 31 * GIB + 512 * MIB;
+        let mut r32 = seismic::fixtures::linux_host(os_ram_32);
+        let mut vk32 = seismic::fixtures::strix_halo_linux_vulkan();
+        vk32.memory.drm = Some(seismic::DrmMemory {
+            vram_total: 512 * MIB,
+            gtt_total: 15 * GIB + 768 * MIB,
+        });
+        r32.vulkan.push(vk32);
+        let topo32 = seismic::fixtures::topology(&r32);
+        let exec32 = topo32.executors().iter().find(|e| e.backend() == BackendName::Vulkan).unwrap();
+        let status32 = make_status(os_ram_32, 24 * GIB, exec32.id());
+        let (policy32, ded32) = StoreReservePolicy::from_executor(
+            &topo32,
+            exec32,
+            &status32.sample.host,
+            16 * GIB + 256 * MIB,
+        );
+        assert!(policy32.is_unwired_unified(), "reclaim_band == 0 must stay UnwiredUnified");
+        assert_eq!(ded32, 512 * MIB);
+        let stable32 = MemoryBudget::stable(&topo32, exec32, &status32).unwrap();
+        assert!(stable32.host.is_none(), "APU stays unified");
+        assert!(!stable32.live_below_capacity(), "stable budget has available == capacity");
+        assert!(
+            stable32.device.capacity < 16 * GIB + 256 * MIB,
+            "32 GiB APU with 16.25 GiB DRM aperture must deduct cache_reserve below 16.25 GiB (got {})",
+            stable32.device.capacity
+        );
+        assert!(
+            stable32.device.capacity >= 15 * GIB,
+            "32 GiB APU with 16.25 GiB DRM aperture must keep >= 15 GiB usable (got {})",
+            stable32.device.capacity
+        );
+
+        // 2. 128 GiB Linux Strix Halo with 64 GiB BIOS carve-out + 64 GiB MemTotal + 32 GiB GTT:
+        //    stable budget preserves the 64 GiB carve-out + 32 GiB GTT minus cache_reserve (~94 GiB),
+        //    NOT clamped to 64 GiB MemTotal!
+        let mut r_halo = seismic::fixtures::linux_host(64 * GIB);
+        let mut vk_halo = seismic::fixtures::strix_halo_linux_vulkan();
+        vk_halo.memory.drm = Some(seismic::DrmMemory {
+            vram_total: 64 * GIB,
+            gtt_total: 32 * GIB,
+        });
+        r_halo.vulkan.push(vk_halo);
+        let topo_halo = seismic::fixtures::topology(&r_halo);
+        let exec_halo = topo_halo.executors().iter().find(|e| e.backend() == BackendName::Vulkan).unwrap();
+        let status_halo = make_status(64 * GIB, 50 * GIB, exec_halo.id());
+        let stable_halo = MemoryBudget::stable(&topo_halo, exec_halo, &status_halo).unwrap();
+        assert!(stable_halo.host.is_none());
+        assert!(
+            stable_halo.device.capacity > 90 * GIB && stable_halo.device.capacity < 96 * GIB,
+            "Strix Halo 64G carve-out + 32G GTT must budget ~94 GiB, got {}",
+            stable_halo.device.capacity
+        );
+
+        // 3. Windows Strix Halo where BIOS dedicated (96 GB) >= Vulkan heap sum (80 GB):
+        //    `host_class_paths` omits HostRam, yet `is_unified_host`, `StoreReservePolicy`,
+        //    `MemoryBudget::stable`, and `StoreDemands::from_claim_demand` MUST stay unified!
+        let mut r_win = seismic::fixtures::strix_halo_windows();
+        r_win.vulkan[0].memory.heaps[0].bytes = 20 * seismic::fixtures::GB;
+        r_win.vulkan[0].memory.heaps[1].bytes = 60 * seismic::fixtures::GB;
+        let topo_win = seismic::fixtures::topology(&r_win);
+        let exec_win = topo_win.executors().iter().find(|e| e.backend() == BackendName::Vulkan).unwrap();
+        assert_eq!(exec_win.paths(Contract::DeviceOnly).len(), 1, "dedicated >= raw_total emits 1 DeviceMemory path");
+        assert!(
+            crate::platform::is_unified_host(&topo_win, exec_win),
+            "Windows APU with dedicated >= raw_total must still be unified host"
+        );
+        let status_win = make_status(
+            seismic::fixtures::STRIX_HALO_WINDOWS_HOST,
+            20 * seismic::fixtures::GB,
+            exec_win.id(),
+        );
+        let (policy_win, ded_win) = StoreReservePolicy::from_executor(
+            &topo_win,
+            exec_win,
+            &status_win.sample.host,
+            80 * seismic::fixtures::GB,
+        );
+        assert!(policy_win.is_unwired_unified(), "must not misclassify as Discrete");
+        assert_eq!(ded_win, 80 * seismic::fixtures::GB);
+        let stable_win = MemoryBudget::stable(&topo_win, exec_win, &status_win).unwrap();
+        assert!(stable_win.host.is_none(), "must NOT split into separate host store");
+        let demands = crate::planning::StoreDemands::from_claim_demand(
+            &topo_win,
+            exec_win,
+            crate::memory::ClaimDemand {
+                device: 10 * GIB,
+                host: 2 * GIB,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(
+            matches!(demands, crate::planning::StoreDemands::Unified { .. }),
+            "must classify StoreDemands as Unified, not Split"
+        );
     }
 }

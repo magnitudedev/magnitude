@@ -1150,8 +1150,10 @@ fn linux_uma_bank_reserves_compaction_floor_and_excludes_cold_reclaimable() {
     );
     assert_eq!(
         est3.pinned_import_room(),
-        (bank_bytes + below_floor).saturating_sub(RECLAIM_BAND + POOL_BLOCK),
-        "pinned host bank path must still exclude cold_reclaimable"
+        (bank_bytes + below_floor)
+            .saturating_sub(RECLAIM_BAND + POOL_BLOCK)
+            .saturating_sub(est3.guarantee()),
+        "pinned host bank path must still exclude cold_reclaimable (and respect guarantee on immediate-supply drop)"
     );
 
     drop(bank_entry);

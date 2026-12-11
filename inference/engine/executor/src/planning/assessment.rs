@@ -16,7 +16,7 @@ use super::{
 };
 use crate::assessment::{DomainFit, MemoryBreakdown, stage_timer};
 use crate::memory::ClaimDemand;
-use crate::platform::DomainRole;
+use crate::platform::{DomainRole, is_unified_host};
 use crate::{AttestedPrograms, GraphError};
 use magnitude_family_contracts::ModelDefinition;
 use magnitude_state::{BankCapacity, KvCodec, ModelStateLayout};
@@ -1142,7 +1142,7 @@ impl StoreDemands {
         demand: ClaimDemand,
     ) -> Result<Self, String> {
         let host_ram = topology.host_ram().id();
-        if DomainRole::of(topology, executor, host_ram) == DomainRole::Allocation {
+        if is_unified_host(topology, executor) {
             let device = demand
                 .checked_bytes()
                 .ok_or_else(|| "unified claim demand overflows".to_owned())?;
@@ -1592,8 +1592,7 @@ impl AssessmentGraphResourceBounds {
     ) -> Result<u64, String> {
         let mirrors = seismic::mirrors_upload_to_device(topology, executor);
         let demand = self.idle_class_demand(pass, limits, load, mirrors, graph_cost)?;
-        let unified_host = DomainRole::of(topology, executor, topology.host_ram().id())
-            == DomainRole::Allocation;
+        let unified_host = is_unified_host(topology, executor);
         if unified_host {
             demand
                 .checked_bytes()
@@ -3137,8 +3136,7 @@ impl AssessmentMemoryCharge {
         topology: &DeviceTopology,
         executor: &Executor,
     ) -> Result<PhasePeaks, String> {
-        let unified_host = DomainRole::of(topology, executor, topology.host_ram().id())
-            == DomainRole::Allocation;
+        let unified_host = is_unified_host(topology, executor);
         let place = |demand: ClaimDemand| -> Result<(u64, u64), String> {
             if unified_host {
                 let bytes = demand
@@ -3267,8 +3265,7 @@ impl AssessmentMemoryCharge {
         };
         let idle_device = idle_placed.device_bytes();
         let idle_host = idle_placed.host_store_bytes().unwrap_or(0);
-        let unified_host = DomainRole::of(topology, executor, topology.host_ram().id())
-            == DomainRole::Allocation;
+        let unified_host = is_unified_host(topology, executor);
         if let Some(components) = self.components {
             let peaks = self.phase_peaks(components, topology, executor)?;
             let decode_with_idle = peaks
@@ -3400,8 +3397,7 @@ impl AssessmentMemoryCharge {
             .and_then(|bytes| bytes.checked_add(self.bounds.head_upload_peak_bytes))
             .ok_or_else(|| "assessment head startup charge overflow".to_owned())?;
         let growing_peak = serving_peak.max(head_loading_peak);
-        let unified_host = DomainRole::of(topology, executor, topology.host_ram().id())
-            == DomainRole::Allocation;
+        let unified_host = is_unified_host(topology, executor);
         let growing_allocation = if unified_host {
             growing_peak
                 .checked_add(self.host_bytes()?)
@@ -3449,8 +3445,7 @@ impl AssessmentMemoryCharge {
         executor: &Executor,
     ) -> Result<StoreDemands, String> {
         let host_bytes = self.host_bytes()?;
-        let unified_host = DomainRole::of(topology, executor, topology.host_ram().id())
-            == DomainRole::Allocation;
+        let unified_host = is_unified_host(topology, executor);
         if let Some(components) = self.components {
             let peaks = self.phase_peaks(components, topology, executor)?;
             let device = peaks
@@ -3545,8 +3540,7 @@ impl AssessmentMemoryCharge {
         executor: &Executor,
     ) -> Result<u64, String> {
         let unallocated_kv = self.state_bytes.saturating_sub(self.startup_state_bytes);
-        let unified_host = DomainRole::of(topology, executor, topology.host_ram().id())
-            == DomainRole::Allocation;
+        let unified_host = is_unified_host(topology, executor);
         if let Some(components) = self.components {
             let peaks = self.phase_peaks(components, topology, executor)?;
             let device = peaks

@@ -1712,3 +1712,82 @@ fn radeon_780m_windows_3heap_excludes_bar_window_and_reports_unmapped_device_loc
     );
     assert!(strix.upload_covers_device_memory(strix_vk));
 }
+
+/// Issue #492: Linux `amdgpu` DRM sysfs (`mem_info_vram_total` + `mem_info_gtt_total`)
+/// - models BIOS-carved VRAM as an OS-unmanaged `DeviceMemory` store (`LinuxDrmVramTotal`)
+///   so a 64 GiB BIOS carve-out + 32 GiB GTT on a 128 GiB Strix Halo isn't clamped away
+///   by `/proc/meminfo` `MemTotal` (64 GiB), AND
+/// - bounds the host-backed aperture by `vram_total + gtt_total` so a 32 GiB APU with
+///   512 MiB carve-out and default 50% `ttm.pages_limit` (15.75 GiB GTT) isn't over-granted
+///   to 100% of RAM when RADV reports larger combined heaps.
+#[test]
+fn linux_amdgpu_drm_models_bios_carveout_and_bounds_gtt_aperture() {
+    use crate::reports::DrmMemory;
+    const MIB: u64 = 1 << 20;
+    const GIB: u64 = 1 << 30;
+
+    // 1. 32 GiB Linux Ryzen APU: 512 MiB BIOS carve-out, 31.5 GiB MemTotal,
+    //    default 50% TTM GTT = 15.75 GiB, while RADV reports 32 GiB across heaps.
+    let mut reports_32g = linux_host(31 * GIB + 512 * MIB);
+    let mut vk_32g = crate::fixtures::strix_halo_linux_vulkan();
+    vk_32g.memory.heaps = vec![
+        crate::reports::VulkanHeap { bytes: 16 * GIB, device_local: false },
+        crate::reports::VulkanHeap { bytes: 16 * GIB, device_local: true },
+    ];
+    vk_32g.memory.drm = Some(DrmMemory {
+        vram_total: 512 * MIB,
+        gtt_total: 15 * GIB + 768 * MIB,
+    });
+    let uuid_32g = vk_32g.uuid;
+    reports_32g.vulkan.push(vk_32g);
+    let topo_32g = topology(&reports_32g);
+    assert_consistent(&topo_32g);
+    let own_32g = device_memory(&topo_32g, uuid_32g);
+    assert_eq!(
+        topo_32g.store(store_of(&topo_32g, &own_32g)).unwrap().capacity(),
+        Reported::new(512 * MIB, ReportedBy::LinuxDrmVramTotal),
+    );
+    let exec_32g = topo_32g.resolve(ExecutorSelector::Vulkan { uuid: uuid_32g }).unwrap();
+    assert_eq!(
+        placement(&topo_32g, exec_32g, Contract::DeviceOnly),
+        [
+            (own_32g, grant(512 * MIB, ReportedBy::LinuxDrmVramTotal, GrantKind::HostBudget)),
+            (
+                StoreKind::HostRam,
+                grant(15 * GIB + 768 * MIB, ReportedBy::VulkanHeapsBeyondDedicated, GrantKind::HostBudget),
+            ),
+        ],
+        "RADV heap sum must be bounded by DRM vram_total + gtt_total (16.25 GiB), not 32 GiB"
+    );
+
+    // 2. 128 GiB Linux Strix Halo with 64 GiB BIOS carve-out, 64 GiB MemTotal,
+    //    and 32 GiB GTT: total aperture is 96 GiB (64 GiB DeviceMemory + 32 GiB HostRam),
+    //    NOT clamped to 64 GiB MemTotal.
+    let mut reports_halo = linux_host(64 * GIB);
+    let mut vk_halo = crate::fixtures::strix_halo_linux_vulkan();
+    vk_halo.memory.drm = Some(DrmMemory {
+        vram_total: 64 * GIB,
+        gtt_total: 32 * GIB,
+    });
+    let uuid_halo = vk_halo.uuid;
+    reports_halo.vulkan.push(vk_halo);
+    let topo_halo = topology(&reports_halo);
+    assert_consistent(&topo_halo);
+    let own_halo = device_memory(&topo_halo, uuid_halo);
+    assert_eq!(
+        topo_halo.store(store_of(&topo_halo, &own_halo)).unwrap().capacity(),
+        Reported::new(64 * GIB, ReportedBy::LinuxDrmVramTotal),
+    );
+    let exec_halo = topo_halo.resolve(ExecutorSelector::Vulkan { uuid: uuid_halo }).unwrap();
+    assert_eq!(
+        placement(&topo_halo, exec_halo, Contract::DeviceOnly),
+        [
+            (own_halo, grant(64 * GIB, ReportedBy::LinuxDrmVramTotal, GrantKind::HostBudget)),
+            (
+                StoreKind::HostRam,
+                grant(32 * GIB, ReportedBy::VulkanHeapsBeyondDedicated, GrantKind::HostBudget),
+            ),
+        ],
+        "64 GiB BIOS carve-out must be preserved alongside 32 GiB GTT on HostRam"
+    );
+}

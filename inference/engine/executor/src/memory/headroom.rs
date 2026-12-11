@@ -246,38 +246,55 @@ pub(crate) fn windows_uma_bank_reserve(total: u64) -> u64 {
     (total / 32).clamp(MIN, MAX).min(total / 4)
 }
 
-/// Elastic bank headroom reserved below `budget()` on unified GPU host stores
-/// without a wired ceiling (`HostGrant::Limit` / `HostGrant::Budget` on
+/// Fallback driver/compaction reserve on non-Windows unwired UMA hosts when
+/// `/proc/zoneinfo` is unavailable (e.g. restricted container or cross-OS test)
+/// or `reclaim_band == 0`, so unwired UMA never drops to a zero compaction
+/// cushion (#492).
+///
+/// Formula: `(total / 64).clamp(256 MiB, 2 GiB).min(total / 4)`
+/// (256 MiB @ 8–16 GiB, 512 MiB @ 32 GiB, 1 GiB @ 64 GiB, 2 GiB @ 128 GiB).
+#[cfg_attr(target_os = "windows", allow(dead_code))]
+pub(crate) fn unwired_uma_fallback_reserve(total: u64) -> u64 {
+    const MIB: u64 = 1 << 20;
+    const GIB: u64 = 1 << 30;
+    (total / 64).clamp(256 * MIB, 2 * GIB).min(total / 4)
+}
+
+/// Baseline OS working-set headroom preserved in OS-managed host RAM (`os_ram`)
+/// when statically sizing unwired unified GPUs (`MemoryBudget::stable`).
+///
+/// Unlike macOS Metal (`recommendedMaxWorkingSetSize`, ~66–75% of RAM),
+/// Linux/Windows unwired UMA drivers frequently report heap totals up to 100%
+/// of `MemTotal` (e.g. NVIDIA GB10, Mesa RADV/ANV). On APUs with an
+/// OS-unmanaged BIOS carve-out (`dedicated`), the OS resides solely in `os_ram`,
+/// so only the host-backed portion of the placement is bounded by
+/// `os_ram - unwired_uma_os_reserve(os_ram)` while `dedicated` remains usable.
+///
+/// Formula: `(os_ram / 8).clamp(2 GiB, 8 GiB).min(os_ram / 4)`
+/// (2 GiB @ 8–16 GiB, 4 GiB @ 32 GiB, 8 GiB @ 64–128 GiB; continuous and
+/// strictly monotone in `os_ram`).
+pub(crate) fn unwired_uma_os_reserve(os_ram: u64) -> u64 {
+    const GIB: u64 = 1 << 30;
+    (os_ram / 8).clamp(2 * GIB, 8 * GIB).min(os_ram / 4)
+}
+
+/// Driver/compaction headroom reserved below `budget()` on unified GPU host
+/// stores without a wired ceiling (`HostGrant::Limit` / `HostGrant::Budget` on
 /// Linux/Windows UMA), derived directly from OS watermark state:
 /// - On Linux: `/proc/zoneinfo` summed `high` watermarks + `/proc/sys/vm/min_free_kbytes`,
-///   floored at `min(total / 64, 2 GiB)` for kernel IOMMU/GPU page-table overhead.
-/// - On Windows: `max(2 * reclaim_band, windows_uma_bank_reserve(total))` so
-///   Windows WDDM/DWM + UMA driver headroom is preserved and Windows APUs
-///   participate in `Estimate::is_unwired_unified_host()`.
-/// - Fallback (other non-Linux platforms): `2 * reclaim_band`.
-///
-/// Applied strictly to elastic bank sizing (`bank_budget`, `import_room`,
-/// `hold_room`, `grow_room`, `target`, `unwired_uma_settlement_room`) and
-/// `MemoryBudget::for_elastic_bank`, never to `budget()` / `room()` / resident
-/// model structural capacity.
+///   floored at [`unwired_uma_fallback_reserve`] for kernel IOMMU/GPU page-table overhead.
+/// - On Windows: `max(2 * reclaim_band, windows_uma_bank_reserve(total))`.
+/// - Fallback (other non-Windows platforms or unreadable `/proc/zoneinfo`):
+///   `max(2 * reclaim_band, unwired_uma_fallback_reserve(total))`.
 pub(crate) fn unified_gpu_bank_reserve(reclaim_band: u64, page_bytes: u64, total: u64) -> u64 {
     #[cfg(target_os = "linux")]
     {
-        // On Linux unwired unified GPU hosts (e.g. CUDA/Vulkan UMA), unswappable
-        // GPU-mapped allocations (`cuMemAlloc` / `DEVICE_LOCAL`) also carry kernel
-        // IOMMU/GPU page-table and driver overhead (~1.5% of mapped RAM, up to
-        // 2 GiB on 128 GB hosts) beyond `/proc/zoneinfo` `high + min` (~140-350 MB).
-        // Preserving `max(os_watermarks, min(total / 64, 2 GiB))` strictly on the
-        // Linux `/proc/zoneinfo` unwired-UMA path keeps the host clear of kernel
-        // OOM-kill during `bind_head` and `pass=P` prefill graph instantiation
-        // without altering the non-Linux / Windows fallback.
         if let Ok(zoneinfo) = std::fs::read_to_string("/proc/zoneinfo") {
             let min_free_kbytes = std::fs::read_to_string("/proc/sys/vm/min_free_kbytes")
                 .ok()
                 .and_then(|s| s.trim().parse::<u64>().ok());
             if let Some(reserve) = parse_linux_uma_reserve(&zoneinfo, min_free_kbytes, page_bytes) {
-                let driver_overhead_floor = (total / 64).min(2u64 << 30);
-                return reserve.max(driver_overhead_floor).min(total);
+                return reserve.max(unwired_uma_fallback_reserve(total)).min(total);
             }
         }
     }
@@ -292,7 +309,10 @@ pub(crate) fn unified_gpu_bank_reserve(reclaim_band: u64, page_bytes: u64, total
     #[cfg(not(target_os = "windows"))]
     {
         let _ = page_bytes;
-        reclaim_band.saturating_mul(2).min(total)
+        reclaim_band
+            .saturating_mul(2)
+            .max(unwired_uma_fallback_reserve(total))
+            .min(total)
     }
 }
 
@@ -423,9 +443,7 @@ impl StoreReservePolicy {
         device_stable_bytes: u64,
     ) -> (Self, u64) {
         let max_allocation_bytes = executor.limits().max_allocation.bytes();
-        let host_ram = topology.host_ram().id();
-        let unified_host =
-            crate::platform::DomainRole::of(topology, executor, host_ram) == crate::platform::DomainRole::Allocation;
+        let unified_host = crate::platform::is_unified_host(topology, executor);
         if !unified_host {
             let policy = DiscreteCacheReservePolicy::for_discrete_executor(executor);
             let fixed_reserve = match (policy, executor.backend()) {
@@ -487,15 +505,9 @@ impl StoreReservePolicy {
                         total_with_dedicated,
                     ));
                 }
-                if cache_reserve > 0 {
-                    StoreReserveKind::UnwiredUnified {
-                        cache_reserve,
-                        reclaim_band: host.reclaim_band,
-                    }
-                } else {
-                    StoreReserveKind::Host {
-                        reclaim_band: host.reclaim_band,
-                    }
+                StoreReserveKind::UnwiredUnified {
+                    cache_reserve,
+                    reclaim_band: host.reclaim_band,
                 }
             }
             None if executor.backend() == BackendName::Metal => StoreReserveKind::WiredUnified {
@@ -599,6 +611,41 @@ impl StoreReservePolicy {
         }
     }
 
+    /// Pre-`cache_reserve` static ceiling for this store given placement
+    /// `stable_bytes`, OS-managed host RAM `os_ram`, and any OS-unmanaged BIOS
+    /// carve-out `dedicated`:
+    /// - `WiredUnified`: `stable_bytes - wired_execution_reserve()`.
+    /// - `UnwiredUnified`: `min(stable_bytes, dedicated + (os_ram - unwired_uma_os_reserve(os_ram)))`
+    ///   (bounds only the host-backed portion by OS working-set headroom while
+    ///   preserving OS-unmanaged BIOS carve-outs; `compute()` then deducts
+    ///   `cache_reserve` once).
+    /// - `Host` / `Discrete`: `stable_bytes`.
+    pub fn static_pre_cache_capacity(&self, stable_bytes: u64, os_ram: u64, dedicated: u64) -> u64 {
+        match self.kind {
+            StoreReserveKind::WiredUnified { .. } => {
+                stable_bytes.saturating_sub(self.wired_execution_reserve())
+            }
+            StoreReserveKind::UnwiredUnified { .. } => {
+                let os_usable = os_ram.saturating_sub(unwired_uma_os_reserve(os_ram));
+                let host_ceiling = dedicated.saturating_add(os_usable);
+                stable_bytes.min(host_ceiling)
+            }
+            StoreReserveKind::Host { .. } | StoreReserveKind::Discrete { .. } => stable_bytes,
+        }
+    }
+
+    /// Final structural static capacity after all static reserves (`wired_reserve`
+    /// on wired Metal, OS working-set headroom + `cache_reserve` on unwired UMA).
+    pub fn static_capacity(&self, stable_bytes: u64, os_ram: u64, dedicated: u64) -> u64 {
+        let pre = self.static_pre_cache_capacity(stable_bytes, os_ram, dedicated);
+        match self.kind {
+            StoreReserveKind::UnwiredUnified { cache_reserve, .. } => {
+                pre.saturating_sub(cache_reserve)
+            }
+            _ => pre,
+        }
+    }
+
     /// Single-owner computation of resident, elastic-bank, and pinned budgets
     /// for every store class across static, device-free live status, live
     /// ledger, and runtime `Estimate`.
@@ -653,28 +700,28 @@ impl StoreReservePolicy {
                 let pinned_budget = input
                     .grant
                     .map_or(pinned_supply, |grant| pinned_supply.min(grant));
+                let from_budget = input.budget.saturating_sub(cache_reserve);
+                let from_immediate = input
+                    .immediate_budget
+                    .saturating_sub(cache_reserve)
+                    .saturating_sub(input.unit);
+                let mut unwired_cap = from_budget.min(from_immediate);
+                if let Some(grant) = input.grant {
+                    unwired_cap = unwired_cap.min(
+                        grant
+                            .saturating_sub(cache_reserve)
+                            .saturating_sub(input.unit),
+                    );
+                }
                 let elastic_bank_budget =
                     if input.allow_critical_veto && input.pressure == Some(PressureLevel::Critical)
                     {
                         0
                     } else {
-                        let from_budget = input.budget.saturating_sub(cache_reserve);
-                        let from_immediate = input
-                            .immediate_budget
-                            .saturating_sub(cache_reserve)
-                            .saturating_sub(input.unit);
-                        let mut bank = from_budget.min(from_immediate);
-                        if let Some(grant) = input.grant {
-                            bank = bank.min(
-                                grant
-                                    .saturating_sub(cache_reserve)
-                                    .saturating_sub(input.unit),
-                            );
-                        }
-                        bank
+                        unwired_cap
                     };
                 StoreHeadroom {
-                    resident_budget,
+                    resident_budget: unwired_cap,
                     elastic_bank_budget,
                     pinned_budget,
                     max_allocation_bytes: self.max_allocation_bytes,
@@ -853,22 +900,81 @@ mod tests {
             max_allocation_bytes: 120 * GIB,
         };
         // 30 GiB immediate + 10 GiB cold = 40 GiB total supply, grant = 120 GiB.
+        // Issue #492: unwired UMA resident_budget AND elastic_bank_budget both
+        // exclude swap-backed cold_reclaimable and deduct cache_reserve + unit.
         let mut input = base_input(128 * GIB, 40 * GIB, 30 * GIB);
         input.grant = Some(120 * GIB);
         let normal = policy.compute(input);
-        assert_eq!(normal.resident_budget, 40 * GIB);
+        assert_eq!(
+            normal.resident_budget,
+            30 * GIB - cache_reserve - 64 * MIB
+        );
         assert_eq!(
             normal.elastic_bank_budget,
             30 * GIB - cache_reserve - 64 * MIB
         );
 
-        // Warn does NOT veto unwired UMA; Critical DOES veto when allow_critical_veto == true.
+        // Warn does NOT veto unwired UMA; Critical DOES veto elastic_bank_budget
+        // when allow_critical_veto == true while keeping resident_budget intact.
         input.pressure = Some(PressureLevel::Warn);
         assert_eq!(policy.compute(input).elastic_bank_budget, normal.elastic_bank_budget);
         input.pressure = Some(PressureLevel::Critical);
         assert_eq!(policy.compute(input).elastic_bank_budget, 0);
+        assert_eq!(policy.compute(input).resident_budget, normal.resident_budget);
         input.allow_critical_veto = false;
         assert_eq!(policy.compute(input).elastic_bank_budget, normal.elastic_bank_budget);
+    }
+
+    #[test]
+    fn unwired_uma_os_and_fallback_reserves_are_monotone_continuous_and_non_zero() {
+        assert_eq!(unwired_uma_os_reserve(0), 0);
+        assert_eq!(unwired_uma_os_reserve(4 * GIB), GIB);
+        assert_eq!(unwired_uma_os_reserve(8 * GIB), 2 * GIB);
+        assert_eq!(unwired_uma_os_reserve(16 * GIB), 2 * GIB);
+        assert_eq!(unwired_uma_os_reserve(32 * GIB), 4 * GIB);
+        assert_eq!(unwired_uma_os_reserve(64 * GIB), 8 * GIB);
+        assert_eq!(unwired_uma_os_reserve(128 * GIB), 8 * GIB);
+
+        assert_eq!(unwired_uma_fallback_reserve(0), 0);
+        assert_eq!(unwired_uma_fallback_reserve(512 * MIB), 128 * MIB);
+        assert_eq!(unwired_uma_fallback_reserve(8 * GIB), 256 * MIB);
+        assert_eq!(unwired_uma_fallback_reserve(16 * GIB), 256 * MIB);
+        assert_eq!(unwired_uma_fallback_reserve(32 * GIB), 512 * MIB);
+        assert_eq!(unwired_uma_fallback_reserve(64 * GIB), GIB);
+        assert_eq!(unwired_uma_fallback_reserve(128 * GIB), 2 * GIB);
+
+        // Continuity & monotonicity across clamping boundaries.
+        let samples = [
+            0,
+            256 * MIB,
+            512 * MIB,
+            GIB,
+            4 * GIB,
+            8 * GIB - 1,
+            8 * GIB,
+            8 * GIB + 1,
+            16 * GIB - 1,
+            16 * GIB,
+            16 * GIB + 1,
+            32 * GIB,
+            64 * GIB - 1,
+            64 * GIB,
+            64 * GIB + 1,
+            128 * GIB,
+        ];
+        for pair in samples.windows(2) {
+            let (lo, hi) = (pair[0], pair[1]);
+            for f in [unwired_uma_os_reserve, unwired_uma_fallback_reserve] {
+                let r_lo = f(lo);
+                let r_hi = f(hi);
+                assert!(r_lo <= r_hi, "reserve must be non-decreasing across {lo} -> {hi}");
+                assert!(lo - r_lo <= hi - r_hi, "usable must be non-decreasing across {lo} -> {hi}");
+            }
+        }
+
+        // unified_gpu_bank_reserve never collapses to 0 even when reclaim_band == 0.
+        assert!(unified_gpu_bank_reserve(0, 4096, 16 * GIB) >= 256 * MIB);
+        assert!(unified_gpu_bank_reserve(0, 4096, 128 * GIB) >= 2 * GIB);
     }
 
     #[test]

@@ -5,7 +5,7 @@
 use super::super::resolve;
 use super::Sys;
 use seismic_topology::{
-    flat_nodes, Core, Firmware, HostNode, MemoryNode, PciLocation, Processors,
+    flat_nodes, Core, DrmMemory, Firmware, HostNode, MemoryNode, PciLocation, Processors,
 };
 use std::path::{Path, PathBuf};
 
@@ -177,6 +177,36 @@ pub(crate) fn device_node(sys: &impl Sys, location: PciLocation) -> HostNode {
         || HostNode::Any,
     )
     .0
+}
+
+/// Structural DRM memory limits reported by the Linux `amdgpu` kernel driver
+/// in sysfs (`mem_info_vram_total`, `mem_info_gtt_total`) for the PCI device
+/// at `location`. Scans PCI functions `0..8` so multifunction APU bridges are
+/// matched cleanly, and returns `None` on non-`amdgpu` drivers (Intel
+/// `i915`/`xe`, NVIDIA, software) or when sysfs is unavailable.
+pub(crate) fn device_drm_memory(sys: &impl Sys, location: PciLocation) -> Option<DrmMemory> {
+    let PciLocation { domain, bus, device } = location;
+    for function in 0..8u8 {
+        let base = format!("/sys/bus/pci/devices/{domain:04x}:{bus:02x}:{device:02x}.{function}");
+        let vram_path = format!("{base}/mem_info_vram_total");
+        let gtt_path = format!("{base}/mem_info_gtt_total");
+        let (Some(vram_text), Some(gtt_text)) = (
+            sys.text(Path::new(&vram_path)),
+            sys.text(Path::new(&gtt_path)),
+        ) else {
+            continue;
+        };
+        let (Ok(vram_total), Ok(gtt_total)) = (
+            vram_text.trim().parse::<u64>(),
+            gtt_text.trim().parse::<u64>(),
+        ) else {
+            continue;
+        };
+        if vram_total > 0 || gtt_total > 0 {
+            return Some(DrmMemory { vram_total, gtt_total });
+        }
+    }
+    None
 }
 
 /// The machine's names (`seismic_topology::SystemIdentity`): DMI's system and
@@ -435,6 +465,44 @@ mod tests {
         assert_eq!(fw.model, b"21HD\n");
         assert_eq!(fw.chassis_type, Some(10));
         assert!(fw.name.is_empty());
+        std::fs::remove_dir_all(&sys.root).unwrap();
+    }
+
+    #[test]
+    fn device_drm_memory_reads_amdgpu_vram_and_gtt_across_pci_functions() {
+        let sys = tree("drm-memory");
+        let at = |bus| PciLocation {
+            domain: 0,
+            bus,
+            device: 0,
+        };
+        // Standard amdgpu APU on function 0 (512 MiB BIOS carve-out + 15.75 GiB GTT).
+        sys.file("/sys/bus/pci/devices/0000:c6:00.0/mem_info_vram_total", "536870912\n");
+        sys.file("/sys/bus/pci/devices/0000:c6:00.0/mem_info_gtt_total", "16911433728\n");
+        assert_eq!(
+            device_drm_memory(&sys, at(0xc6)),
+            Some(DrmMemory {
+                vram_total: 536_870_912,
+                gtt_total: 16_911_433_728,
+            })
+        );
+
+        // Multifunction device where GPU sits on function 1.
+        sys.file("/sys/bus/pci/devices/0000:c7:00.1/mem_info_vram_total", "68719476736\n");
+        sys.file("/sys/bus/pci/devices/0000:c7:00.1/mem_info_gtt_total", "34359738368\n");
+        assert_eq!(
+            device_drm_memory(&sys, at(0xc7)),
+            Some(DrmMemory {
+                vram_total: 68_719_476_736,
+                gtt_total: 34_359_738_368,
+            })
+        );
+
+        // Non-amdgpu (missing files) and malformed files return None cleanly.
+        sys.file("/sys/bus/pci/devices/0000:c8:00.0/mem_info_vram_total", "not-a-number\n");
+        sys.file("/sys/bus/pci/devices/0000:c8:00.0/mem_info_gtt_total", "1024\n");
+        assert_eq!(device_drm_memory(&sys, at(0xc8)), None);
+        assert_eq!(device_drm_memory(&sys, at(0xc9)), None);
         std::fs::remove_dir_all(&sys.root).unwrap();
     }
 }

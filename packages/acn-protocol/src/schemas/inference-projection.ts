@@ -93,6 +93,40 @@ export const projectInferenceHardware = (
   const placements = yield* resolvePlacements(hardware)
   const active = yield* resolveActive(hardware, instances)
   const gpuUnusedReason = resolveGpuUnusedReason(hardware, active, deviceBytes(hardware, placements))
+  const integratedPhysicalIds = new Set(
+    hardware.physical_devices
+      .filter(physical => physical.kind === "integrated_gpu")
+      .map(physical => physical.id),
+  )
+  const integratedCarveoutMemory = hardware.device_memory.filter(memory =>
+    integratedPhysicalIds.has(memory.physical_device_id),
+  )
+  const integratedCarveoutStoreIds = new Set(integratedCarveoutMemory.map(memory => memory.store.id))
+  const discreteDeviceMemory = hardware.device_memory.filter(memory =>
+    !integratedPhysicalIds.has(memory.physical_device_id),
+  )
+  const isContainerLimited = host.store.allocation_capacity_bytes < host.store.total_capacity_bytes
+  const integratedDedicatedBytes = isContainerLimited
+    ? 0
+    : integratedCarveoutMemory.reduce((sum, memory) => sum + memory.store.total_capacity_bytes, 0)
+  const totalSystemMemoryBytes = host.store.allocation_capacity_bytes + integratedDedicatedBytes
+  const activeIntegrated = active.physical.kind === "integrated_gpu"
+  const activeIntegratedCarveout = activeIntegrated
+    ? integratedCarveoutMemory.find(memory => memory.physical_device_id === active.physical.id)
+    : undefined
+  const activeDedicatedBytes = activeIntegrated && !isContainerLimited && activeIntegratedCarveout !== undefined
+    ? activeIntegratedCarveout.store.total_capacity_bytes
+    : 0
+  const residentCarveoutFree = activeIntegratedCarveout === undefined
+    ? Option.none()
+    : Option.flatMap(activeIntegratedCarveout.current_free_bytes, Option.fromNullable)
+  const hostAvailableBytes = Option.match(residentCarveoutFree, {
+    onSome: free => Math.min(totalSystemMemoryBytes, Math.max(0, free)),
+    onNone: () => Math.min(totalSystemMemoryBytes, host.current_free_bytes + activeDedicatedBytes),
+  })
+  const unifiedGpuCapacityBytes = activeIntegrated && active.executor.availability.type === "available"
+    ? active.executor.availability.stable_capacity_bytes
+    : undefined
   const accelerators = hardware.physical_devices.flatMap(physical => {
     const executors = physical.executors.filter(executor => executor.availability.type === "available")
     const [first] = executors
@@ -103,7 +137,9 @@ export const projectInferenceHardware = (
         deviceId: LocalInferenceDeviceIdSchema.make(executor.id),
         backend: executor.backend,
         memoryDomainIds: [...new Set(placements.get(executor.id)!.map(path =>
-          LocalInferenceMemoryDomainIdSchema.make(path.store)))],
+          LocalInferenceMemoryDomainIdSchema.make(
+            integratedCarveoutStoreIds.has(path.store) ? host.store.id : path.store,
+          )))],
       })),
     }]
   })
@@ -111,12 +147,13 @@ export const projectInferenceHardware = (
     {
       memoryDomainId: LocalInferenceMemoryDomainIdSchema.make(host.store.id),
       // Host RAM is unified only when it is the active device's own memory: a GPU is integrated
-      // exactly when its memory is the host's.
-      kind: active.physical.kind === "integrated_gpu" ? "UnifiedMemory" as const : "System" as const,
-      totalBytes: host.store.allocation_capacity_bytes,
-      availableBytes: Option.some(host.current_free_bytes),
+      // exactly when its memory is the host's. Any BIOS-carved integrated GPU memory is folded
+      // into this single unified/system domain rather than double-listed as a discrete GPU.
+      kind: activeIntegrated ? "UnifiedMemory" as const : "System" as const,
+      totalBytes: totalSystemMemoryBytes,
+      availableBytes: Option.some(hostAvailableBytes),
     },
-    ...hardware.device_memory.map(memory => ({
+    ...discreteDeviceMemory.map(memory => ({
       memoryDomainId: LocalInferenceMemoryDomainIdSchema.make(memory.store.id),
       kind: "PhysicalDevice" as const,
       totalBytes: memory.store.total_capacity_bytes,
@@ -157,7 +194,8 @@ export const projectInferenceHardware = (
     chipCores: hardware.chip_cores,
     logicalCpus: hardware.logical_cpus,
     cpuPoolCores: hardware.cpu_pool_cores,
-    totalSystemMemoryBytes: host.store.allocation_capacity_bytes,
+    totalSystemMemoryBytes,
+    ...(unifiedGpuCapacityBytes !== undefined ? { unifiedGpuCapacityBytes } : {}),
     accelerators,
     activeDeviceId: LocalInferenceDeviceIdSchema.make(active.executor.id),
     activeDeviceIds: activeIds,

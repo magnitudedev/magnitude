@@ -216,6 +216,12 @@ pub struct Reading {
     /// Elastic VRAM cache reserve policy for discrete device stores
     /// (`Fixed`, `WddmLocal`, or `TtmSpill`).
     reserve_policy: DiscreteCacheReservePolicy,
+    /// Whether this reading represents an unwired unified GPU host store
+    /// (`Reading::host_limit` / `Reading::host_budget`), keeping
+    /// `StoreReserveKind::UnwiredUnified` structural even when `reclaim_band == 0`
+    /// without misclassifying `Reading::unified` (`DeviceGrant::Wired`) when
+    /// `sample.wired` is absent (#492).
+    unwired_uma: bool,
     /// A unified device's grant over host RAM (§4.3).
     grant: Option<HostGrant>,
     /// Host RAM's paging signals, where the store is host RAM.
@@ -303,6 +309,7 @@ impl Reading {
             reclaim_band: sample.reclaim_band,
             cache_reserve: 0,
             reserve_policy: DiscreteCacheReservePolicy::Fixed,
+            unwired_uma: false,
             grant: None,
             paging: Some(Paging {
                 harm: sample.harm,
@@ -364,7 +371,7 @@ impl Reading {
     /// Unified host RAM bounded by a static device ceiling `limit` (unified
     /// CUDA's total or usable memory on Linux or Windows).
     pub fn host_limit(sample: &seismic::HostSample, limit: u64) -> Self {
-        let mut reading = Self { grant: Some(HostGrant::Limit(limit)), ..Self::host(sample) };
+        let mut reading = Self { unwired_uma: true, grant: Some(HostGrant::Limit(limit)), ..Self::host(sample) };
         reading.cache_reserve = unified_gpu_bank_reserve(sample.reclaim_band, sample.page_bytes, sample.total);
         reading
     }
@@ -377,7 +384,7 @@ impl Reading {
     /// Where the grant leaves more than `capacity`.
     pub fn host_budget(sample: &seismic::HostSample, capacity: u64, left: u64) -> Self {
         assert!(left <= capacity, "invariant violated: a host-memory device grant leaves {left} of its {capacity} bytes");
-        let mut reading = Self { grant: Some(HostGrant::Budget { capacity, left }), ..Self::host(sample) };
+        let mut reading = Self { unwired_uma: true, grant: Some(HostGrant::Budget { capacity, left }), ..Self::host(sample) };
         reading.cache_reserve = unified_gpu_bank_reserve(sample.reclaim_band, sample.page_bytes, sample.total);
         reading
     }
@@ -419,7 +426,7 @@ impl Reading {
     pub fn device(capacity: u64, free: u64, lag: seismic::Lag) -> Self {
         assert!(free <= capacity, "invariant violated: a device's grant leaves {free} of its {capacity} bytes");
         let supply = seismic::Supply { free_beyond_target: i64::try_from(free).expect("a store's bytes fit i64"), clean_cache: 0, cold_reclaimable: 0 };
-        Self { total: capacity, dedicated: 0, supply, reclaim_band: 0, cache_reserve: 0, reserve_policy: DiscreteCacheReservePolicy::Fixed, grant: None, paging: None, own_reclaimed: None, lag }
+        Self { total: capacity, dedicated: 0, supply, reclaim_band: 0, cache_reserve: 0, reserve_policy: DiscreteCacheReservePolicy::Fixed, unwired_uma: false, grant: None, paging: None, own_reclaimed: None, lag }
     }
 
     /// Attach an elastic-cache-only headroom reserve to a discrete device
@@ -532,7 +539,7 @@ impl Reading {
                 wired_limit: ceiling.limit,
             },
             (Some(HostGrant::Limit(_) | HostGrant::Budget { .. }), Some(_))
-                if self.cache_reserve > 0 =>
+                if self.unwired_uma || self.cache_reserve > 0 =>
             {
                 StoreReserveKind::UnwiredUnified {
                     cache_reserve: self.cache_reserve,

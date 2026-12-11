@@ -1917,6 +1917,8 @@ export const LocalInferenceHardwareSchema = Schema.Struct({
   /** The cores the engine's CPU pool runs on: the performance cores the service may run on, under its CPU quota. */
   cpuPoolCores: PositiveSafeInteger,
   totalSystemMemoryBytes: NonNegativeSafeInteger,
+  /** Stable GPU-addressable memory aperture of the active integrated GPU, when available. */
+  unifiedGpuCapacityBytes: Schema.optional(NonNegativeSafeInteger),
   accelerators: Schema.Array(LocalInferenceAcceleratorSchema),
   /** The primary active device: the one a resident model runs on, and otherwise the service's serving device. */
   activeDeviceId: LocalInferenceDeviceIdSchema,

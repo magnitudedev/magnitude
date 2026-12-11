@@ -4,7 +4,7 @@
 use super::super::resolve;
 use super::{sysctl_u64, Sys};
 use seismic_topology::{
-    flat_nodes, Core, Firmware, HostNode, MemoryNode, PciLocation, Processors,
+    flat_nodes, Core, DrmMemory, Firmware, HostNode, MemoryNode, PciLocation, Processors,
 };
 
 /// One memory node of every core: per performance level (`hw.nperflevels`,
@@ -92,6 +92,11 @@ pub(crate) fn pin(_cpus: &[usize]) -> Result<(), String> {
 /// macOS reads no device's memory node.
 pub(crate) fn device_node(_sys: &impl Sys, _location: PciLocation) -> HostNode {
     HostNode::Any
+}
+
+/// macOS has no Linux DRM sysfs interface.
+pub(crate) fn device_drm_memory(_sys: &impl Sys, _location: PciLocation) -> Option<DrmMemory> {
+    None
 }
 
 /// The machine's names (`seismic_topology::SystemIdentity`): Apple and

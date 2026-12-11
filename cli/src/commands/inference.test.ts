@@ -1583,4 +1583,39 @@ describe("hardware output", () => {
       { index: 2, name: "NVIDIA GeForce RTX 3090", vramBytes: 24 * GiB, backend: "CUDA", active: false },
     ])
   })
+
+  it("displays GPU-usable aperture beside total unified RAM on APUs (#492)", () => {
+    const system = LocalInferenceMemoryDomainIdSchema.make("system")
+    const apuHardware: LocalInferenceHardware = {
+      ...makeHardware({
+        platform: "Linux",
+        architecture: "X64",
+        productName: Option.some("ThinkPad"),
+        processor: Option.some("AMD Ryzen 7 8845HS"),
+        totalSystemMemoryBytes: 32 * GiB,
+        unifiedGpuCapacityBytes: 16 * GiB,
+        activeDeviceId: LocalInferenceDeviceIdSchema.make("vulkan:0"),
+        accelerators: [{
+          acceleratorId: LocalInferenceAcceleratorIdSchema.make("uuid:apu"),
+          name: "AMD Radeon 780M",
+          executors: [{
+            deviceId: LocalInferenceDeviceIdSchema.make("vulkan:0"),
+            backend: "vulkan",
+            memoryDomainIds: [system],
+          }],
+        }],
+        memoryDomains: [{
+          memoryDomainId: system,
+          kind: "UnifiedMemory",
+          totalBytes: 32 * GiB,
+          availableBytes: Option.some(24 * GiB),
+        }],
+      }),
+    }
+    const presentation = describeLocalHardware(apuHardware)
+    expect(presentation.system.details[1]).toBe(
+      "32 GB unified memory (16 GB GPU) · Vulkan GPU acceleration · in use",
+    )
+    expect(presentation.accelerators).toEqual([])
+  })
 })

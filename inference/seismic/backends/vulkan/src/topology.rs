@@ -121,6 +121,7 @@ fn vulkan_report(description: &crate::Description) -> VulkanReport {
         memory: VulkanMemory {
             luid: device.luid,
             heaps: heaps(&device.memory),
+            drm: None,
         },
         kinds: kinds(device),
         properties: description

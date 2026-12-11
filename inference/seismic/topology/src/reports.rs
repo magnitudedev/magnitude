@@ -207,6 +207,23 @@ pub struct VulkanMemory {
     /// the device to the dedicated memory the OS reports for its adapter.
     pub luid: Option<[u8; 8]>,
     pub heaps: Vec<VulkanHeap>,
+    /// Structural DRM memory limits read from Linux sysfs (`mem_info_vram_total`
+    /// and `mem_info_gtt_total`), when reported by the kernel driver (e.g.
+    /// `amdgpu` APUs). Static kernel/BIOS ceilings, never transient live
+    /// cross-process dips (#382, #492).
+    pub drm: Option<DrmMemory>,
+}
+
+/// Structural GPU memory limits reported by the Linux DRM kernel driver in
+/// sysfs (`mem_info_vram_total`, `mem_info_gtt_total`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DrmMemory {
+    /// Dedicated / BIOS-carved VRAM (`mem_info_vram_total`), excluded from
+    /// Linux `/proc/meminfo` `MemTotal`.
+    pub vram_total: u64,
+    /// Host-backed GTT aperture ceiling (`mem_info_gtt_total`, bounded by
+    /// `ttm.pages_limit` / `amdgpu.gttsize`).
+    pub gtt_total: u64,
 }
 
 #[derive(Debug)]
@@ -425,6 +442,10 @@ pub fn build(revision: Revision, reports: &Reports) -> DeviceTopology {
             (DeviceMemory::Host, PhysicalIdentity::Uuid(uuid)) => {
                 dedicated(&reports.adapters, adapter_luid(reports, *uuid))
                     .map(|bytes| Reported::new(bytes, ReportedBy::DxgiDedicatedMemory))
+                    .or_else(|| {
+                        drm_vram_total(reports, *uuid)
+                            .map(|bytes| Reported::new(bytes, ReportedBy::LinuxDrmVramTotal))
+                    })
             }
             (DeviceMemory::Own, identity) => own
                 .iter()
@@ -742,7 +763,13 @@ pub fn build(revision: Revision, reports: &Reports) -> DeviceTopology {
                     .iter()
                     .map(|&index| heaps.heaps[index].bytes)
                     .sum::<u64>();
-                let total = Reported::new(raw_total, ReportedBy::VulkanHeaps);
+                let bounded_total = match heaps.drm {
+                    Some(drm) if drm.vram_total > 0 || drm.gtt_total > 0 => {
+                        raw_total.min(drm.vram_total.saturating_add(drm.gtt_total))
+                    }
+                    _ => raw_total,
+                };
+                let total = Reported::new(bounded_total, ReportedBy::VulkanHeaps);
                 Some(host_class_paths(
                     &mut executor,
                     own,
@@ -1025,6 +1052,18 @@ fn dedicated(adapters: &[AdapterReport], luid: Option<[u8; 8]>) -> Option<u64> {
         .filter(|bytes| *bytes > 0)
 }
 
+/// The BIOS-carved VRAM (`mem_info_vram_total`) reported by the Linux DRM
+/// driver for `uuid`, when non-zero.
+fn drm_vram_total(reports: &Reports, uuid: [u8; 16]) -> Option<u64> {
+    reports
+        .vulkan
+        .iter()
+        .filter(|vulkan| vulkan.uuid == uuid)
+        .find_map(|vulkan| vulkan.memory.drm)
+        .map(|drm| drm.vram_total)
+        .filter(|bytes| *bytes > 0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1051,6 +1090,7 @@ mod tests {
                     bytes: WINDOW_BYTES,
                     device_local: true,
                 }],
+                drm: None,
             },
             kinds: vec![KindReport {
                 id: 0,
@@ -1120,6 +1160,7 @@ mod tests {
                         device_local: true,
                     },
                 ],
+                drm: None,
             },
             kinds: vec![
                 KindReport {

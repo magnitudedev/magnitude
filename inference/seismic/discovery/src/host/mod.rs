@@ -22,7 +22,7 @@ pub(crate) use platform::{LiveSys, Sys};
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) use linux::Tree;
 
-use seismic_topology::{CacheSize, Firmware, HostNode, PciLocation, Processors, Reported};
+use seismic_topology::{CacheSize, DrmMemory, Firmware, HostNode, PciLocation, Processors, Reported};
 use std::fmt;
 #[cfg(any(target_os = "macos", test))]
 use std::sync::Mutex;
@@ -97,6 +97,13 @@ pub(crate) fn processors(sys: &impl Sys) -> Processors {
 /// The memory node of the PCI device at `location`.
 pub(crate) fn device_node(sys: &impl Sys, location: PciLocation) -> HostNode {
     platform::device_node(sys, location)
+}
+
+/// Structural DRM memory limits of the PCI device at `location`, where the
+/// OS exposes them (Linux `amdgpu` sysfs).
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+pub(crate) fn device_drm_memory(sys: &impl Sys, location: PciLocation) -> Option<DrmMemory> {
+    platform::device_drm_memory(sys, location)
 }
 
 /// Place every thread of the process on `cpus`

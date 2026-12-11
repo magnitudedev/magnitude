@@ -55,6 +55,19 @@ describe("hardware memory breakdown", () => {
     expect(domain.systemAndAppsBytes).toBe(0)
     expect(domain.usedBytes! + domain.freeBytes!).toBe(16 * GiB)
   })
+  it("folds APU BIOS carve-out ledger allocations onto the single UnifiedMemory domain (#492)", () => {
+    const domain = deriveHardwareMemoryView(hardware(), allocation("uuid:apu-carveout")).domains[0]!
+    expect(domain).toMatchObject({
+      id: "system",
+      kind: "UnifiedMemory",
+      weightsBytes: 3.5 * GiB,
+      overheadBytes: GiB / 2,
+      kvCacheBytes: 2 * GiB,
+      systemAndAppsBytes: 2 * GiB,
+      freeBytes: 8 * GiB,
+      status: "complete",
+    })
+  })
 })
 
 describe("memory domain bar layout", () => {

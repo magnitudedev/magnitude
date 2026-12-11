@@ -2338,8 +2338,7 @@ pub fn assess_execution_fit_with_priced_bank(
         }))
     };
     let holds = |fit: &crate::AssessmentFit| matches!(fit.verdict, AssessmentFitVerdict::Fits);
-    let unified_host = DomainRole::of(topology, device, topology.host_ram().id())
-        == DomainRole::Allocation;
+    let unified_host = crate::platform::is_unified_host(topology, device);
     let fits_short_context_resident = |structure: &StructuralCharge,
                                        draft: &ExecutionPlanDraft,
                                        sized: &crate::planning::ExpertBankPlan,

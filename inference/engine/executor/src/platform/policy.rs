@@ -255,6 +255,16 @@ impl fmt::Display for MemoryPolicyError {
 
 impl std::error::Error for MemoryPolicyError {}
 
+/// True iff `executor`'s physical device shares host memory
+/// ([`seismic::DeviceMemory::Host`]): CPU, Apple Silicon unified Metal, and
+/// integrated CUDA/Vulkan APUs — even when an OS-unmanaged BIOS carve-out
+/// (`dedicated >= raw_total`) omits a separate `HostRam` placement path (#492).
+pub fn is_unified_host(topology: &DeviceTopology, executor: &Executor) -> bool {
+    topology
+        .physical_device(executor.physical())
+        .is_some_and(|physical| physical.memory() == seismic::DeviceMemory::Host)
+}
+
 /// What a store holds for an executor.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DomainRole {
@@ -515,9 +525,10 @@ impl<'a> Fit<'a> {
     /// already holds them in host RAM; only where host RAM is the
     /// executor's staging store are they a host demand of their own.
     pub fn host_staging(&self, executor: &Executor, staged: u64) -> u64 {
-        match DomainRole::of(self.topology, executor, self.topology.host_ram().id()) {
-            DomainRole::Allocation => 0,
-            DomainRole::Staging => staged,
+        if is_unified_host(self.topology, executor) {
+            0
+        } else {
+            staged
         }
     }
 

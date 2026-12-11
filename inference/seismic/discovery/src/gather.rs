@@ -118,9 +118,10 @@ pub(crate) fn gather(paths: &[PathBuf], store: &dyn ArtifactStore) -> Result<Gat
         let reports: Vec<_> = described
             .into_iter()
             .map(|(mut report, _, pci)| {
-                report.host_node = pci.map_or(HostNode::Any, |location| {
-                    host::device_node(&host::LiveSys, location)
-                });
+                if let Some(location) = pci {
+                    report.host_node = host::device_node(&host::LiveSys, location);
+                    report.memory.drm = host::device_drm_memory(&host::LiveSys, location);
+                }
                 report
             })
             .collect();

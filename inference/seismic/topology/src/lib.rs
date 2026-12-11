@@ -34,8 +34,8 @@ pub use model::{
 pub use placement::{mirrors_upload_to_device, place, Contract, WINDOW_BYTES};
 pub use processors::{flat_nodes, Core, HostNode, MemoryNode, PciLocation, Processors};
 pub use reports::{
-    build, AdapterReport, CpuReport, CudaMemory, CudaPeerReport, CudaReport, MetalReport, Reports,
-    VolumeReport, VulkanHeap, VulkanMemory, VulkanReport,
+    build, AdapterReport, CpuReport, CudaMemory, CudaPeerReport, CudaReport, DrmMemory,
+    MetalReport, Reports, VolumeReport, VulkanHeap, VulkanMemory, VulkanReport,
 };
 pub use seismic_lang::registry::BackendName;
 pub use selector::{ExecutorSelector, SelectorParseError};

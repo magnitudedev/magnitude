@@ -333,6 +333,7 @@ pub fn vulkan(
                     device_local,
                 })
                 .collect(),
+            drm: None,
         },
         kinds: recorded_vulkan_kinds(layout, heaps),
         properties: None,

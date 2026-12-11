@@ -155,6 +155,9 @@ pub enum ReportedBy {
     /// `DedicatedSystemMemory` together: the memory the OS does not manage
     /// that it reports as the adapter's.
     DxgiDedicatedMemory,
+    /// Linux DRM sysfs `mem_info_vram_total` (e.g. AMD `amdgpu` BIOS UMA
+    /// carve-out excluded from `/proc/meminfo` `MemTotal`).
+    LinuxDrmVramTotal,
     /// DXGI `IDXGIAdapter3::QueryVideoMemoryInfo(DXGI_MEMORY_SEGMENT_GROUP_LOCAL)`:
     /// WDDM's per-process local video memory budget (and remaining headroom
     /// `Budget - CurrentUsage`) on Windows.
