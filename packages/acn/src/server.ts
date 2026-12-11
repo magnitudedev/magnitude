@@ -56,6 +56,7 @@ import {
   MagnitudeHealthResponseSchema,
   AcnRpcGroup,
   RemoteAcnRpcGroup,
+  type AcnStoppingReason,
 } from "@magnitudedev/acn-protocol"
 import { IcnHardware, IcnInstances, IcnProcess, makeIcnProvider, ReleaseIcnInstallationError } from "@magnitudedev/icn"
 import { AcnBoundaryLive } from "./boundary/acn"
@@ -122,9 +123,11 @@ export interface AcnServerOptions {
   readonly debug?: boolean
   readonly dataDir?: string
   readonly port?: number
+  readonly drainTimeout?: Duration.DurationInput
 }
 
 export const ACN_PUBLIC_PORT = 10_100
+export const ACN_INFERENCE_DRAIN_TIMEOUT = Duration.seconds(30)
 
 class InferenceProxyFailed extends Data.TaggedError("InferenceProxyFailed")<{
   readonly cause: unknown
@@ -141,12 +144,15 @@ const CORS_ALLOWED_HEADERS =
 const LOCAL_HTTP_ORIGIN =
   /^https?:\/\/(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?$/
 
-const closeApplication = (scope: Scope.CloseableScope) =>
+const closeScope = (scope: Scope.CloseableScope) =>
   Scope.close(scope, Exit.void).pipe(
     Effect.disconnect,
     Effect.timeoutOption(Duration.seconds(5)),
     Effect.asVoid,
   )
+
+const isCooperativeStopReason = (reason: AcnStoppingReason): boolean =>
+  reason !== "icn-exited" && reason !== "fatal" && reason !== "startup-failed"
 
 const boundedShutdownStep = (
   effect: Effect.Effect<unknown, unknown>,
@@ -415,10 +421,9 @@ export const readNetworkAccess = (dataDir: string, container: Option.Option<Cont
     )),
   )
 
-const makeAcnInfrastructure = (
+const makeAcnBaseInfrastructure = (
   options: AcnServerOptions,
   lifecycle: AcnServiceLifecycleApi,
-  bind: string,
 ) => {
   const dataDir = options.dataDir ?? defaultDataDir()
   return Layer.mergeAll(
@@ -431,11 +436,6 @@ const makeAcnInfrastructure = (
     BunCommandExecutor.layer.pipe(Layer.provide(BunFileSystem.layer)),
     BunPath.layer,
     FetchHttpClient.layer,
-    BunHttpServer.layer({
-      port: options.port ?? ACN_PUBLIC_PORT,
-      hostname: bind,
-      idleTimeout: 0,
-    }),
     HttpLayerRouter.layer,
     RpcSerialization.layerNdjson,
     TracingLayer
@@ -532,6 +532,33 @@ const makeCodexWebSocketProxy = (
   ).pipe(Effect.as(HttpServerResponse.empty()))),
 )
 
+const inferenceServiceUnavailableResponse = (
+  protocol: "openai" | "anthropic" | "codex" | "hermes" | "claude-code",
+) => {
+  const requestId = `req_acn_stopping_${Date.now()}`
+  const body = protocol === "anthropic" || protocol === "claude-code"
+    ? {
+        type: "error",
+        error: {
+          type: "overloaded_error",
+          message: "Local inference service is restarting",
+        },
+        request_id: requestId,
+      }
+    : {
+        error: {
+          message: "Local inference service is restarting",
+          type: "server_error",
+          param: null,
+          code: "service_unavailable",
+        },
+      }
+  return HttpServerResponse.json(body, {
+    status: 503,
+    headers: { "request-id": requestId, "retry-after": "1" },
+  }).pipe(Effect.orDie)
+}
+
 const makeInferenceProxy = (
   icn: InferenceProxyTarget,
   protocol: "openai" | "anthropic" | "codex" | "hermes" | "claude-code",
@@ -539,6 +566,7 @@ const makeInferenceProxy = (
   fetchTarget: InferenceFetch = fetch,
   usage?: ServingUsage,
   activity?: InferenceActivityApi,
+  lifecycle?: AcnServiceLifecycleApi,
 ) => {
   const anthropicGateway = protocol === "claude-code"
     ? makeAnthropicGateway(icn, fetchTarget)
@@ -562,16 +590,29 @@ const makeInferenceProxy = (
         type: "authentication_error",
       } }, { status: 401, headers: { "www-authenticate": "Bearer realm=\"magnitude\"" } })
     }
+    if (lifecycle !== undefined && (yield* lifecycle.state)._tag === "Stopping") {
+      return yield* inferenceServiceUnavailableResponse(protocol)
+    }
     if (protocol === "codex" && source.headers.get("upgrade")?.toLowerCase() === "websocket") {
       const upgradeOrigin = source.headers.get("origin")
       if (upgradeOrigin !== null && !isAllowedCorsOrigin(upgradeOrigin)) {
         return HttpServerResponse.empty({ status: 403 })
       }
       const proxy = makeCodexWebSocketProxy(request, source, icn, usage)
-      return yield* activity === undefined ? proxy : Effect.scoped(activity.hold.pipe(Effect.zipRight(proxy)))
+      if (activity === undefined) return yield* proxy
+      return yield* Effect.scoped(Effect.gen(function* () {
+        const admitted = yield* activity.tryHold
+        if (!admitted) return yield* inferenceServiceUnavailableResponse(protocol)
+        return yield* proxy
+      }))
     }
-    // A request counts as activity from here until its response body ends.
-    const finish = activity === undefined ? () => {} : yield* activity.begin
+    // A request counts as activity from admission until its response body ends.
+    let finish: () => void = () => {}
+    if (activity !== undefined) {
+      const admitted = yield* activity.tryBegin
+      if (Option.isNone(admitted)) return yield* inferenceServiceUnavailableResponse(protocol)
+      finish = admitted.value
+    }
     const route: Effect.Effect<Either.Either<Response, unknown>> = anthropicGateway !== undefined
       ? anthropicGateway.route(source).pipe(Effect.either)
       : codexGateway !== undefined
@@ -722,19 +763,19 @@ export const installAcnPublicRoutes = (
       : HttpServerResponse.empty({ status: 409 })
   }))
   yield* router.prefixed("/inference/v1/proxies/codex").add(
-    "*", "/*", makeInferenceProxy(icn, "codex", network, fetchTarget, usage, activity),
+    "*", "/*", makeInferenceProxy(icn, "codex", network, fetchTarget, usage, activity, lifecycle),
   )
   yield* router.prefixed("/inference/v1/proxies/hermes").add(
-    "*", "/*", makeInferenceProxy(icn, "hermes", network, fetchTarget, undefined, activity),
+    "*", "/*", makeInferenceProxy(icn, "hermes", network, fetchTarget, undefined, activity, lifecycle),
   )
   yield* router.prefixed("/inference/v1").add(
-    "*", "/*", makeInferenceProxy(icn, "openai", network, fetchTarget, undefined, activity),
+    "*", "/*", makeInferenceProxy(icn, "openai", network, fetchTarget, undefined, activity, lifecycle),
   )
   yield* router.prefixed("/inference/anthropic/proxies/claude-code").add(
-    "*", "/*", makeInferenceProxy(icn, "claude-code", network, fetchTarget, undefined, activity),
+    "*", "/*", makeInferenceProxy(icn, "claude-code", network, fetchTarget, undefined, activity, lifecycle),
   )
   yield* router.prefixed("/inference/anthropic").add(
-    "*", "/*", makeInferenceProxy(icn, "anthropic", network, fetchTarget, undefined, activity),
+    "*", "/*", makeInferenceProxy(icn, "anthropic", network, fetchTarget, undefined, activity, lifecycle),
   )
 })
 
@@ -763,41 +804,68 @@ export const launchAcnServer = (options: AcnServerOptions, owner: AcnOwnerContro
       Effect.intoDeferred(healthReportingFinished),
       Effect.forkScoped,
     )
-    const applicationScope = yield* Scope.make()
-    const closeApplicationScope = yield* Effect.cached(lifecycle.state.pipe(
+    // Separate scopes enforce teardown order by construction: HTTP listeners always close
+    // before backend services (which own `IcnProcess`), so an in-flight or newly arriving
+    // inference request can never hit a shutting-down engine and emit HTTP 502.
+    const httpScope = yield* Scope.make()
+    const servicesScope = yield* Scope.make()
+    const baseScope = yield* Scope.make()
+    const closeHttpScope = yield* Effect.cached(closeScope(httpScope))
+    const closeServerScopes = yield* Effect.cached(lifecycle.state.pipe(
       Effect.flatMap(state => state._tag === "Stopping"
         ? healthReportingFinished.pipe(Effect.timeoutOption("2 seconds"), Effect.catchAll(Effect.logError), Effect.asVoid)
         : Effect.void),
-      Effect.ensuring(closeApplication(applicationScope)),
+      Effect.ensuring(
+        closeHttpScope.pipe(
+          Effect.ensuring(closeScope(servicesScope)),
+          Effect.ensuring(closeScope(baseScope)),
+        ),
+      ),
     ))
-    yield* Effect.addFinalizer(() => closeApplicationScope)
+    yield* Effect.addFinalizer(() => closeServerScopes)
     const container = yield* readContainerInstallation().pipe(Effect.provide(BunFileSystem.layer))
     const inContainer = Option.isSome(container)
     const network = yield* readNetworkAccess(dataDir, container).pipe(Effect.provide(BunFileSystem.layer))
     // Loopback always listens; all-interfaces subsumes it, any other address is added beside it.
     const primaryBind = network.bind === ALL_INTERFACES_BIND ? yield* allInterfacesListenAddress : "127.0.0.1"
-    const infrastructure = yield* Layer.buildWithScope(
-      makeAcnInfrastructure(options, lifecycle, primaryBind),
-      applicationScope,
+    const baseInfrastructure = yield* Layer.buildWithScope(
+      makeAcnBaseInfrastructure(options, lifecycle),
+      baseScope,
     )
-    const router = Context.get(infrastructure, HttpLayerRouter.HttpRouter)
-    const server = Context.get(infrastructure, HttpServer.HttpServer)
+    const primaryHttp = yield* Layer.buildWithScope(
+      BunHttpServer.layer({
+        port: options.port ?? ACN_PUBLIC_PORT,
+        hostname: primaryBind,
+        idleTimeout: 0,
+      }),
+      httpScope,
+    )
+    const router = Context.get(baseInfrastructure, HttpLayerRouter.HttpRouter)
+    const server = Context.get(primaryHttp, HttpServer.HttpServer)
     const sessions = inContainer
       ? yield* fileSessionStore(join(dataDir, REMOTE_SESSIONS_FILE), network).pipe(
-          Effect.provideService(FileSystem.FileSystem, Context.get(infrastructure, FileSystem.FileSystem)),
+          Effect.provideService(FileSystem.FileSystem, Context.get(baseInfrastructure, FileSystem.FileSystem)),
         )
       : memorySessionStore
     const remote = yield* makeRemoteAccess(network, sessions, inContainer)
-    yield* installAcnHealthRoutes(router, lifecycle, remote, inContainer).pipe(Effect.provideService(FileSystem.FileSystem, Context.get(infrastructure, FileSystem.FileSystem)))
-    yield* server.serve(router.asHttpEffect()).pipe(Effect.provide(infrastructure))
+    yield* installAcnHealthRoutes(router, lifecycle, remote, inContainer).pipe(
+      Effect.provideService(FileSystem.FileSystem, Context.get(baseInfrastructure, FileSystem.FileSystem)),
+    )
+    yield* server.serve(router.asHttpEffect()).pipe(
+      Effect.provide(Context.merge(baseInfrastructure, primaryHttp)),
+      Scope.extend(httpScope),
+    )
     if (network.enabled && network.bind !== ALL_INTERFACES_BIND && network.bind !== primaryBind) {
       const additional = yield* Layer.buildWithScope(BunHttpServer.layer({
         port: options.port ?? ACN_PUBLIC_PORT,
         hostname: network.bind,
         idleTimeout: 0,
-      }), applicationScope)
+      }), httpScope)
       const additionalServer = Context.get(additional, HttpServer.HttpServer)
-      yield* additionalServer.serve(router.asHttpEffect()).pipe(Effect.provide(Context.merge(infrastructure, additional)))
+      yield* additionalServer.serve(router.asHttpEffect()).pipe(
+        Effect.provide(Context.merge(baseInfrastructure, additional)),
+        Scope.extend(httpScope),
+      )
     }
     yield* owner.awaitShutdown.pipe(
       Effect.zipRight(lifecycle.beginStopping({ reason: "administrative" })),
@@ -805,11 +873,11 @@ export const launchAcnServer = (options: AcnServerOptions, owner: AcnOwnerContro
         Effect.annotateLogs({ cause: error.message }),
         Effect.zipRight(lifecycle.beginStopping({ reason: "fatal" })),
       )),
-      Effect.forkIn(applicationScope),
+      Effect.forkIn(baseScope),
     )
 
-    yield* Layer.buildWithScope(AcnProcessHandlersLive, applicationScope).pipe(
-      Effect.provide(infrastructure),
+    yield* Layer.buildWithScope(AcnProcessHandlersLive, baseScope).pipe(
+      Effect.provide(baseInfrastructure),
     )
 
     yield* lifecycle.reportStarting("Resolving", Option.none())
@@ -820,17 +888,17 @@ export const launchAcnServer = (options: AcnServerOptions, owner: AcnOwnerContro
           { dataDir, port: options.port ?? ACN_PUBLIC_PORT, activeNetwork: network, container },
           owner,
         ),
-        applicationScope,
-      ).pipe(Effect.provide(infrastructure))
-      const serviceContext = Context.merge(infrastructure, builtServices)
-      const handlers = yield* Layer.buildWithScope(AcnBoundaryLive, applicationScope).pipe(
+        servicesScope,
+      ).pipe(Effect.provide(baseInfrastructure))
+      const serviceContext = Context.merge(baseInfrastructure, builtServices)
+      const handlers = yield* Layer.buildWithScope(AcnBoundaryLive, servicesScope).pipe(
         Effect.provide(serviceContext),
       )
       const applicationContext = Context.merge(serviceContext, handlers)
       const localRpcRouter = yield* HttpLayerRouter.make
       const localRawProtocol = yield* RpcServer.makeProtocolHttpRouter({ path: "/rpc" }).pipe(
         Effect.provideService(HttpLayerRouter.HttpRouter, localRpcRouter),
-        Effect.provide(infrastructure),
+        Effect.provide(baseInfrastructure),
       )
       const localProtocol = yield* makeAcnSubscriptionProtocol(localRawProtocol).pipe(
         Effect.provide(applicationContext),
@@ -838,7 +906,7 @@ export const launchAcnServer = (options: AcnServerOptions, owner: AcnOwnerContro
       yield* RpcServer.make(AcnRpcGroup, acnRpcServerOptions).pipe(
         Effect.provideService(RpcServer.Protocol, localProtocol),
         Effect.provide(applicationContext),
-        Effect.forkIn(applicationScope),
+        Effect.forkIn(servicesScope),
       )
       // Container browser sessions get a separate RpcServer built strictly from RemoteAcnRpcGroup.
       const remoteRpc = inContainer
@@ -846,7 +914,7 @@ export const launchAcnServer = (options: AcnServerOptions, owner: AcnOwnerContro
             const remoteRpcRouter = yield* HttpLayerRouter.make
             const remoteRawProtocol = yield* RpcServer.makeProtocolHttpRouter({ path: "/rpc" }).pipe(
               Effect.provideService(HttpLayerRouter.HttpRouter, remoteRpcRouter),
-              Effect.provide(infrastructure),
+              Effect.provide(baseInfrastructure),
             )
             const remoteProtocol = yield* makeAcnSubscriptionProtocol(remoteRawProtocol).pipe(
               Effect.provide(applicationContext),
@@ -854,15 +922,15 @@ export const launchAcnServer = (options: AcnServerOptions, owner: AcnOwnerContro
             yield* RpcServer.make(RemoteAcnRpcGroup, acnRpcServerOptions).pipe(
               Effect.provideService(RpcServer.Protocol, remoteProtocol),
               Effect.provide(applicationContext),
-              Effect.forkIn(applicationScope),
+              Effect.forkIn(servicesScope),
             )
             return Option.some(remoteRpcRouter.asHttpEffect().pipe(Effect.orDie))
           })
         : Option.none()
       const icn = Context.get(applicationContext, IcnProcess)
       const usage = Context.get(applicationContext, ServingUsage)
-      yield* installAcnPublicRoutes(router, lifecycle, icn, remote, makeUsageFetch(icn.origin, usage), usage,
-        Context.get(applicationContext, InferenceActivity))
+      const activity = Context.get(applicationContext, InferenceActivity)
+      yield* installAcnPublicRoutes(router, lifecycle, icn, remote, makeUsageFetch(icn.origin, usage), usage, activity)
       const hardware = yield* Context.get(applicationContext, IcnHardware).get.pipe(
         Effect.map(({ state }) => Option.some(state)),
         Effect.catchAll(() => Effect.succeed(Option.none())),
@@ -877,6 +945,7 @@ export const launchAcnServer = (options: AcnServerOptions, owner: AcnOwnerContro
       )
       return {
         subscriptions: Context.get(applicationContext, AcnSubscriptions),
+        activity,
         icn,
       }
     })
@@ -902,16 +971,39 @@ export const launchAcnServer = (options: AcnServerOptions, owner: AcnOwnerContro
     )
     const request = yield* lifecycle.awaitStopping
     if (Option.isNone(started)) {
-      yield* closeApplicationScope
+      yield* closeServerScopes
     } else {
-      const { subscriptions, icn } = started.value
+      const { subscriptions, activity, icn } = started.value
       yield* (request.reason === "administrative" ? Effect.logDebug : Effect.logInfo)("ACN shutdown requested").pipe(Effect.annotateLogs({
         reason: request.reason,
         detail: Option.getOrNull(request.safeDetail),
       }))
       yield* boundedShutdownStep(subscriptions.terminate)
-      yield* closeApplicationScope
+      if (isCooperativeStopReason(request.reason)) {
+        const activeBeforeDrain = yield* activity.count
+        if (activeBeforeDrain > 0) {
+          yield* Effect.logInfo("Draining active inference requests before shutdown").pipe(Effect.annotateLogs({
+            active: activeBeforeDrain,
+            reason: request.reason,
+          }))
+        }
+        const drained = yield* activity.drain(options.drainTimeout ?? ACN_INFERENCE_DRAIN_TIMEOUT)
+        if (!drained.drained) {
+          yield* Effect.logWarning("Inference drain timed out before shutdown").pipe(Effect.annotateLogs({
+            remaining: drained.remaining,
+            reason: request.reason,
+          }))
+        } else if (activeBeforeDrain > 0) {
+          yield* Effect.logInfo("Active inference requests drained before shutdown").pipe(Effect.annotateLogs({
+            reason: request.reason,
+          }))
+        }
+      }
+      // Close HTTP listeners first so no request can reach a shutting-down engine, then stop
+      // ICN so its event stream closes cleanly before tearing down the remaining services.
+      yield* closeHttpScope
       yield* boundedShutdownStep(icn.shutdown, Duration.seconds(2))
+      yield* closeServerScopes
     }
     if (request.reason === "fatal"
       || request.reason === "icn-exited"

@@ -109,7 +109,7 @@ export const makeDesktopApplicationHost = (developmentRepository: Option.Option<
       if (Option.isNone(current) || current.value.processStartIdentity !== initial.value.processStartIdentity) return
       yield* Effect.sleep("100 millis")
     }
-  })).pipe(Effect.timeoutFail({ duration: "30 seconds", onTimeout: () => new ApplicationLaunchFailed({ message: "Magnitude has not finished quitting. Open the app for cleanup details; the CLI will not kill its service independently." }) }))
+  })).pipe(Effect.timeoutFail({ duration: "45 seconds", onTimeout: () => new ApplicationLaunchFailed({ message: "Magnitude has not finished quitting. Open the app for cleanup details; the CLI will not kill its service independently." }) }))
 
   const readDesktopLoginStartup = endpoint.pipe(Effect.flatMap(path => requestLoginStartup(path, "read")))
   const setDesktopLoginStartup = (enabled: boolean) => desktopApplication.ensure().pipe(

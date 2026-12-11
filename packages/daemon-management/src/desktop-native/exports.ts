@@ -94,3 +94,12 @@ export { ownerDone, ownerResult, ownerUnsupported } from "./owner-agent"
 export * from "./legacy-server"
 export { TerminalCommand, TerminalCommandFailed, nodeTerminalCommand } from "./terminal-command"
 export * from "./standalone-absorption"
+export {
+  ResumptionReasonSchema,
+  recordResidentModels,
+  recordResidentModelsBestEffort,
+  resumeResidentModels,
+  type ResumptionReason,
+  type RecordResidentModelsOptions,
+  type ResumeResidentModelsOptions,
+} from "./model-resumption"

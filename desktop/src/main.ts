@@ -41,6 +41,7 @@ import {
   nativeWindowsInstallerVerifier,
   adoptLinuxInstallationLease, acquireMacApplicationInstallationLease, macReadOnlyLogMessage, macReadOnlyUpdateMessage, nativeMacUpdateAdmission, type MacInstallationLeaseStatus,
   acquireApplicationMaintenance, acquireUpdateInstallationLease, MacApplicationInstallation, PreparedUpdateStore, makePreparedUpdateStore, NativeMacApplicationInstallation,
+  recordResidentModelsBestEffort, resumeResidentModels,
 } from "@magnitudedev/daemon-management/desktop-native"
 import { ProcessGroupController } from "@magnitudedev/utils/process-groups"
 import { ProcessGroupControllerLive } from "@magnitudedev/utils/process-groups/native"
@@ -448,8 +449,16 @@ const program = Effect.scoped(Effect.gen(function* () {
       else yield* Effect.logError(`Magnitude service entered ${summary}`)
     }
   })), Effect.forkScoped)
+  const scope = yield* Effect.scope
   yield* service.changes.pipe(Stream.filter(current => current._tag === "Ready" || current._tag === "Failed"), Stream.take(1),
-    Stream.runForEach(current => (current._tag === "Failed" ? startupFailure : Effect.void).pipe(Effect.zipRight(Deferred.succeed(serviceSettled, undefined)))),
+    Stream.runForEach(current => (current._tag === "Failed" ? startupFailure : Effect.void).pipe(
+      Effect.zipRight(current._tag === "Ready"
+        ? resumeResidentModels(endpoint, stateDir, line => Effect.logInfo(line), {
+            reasons: ["Headless", "Update", "Restart"],
+          }).pipe(Effect.provide(NodeContext.layer), Effect.forkIn(scope))
+        : Effect.void),
+      Effect.zipRight(Deferred.succeed(serviceSettled, undefined)),
+    )),
     Effect.forkScoped)
   const control: ApplicationControlOptions = { snapshot, update: (action, targetVersion = Option.none()) => Effect.gen(function* () {
     let restart = false
@@ -642,6 +651,10 @@ const program = Effect.scoped(Effect.gen(function* () {
     const intent = yield* Queue.take(quit)
     reopenAfterUpdate = BrowserWindow.getAllWindows().some(window => window.isVisible())
     yield* updates.close
+    if (!systemShutdownRequested && (yield* service.state)._tag === "Ready") {
+      const reason = intent === "Quit" ? "Desktop" : intent === "RestartUpdate" ? "Update" : "Restart"
+      yield* recordResidentModelsBestEffort(endpoint, stateDir, reason).pipe(Effect.provide(NodeContext.layer))
+    }
     const stopped = yield* service.shutdown.pipe(Effect.either)
     if (stopped._tag === "Right") {
       if (systemShutdownRequested || intent === "Quit") return "Quit" as const

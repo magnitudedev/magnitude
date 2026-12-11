@@ -39,13 +39,58 @@ export interface OwnerAgent {
   readonly handle: (request: OwnerRequest) => Effect.Effect<{ readonly reply: OwnerReply; readonly afterReply: Effect.Effect<void> }>
 }
 
+export interface OwnedServiceShutdownTiming {
+  /** How long to wait after sending `Shutdown` for the child to acknowledge `Stopping` or exit. */
+  readonly ackTimeout?: Duration.DurationInput
+  /** How long to wait after acknowledgement for the child to drain in-flight inference and exit. */
+  readonly drainTimeout?: Duration.DurationInput
+}
+
 const STARTUP_SILENCE_LIMIT_MILLIS = 5 * 60_000
+export const OWNED_SERVICE_SHUTDOWN_ACK_TIMEOUT = Duration.seconds(2)
+export const OWNED_SERVICE_SHUTDOWN_DRAIN_TIMEOUT = Duration.seconds(40)
+
+interface ActiveAttempt {
+  readonly child: OwnedChild
+  readonly admitted: Ref.Ref<boolean>
+  readonly stoppingAcknowledged: Deferred.Deferred<void>
+}
+
+/**
+ * Awaits `effect` up to `timeout` from inside an uninterruptible shutdown region.
+ * Using `Effect.timeoutOption` directly inside `Effect.uninterruptible` cannot interrupt
+ * the inner effect when the timer fires; racing two interruptible fibers into a `Deferred`
+ * keeps the outer shutdown uninterruptible while bounding the wait cleanly.
+ */
+const waitBounded = <A>(effect: Effect.Effect<A>, timeout: Duration.DurationInput): Effect.Effect<Option.Option<A>> =>
+  Effect.gen(function* () {
+    const done = yield* Deferred.make<Option.Option<A>>()
+    const worker = yield* Effect.interruptible(effect).pipe(
+      Effect.flatMap(value => Deferred.succeed(done, Option.some(value))),
+      Effect.forkDaemon,
+    )
+    const timer = yield* Effect.interruptible(Effect.sleep(timeout)).pipe(
+      Effect.zipRight(Deferred.succeed(done, Option.none<A>())),
+      Effect.forkDaemon,
+    )
+    const result = yield* Deferred.await(done)
+    yield* Fiber.interruptFork(worker)
+    yield* Fiber.interruptFork(timer)
+    return result
+  })
 
 /** One application-scoped supervisor; observers and renderer lifetimes do not own it. */
-export const makeOwnedService = (command: OwnedChildCommand, rpcVersion: number, owner: OwnerAgent) => Effect.gen(function* () {
+export const makeOwnedService = (
+  command: OwnedChildCommand,
+  rpcVersion: number,
+  owner: OwnerAgent,
+  shutdownTiming?: OwnedServiceShutdownTiming,
+) => Effect.gen(function* () {
   const spawner = yield* OwnedChildSpawner
+  const ackTimeout = shutdownTiming?.ackTimeout ?? OWNED_SERVICE_SHUTDOWN_ACK_TIMEOUT
+  const drainTimeout = shutdownTiming?.drainTimeout ?? OWNED_SERVICE_SHUTDOWN_DRAIN_TIMEOUT
   const status = yield* SubscriptionRef.make<OwnedServiceState>(new Starting({ attempt: 0, health: Option.none() }))
-  const active = yield* Ref.make(Option.none<OwnedChild>())
+  const active = yield* Ref.make(Option.none<ActiveAttempt>())
   const cleanupFailure = yield* Ref.make(Option.none<string>())
   const retry = yield* Queue.sliding<void>(1)
   const transition = yield* Effect.makeSemaphore(1)
@@ -59,9 +104,10 @@ export const makeOwnedService = (command: OwnedChildCommand, rpcVersion: number,
   )
   const attempt = (number: number, readyAt: Ref.Ref<Option.Option<number>>) => Effect.scoped(Effect.gen(function* () {
     const child = yield* spawner.spawn(command)
-    yield* Ref.set(active, Option.some(child))
-    yield* Effect.addFinalizer(() => retire(child))
     const admitted = yield* Ref.make(false)
+    const stoppingAcknowledged = yield* Deferred.make<void>()
+    yield* Ref.set(active, Option.some({ child, admitted, stoppingAcknowledged }))
+    yield* Effect.addFinalizer(() => retire(child))
     const instance = yield* Ref.make(Option.none<string>())
     const ready = yield* Deferred.make<void>()
     const stoppingDetail = yield* Ref.make(Option.none<string>())
@@ -107,6 +153,12 @@ export const makeOwnedService = (command: OwnedChildCommand, rpcVersion: number,
         // Retain the observed result before acknowledgement permits child exit.
         yield* Ref.set(stoppingDetail, Option.some(message))
         yield* child.send({ _tag: "StoppingObserved" }).pipe(Effect.ignore)
+        yield* Deferred.succeed(stoppingAcknowledged, undefined)
+        if ((yield* SubscriptionRef.get(status))._tag === "Stopping") {
+          // Owner-initiated cooperative shutdown: keep the attempt scope alive while the child
+          // drains in-flight requests and exits cleanly, rather than calling `child.stop` early.
+          return
+        }
         const permanent = Option.getOrElse(stopping.permanent, () => false)
         yield* Ref.set(permanentFailure, permanent)
         return yield* permanent ? new ServiceStartupRefused({ message }) : new ServiceChildProtocolFailed({ message })
@@ -135,8 +187,9 @@ export const makeOwnedService = (command: OwnedChildCommand, rpcVersion: number,
       }))),
       startupDeadline,
     )).pipe(Effect.tapErrorCause(cause => Cause.isInterruptedOnly(cause) || command.output === "Foreground" ? Effect.void :
-      child.diagnosticTail.pipe(Effect.flatMap(diagnostic => diagnostic
-        ? Effect.logError("Magnitude service diagnostics", diagnostic) : Effect.void))))
+      SubscriptionRef.get(status).pipe(Effect.flatMap(current => current._tag === "Stopping" ? Effect.void :
+        child.diagnosticTail.pipe(Effect.flatMap(diagnostic => diagnostic
+          ? Effect.logError("Magnitude service diagnostics", diagnostic) : Effect.void))))))
   }))
 
   const worker = yield* Effect.gen(function* () {
@@ -145,6 +198,7 @@ export const makeOwnedService = (command: OwnedChildCommand, rpcVersion: number,
       const readyAt = yield* Ref.make(Option.none<number>())
       const result = yield* attempt(failures, readyAt).pipe(Effect.exit)
       if (Exit.isFailure(result) && Cause.isInterruptedOnly(result.cause)) return yield* Effect.interrupt
+      if ((yield* SubscriptionRef.get(status))._tag === "Stopping") return
       const cleanup = yield* Ref.get(cleanupFailure)
       if (Option.isSome(cleanup)) {
         yield* change(state => terminal(state) ? state : machine.transition(state, "CleanupFailed", { message: cleanup.value }))
@@ -180,15 +234,25 @@ export const makeOwnedService = (command: OwnedChildCommand, rpcVersion: number,
     const current = yield* SubscriptionRef.get(status)
     if (current._tag === "Stopped") return
     yield* change(state => state._tag === "Stopped" || state._tag === "Stopping" ? state : machine.transition(state, "Stopping", {}))
-    const child = yield* Ref.get(active)
-    // The worker is interrupted after the cooperative request so it cannot restart a stopping service.
-    if (Option.isSome(child)) {
-      yield* child.value.send({ _tag: "Shutdown" }).pipe(Effect.ignore)
+    const currentAttempt = yield* Ref.get(active)
+    // Send cooperative shutdown and give an admitted child a bounded window to acknowledge
+    // `Stopping` and drain active inference requests before interrupting the supervisor worker.
+    if (Option.isSome(currentAttempt)) {
+      const { child, admitted, stoppingAcknowledged } = currentAttempt.value
+      yield* child.send({ _tag: "Shutdown" }).pipe(Effect.ignore)
+      if (yield* Ref.get(admitted)) {
+        const exited = child.exit.pipe(Effect.as("exited" as const), Effect.orElseSucceed(() => "exited" as const))
+        const acknowledged = Deferred.await(stoppingAcknowledged).pipe(Effect.as("acknowledged" as const))
+        const initial = yield* waitBounded(Effect.raceFirst(exited, acknowledged), ackTimeout)
+        if (Option.isSome(initial) && initial.value === "acknowledged") {
+          yield* waitBounded(exited, drainTimeout)
+        }
+      }
     }
     yield* Fiber.interrupt(worker)
     const remaining = yield* Ref.get(active)
     if (Option.isSome(remaining)) {
-      yield* remaining.value.stop.pipe(Effect.mapError(error => new OwnedServiceUnavailable({ message: error.message })))
+      yield* remaining.value.child.stop.pipe(Effect.mapError(error => new OwnedServiceUnavailable({ message: error.message })))
       yield* Ref.set(active, Option.none())
     }
     yield* change(state => state._tag === "Stopping" ? machine.transition(state, "Stopped", {}) : state)

@@ -73,7 +73,8 @@ export const takeOverServicePort = (port: number) => Effect.gen(function* () {
   yield* Effect.scoped(Effect.flatMap(MagnitudeClient, client => client.application.quitApplication({}))).pipe(
     Effect.provide(MagnitudeClient.layer({ origin: `http://127.0.0.1:${port}`, autoStart: false }).pipe(Layer.provide(FetchHttpClient.layer))),
     Effect.timeout("10 seconds"), Effect.catchAll(error => Effect.logWarning(`The other Magnitude did not accept the request to stop: ${String(error)}`)))
-  const deadline = Date.now() + Duration.toMillis("30 seconds")
+  // Bounded above the owned service's cooperative drain window so a draining server can release the port cleanly.
+  const deadline = Date.now() + Duration.toMillis("45 seconds")
   while (Date.now() < deadline && Option.isSome(yield* probePort(port))) yield* Effect.sleep("250 millis")
 })
 
