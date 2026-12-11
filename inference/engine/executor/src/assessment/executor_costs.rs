@@ -6000,7 +6000,7 @@ mod tests {
     /// seconds.
     #[test]
     fn a_cpus_projections_are_sized_to_its_arithmetic() {
-        for backend in seismic::BackendName::ALL {
+        for backend in seismic::BackendName::GRAPH_BACKENDS {
             let sizes = Sizes::of(backend);
             if backend == seismic::BackendName::Cpu {
                 assert_eq!(sizes.features, HIDDEN);
@@ -6018,7 +6018,7 @@ mod tests {
     /// every backend, so no figure goes unmeasured for want of one.
     #[test]
     fn every_walk_program_gives_its_statics_on_every_backend() {
-        for backend in seismic::BackendName::ALL {
+        for backend in seismic::BackendName::GRAPH_BACKENDS {
             let programs = ProgramSet::new(
                 backend,
                 false,
@@ -6051,7 +6051,7 @@ mod tests {
         fn same<E: Entry>(program: &Program<E>, backend: seismic::BackendName, tensor_ops: bool) {
             assert_eq!(program.identity(), program.formation.identity(backend, tensor_ops), "{backend:?}: {}", E::NAME);
         }
-        for backend in seismic::BackendName::ALL {
+        for backend in seismic::BackendName::GRAPH_BACKENDS {
             let chain = chain_element(backend).unwrap();
             let programs = ProgramSet::new(backend, false, Sizes::of(backend), &measured_formats(backend), chain, 1 << 34, &[]).unwrap();
             let walk = programs.walk();
@@ -6079,7 +6079,7 @@ mod tests {
     /// and every element a weight can be resident as, each once.
     #[test]
     fn measured_formats_hold_every_resident_element_once() {
-        for backend in seismic::BackendName::ALL {
+        for backend in seismic::BackendName::GRAPH_BACKENDS {
             let formats = measured_formats(backend);
             let layout = resident_layout(ExecutionPath::Native, backend);
             for dense in [DType::BF16, DType::F16, DType::F32] {

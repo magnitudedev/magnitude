@@ -1899,9 +1899,14 @@ impl Decoder {
         indexed_sublayers(&self.blocks)
     }
 
+    /// The sublayer at its structural address in this decoder.
+    pub fn sublayer(&self, index: SublayerIndex) -> Option<&Sublayer> {
+        sublayer(&self.blocks, index)
+    }
+
     /// The operator the attention sublayer `index` names, if it is one.
     pub fn attention(&self, index: SublayerIndex) -> Option<&Attention> {
-        sublayer(&self.blocks, index).and_then(|sublayer| match &sublayer.op {
+        self.sublayer(index).and_then(|sublayer| match &sublayer.op {
             Operator::Attention(attention) => Some(attention.as_ref()),
             _ => None,
         })

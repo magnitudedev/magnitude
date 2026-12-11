@@ -738,7 +738,8 @@ fn selector_tie_key(selector: seismic::ExecutorSelector) -> (u8, u64, [u8; 16]) 
         seismic::ExecutorSelector::Cuda { uuid } => (0, 0, uuid),
         seismic::ExecutorSelector::Metal { registry_id } => (1, registry_id, [0; 16]),
         seismic::ExecutorSelector::Vulkan { uuid } => (2, 0, uuid),
-        seismic::ExecutorSelector::HostCpu => (3, 0, [0; 16]),
+        seismic::ExecutorSelector::Hip { uuid } => (3, 0, uuid),
+        seismic::ExecutorSelector::HostCpu => (4, 0, [0; 16]),
     }
 }
 
@@ -758,7 +759,7 @@ fn auto_mesh_backend_rank(b: seismic::BackendName) -> u8 {
     match b {
         seismic::BackendName::Cuda => 3,
         seismic::BackendName::Metal => 2,
-        seismic::BackendName::Vulkan => 1,
+        seismic::BackendName::Hip | seismic::BackendName::Vulkan => 1,
         seismic::BackendName::Cpu => 0,
     }
 }
@@ -800,7 +801,7 @@ pub(crate) fn auto_mesh_selectors(
                         seismic::ExecutorKind::DiscreteGpu | seismic::ExecutorKind::IntegratedGpu
                     )
             }
-            None => ex.kind() == seismic::ExecutorKind::DiscreteGpu,
+            None => ex.kind() == seismic::ExecutorKind::DiscreteGpu && ex.backend() != seismic::BackendName::Hip,
         }
     }) {
         let phys_id = topology
@@ -1605,7 +1606,7 @@ fn estimated_unit_rates(
             _ => (6.0e9, 0.6e12),
         },
         seismic::BackendName::Metal => (12.0e9, 0.7e12),
-        seismic::BackendName::Vulkan => (9.0e9, 0.8e12),
+        seismic::BackendName::Hip | seismic::BackendName::Vulkan => (9.0e9, 0.8e12),
         seismic::BackendName::Cpu => (8.0e9, 0.08e12),
     }
 }
@@ -2048,7 +2049,7 @@ pub fn device_capability_for_device(
             _ => 12e-6,
         },
         seismic::BackendName::Metal => 15e-6,
-        seismic::BackendName::Vulkan => 20e-6,
+        seismic::BackendName::Hip | seismic::BackendName::Vulkan => 20e-6,
         seismic::BackendName::Cpu => 25e-6,
     };
     magnitude_cost_model::DeviceCapability::estimated(
@@ -2682,6 +2683,7 @@ mod tests {
             draft_policy: None,
             method: ResolvedMethod::Plain,
             kv_codec: KvCodec::AffineK8V4,
+            kv_codec_automatic: false,
             lookahead: false,
             exported_logits_rows,
             numerical_profile: None,

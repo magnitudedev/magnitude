@@ -118,12 +118,7 @@ impl HostStagedParticipantInfo {
 
     /// Construct a participant descriptor for any [`BackendName`].
     pub fn for_backend(backend: BackendName, device_id: impl Into<String>) -> Self {
-        match backend {
-            BackendName::Vulkan => Self::vulkan(device_id),
-            BackendName::Cuda => Self::cuda(device_id),
-            BackendName::Metal => Self::metal(device_id),
-            BackendName::Cpu => Self::cpu(device_id),
-        }
+        Self { backend, device_id: device_id.into(), uses_timeline_semaphore: backend == BackendName::Vulkan }
     }
 }
 

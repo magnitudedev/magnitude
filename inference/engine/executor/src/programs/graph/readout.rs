@@ -114,7 +114,7 @@ pub(crate) fn reads_progressive_heads(backend: BackendName) -> Result<bool, Stri
 pub(crate) fn certified_rows(backend: BackendName) -> u64 {
     match backend {
         BackendName::Metal => 1,
-        BackendName::Cuda | BackendName::Cpu | BackendName::Vulkan => 0,
+        BackendName::Cuda | BackendName::Cpu | BackendName::Vulkan | BackendName::Hip => 0,
     }
 }
 

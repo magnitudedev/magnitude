@@ -38,14 +38,19 @@ pub enum BackendName {
     /// Native-only: authored `native … for vulkan` implementations run on it;
     /// it has no compiler target, capabilities or intrinsics.
     Vulkan,
+    Hip,
 }
 
 impl BackendName {
-    pub const ALL: [BackendName; 4] = [
+    /// Backends implementing the general Seismic execution graph.
+    pub const GRAPH_BACKENDS: [BackendName; 4] = [Self::Cpu, Self::Metal, Self::Cuda, Self::Vulkan];
+
+    pub const ALL: [BackendName; 5] = [
         BackendName::Cpu,
         BackendName::Metal,
         BackendName::Cuda,
         BackendName::Vulkan,
+        BackendName::Hip,
     ];
 
     pub fn parse(name: &str) -> Option<BackendName> {
@@ -53,6 +58,7 @@ impl BackendName {
             "cpu" => Some(BackendName::Cpu),
             "metal" => Some(BackendName::Metal),
             "cuda" => Some(BackendName::Cuda),
+            "hip" => Some(BackendName::Hip),
             "vulkan" => Some(BackendName::Vulkan),
             _ => None,
         }
@@ -64,6 +70,7 @@ impl BackendName {
             BackendName::Metal => "metal",
             BackendName::Cuda => "cuda",
             BackendName::Vulkan => "vulkan",
+            BackendName::Hip => "hip",
         }
     }
 
@@ -76,6 +83,7 @@ impl BackendName {
             BackendName::Metal => Layout::Rows32,
             BackendName::Cuda => Layout::Mma16,
             BackendName::Vulkan => Layout::Rows16,
+            BackendName::Hip => Layout::Packet,
         }
     }
 
@@ -83,7 +91,7 @@ impl BackendName {
     /// whose native implementations are Rust.
     pub const fn source_dialect(self) -> Option<SourceDialect> {
         match self {
-            BackendName::Cpu => None,
+            BackendName::Cpu | BackendName::Hip => None,
             BackendName::Metal => Some(SourceDialect::Metal),
             BackendName::Cuda => Some(SourceDialect::Cuda),
             BackendName::Vulkan => Some(SourceDialect::Vulkan),
@@ -107,7 +115,7 @@ impl BackendName {
     pub const fn compiles_planned_code(self) -> bool {
         match self {
             BackendName::Cpu | BackendName::Metal | BackendName::Cuda => true,
-            BackendName::Vulkan => false,
+            BackendName::Vulkan | BackendName::Hip => false,
         }
     }
 
@@ -117,7 +125,7 @@ impl BackendName {
     /// launches a submission encodes, keyed by them.
     pub const fn encodes_runs(self) -> bool {
         match self {
-            BackendName::Metal | BackendName::Cuda | BackendName::Vulkan => true,
+            BackendName::Metal | BackendName::Cuda | BackendName::Vulkan | BackendName::Hip => true,
             BackendName::Cpu => false,
         }
     }
@@ -135,7 +143,7 @@ impl BackendName {
     pub const fn parks_in_kernels(self) -> bool {
         match self {
             BackendName::Cpu | BackendName::Metal | BackendName::Cuda => true,
-            BackendName::Vulkan => false,
+            BackendName::Vulkan | BackendName::Hip => false,
         }
     }
 
@@ -159,7 +167,7 @@ impl BackendName {
     pub const fn plain_loads_read_host_writes(self) -> bool {
         match self {
             BackendName::Cpu | BackendName::Cuda | BackendName::Vulkan => true,
-            BackendName::Metal => false,
+            BackendName::Metal | BackendName::Hip => false,
         }
     }
 
@@ -171,7 +179,7 @@ impl BackendName {
     /// updated only once idle and every run in flight keeps its own.
     pub const fn graphs_update_in_flight(self) -> bool {
         match self {
-            BackendName::Cuda => false,
+            BackendName::Cuda | BackendName::Hip => false,
             BackendName::Cpu | BackendName::Metal | BackendName::Vulkan => true,
         }
     }
@@ -185,7 +193,7 @@ impl BackendName {
     pub const fn fills_beside_compute(self) -> bool {
         match self {
             BackendName::Cuda | BackendName::Vulkan => true,
-            BackendName::Cpu | BackendName::Metal => false,
+            BackendName::Cpu | BackendName::Metal | BackendName::Hip => false,
         }
     }
 
@@ -196,7 +204,7 @@ impl BackendName {
     pub const fn supports_async_tier_dma(self) -> bool {
         match self {
             BackendName::Cuda | BackendName::Vulkan => true,
-            BackendName::Cpu | BackendName::Metal => false,
+            BackendName::Cpu | BackendName::Metal | BackendName::Hip => false,
         }
     }
 
@@ -205,7 +213,7 @@ impl BackendName {
     pub const fn supports_prefill_chunk_div(self) -> bool {
         match self {
             BackendName::Cuda => true,
-            BackendName::Cpu | BackendName::Metal | BackendName::Vulkan => false,
+            BackendName::Cpu | BackendName::Metal | BackendName::Vulkan | BackendName::Hip => false,
         }
     }
 
@@ -215,7 +223,7 @@ impl BackendName {
     pub const fn times_spans(self) -> bool {
         match self {
             BackendName::Cuda | BackendName::Vulkan => true,
-            BackendName::Cpu | BackendName::Metal => false,
+            BackendName::Cpu | BackendName::Metal | BackendName::Hip => false,
         }
     }
 
@@ -237,7 +245,7 @@ impl BackendName {
     pub const fn repeats_launches(self) -> bool {
         match self {
             BackendName::Metal | BackendName::Vulkan => true,
-            BackendName::Cpu | BackendName::Cuda => false,
+            BackendName::Cpu | BackendName::Cuda | BackendName::Hip => false,
         }
     }
 
@@ -248,7 +256,7 @@ impl BackendName {
     pub const fn authors_written_grid_blocks(self) -> bool {
         match self {
             BackendName::Cuda => true,
-            BackendName::Cpu | BackendName::Metal | BackendName::Vulkan => false,
+            BackendName::Cpu | BackendName::Metal | BackendName::Vulkan | BackendName::Hip => false,
         }
     }
 }
@@ -7000,6 +7008,7 @@ pub fn requested_test_backend() -> Option<BackendName> {
         "metal" => BackendName::Metal,
         "cuda" => BackendName::Cuda,
         "vulkan" => BackendName::Vulkan,
+        "hip" => BackendName::Hip,
         _ => panic!("unknown SEISMIC_TEST_BACKEND {name:?}"),
     })
 }

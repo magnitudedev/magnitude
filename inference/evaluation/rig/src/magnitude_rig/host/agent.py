@@ -2418,6 +2418,10 @@ def capabilities(root: str, env: dict) -> dict:
         backends.append("metal")
     if shutil.which("nvidia-smi") or os.path.exists("/dev/nvidiactl"):
         backends.append("cuda")
+    if sys.platform == "linux" and os.access("/dev/kfd", os.R_OK | os.W_OK):
+        import ctypes.util
+        if ctypes.util.find_library("amdhip64") and ctypes.util.find_library("hiprtc"):
+            backends.append("hip")
     icds = [p for p in env.get("VK_ICD_FILENAMES", "").split(os.pathsep) if p]
     icds += glob.glob("/usr/share/vulkan/icd.d/*.json") + glob.glob("/etc/vulkan/icd.d/*.json")
     if any(os.path.exists(p) for p in icds):

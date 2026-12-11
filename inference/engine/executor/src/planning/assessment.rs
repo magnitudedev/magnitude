@@ -447,7 +447,7 @@ impl DeviceProcessCosts {
     /// unified: their kernels and runtime are measured in the worker's host bytes.
     fn of(backend: BackendName, driver: Option<&str>) -> Self {
         match backend {
-            BackendName::Metal | BackendName::Cpu | BackendName::Cuda => Self {
+            BackendName::Metal | BackendName::Cpu | BackendName::Cuda | BackendName::Hip => Self {
                 context: 0,
                 per_kernel: 0,
                 slack: 0,
@@ -778,7 +778,7 @@ impl HostProcessCosts {
             vision: METAL_VISION,
         };
         match backend {
-            BackendName::Metal | BackendName::Vulkan | BackendName::Cuda => metal,
+            BackendName::Metal | BackendName::Vulkan | BackendName::Cuda | BackendName::Hip => metal,
             BackendName::Cpu => Self {
                 runtime: CPU_RUNTIME,
                 per_token: CPU_PER_TOKEN,

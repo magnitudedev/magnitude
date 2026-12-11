@@ -50,6 +50,7 @@ const backendDevice = (backend: string): string => {
   switch (backend.toLowerCase()) {
     case "cpu": return "CPU"
     case "metal":
+    case "hip":
     case "cuda":
     case "vulkan": return "GPU"
     default: return "computer"

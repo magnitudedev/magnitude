@@ -1,0 +1,13 @@
+[package]
+name = "seismic-hip"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dependencies]
+seismic-lang.workspace = true
+seismic-native-target.workspace = true
+libloading = "0.8.9"
+
+[lints]
+workspace = true

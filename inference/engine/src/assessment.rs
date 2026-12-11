@@ -50,6 +50,7 @@ use magnitude_executor::{
 use magnitude_family_contracts::{
     DraftVariant, ModelDefinition, ModelFamily, Operator, ScaledActivations,
 };
+mod hip;
 use magnitude_scheduler::ServiceLimits;
 use seismic::{DType, DeviceTopology, Devices, Layout, Status};
 use std::collections::BTreeMap;
@@ -396,6 +397,9 @@ pub(crate) fn stored_executor_costs_or_peer<'a>(
 /// kernel cache at `kernels` and the streamed figures of the model store at
 /// `storage`, opening no device and measuring nothing.
 pub fn stored_measurements(topology: &DeviceTopology, info: &seismic::Executor, kernels: &Path, storage: &Path) -> Measurements {
+    if info.backend() == seismic::BackendName::Hip {
+        return Measurements::Unavailable { reason: "Native HIP has no calibrated throughput model".into() };
+    }
     let records = KernelCache::measurement_records(kernels);
     let (source_info, walked) = stored_executor_costs_or_peer(topology, info, &records);
     let costs_outstanding = StoredCosts::outstanding_of(&walked);
@@ -756,6 +760,13 @@ impl std::error::Error for ModelAssessmentError {}
 
 /// Evidence from the exact package and selected execution configuration.
 pub enum PreparedModelAssessment {
+    Hip {
+        facts: Box<ModelFacts<PreparedDrafter>>,
+        plan: magnitude_executor_hip::MemoryPlan,
+        store: seismic::StoreId,
+        capacity: u64,
+        tiers: Vec<u32>,
+    },
     Unsupported {
         unsupported: UnsupportedModel,
         fingerprint: Option<ModelFingerprint>,
@@ -902,6 +913,10 @@ pub fn finish_model_assessment_at_tiers(
     sequences: u32,
 ) -> Result<ModelAssessment, ModelAssessmentError> {
     let (facts, execution, prepared_tiers) = match prepared {
+        PreparedModelAssessment::Hip { facts, plan, store, capacity, tiers } => {
+            let result = hip::fit(plan, *store, *capacity, tiers_override.unwrap_or(tiers), setup.structure.policy.weight_bound.map(|b| b.bytes()))?;
+            return Ok(ModelAssessment::Assessed { facts: facts.with_drafter(DrafterVerdict::None), execution: result });
+        }
         PreparedModelAssessment::Unsupported {
             unsupported,
             fingerprint,
@@ -956,6 +971,12 @@ pub fn assess_context_rungs(
     sequences: u32,
 ) -> Result<Option<Vec<ContextRungAssessment>>, ModelAssessmentError> {
     let (facts, execution) = match prepared {
+        PreparedModelAssessment::Hip { facts, plan, store, capacity, .. } => {
+            return context_rungs(facts.context_limit).into_iter().map(|tokens| {
+                Ok(ContextRungAssessment { tokens, execution: hip::fit(plan, *store, *capacity, &[tokens], setup.structure.policy.weight_bound.map(|b| b.bytes()))?,
+                    drafter: DrafterVerdict::None, mesh: None })
+            }).collect::<Result<Vec<_>, _>>().map(Some);
+        }
         PreparedModelAssessment::Unsupported { .. } => return Ok(None),
         PreparedModelAssessment::Planned {
             facts, execution, ..
@@ -1008,6 +1029,12 @@ pub fn assess_tight_fit_context(
     sequences: u32,
 ) -> Result<Option<ModelExecution>, ModelAssessmentError> {
     let (facts, execution) = match prepared {
+        PreparedModelAssessment::Hip { facts, plan, store, capacity, .. } => {
+            let tiers: Vec<_> = context_rungs(facts.context_limit).into_iter().filter(|t| *t < SERVED_CONTEXT_FLOOR).collect();
+            return Ok(if tiers.is_empty() { None } else {
+                match hip::fit(plan, *store, *capacity, &tiers, setup.structure.policy.weight_bound.map(|b| b.bytes()))? { v @ ModelExecution::Fits { .. } => Some(v), _ => None }
+            });
+        }
         PreparedModelAssessment::Unsupported { .. } => return Ok(None),
         PreparedModelAssessment::Planned {
             facts, execution, ..
@@ -2833,6 +2860,9 @@ fn prepare_model_assessment_with(
                 }
                 TargetHeadersAdmission::Admitted(target) => target,
             };
+            if let Some(assessment) = hip::prepare(&target, structure, package)? {
+                return Ok(assessment);
+            }
             let vision = target.definition.vision.is_some();
             let projector = target.projector;
             let bundle = target.bundle;
@@ -2893,7 +2923,17 @@ fn prepare_model_assessment_with(
             (vision, projector, context_limit, fingerprint, chat, drafter, execution)
         };
     Ok(PreparedModelAssessment::Planned {
-        facts: Box::new(ModelFacts {
+        facts: Box::new(model_facts(vision, chat, context_limit, fingerprint, projector, drafter)),
+        execution,
+        tiers: match structure.served_context {
+            Some(_) => vec![context_limit],
+            None => served_contexts(context_limit),
+        },
+    })
+}
+
+fn model_facts(vision: bool, chat: TemplateInspection, context_limit: u32, fingerprint: Option<ModelFingerprint>, projector: ProjectorVerdict, drafter: PreparedDrafter) -> ModelFacts<PreparedDrafter> {
+    ModelFacts {
             capabilities: ModelCapabilities {
                 vision,
                 tools: chat.tools,
@@ -2914,13 +2954,7 @@ fn prepare_model_assessment_with(
             projector,
             drafter,
             mesh: None,
-        }),
-        execution,
-        tiers: match structure.served_context {
-            Some(_) => vec![context_limit],
-            None => served_contexts(context_limit),
-        },
-    })
+        }
 }
 
 enum PrefetchedTargetBranch {
@@ -4381,7 +4415,7 @@ mod tests {
             tensor("blk.0.attn_q_b.weight", vec![64, 256], Encoding::F8E4M3),
             tensor("blk.0.attn_q_b.scale", vec![2, 8], Encoding::I8),
         ];
-        for backend in seismic::BackendName::ALL {
+        for backend in seismic::BackendName::GRAPH_BACKENDS {
             let layout = backend.resident_layout();
             let refused = unsupported_weights(&tensors, Residency::Packed, layout);
             assert!(refused.is_none(), "{backend:?} {refused:?}");

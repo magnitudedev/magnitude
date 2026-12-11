@@ -398,7 +398,7 @@ pub(crate) fn mix_site_hidden() -> u64 {
         ("DW", Element::f16()),
         ("IW", Element::f16()),
     ];
-    let implementations = BackendName::ALL.map(|backend| {
+    let implementations = BackendName::GRAPH_BACKENDS.map(|backend| {
         seismic::generated::native_implementation_at::<magnitude_kernels::stream_mix_down::Entry>(backend, &elements)
             .expect("the kernels bundle resolves `stream_mix_down`")
             .unwrap_or_else(|| panic!("{backend:?} implements `stream_mix_down`"))

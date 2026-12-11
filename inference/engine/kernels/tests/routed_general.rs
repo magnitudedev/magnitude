@@ -1673,6 +1673,7 @@ fn scatter_table(published: &[f32], inverse: &[i32], positions: usize, width: us
 /// The decode mappings of the expert entries on `device`.
 fn decode_mappings(device: &seismic::Device) -> Vec<Vec<(&'static str, u64)>> {
     match device.backend() {
+        seismic::BackendName::Hip => unreachable!("HIP has its own decoder kernel tests"),
         seismic::BackendName::Cuda => {
             vec![
                 vec![("TPW", 1), ("KSPLIT", 1)],
@@ -1730,6 +1731,7 @@ fn down_mapping(
 /// The grouped mappings of the expert entries on `device`.
 fn grouped_mappings(device: &seismic::Device) -> Vec<Vec<(&'static str, u64)>> {
     match device.backend() {
+        seismic::BackendName::Hip => unreachable!("HIP has its own decoder kernel tests"),
         seismic::BackendName::Cuda => vec![vec![]],
         seismic::BackendName::Cpu => vec![vec![("ROWS", 8)], vec![("ROWS", 2)]],
         seismic::BackendName::Vulkan => vec![
@@ -1842,6 +1844,7 @@ fn grouped_forms(device: &seismic::Device) -> Vec<GroupedForm> {
         }
     }
     let forms: Vec<GroupedForm> = match device.backend() {
+        seismic::BackendName::Hip => unreachable!("HIP has its own decoder kernel tests"),
         seismic::BackendName::Metal => [("TALL", "INT8", "PACK"), ("DOWN_TALL", "DOWN_INT8", "DOWN_PACK")]
             .into_iter()
             .flat_map(|(tall, int8, pack)| {

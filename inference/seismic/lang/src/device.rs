@@ -287,6 +287,7 @@ pub fn provided(backend: BackendName, name: &str) -> Option<PropertyKind> {
         BackendName::Vulkan => vulkan::NAMES,
         BackendName::Metal => metal::NAMES,
         BackendName::Cpu => cpu::NAMES,
+        BackendName::Hip => &[],
     };
     names.iter().find(|(provided, _)| *provided == name).map(|(_, kind)| *kind)
 }

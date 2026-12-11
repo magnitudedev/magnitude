@@ -464,7 +464,7 @@ pub fn device_block_packing(backend: BackendName) -> Option<DeviceBlockPacking> 
     match backend {
         BackendName::Cuda => Some(DeviceBlockPacking::new(DEVICE_BLOCK_CAP_BYTES, 2 << 20, 256)),
         BackendName::Vulkan => Some(DeviceBlockPacking::new(DEVICE_BLOCK_CAP_BYTES, 1, 16)),
-        BackendName::Metal | BackendName::Cpu => None,
+        BackendName::Metal | BackendName::Cpu | BackendName::Hip => None,
     }
 }
 mod slab;

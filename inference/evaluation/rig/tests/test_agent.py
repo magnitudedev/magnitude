@@ -176,9 +176,9 @@ def test_each_run_claims_a_checkout_of_its_own_last_built_from_its_source_if_fre
     (base / "unclaimed").mkdir()  # a directory no run claimed: never preferred
     other, again = session(tmp_path, "other"), session(tmp_path, "again")
     assert status(tmp_path, "b", "a")["checkouts"] == [
-        {"name": "slot-1", "source": "a", "size": 0, "warmth": agent.OTHER, "commit": None, "built": False,
+        {"name": "slot-1", "source": "a", "size": 0, "warmth": agent.OTHER, "same_tree": False, "commit": None, "built": False,
          "shared": False},
-        {"name": "slot-0", "source": "a", "size": 0, "warmth": agent.SAME, "commit": None, "built": False,
+        {"name": "slot-0", "source": "a", "size": 0, "warmth": agent.SAME, "same_tree": False, "commit": None, "built": False,
          "shared": False},
     ]
     assert claim(other, "b") == "slot-1"  # the most recently used: no free one was built from b

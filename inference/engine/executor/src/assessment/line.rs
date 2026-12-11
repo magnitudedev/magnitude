@@ -339,7 +339,7 @@ impl Shape {
             * (ROW_VALUES[1] * 4);
         let (lanes, steps) = match executor.backend() {
             BackendName::Cpu => (1 << 10, [1 << 18, 1 << 18, 1 << 18, 1 << 21]),
-            BackendName::Metal | BackendName::Cuda | BackendName::Vulkan => {
+            BackendName::Metal | BackendName::Cuda | BackendName::Vulkan | BackendName::Hip => {
                 (1 << 20, [1 << 12, 1 << 12, 1 << 12, 1 << 14])
             }
         };

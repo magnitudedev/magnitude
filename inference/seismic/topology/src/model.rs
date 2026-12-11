@@ -176,6 +176,7 @@ pub enum ReportedBy {
     /// The filesystem's space available to this process (`statvfs`
     /// available blocks, `GetDiskFreeSpaceExW` free to the caller).
     FilesystemAvailable,
+    HipTotalMemory,
 }
 
 /// A device's reported cache size and whether it is the full last-level cache

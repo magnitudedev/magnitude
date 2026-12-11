@@ -15,6 +15,7 @@ members = [
   "engine/families/common",
   "engine/cost-model",
   "engine/executor",
+  "engine/executor/hip",
   "engine/source-identity",
   "engine/kernels-bundle",
   "engine/kernels-contracts",
@@ -61,6 +62,7 @@ members = [
   "seismic/backends/cpu",
   "seismic/backends/cuda",
   "seismic/backends/vulkan",
+  "seismic/backends/hip",
   "seismic/cli",
   "seismic/compiler",
   "seismic/memory",
@@ -158,6 +160,7 @@ magnitude-kernels-cpu = { path = "engine/kernels-cpu" }
 seismic-metal = { path = "seismic/backends/metal" }
 seismic-cpu = { path = "seismic/backends/cpu" }
 seismic-cuda = { path = "seismic/backends/cuda" }
+seismic-hip = { path = "seismic/backends/hip" }
 seismic-vulkan = { path = "seismic/backends/vulkan" }
 seismic-compiler = { path = "seismic/compiler" }
 seismic-memory = { path = "seismic/memory" }

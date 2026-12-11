@@ -1561,7 +1561,7 @@ pub(crate) mod tests {
             let (definition, manifest) = selected(false, true);
             definition.validate().unwrap();
             let limits = limits();
-            for backend in BackendName::ALL {
+            for backend in BackendName::GRAPH_BACKENDS {
                 let codec = KvCodec::Dense;
                 let load = ModelLoadPlan::derive(
                     &manifest,
@@ -1713,7 +1713,7 @@ pub(crate) mod tests {
         fn absorbed_latent_attention_plans_and_certifies() {
             let (definition, manifest) = absorbed();
             let limits = limits();
-            for backend in BackendName::ALL {
+            for backend in BackendName::GRAPH_BACKENDS {
                 let codec = KvCodec::Dense;
                 let load = ModelLoadPlan::derive(
                     &manifest,
@@ -1819,7 +1819,7 @@ pub(crate) mod tests {
             manifest.target.files[0].size = offset;
 
             let limits = limits();
-            for backend in BackendName::ALL {
+            for backend in BackendName::GRAPH_BACKENDS {
                 let codec = KvCodec::Dense;
                 let load = ModelLoadPlan::derive(
                     &manifest,
@@ -1909,7 +1909,7 @@ pub(crate) mod tests {
         fn stored_key_history_plans_one_plane_and_certifies_where_natives_read_it() {
             let (definition, manifest) = stored_key_window();
             let limits = limits();
-            for backend in BackendName::ALL {
+            for backend in BackendName::GRAPH_BACKENDS {
                 let codec = KvCodec::Dense;
                 let load = ModelLoadPlan::derive(
                     &manifest,

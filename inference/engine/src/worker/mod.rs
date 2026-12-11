@@ -15,6 +15,8 @@
 mod binding;
 mod client;
 mod execution;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod hip;
 pub mod measure;
 mod preparation;
 pub mod protocol;
@@ -591,6 +593,10 @@ fn load(
         let catalog = Rc::new(
             seismic::Devices::discover(&[]).map_err(|error| internal(error.to_string()))?,
         );
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        if let Some(info) = manifest.hip_executor(&catalog).map_err(internal)? {
+            return Ok(hip::load(&manifest, &package, &catalog.topology(), info, Arc::new(wakes))?);
+        }
         let selected_single = match &manifest.device_selection {
             crate::options::DeviceSelection::Single(_) => None,
             crate::options::DeviceSelection::Mesh(_)

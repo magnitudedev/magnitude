@@ -37,6 +37,7 @@ impl DeviceHostStagedEndpoint {
                 Some(ord) => format!("cuda:{ord}"),
                 None => format!("cuda:{:?}", exec.id()),
             },
+            BackendName::Hip => exec.selector().to_string(),
             BackendName::Vulkan => format!("vulkan:{:?}", exec.id()),
             BackendName::Metal => format!("metal:{:?}", exec.id()),
             BackendName::Cpu => format!("cpu:rank{rank}"),

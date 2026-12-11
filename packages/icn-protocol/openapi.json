@@ -5042,7 +5042,8 @@
           "cpu",
           "metal",
           "cuda",
-          "vulkan"
+          "vulkan",
+          "hip"
         ]
       },
       "ExploreDrafter": {
@@ -5909,6 +5910,7 @@
           "metal_recommended_working_set",
           "metal_working_set_unallocated",
           "cuda_total_memory",
+          "hip_total_memory",
           "cuda_usable_memory",
           "cuda_free",
           "vulkan_heap",

@@ -15,7 +15,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Callable, List, Optional, TypeVar
 
-from .probes import number, windows_memory_status
+from .probes import amdgpu_devices, number, windows_memory_status
 
 T = TypeVar("T")
 
@@ -180,6 +180,16 @@ def _nvidia_gpus() -> List[Gpu]:
     return gpus
 
 
+def _amdgpu_gpus(sysfs: Path = Path("/sys/class")) -> List[Gpu]:
+    gpus = []
+    for device in amdgpu_devices(sysfs):
+        product = device / "product_name"
+        name = product.read_text().strip() if product.is_file() else f"AMD GPU at {device.name}"
+        capacity = device / "mem_info_vram_total"
+        gpus.append(Gpu(name, None, int(capacity.read_text()) if capacity.is_file() else None))
+    return gpus
+
+
 def capture(alias: Optional[str]) -> HostFacts:
     errors: List[str] = []
 
@@ -206,7 +216,11 @@ def capture(alias: Optional[str]) -> HostFacts:
         chip = attempt("chip", _cpuinfo_model)
         physical = attempt("cpu_cores_physical", _linux_physical_cores)
         memory = attempt("memory_bytes", _linux_memory)
-        gpus = attempt("gpus", _nvidia_gpus)
+        nvidia = attempt("nvidia_gpus", _nvidia_gpus)
+        amd = attempt("amdgpu_gpus", _amdgpu_gpus)
+        gpus = (nvidia or []) + (amd or [])
+        if not gpus and (nvidia is None or amd is None):
+            gpus = None
     elif sys.platform == "win32":
         version = platform.version()
         model = None

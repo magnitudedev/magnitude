@@ -1139,7 +1139,13 @@ export const ErrorResponse = S.Struct({
 export type ErrorResponse = S.Schema.Type<typeof ErrorResponse>
 export type ErrorResponseEncoded = S.Schema.Encoded<typeof ErrorResponse>
 
-export const ExecutionBackend = S.Union(S.Literal("cpu"), S.Literal("metal"), S.Literal("cuda"), S.Literal("vulkan"))
+export const ExecutionBackend = S.Union(
+  S.Literal("cpu"),
+  S.Literal("metal"),
+  S.Literal("cuda"),
+  S.Literal("vulkan"),
+  S.Literal("hip"),
+)
 export type ExecutionBackend = S.Schema.Type<typeof ExecutionBackend>
 export type ExecutionBackendEncoded = S.Schema.Encoded<typeof ExecutionBackend>
 
@@ -1515,6 +1521,7 @@ export const HardwareReportedBy = S.Union(
   S.Literal("metal_recommended_working_set"),
   S.Literal("metal_working_set_unallocated"),
   S.Literal("cuda_total_memory"),
+  S.Literal("hip_total_memory"),
   S.Literal("cuda_usable_memory"),
   S.Literal("cuda_free"),
   S.Literal("vulkan_heap"),

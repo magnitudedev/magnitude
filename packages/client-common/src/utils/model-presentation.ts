@@ -22,6 +22,7 @@ export const formatLocalInferenceBackend = (backend: LocalInferenceBackend): str
     case "cpu": return "CPU"
     case "metal": return "Metal"
     case "cuda": return "CUDA"
+    case "hip": return "HIP"
     case "vulkan": return "Vulkan"
   }
 }

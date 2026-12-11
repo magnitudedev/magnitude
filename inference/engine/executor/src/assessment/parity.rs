@@ -169,6 +169,7 @@ fn main_charge(base: &AssessmentMemoryCharge, backend: BackendName) -> Assessmen
     assert_eq!(demand.host, 0, "a resident load holds weights in host storage: {demand:?}");
     let weights = demand.checked_bytes().unwrap();
     let recorded_graph_bytes = match backend {
+        seismic::BackendName::Hip => unreachable!("HIP has its own decoder kernel tests"),
         BackendName::Cuda | BackendName::Vulkan => 192 << 20,
         BackendName::Metal | BackendName::Cpu => 0,
     };

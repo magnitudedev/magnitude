@@ -381,6 +381,7 @@ fn read_asset(
             library: Vec::new(),
         },
         BackendName::Metal => expand_includes(&asset, "h", roots, native_library)?,
+        BackendName::Hip => expand_includes(&asset, "h", roots, native_library)?,
         BackendName::Cuda => expand_includes(&asset, "cuh", roots, native_library)?,
         BackendName::Vulkan => expand_includes(&asset, "glsl", roots, native_library)?,
     };

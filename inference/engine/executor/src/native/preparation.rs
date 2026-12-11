@@ -6155,7 +6155,7 @@ mod tests {
                 head: true,
                 vision: false,
             };
-            for backend in BackendName::ALL {
+            for backend in BackendName::GRAPH_BACKENDS {
                 let layout = resident_layout(crate::ExecutionPath::Native, backend);
                 let load = ModelLoadPlan::derive(
                     &manifest,

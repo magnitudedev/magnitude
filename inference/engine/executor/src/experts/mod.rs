@@ -76,6 +76,8 @@ mod map;
 mod mirror;
 pub(crate) mod pool;
 mod records;
+mod record_map;
+pub use record_map::ExpertRecordMap;
 mod reuse;
 mod site;
 mod source;

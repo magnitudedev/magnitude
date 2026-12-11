@@ -28,16 +28,12 @@ fn backend_variant(backend: BackendName) -> &'static str {
         BackendName::Metal => "Metal",
         BackendName::Cuda => "Cuda",
         BackendName::Vulkan => "Vulkan",
+        BackendName::Hip => "Hip",
     }
 }
 
 fn backend_slug(backend: BackendName) -> &'static str {
-    match backend {
-        BackendName::Cpu => "cpu",
-        BackendName::Metal => "metal",
-        BackendName::Cuda => "cuda",
-        BackendName::Vulkan => "vulkan",
-    }
+    backend.as_str()
 }
 
 fn row_part_variant(part: RowPart) -> &'static str {

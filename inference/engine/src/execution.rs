@@ -2513,6 +2513,7 @@ pub(crate) fn search(
     package: &Package,
     progress: Rc<dyn Fn(LoadProgress)>,
 ) -> Result<(), LoadError> {
+    if manifest.hip_executor(&catalog).map_err(internal)?.is_some() { return Ok(()); }
     let _search = OpenChange::begin(Ledgers::process().changes());
     let _planning = seismic::PlanningSession::begin();
     let Some(target_selected) = resolve_search_target(&catalog, manifest, package)? else {
@@ -4476,6 +4477,7 @@ fn volume_request(
 /// the job before it times a load, so the load finds what a served load
 /// finds once its job has run. Nothing to do without a kernel cache.
 pub fn request_load_points(catalog: &Rc<Devices>, manifest: &ExecutionManifest, package: &Package) -> Result<(), LoadError> {
+    if manifest.hip_executor(catalog).map_err(internal)?.is_some() { return Ok(()); }
     let Some(root) = &manifest.kernel_cache else {
         return Ok(());
     };
@@ -4599,6 +4601,7 @@ impl ExecutionManifest {
     /// a load asks before it waits for them without the device. Opens no device and measures
     /// nothing.
     pub fn request_prices(&self, catalog: &Devices) -> Result<(), String> {
+        if self.hip_executor(catalog)?.is_some() { return Ok(()); }
         let root = self
             .kernel_cache
             .as_deref()

@@ -90,7 +90,7 @@ pub fn constants(backend: BackendName) -> &'static [(&'static str, u64)] {
             ("MAX_UNITS", crate::cpu::CPU_MAX_UNITS),
         ],
         BackendName::Vulkan => &[("FLOOR_SHARED_BYTES", crate::device::VULKAN_FLOOR_SHARED_BYTES)],
-        BackendName::Cuda | BackendName::Metal => &[],
+        BackendName::Cuda | BackendName::Metal | BackendName::Hip => &[],
     }
 }
 
@@ -101,6 +101,7 @@ pub const fn names(backend: BackendName) -> &'static [&'static str] {
         BackendName::Metal => &METAL_FORMS,
         BackendName::Cpu => &CPU_FORMS,
         BackendName::Vulkan => &VULKAN_FORMS,
+        BackendName::Hip => &[],
     }
 }
 
@@ -120,6 +121,7 @@ fn values(backend: BackendName, id: RepresentationId) -> Option<&'static [u32]> 
         BackendName::Metal => &METAL,
         BackendName::Cpu => &CPU,
         BackendName::Vulkan => &VULKAN,
+        BackendName::Hip => return None,
     };
     table.get_or_init(|| {
         let representations = registry::representations();
@@ -149,7 +151,7 @@ fn admitted(backend: BackendName, id: RepresentationId) -> Option<Vec<u32>> {
     Some(match backend {
         BackendName::Cuda => cuda_forms(rows, &weight, info.operands).to_vec(),
         BackendName::Metal => metal_forms(&weight, info.operands).to_vec(),
-        BackendName::Cpu | BackendName::Vulkan => Vec::new(),
+        BackendName::Cpu | BackendName::Vulkan | BackendName::Hip => Vec::new(),
     })
 }
 
@@ -860,7 +862,7 @@ mod tests {
             Some(match backend {
                 BackendName::Cuda => cuda_forms(rows, &weight, info.operands).to_vec(),
                 BackendName::Metal => metal_forms(&weight, info.operands).to_vec(),
-                BackendName::Cpu | BackendName::Vulkan => Vec::new(),
+                BackendName::Cpu | BackendName::Vulkan | BackendName::Hip => Vec::new(),
             })
         }
 

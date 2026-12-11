@@ -314,6 +314,9 @@ pub struct ResolvedModelPolicy {
     pub method: ResolvedMethod,
     #[serde(with = "KvCodecEncoding")]
     pub kv_codec: KvCodec,
+    /// The selected executor may choose its native dense history for an automatic codec.
+    #[serde(default)]
+    pub kv_codec_automatic: bool,
     pub lookahead: bool,
     pub exported_logits_rows: usize,
     /// The caller's profile, checked before device opening.
@@ -523,6 +526,7 @@ impl ModelPolicy {
                 self.draft_policy
             },
             method,
+            kv_codec_automatic: self.kv_codec.is_none(),
             kv_codec: magnitude_state::kv_codec_policy(&definition.decoder, self.kv_codec)?,
             // A per-layer entry gathers host-table rows by host tokens, so
             // its steps cannot chain on device-selected tokens.
@@ -1822,6 +1826,7 @@ pub(crate) mod tests {
             })),
             method: ResolvedMethod::DFlash { proposals: 15 },
             kv_codec: KvCodec::Dense,
+            kv_codec_automatic: false,
             lookahead: false,
             exported_logits_rows: 1,
             numerical_profile: None,

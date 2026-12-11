@@ -313,6 +313,7 @@ impl Form {
         let dense = Float::dense(weight);
         let staged = |to: Float| Staging::weight(weight, to);
         match backend {
+            seismic::BackendName::Hip => unreachable!("HIP has its own decoder kernel tests"),
             BackendName::Cpu => Form::F32,
             BackendName::Metal if rows <= gemv_rows(backend) => Form::F32,
             BackendName::Metal => Form {
@@ -479,6 +480,7 @@ impl Library {
     pub fn of(backend: BackendName) -> Library {
         let (u, ulp) = (Float::F32.unit(), 2.0 * Float::F32.unit());
         match backend {
+            seismic::BackendName::Hip => unreachable!("HIP has its own decoder kernel tests"),
             BackendName::Cpu => Library {
                 divide: u,
                 rsqrt: (1.0 + u) / (1.0 - u) - 1.0,

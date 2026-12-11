@@ -930,6 +930,7 @@ fn render(setup: &AssessmentSetup, assessment: &ModelAssessment) -> Value {
         use magnitude_executor::assessment::{ColdSource, FileOnly};
         match cold {
             ColdSource::HostTier { slots, cache_bytes } => json!({ "hostRam": { "slots": slots, "cacheBytes": cache_bytes } }),
+            ColdSource::File(FileOnly::OnDemand) => json!({ "file": "on-demand reads" }),
             ColdSource::File(FileOnly::Unified) => json!({ "file": "unified memory" }),
             ColdSource::File(FileOnly::NoHostRoom) => json!({ "file": "host memory admits no tier slot" }),
         }

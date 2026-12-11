@@ -485,7 +485,7 @@ fn admit_lane_roundings(binding: AttentionBinding, backend: seismic::BackendName
     use seismic::BackendName;
     match backend {
         BackendName::Metal | BackendName::Cuda => {}
-        BackendName::Cpu | BackendName::Vulkan => return Ok(()),
+        BackendName::Cpu | BackendName::Vulkan | BackendName::Hip => return Ok(()),
     }
     let width = binding.shape.widths.width;
     let pooled = match binding.picked {

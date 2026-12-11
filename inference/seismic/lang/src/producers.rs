@@ -331,6 +331,7 @@ pub fn declaration(form: Form) -> &'static Declaration {
         BackendName::Cuda => &CUDA,
         BackendName::Vulkan => &VULKAN,
         BackendName::Cpu => &CPU,
+        BackendName::Hip => unreachable!("the HIP packet layout declares no packed-row forms"),
     };
     table
         .get(&form)

@@ -1,0 +1,22 @@
+[package]
+name = "magnitude-executor-hip"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dependencies]
+seismic-hip.workspace = true
+magnitude-executor = { path = ".." }
+magnitude-family-qwen4exp = { path = "../../families/qwen4exp" }
+magnitude-ggml = { path = "../../../ggml" }
+magnitude-family-lfm2 = { path = "../../families/lfm2" }
+
+[dependencies]
+magnitude-artifacts = { path = "../../artifacts" }
+magnitude-family-contracts = { path = "../../families/contracts" }
+
+[lints]
+workspace = true
+
+[build-dependencies]
+magnitude-ggml = { path = "../../../ggml" }

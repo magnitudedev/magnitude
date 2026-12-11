@@ -165,11 +165,11 @@ impl ServingDevice {
     /// preview, and worker loading.
     pub fn device_selection(&self) -> DeviceSelection {
         if self.active.len() <= 1 {
-            DeviceSelection::Single(DeviceRequest::Selector(self.primary))
+            DeviceSelection::Single(if self.mode == DeviceSelectionMode::Automatic && matches!(self.primary.backend(), seismic::BackendName::Cpu | seismic::BackendName::Vulkan) { DeviceRequest::Automatic } else { self.request() })
         } else {
             match self.mode {
                 DeviceSelectionMode::Automatic => DeviceSelection::AutoMesh {
-                    backend: Some(self.primary.backend()),
+                    backend: (self.primary.backend() != seismic::BackendName::Vulkan).then_some(self.primary.backend()),
                 },
                 DeviceSelectionMode::Custom => DeviceSelection::Mesh(self.active.clone()),
             }

@@ -211,10 +211,7 @@ pub(super) struct BankRecords {
     /// Per group, its records.
     groups: Vec<Records>,
     /// Per layer, its group and the record holding each expert.
-    layers: Vec<(usize, Vec<Option<usize>>)>,
-    /// Per layer, exact count of experts currently held (`O(1)` `held_count`),
-    /// maintained exclusively by [`Self::hold`] and [`Self::unhold`].
-    layer_held: Box<[usize]>,
+    layers: super::ExpertRecordMap,
     /// Experts unheld since the last [`Self::take_evicted`] drain (`None` when
     /// more than [`MAX_EVICTED_LOG`] accumulated and the caller must scan).
     evicted_log: Option<Vec<Staged>>,
@@ -298,8 +295,7 @@ impl BankRecords {
         let pool = super::pool::BankPool::with_uniform_counts(records, 0);
         Self {
             groups,
-            layers: layers.iter().map(|&(group, experts)| (group, vec![None; experts])).collect(),
-            layer_held: vec![0; layers.len()].into_boxed_slice(),
+            layers: super::ExpertRecordMap::new(layers.iter().copied()),
             evicted_log: Some(Vec::new()),
             placing: HashSet::new(),
             promoting: Vec::new(),
@@ -320,7 +316,7 @@ impl BankRecords {
 
     /// Set the last visit layer in execution order for each physical stack.
     pub fn with_last_visits(mut self, last_visits: Vec<usize>) -> Self {
-        assert_eq!(last_visits.len(), self.layers.len(), "each physical stack has its last visit");
+        assert_eq!(last_visits.len(), self.layers.layers(), "each physical stack has its last visit");
         self.last_visits = last_visits;
         self
     }
@@ -358,16 +354,16 @@ impl BankRecords {
     }
 
     pub fn layers(&self) -> usize {
-        self.layers.len()
+        self.layers.layers()
     }
 
     pub fn experts(&self, layer: usize) -> usize {
-        self.layers[layer].1.len()
+        self.layers.experts(layer)
     }
 
     /// `layer`'s group.
     pub fn group(&self, layer: usize) -> usize {
-        self.layers[layer].0
+        self.layers.group(layer)
     }
 
     /// The count of changes to what any layer holds: equal counts, equal
@@ -378,12 +374,12 @@ impl BankRecords {
 
     /// The record holding `layer`'s `expert`.
     pub fn held(&self, layer: usize, expert: usize) -> Option<usize> {
-        self.layers[layer].1[expert]
+        self.layers.held(layer, expert)
     }
 
     /// Number of experts currently held in `layer` (`O(1)`).
     pub fn held_count(&self, layer: usize) -> usize {
-        self.layer_held[layer]
+        self.layers.count(layer)
     }
 
     /// Drain the experts unheld since the last drain; returns `None` if the
@@ -474,7 +470,7 @@ impl BankRecords {
     /// mapped into a lent record.
     pub fn resolve(&self, layer: usize, expert: usize, step: Step) -> Option<BankRecord> {
         let record = self.view(layer).resolve(expert, step)?;
-        let group = self.layers[layer].0;
+        let group = self.layers.group(layer);
         if let Record::Lent { from } = self.groups[group].contents[record] {
             assert!(step < from, "step {step} resolves expert {expert} of layer {layer} in record {record}, lent from step {from}");
         }
@@ -687,8 +683,8 @@ impl BankRecords {
             "record {record} of group {group} is not a DemandLanding ({:?})",
             self.groups[group].contents[record]
         );
-        assert_eq!(self.layers[staged.0].0, group, "demand landing layer {} belongs to group {}, not {group}", staged.0, self.layers[staged.0].0);
-        if self.layers[staged.0].1[staged.1].is_some() || self.placing.contains(&staged) {
+        assert_eq!(self.layers.group(staged.0), group, "demand landing layer {} belongs to group {}, not {group}", staged.0, self.layers.group(staged.0));
+        if self.layers.held(staged.0, staged.1).is_some() || self.placing.contains(&staged) {
             return false;
         }
         self.hold(staged, record);
@@ -744,12 +740,9 @@ impl BankRecords {
 
     /// `staged` held in `record` of its group from now.
     fn hold(&mut self, staged: Staged, record: usize) {
-        let held = &mut self.layers[staged.0].1[staged.1];
-        assert!(held.is_none(), "expert {staged:?} is held already, in record {held:?}");
-        *held = Some(record);
-        self.layer_held[staged.0] += 1;
+        self.layers.hold(staged.0, staged.1, record);
         self.holdings += 1;
-        self.set(self.layers[staged.0].0, record, Record::Held(staged));
+        self.set(self.layers.group(staged.0), record, Record::Held(staged));
     }
 
     /// The expert held record `record` of `group` holds leaves the bank
@@ -761,8 +754,7 @@ impl BankRecords {
             panic!("record {record} of group {group} is left from {:?}", self.groups[group].contents[record]);
         };
         assert_eq!(exit.staged(), staged, "record {record} of group {group} is left by another expert's exit");
-        self.layers[staged.0].1[staged.1] = None;
-        self.layer_held[staged.0] -= 1;
+        self.layers.unhold(staged.0, staged.1);
         if let Some(log) = &mut self.evicted_log {
             if log.len() < MAX_EVICTED_LOG {
                 log.push(staged);
@@ -794,10 +786,10 @@ impl BankRecords {
     /// Hold every expert of every layer at `home(layer) + expert` (a bank
     /// imported whole, before any step), mapped for every step.
     pub fn hold_homes(&mut self, home: impl Fn(usize) -> usize) {
-        for layer in 0..self.layers.len() {
-            for expert in 0..self.layers[layer].1.len() {
+        for layer in 0..self.layers.layers() {
+            for expert in 0..self.layers.experts(layer) {
                 let record = home(layer) + expert;
-                assert_eq!(self.groups[self.layers[layer].0].contents[record], Record::Free, "a home of a whole bank is free");
+                assert_eq!(self.groups[self.layers.group(layer)].contents[record], Record::Free, "a home of a whole bank is free");
                 self.hold((layer, expert), record);
                 self.map((layer, expert), record, MapStep::EVERY);
             }
@@ -818,8 +810,7 @@ impl BankRecords {
                 Record::Held(staged),
                 "rehome source {old_record} of group {group} does not hold {staged:?}"
             );
-            self.layers[staged.0].1[staged.1] = None;
-            self.layer_held[staged.0] -= 1;
+            self.layers.unhold(staged.0, staged.1);
             self.set(group, old_record, Record::Free);
         }
         for &(staged, _, new_record) in moved {
@@ -836,7 +827,7 @@ impl BankRecords {
     /// Hold a single newly populated expert directly at its free home `record`
     /// (at idle boundary, mapped for every step).
     pub fn hold_at_home(&mut self, staged: Staged, record: usize) {
-        let group = self.layers[staged.0].0;
+        let group = self.layers.group(staged.0);
         assert_eq!(
             self.groups[group].contents[record],
             Record::Free,
@@ -1418,8 +1409,8 @@ impl BankRecords {
     pub fn fill(&mut self, point: Point, scratch_group: ScratchGroup, staged: Staged, BankRecord(record): BankRecord, exit: Option<Exit>) -> Option<Staged> {
         assert_eq!(point.group, scratch_group.first(), "a seed at {point:?} of the scratch group from step {}", scratch_group.first());
         let record = record as usize;
-        let group = self.layers[staged.0].0;
-        assert!(self.layers[staged.0].1[staged.1].is_none(), "seeded expert {staged:?} is held");
+        let group = self.layers.group(staged.0);
+        assert!(self.layers.held(staged.0, staged.1).is_none(), "seeded expert {staged:?} is held");
         if self.maps().is_some() {
             let view = self.view(staged.0);
             assert!(

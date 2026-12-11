@@ -31,6 +31,9 @@ libc.workspace = true
 [target.'cfg(not(target_os = "macos"))'.dependencies]
 seismic-vulkan.workspace = true
 
+[target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dependencies]
+seismic-hip.workspace = true
+
 [features]
 # Host samples recorded on real machines (`fixtures`), for other crates'
 # tests.

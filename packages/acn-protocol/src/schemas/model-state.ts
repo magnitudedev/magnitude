@@ -66,7 +66,7 @@ export const LocalInferenceDeviceIdSchema = Schema.String.pipe(
 )
 export type LocalInferenceDeviceId = typeof LocalInferenceDeviceIdSchema.Type
 
-export const LocalInferenceBackendSchema = Schema.Literal("cpu", "metal", "cuda", "vulkan")
+export const LocalInferenceBackendSchema = Schema.Literal("cpu", "metal", "cuda", "vulkan", "hip")
 export type LocalInferenceBackend = typeof LocalInferenceBackendSchema.Type
 
 export const GpuInterconnectSchema = Schema.Literal("nvlink", "pcie_p2p", "pcie")

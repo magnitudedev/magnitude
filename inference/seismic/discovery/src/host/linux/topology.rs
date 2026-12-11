@@ -163,8 +163,8 @@ pub(crate) fn pin(cpus: &[usize]) -> Result<(), String> {
 /// # Panics
 /// Where the `numa_node` present names no node.
 pub(crate) fn device_node(sys: &impl Sys, location: PciLocation) -> HostNode {
-    let PciLocation { domain, bus, device } = location;
-    let path = format!("/sys/bus/pci/devices/{domain:04x}:{bus:02x}:{device:02x}.0/numa_node");
+    let PciLocation { domain, bus, device, function } = location;
+    let path = format!("/sys/bus/pci/devices/{domain:04x}:{bus:02x}:{device:02x}.{function:x}/numa_node");
     resolve(
         &[((), &|| {
             let text = sys.text(Path::new(&path))?;
@@ -185,8 +185,8 @@ pub(crate) fn device_node(sys: &impl Sys, location: PciLocation) -> HostNode {
 /// matched cleanly, and returns `None` on non-`amdgpu` drivers (Intel
 /// `i915`/`xe`, NVIDIA, software) or when sysfs is unavailable.
 pub(crate) fn device_drm_memory(sys: &impl Sys, location: PciLocation) -> Option<DrmMemory> {
-    let PciLocation { domain, bus, device } = location;
-    for function in 0..8u8 {
+    let PciLocation { domain, bus, device, function } = location;
+    for function in std::iter::once(function).chain((0..8).filter(|other| *other != function)) {
         let base = format!("/sys/bus/pci/devices/{domain:04x}:{bus:02x}:{device:02x}.{function}");
         let vram_path = format!("{base}/mem_info_vram_total");
         let gtt_path = format!("{base}/mem_info_gtt_total");
@@ -441,6 +441,7 @@ mod tests {
             domain: 0,
             bus,
             device: 0,
+            function: 0,
         };
         sys.file("/sys/bus/pci/devices/0000:41:00.0/numa_node", "1\n");
         sys.file("/sys/bus/pci/devices/0000:42:00.0/numa_node", "-1\n");
@@ -475,6 +476,7 @@ mod tests {
             domain: 0,
             bus,
             device: 0,
+            function: 0,
         };
         // Standard amdgpu APU on function 0 (512 MiB BIOS carve-out + 15.75 GiB GTT).
         sys.file("/sys/bus/pci/devices/0000:c6:00.0/mem_info_vram_total", "536870912\n");

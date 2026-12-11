@@ -14,7 +14,7 @@ from magnitude_bench.models import catalog_reference
 from . import templates
 from .sources import WORKTREE, SourceUnavailable, checkout, commit
 
-BACKENDS = ("metal", "cuda", "vulkan", "cpu")
+BACKENDS = ("metal", "cuda", "hip", "vulkan", "cpu")
 _DURATION = re.compile(r"^(?:(\d+)h)?(?:(\d+)m)?(?:(\d+(?:\.\d+)?)s?)?$")
 
 

@@ -5,7 +5,10 @@ use std::process::Command;
 
 #[test]
 fn magnitude_inference_serves_seismic_probe_before_cli_parsing() {
-    let output = Command::new(env!("CARGO_BIN_EXE_magnitude-inference"))
+    let binary = option_env!("CARGO_BIN_EXE_magnitude-inference").map(std::ffi::OsString::from)
+        .or_else(|| std::env::var_os("CARGO_BIN_EXE_magnitude-inference"))
+        .expect("cargo provides the magnitude-inference binary for integration tests");
+    let output = Command::new(binary)
         .args([seismic::PROBE_COMMAND, "unsupported-backend", "dev", "probe"])
         .output()
         .expect("spawn magnitude-inference as a probe process");

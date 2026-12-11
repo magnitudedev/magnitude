@@ -44,6 +44,7 @@ pub struct Reports {
     pub cpu: CpuReport,
     pub metal: Vec<MetalReport>,
     pub cuda: Vec<CudaReport>,
+    pub hip: Vec<HipReport>,
     pub vulkan: Vec<VulkanReport>,
     /// The OS's display adapters (DXGI); empty where the OS has no adapter
     /// interface.
@@ -169,6 +170,18 @@ pub enum CudaMemory {
 }
 
 #[derive(Debug)]
+pub struct HipReport {
+    pub uuid: [u8; 16],
+    pub physical_uuid: [u8; 16],
+    pub name: String,
+    pub target: String,
+    pub total: u64,
+    pub admission: Result<(), String>,
+    pub host_node: HostNode,
+    pub integrated: bool,
+}
+
+#[derive(Debug)]
 pub struct VulkanReport {
     pub uuid: [u8; 16],
     /// Its device type, which describes it.
@@ -268,6 +281,7 @@ fn stated_memory(reports: &Reports, uuid: [u8; 16]) -> Vec<bool> {
         .iter()
         .filter(|cuda| cuda.uuid == uuid)
         .map(|cuda| matches!(cuda.memory, CudaMemory::Host))
+        .chain(reports.hip.iter().filter(|h| h.physical_uuid == uuid).map(|h| h.integrated))
         .chain(
             reports
                 .vulkan
@@ -317,6 +331,7 @@ fn device_host_node(reports: &Reports, uuid: [u8; 16]) -> HostNode {
         .iter()
         .filter(|cuda| cuda.uuid == uuid)
         .map(|cuda| cuda.host_node)
+        .chain(reports.hip.iter().filter(|h| h.physical_uuid == uuid).map(|h| h.host_node))
         .chain(
             reports
                 .vulkan
@@ -385,7 +400,7 @@ pub fn build(revision: Revision, reports: &Reports) -> DeviceTopology {
             HostNode::Any,
         );
     }
-    for uuid in reports.cuda.iter().map(|cuda| cuda.uuid).chain(
+    for uuid in reports.cuda.iter().map(|cuda| cuda.uuid).chain(reports.hip.iter().map(|h| h.physical_uuid)).chain(
         reports
             .vulkan
             .iter()
@@ -405,6 +420,11 @@ pub fn build(revision: Revision, reports: &Reports) -> DeviceTopology {
     // report is the store's capacity; a device whose memory is the host's
     // has the dedicated memory the OS reports for its adapter.
     let mut own: Vec<(PhysicalIdentity, Reported<u64>)> = Vec::new();
+    for hip in &reports.hip {
+        if device_memory(reports, hip.physical_uuid) == DeviceMemory::Own {
+            own.push((PhysicalIdentity::Uuid(hip.physical_uuid), Reported::new(hip.total, ReportedBy::HipTotalMemory)));
+        }
+    }
     for metal in reports.metal.iter().filter(|metal| !metal.unified) {
         own.push((
             PhysicalIdentity::Registry(metal.registry_id),
@@ -580,6 +600,42 @@ pub fn build(revision: Revision, reports: &Reports) -> DeviceTopology {
         place_kinds(&mut executor, &metal.kinds, &placements, |executor, kind| {
             executor.kind(kind, &paths.along(kind))
         });
+    }
+
+    // HIP and Vulkan can expose separate executors backed by one physical store.
+    for hip in &reports.hip {
+        let memory = device_memory(reports, hip.physical_uuid);
+        let physical = builder.device(&PhysicalIdentity::Uuid(hip.physical_uuid));
+        let own = own_memory(&builder, physical);
+        let mut admission = hip.admission.clone();
+        if memory != DeviceMemory::Own {
+            admission = Err("HIP requires dedicated GPU memory".into());
+        }
+        let available = admission.is_ok();
+        let mut executor = builder.executor(ExecutorReport {
+            physical, selector: ExecutorSelector::Hip { uuid: hip.uuid },
+            kind: if hip.integrated { ExecutorKind::IntegratedGpu } else { ExecutorKind::DiscreteGpu },
+            name: hip.name.clone(), availability: availability(admission), driver: hip.target.clone(),
+            limits: Limits {
+                max_allocation: AllocationLimit::Device { bytes: hip.total, by: ReportedBy::HipTotalMemory },
+                allocations: Ok(NativeAllocations { least: 0, granularity: 1, max_allocation: hip.total }),
+            },
+            tensor_operations: false, prefers_direct_prefill: false, has_side_queue: false,
+            wddm: false, properties: None,
+        });
+        if available {
+            let paths = KindPaths::Own {
+                device: executor.granted(own.expect("dedicated HIP store").0,
+                    Grant { bytes: Reported::new(hip.total, ReportedBy::HipTotalMemory), kind: GrantKind::DeviceOpened }, None),
+                host: executor.ungranted(host_ram),
+            };
+            let kinds = [
+                KindReport { id: 0, name: "HIP device memory".into(), reach: crate::Reach::Device, memory: KindMemory::DeviceMemory },
+                KindReport { id: 1, name: "HIP mapped host memory".into(), reach: crate::Reach::Mapped { reads: crate::HostReads::Cached }, memory: KindMemory::HostRam },
+            ];
+            let contracts = plan_placements(&kinds, false).expect("device and mapped host storage satisfy every contract");
+            place_kinds(&mut executor, &kinds, &contracts, |e, k| e.kind(k, &paths.along(k)));
+        }
     }
 
     // CUDA: a device whose memory is its own places device storage on it
@@ -1123,6 +1179,31 @@ mod tests {
     use super::*;
     use crate::kind::{HostReads, Reach};
     use crate::placement::WINDOW_BYTES;
+
+    #[test]
+    fn hip_and_vulkan_share_vram_but_keep_their_native_selectors() {
+        let mut reports = crate::fixtures::linux_host(32 << 30);
+        let (hip_uuid, vulkan_uuid) = ([0x71; 16], [0x52; 16]);
+        let total = 16 << 30;
+        reports.vulkan.push(crate::fixtures::vulkan(
+            vulkan_uuid, "Radeon", "RADV", false, &[(total, true), (8 << 30, false)],
+            &[&["DL", "HV|HC"]], total, None,
+        ));
+        reports.hip.push(HipReport {
+            uuid: hip_uuid, physical_uuid: vulkan_uuid, name: "Radeon".into(),
+            target: "gfx1201".into(), total, admission: Ok(()),
+            host_node: HostNode::Any, integrated: false,
+        });
+        let topology = crate::fixtures::topology(&reports);
+        let selector = ExecutorSelector::Hip { uuid: hip_uuid };
+        assert_eq!(selector.to_string().parse::<ExecutorSelector>().unwrap(), selector);
+        let hip = topology.resolve(selector).unwrap();
+        let vk = topology.resolve(ExecutorSelector::Vulkan { uuid: vulkan_uuid }).unwrap();
+        assert_eq!(hip.physical(), vk.physical());
+        let store = topology.first_store(hip, crate::Contract::DeviceOnly).unwrap();
+        assert_eq!(Some(store), topology.first_store(vk, crate::Contract::DeviceOnly));
+        assert_eq!(topology.store(store).unwrap().capacity().value, total);
+    }
 
     #[test]
     fn vulkan_window_only_device_is_unavailable_without_panicking() {

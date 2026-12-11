@@ -2,14 +2,14 @@
 
 - macOS: AppleSMC temperatures, thermal pressure level, CPU ticks, IOAccelerator utilization,
   VM statistics.
-- Linux: /sys/class/thermal zones, hwmon temperatures, nvidia-smi, /proc/stat, /proc/meminfo.
+- Linux: thermal zones, hwmon temperatures, amdgpu DRM counters, nvidia-smi, /proc/stat, /proc/meminfo.
 - Windows: nvidia-smi, system CPU times and memory status; other temperatures are reported
   unsupported.
 
 Utilization is measured since the previous reading (the first since the probe opened).
 Memory is used and total bytes: `system` (what processes hold: total less what is available
 without swapping on Linux and Windows, Activity Monitor's "Memory Used" on macOS) and each
-NVIDIA GPU's own memory (`gpuN`).
+NVIDIA GPU's own memory (`gpuN`) or AMD GPU's VRAM (`gpu:<PCI address>`).
 Sensor groups describe CPU/GPU associations, not documented core identities.
 """
 
@@ -302,8 +302,20 @@ def _millidegrees(path: Path) -> float:
     return int(path.read_text().strip()) / 1000.0
 
 
+def amdgpu_devices(sysfs: Path) -> List[Path]:
+    """One physical device per primary DRM node, excluding render nodes and connectors."""
+    devices = []
+    for card in sorted((sysfs / "drm").glob("card[0-9]*")):
+        if not re.fullmatch(r"card\d+", card.name):
+            continue
+        device = (card / "device").resolve()
+        if (device / "driver").resolve().name == "amdgpu":
+            devices.append(device)
+    return devices
+
+
 class LinuxProbe:
-    source = "Linux: /sys/class/thermal, hwmon, nvidia-smi, /proc/stat, /proc/meminfo"
+    source = "Linux: /sys/class/thermal, hwmon, amdgpu DRM, nvidia-smi, /proc/stat, /proc/meminfo"
     grouping = (
         "Names containing cpu/coretemp/k10temp/zenpower/x86_pkg/soc/package are CPU; "
         "gpu/amdgpu/nouveau/radeon and nvidia-smi are GPU; everything else is other. "
@@ -345,6 +357,21 @@ class LinuxProbe:
                 except (OSError, ValueError) as error:
                     errors[f"hwmon:{chip.name}:{channel}"] = _failure(error)
         _add_nvidia(sensors, groups, utilization, memory, errors)
+        for device in amdgpu_devices(self._sysfs):
+            key = f"gpu:{device.name}"
+            try:
+                utilization[key] = int((device / "gpu_busy_percent").read_text())
+            except FileNotFoundError:
+                # Some amdgpu devices expose only hwmon temperatures; those still govern the gate.
+                pass
+            except (OSError, ValueError) as error:
+                errors[f"utilization:{key}"] = _failure(error)
+            try:
+                used = int((device / "mem_info_vram_used").read_text())
+                total = int((device / "mem_info_vram_total").read_text())
+                memory[key] = _memory(used, total)
+            except (OSError, ValueError) as error:
+                errors[f"memory:{key}"] = _failure(error)
         try:
             utilization["cpu"] = self._cpu.percent()
         except (OSError, ValueError) as error:

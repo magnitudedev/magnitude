@@ -270,6 +270,7 @@ impl Functions {
     fn log(&self, v: f64) -> f64 {
         let ulp = 2.0 * U;
         match self.backend {
+            seismic::BackendName::Hip => unreachable!("HIP has its own decoder kernel tests"),
             BackendName::Cpu | BackendName::Cuda => ulp * v.ln(),
             BackendName::Metal => 4.0 * ulp * v.ln(),
             BackendName::Vulkan => 1.0 / 2_097_152.0,
