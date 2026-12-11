@@ -205,6 +205,15 @@ reasoning/content choice. `unopened_text_grammar` now decodes UTF-8 codepoints i
 so multi-byte delimiters (such as DeepSeek's `<｜DSML｜...>`) emit valid Unicode GBNF character
 classes.
 
+Patch 0044 preserves typed `media_marker` content parts for the Inkling 2 specialized handler in
+`common/chat.cpp` (`render_message_to_json` / `msg_to_json_preserving_media`) instead of flattening
+them into plain strings, and deletes the string-splitting fallback in `common/parsers/inkling2.cpp`
+that hijacked plain user text containing literal `<|content_image|><|unused_200054|><|end_message|>`
+into `{"type": "image"}` (#520). When typed `media_marker` parts carry custom out-of-band sentinels,
+`inkling2.cpp` masks literal image placeholders inside text/tool strings across template rendering,
+substitutes each template-emitted image placeholder with its sentinel in prompt order, and unmasks
+literal text verbatim.
+
 To refresh the extraction, use the provenance record and patch series in a maintainer workflow,
 then check in the resulting patched sources. Source preparation is deliberately not part of a
 consumer build.

@@ -11,8 +11,6 @@ use magnitude_family_contracts::{
 
 /// Image boundary markers in Inkling 2's chat template:
 /// `<|content_image|><|unused_200054|><|end_message|>`.
-/// `<|end_message|>` also closes ordinary text messages, so it is registered
-/// with `ImageMarkers::new_with_shared_end`.
 const IMAGE_MARKERS: [&str; 3] = ["<|content_image|>", "<|unused_200054|>", "<|end_message|>"];
 const IMAGE_PLACEHOLDER: &str = "<|content_image|><|unused_200054|><|end_message|>";
 
@@ -136,7 +134,7 @@ impl ModelFamily for Inkling2Family {
             return Ok(Box::new(TextInput::new(definition)));
         }
         let [start, row, end] = IMAGE_MARKERS;
-        let markers = ImageMarkers::new_with_shared_end(
+        let markers = ImageMarkers::new(
             markers.marker(start)?,
             markers.marker(row)?,
             markers.marker(end)?,

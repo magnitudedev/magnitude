@@ -6,24 +6,50 @@ use magnitude_artifacts::{
     InputLayout, PromptCoordinates, TokenId,
 };
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, error, fmt};
+use std::{collections::BTreeMap, error, fmt, ops::Range};
 
 /// Tokenized host input before a model family assigns numerical coordinates.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TokenPlan {
     tokens: Vec<TokenId>,
     layout: InputLayout,
+    /// Ordered, disjoint, non-empty token index ranges in `tokens` that
+    /// correspond to real attached media placements. Empty for text-only or
+    /// already-expanded plans.
+    media_slots: Vec<Range<usize>>,
 }
 
 impl TokenPlan {
     pub fn new(tokens: Vec<TokenId>, layout: InputLayout) -> Result<Self, InputPreparationError> {
+        Self::with_media_slots(tokens, layout, Vec::new())
+    }
+
+    pub fn with_media_slots(
+        tokens: Vec<TokenId>,
+        layout: InputLayout,
+        media_slots: Vec<Range<usize>>,
+    ) -> Result<Self, InputPreparationError> {
         if tokens.iter().any(|token| token.0 > i32::MAX as u32) {
             return Err(InputPreparationError::TokenDomain);
         }
         if layout.count() != tokens.len() {
             return Err(InputPreparationError::InputAlignment);
         }
-        Ok(Self { tokens, layout })
+        if !media_slots.is_empty() && !layout.spans().is_empty() {
+            return Err(InputPreparationError::InputAlignment);
+        }
+        let mut prev_end = 0usize;
+        for slot in &media_slots {
+            if slot.start >= slot.end || slot.end > tokens.len() || slot.start < prev_end {
+                return Err(InputPreparationError::InputAlignment);
+            }
+            prev_end = slot.end;
+        }
+        Ok(Self {
+            tokens,
+            layout,
+            media_slots,
+        })
     }
 
     pub fn tokens(&self) -> &[TokenId] {
@@ -34,8 +60,12 @@ impl TokenPlan {
         &self.layout
     }
 
-    pub fn into_parts(self) -> (Vec<TokenId>, InputLayout) {
-        (self.tokens, self.layout)
+    pub fn media_slots(&self) -> &[Range<usize>] {
+        &self.media_slots
+    }
+
+    pub fn into_parts(self) -> (Vec<TokenId>, InputLayout, Vec<Range<usize>>) {
+        (self.tokens, self.layout, self.media_slots)
     }
 }
 
@@ -242,8 +272,9 @@ impl PreparedModelInput {
         plan: TokenPlan,
         coordinates: Vec<[i32; 3]>,
     ) -> Result<Self, InputPreparationError> {
-        let (tokens, layout) = plan.into_parts();
+        let (tokens, layout, media_slots) = plan.into_parts();
         if !layout.spans().is_empty()
+            || !media_slots.is_empty()
             || coordinates.len() != tokens.len()
             || tokens.len() > i32::MAX as usize
             || coordinates
@@ -286,7 +317,10 @@ impl PreparedModelInput {
         source_boundaries: Vec<usize>,
         vision: BTreeMap<String, PreparedVisionInput>,
     ) -> Result<Self, InputPreparationError> {
-        let (tokens, layout) = tokens.into_parts();
+        let (tokens, layout, media_slots) = tokens.into_parts();
+        if !media_slots.is_empty() {
+            return Err(InputPreparationError::InputAlignment);
+        }
         if tokens
             .iter()
             .any(|token| u64::from(token.0) >= definition.decoder.vocabulary)

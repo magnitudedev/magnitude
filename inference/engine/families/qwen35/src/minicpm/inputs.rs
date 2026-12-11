@@ -268,8 +268,11 @@ impl ModelInputAdapter for CanvasInput {
             }
             _ => return Err(InputPreparationError::UnsupportedMedia),
         };
+        let (tokens, _, media_slots) = plan.into_parts();
+        if media_slots.len() != layouts.len() {
+            return Err(InputPreparationError::InputAlignment);
+        }
         let mut crops = crops.into_iter().peekable();
-        let mut layouts = layouts.into_iter().enumerate();
         let mut p = Placement {
             definition,
             processor: &processor,
@@ -280,18 +283,20 @@ impl ModelInputAdapter for CanvasInput {
             side: side as usize,
             markers: &self.markers,
         };
-        let mut source_boundaries = Vec::with_capacity(plan.tokens().len() + 1);
+        let mut source_boundaries = Vec::with_capacity(tokens.len() + 1);
+        let mut source = 0usize;
         let mut position = 0usize;
-        for token in plan.tokens() {
-            source_boundaries.push(p.tokens.len());
-            if *token != self.markers.row {
-                p.token(*token, coordinate(position, position, position)?);
+        for (slot, (id, [rows, cols])) in media_slots.iter().zip(layouts.into_iter().enumerate()) {
+            while source < slot.start {
+                source_boundaries.push(p.tokens.len());
+                p.token(tokens[source], coordinate(position, position, position)?);
                 position += 1;
-                continue;
+                source += 1;
             }
-            let (id, [rows, cols]) = layouts
-                .next()
-                .ok_or(InputPreparationError::InputAlignment)?;
+            if tokens.get(slot.clone()) != Some(&[self.markers.row][..]) {
+                return Err(InputPreparationError::InputAlignment);
+            }
+            source_boundaries.push(p.tokens.len());
             for token in std::iter::once(self.markers.id_start)
                 .chain(self.markers.ids[id].iter().copied())
                 .chain(std::iter::once(self.markers.id_end))
@@ -355,10 +360,16 @@ impl ModelInputAdapter for CanvasInput {
                 }
             }
             position = origin + canvas[0].max(canvas[1]) + 1;
+            source = slot.end;
+        }
+        while source < tokens.len() {
+            source_boundaries.push(p.tokens.len());
+            p.token(tokens[source], coordinate(position, position, position)?);
+            position += 1;
+            source += 1;
         }
         source_boundaries.push(p.tokens.len());
-        if layouts.next().is_some() || crops.next().is_some() || p.tokens.len() > i32::MAX as usize
-        {
+        if crops.next().is_some() || p.tokens.len() > i32::MAX as usize {
             return Err(InputPreparationError::InputAlignment);
         }
         let layout = InputLayout::new(p.tokens.len(), p.spans)

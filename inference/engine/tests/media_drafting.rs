@@ -102,13 +102,19 @@ fn generate(
     images: &[ImageInput],
 ) -> Result<(Vec<TokenId>, DetailedUsage), String> {
     let host = engine.host();
-    let encode = |text: &str| {
-        host.tokenizer()
-            .encode(text, magnitude_engine::inputs::SpecialTokens::Recognize)
+    let preamble = host.tokenizer().encode_sequence(PREAMBLE)?.tokens.len();
+    let prompt = format!("{PREAMBLE}{rest}");
+    let (tokens, media_slots) = if images.is_empty() {
+        (host.tokenizer().encode_sequence(&prompt)?.tokens, Vec::new())
+    } else {
+        let placeholder = host.media_placeholder().expect("vision");
+        let (encoded, slots) = host
+            .tokenizer()
+            .encode_sequence_with_media(&prompt, placeholder, placeholder)?;
+        (encoded.tokens, slots)
     };
-    let preamble = encode(PREAMBLE)?.len();
     let input = host
-        .prepare_input(encode(&format!("{PREAMBLE}{rest}"))?, images)
+        .prepare_input(tokens, media_slots, images)
         .map_err(|error| error.to_string())?;
     let method = match engine.ready_info().model.method {
         ResolvedMethod::Mtp {

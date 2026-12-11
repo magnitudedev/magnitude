@@ -147,6 +147,18 @@ pub enum ToolChoice {
     },
 }
 
+/// Out-of-band media marker mapping: [`ChatInput::render`] places `sentinel`
+/// into `media_marker` parts so template rendering cannot confuse real attached
+/// images with literal marker spellings in text, and [`PreparedChat`] maps each
+/// occurrence back to `placeholder` while recording exact token ranges in
+/// `PreparedChatInput::media_slots`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MediaMarker {
+    pub sentinel: String,
+    pub placeholder: String,
+}
+
 /// Template-level chat input: OpenAI-shaped messages and tools as the native
 /// template consumes them.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -165,6 +177,10 @@ pub struct ChatRequest {
     pub grammar: Option<String>,
     #[serde(default)]
     pub reasoning: ReasoningIntent,
+    /// Out-of-band sentinel-to-placeholder mapping when the request attaches
+    /// real media.
+    #[serde(default)]
+    pub media_marker: Option<MediaMarker>,
 }
 impl ChatRequest {
     pub fn new(messages: Vec<serde_json::Value>, now: i64) -> Self {
@@ -178,6 +194,7 @@ impl ChatRequest {
             json_schema: None,
             grammar: None,
             reasoning: ReasoningIntent::ModelDefault,
+            media_marker: None,
         }
     }
 }

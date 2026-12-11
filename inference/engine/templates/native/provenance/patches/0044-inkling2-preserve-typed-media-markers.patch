@@ -1,0 +1,245 @@
+diff --git a/common/chat.cpp b/common/chat.cpp
+index 0e24e6236..39f994b0a 100644
+--- a/common/chat.cpp
++++ b/common/chat.cpp
+@@ -488,14 +488,39 @@ struct messages_inp_normalizer {
+     }
+ };
+ 
+-static json render_message_to_json(const std::vector<common_chat_msg> & msgs, const jinja::caps & c) {
++static json msg_to_json_preserving_media(const common_chat_msg & msg) {
++    if (!msg.content.empty() && !msg.content_parts.empty()) {
++        throw std::runtime_error("Cannot specify both content and content_parts");
++    }
++    json jmsg = msg.to_json_oaicompat(/* concat_typed_text= */ false);
++    if (!msg.content_parts.empty() && msg.contains_media()) {
++        auto & parts = jmsg["content"] = json::array();
++        for (const auto & part : msg.content_parts) {
++            parts.push_back({
++                {"type", part.type},
++                {"text", part.text},
++            });
++        }
++    }
++    return jmsg;
++}
++
++static json render_message_to_json(
++        const std::vector<common_chat_msg> & msgs,
++        const jinja::caps & c,
++        bool preserve_media_parts = false) {
+     if (!c.supports_string_content && !c.supports_typed_content) {
+         LOG_WRN("%s: Neither string content nor typed content is supported by the template. This is unexpected and may lead to issues.\n", __func__);
+     }
+ 
+     json messages = json::array();
+     for (const auto & msg : msgs) {
+-        messages.push_back(msg.to_json_oaicompat(/* concat_typed_text= */ false));
++        messages.push_back(preserve_media_parts
++            ? msg_to_json_preserving_media(msg)
++            : msg.to_json_oaicompat(/* concat_typed_text= */ false));
++    }
++    if (preserve_media_parts) {
++        return messages;
+     }
+     return messages_inp_normalizer(c).normalize(messages);
+ }
+@@ -1223,7 +1248,9 @@ static common_chat_params common_chat_templates_apply_jinja(const struct common_
+         workaround::trim_all_content(trimmed_messages);
+         messages_to_render = &trimmed_messages;
+     }
+-    params.messages              = render_message_to_json(*messages_to_render, tmpl.original_caps());
++    const bool preserve_media_parts =
++        !inputs.force_pure_content && match_specialized_handler(src) == specialized_handler::inkling2;
++    params.messages              = render_message_to_json(*messages_to_render, tmpl.original_caps(), preserve_media_parts);
+     params.tool_choice           = inputs.tool_choice;
+     params.reasoning_format      = inputs.reasoning_format;
+     params.enable_thinking       = inputs.enable_thinking;
+diff --git a/common/parsers/inkling2.cpp b/common/parsers/inkling2.cpp
+index 17de1901c..e51cc200c 100644
+--- a/common/parsers/inkling2.cpp
++++ b/common/parsers/inkling2.cpp
+@@ -1,5 +1,7 @@
+ #include "parsers.h"
+ 
++#include <functional>
++
+ // Inkling 2 (Thinking Machines) format:
+ //
+ // Each assistant turn is a sequence of role-prefixed messages terminated by
+@@ -32,47 +34,28 @@ common_chat_params common_chat_params_init_inkling2(const common_chat_template &
+     auto extract_reasoning   = inputs.reasoning_format != COMMON_REASONING_FORMAT_NONE;
+     auto include_grammar     = has_response_format || (has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE);
+ 
+-    // Convert internal `media_marker` image parts (whether preserved as typed
+-    // parts or flattened into a string by `messages_inp_normalizer`) into typed
+-    // `{"type": "image"}` + `{"type": "text"}` parts so the template renders
+-    // `<|content_image|><|unused_200054|><|end_message|>` as its own image
+-    // message rather than inside `<|content_text|>`, and ensure historical
+-    // tool call arguments are parsed JSON objects (the template rejects strings).
++    // Convert typed `media_marker` parts into `{"type": "image"}` so the
++    // template renders `<|content_image|><|unused_200054|><|end_message|>` as
++    // its own image message rather than inside `<|content_text|>`, never
++    // splitting plain text strings (so literal marker text stays verbatim),
++    // and ensure historical tool call arguments are parsed JSON objects (the
++    // template rejects strings).
+     const std::string IMG_PLACEHOLDER = CONTENT_IMG + "<|unused_200054|>" + END_MSG;
++    std::vector<std::string> media_markers;
+     auto adjusted_messages = json::array();
+     for (auto msg : inputs.messages) {
+         const std::string role = msg.value("role", "");
+-        if ((role == "user" || role == "tool") && msg.contains("content")) {
+-            if (msg.at("content").is_array()) {
+-                auto parts = json::array();
+-                for (const auto & part : msg.at("content")) {
+-                    if (part.is_object() && part.value("type", "") == "media_marker") {
+-                        parts.push_back(json{ { "type", "image" } });
+-                    } else {
+-                        parts.push_back(part);
+-                    }
+-                }
+-                msg["content"] = std::move(parts);
+-            } else if (msg.at("content").is_string()) {
+-                const std::string text = msg.at("content").get<std::string>();
+-                if (text.find(IMG_PLACEHOLDER) != std::string::npos) {
+-                    auto parts = json::array();
+-                    size_t pos = 0;
+-                    while (pos < text.size()) {
+-                        size_t found = text.find(IMG_PLACEHOLDER, pos);
+-                        if (found == std::string::npos) {
+-                            parts.push_back(json{ { "type", "text" }, { "text", text.substr(pos) } });
+-                            break;
+-                        }
+-                        if (found > pos) {
+-                            parts.push_back(json{ { "type", "text" }, { "text", text.substr(pos, found - pos) } });
+-                        }
+-                        parts.push_back(json{ { "type", "image" } });
+-                        pos = found + IMG_PLACEHOLDER.size();
+-                    }
+-                    msg["content"] = std::move(parts);
++        if ((role == "user" || role == "tool") && msg.contains("content") && msg.at("content").is_array()) {
++            auto parts = json::array();
++            for (const auto & part : msg.at("content")) {
++                if (part.is_object() && part.value("type", "") == "media_marker") {
++                    media_markers.push_back(part.value("text", IMG_PLACEHOLDER));
++                    parts.push_back(json{ { "type", "image" } });
++                } else {
++                    parts.push_back(part);
+                 }
+             }
++            msg["content"] = std::move(parts);
+         }
+         if (msg.contains("tool_calls") && msg.at("tool_calls").is_array()) {
+             for (auto & tc : msg["tool_calls"]) {
+@@ -99,7 +82,110 @@ common_chat_params common_chat_params_init_inkling2(const common_chat_template &
+         additional_context = json{ { "reasoning_effort", "none" } };
+     }
+ 
+-    data.prompt             = common_chat_template_direct_apply_impl(tmpl, inputs, adjusted_messages, std::nullopt, additional_context);
++    bool has_custom_markers = false;
++    for (const auto & marker : media_markers) {
++        if (marker != IMG_PLACEHOLDER) {
++            has_custom_markers = true;
++            break;
++        }
++    }
++
++    if (!has_custom_markers) {
++        data.prompt = common_chat_template_direct_apply_impl(tmpl, inputs, adjusted_messages, std::nullopt, additional_context);
++    } else {
++        auto replace_all = [](std::string & s, const std::string & from, const std::string & to) {
++            if (from.empty()) {
++                return;
++            }
++            size_t pos = 0;
++            while ((pos = s.find(from, pos)) != std::string::npos) {
++                s.replace(pos, from.size(), to);
++                pos += to.size();
++            }
++        };
++        std::function<bool(const json &, const std::string &)> json_contains_substr =
++            [&](const json & value, const std::string & needle) -> bool {
++                if (value.is_string()) {
++                    return value.get<std::string>().find(needle) != std::string::npos;
++                }
++                if (value.is_array()) {
++                    for (const auto & item : value) {
++                        if (json_contains_substr(item, needle)) {
++                            return true;
++                        }
++                    }
++                } else if (value.is_object()) {
++                    for (const auto & [k, v] : value.items()) {
++                        if (k.find(needle) != std::string::npos || json_contains_substr(v, needle)) {
++                            return true;
++                        }
++                    }
++                }
++                return false;
++            };
++        std::function<void(json &, const std::string &, const std::string &)> mask_json_strings =
++            [&](json & value, const std::string & from, const std::string & to) {
++                if (value.is_string()) {
++                    std::string s = value.get<std::string>();
++                    if (s.find(from) != std::string::npos) {
++                        replace_all(s, from, to);
++                        value = std::move(s);
++                    }
++                } else if (value.is_array()) {
++                    for (auto & item : value) {
++                        mask_json_strings(item, from, to);
++                    }
++                } else if (value.is_object()) {
++                    for (auto [k, v] : value.items()) {
++                        (void) k;
++                        mask_json_strings(v, from, to);
++                    }
++                }
++            };
++
++        std::string mask;
++        for (size_t counter = 0;; ++counter) {
++            mask = "__INKLING2_IMG_MASK_" + std::to_string(counter) + "__";
++            bool collides = json_contains_substr(adjusted_messages, mask)
++                || json_contains_substr(inputs.tools, mask)
++                || json_contains_substr(inputs.extra_context, mask);
++            for (const auto & marker : media_markers) {
++                if (marker.find(mask) != std::string::npos) {
++                    collides = true;
++                    break;
++                }
++            }
++            if (!collides) {
++                break;
++            }
++        }
++
++        mask_json_strings(adjusted_messages, IMG_PLACEHOLDER, mask);
++        std::optional<json> masked_tools;
++        if (!inputs.tools.empty()) {
++            masked_tools = inputs.tools;
++            mask_json_strings(*masked_tools, IMG_PLACEHOLDER, mask);
++        }
++        std::string rendered = common_chat_template_direct_apply_impl(
++            tmpl, inputs, adjusted_messages, masked_tools, additional_context);
++
++        std::string rewritten;
++        rewritten.reserve(rendered.size());
++        size_t pos = 0;
++        size_t marker_idx = 0;
++        while (pos < rendered.size()) {
++            size_t found = rendered.find(IMG_PLACEHOLDER, pos);
++            if (found == std::string::npos || marker_idx >= media_markers.size()) {
++                rewritten.append(rendered, pos, std::string::npos);
++                break;
++            }
++            rewritten.append(rendered, pos, found - pos);
++            rewritten.append(media_markers[marker_idx++]);
++            pos = found + IMG_PLACEHOLDER.size();
++        }
++        replace_all(rewritten, mask, IMG_PLACEHOLDER);
++        data.prompt = std::move(rewritten);
++    }
+     data.generation_prompt  = "";
+     data.format             = COMMON_CHAT_FORMAT_PEG_NATIVE;
+     data.supports_thinking  = true;

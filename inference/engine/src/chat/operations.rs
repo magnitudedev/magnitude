@@ -70,9 +70,12 @@ pub fn prepare(
         crate::telemetry::span_relaxations(relaxations);
     }
     let tokens = chat.input().tokens.clone();
+    let media_slots = chat.input().media_slots.clone();
     let (input, cache_points, user_branch) = match bound {
         InputBound::Served => {
-            let input = host.prepare_input(tokens, &images).map_err(input_error)?;
+            let input = host
+                .prepare_input(tokens, media_slots, &images)
+                .map_err(input_error)?;
             let map_boundary = |boundary: usize| -> Result<usize, ChatError> {
                 input.prompt_position_row(boundary).ok_or_else(|| {
                     ChatError::Internal(format!(
@@ -104,7 +107,8 @@ pub fn prepare(
             (input, cache_points, user_branch)
         }
         InputBound::Declared => (
-            host.prepare_count_input(tokens, &images).map_err(input_error)?,
+            host.prepare_count_input(tokens, media_slots, &images)
+                .map_err(input_error)?,
             Vec::new(),
             None,
         ),
@@ -143,7 +147,7 @@ pub fn apply_template(host: &HostArtifacts, input: &ChatInput) -> Result<Applied
     let fingerprint = host.template_inspection().fingerprint.clone();
     let nonempty = |value: &str| (!value.is_empty()).then(|| value.to_owned());
     Ok(AppliedTemplate {
-        prompt: description.prompt.clone(),
+        prompt: prepared.chat.prompt().to_owned(),
         generation_prompt: description.generation_prefix.clone(),
         grammar: prepared
             .chat

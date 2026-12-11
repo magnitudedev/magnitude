@@ -488,14 +488,39 @@ struct messages_inp_normalizer {
     }
 };
 
-static json render_message_to_json(const std::vector<common_chat_msg> & msgs, const jinja::caps & c) {
+static json msg_to_json_preserving_media(const common_chat_msg & msg) {
+    if (!msg.content.empty() && !msg.content_parts.empty()) {
+        throw std::runtime_error("Cannot specify both content and content_parts");
+    }
+    json jmsg = msg.to_json_oaicompat(/* concat_typed_text= */ false);
+    if (!msg.content_parts.empty() && msg.contains_media()) {
+        auto & parts = jmsg["content"] = json::array();
+        for (const auto & part : msg.content_parts) {
+            parts.push_back({
+                {"type", part.type},
+                {"text", part.text},
+            });
+        }
+    }
+    return jmsg;
+}
+
+static json render_message_to_json(
+        const std::vector<common_chat_msg> & msgs,
+        const jinja::caps & c,
+        bool preserve_media_parts = false) {
     if (!c.supports_string_content && !c.supports_typed_content) {
         LOG_WRN("%s: Neither string content nor typed content is supported by the template. This is unexpected and may lead to issues.\n", __func__);
     }
 
     json messages = json::array();
     for (const auto & msg : msgs) {
-        messages.push_back(msg.to_json_oaicompat(/* concat_typed_text= */ false));
+        messages.push_back(preserve_media_parts
+            ? msg_to_json_preserving_media(msg)
+            : msg.to_json_oaicompat(/* concat_typed_text= */ false));
+    }
+    if (preserve_media_parts) {
+        return messages;
     }
     return messages_inp_normalizer(c).normalize(messages);
 }
@@ -1223,7 +1248,9 @@ static common_chat_params common_chat_templates_apply_jinja(const struct common_
         workaround::trim_all_content(trimmed_messages);
         messages_to_render = &trimmed_messages;
     }
-    params.messages              = render_message_to_json(*messages_to_render, tmpl.original_caps());
+    const bool preserve_media_parts =
+        !inputs.force_pure_content && match_specialized_handler(src) == specialized_handler::inkling2;
+    params.messages              = render_message_to_json(*messages_to_render, tmpl.original_caps(), preserve_media_parts);
     params.tool_choice           = inputs.tool_choice;
     params.reasoning_format      = inputs.reasoning_format;
     params.enable_thinking       = inputs.enable_thinking;

@@ -784,14 +784,13 @@ fn image_prompt(host: &HostArtifacts) -> PreparedModelInput {
         .unwrap()
         .into(),
     };
-    let tokens = host
+    let prompt = format!("Look at this picture:{placeholder}Now describe what you see in it, carefully.");
+    let (encoded, media_slots) = host
         .tokenizer()
-        .encode(
-            &format!("Look at this picture:{placeholder}Now describe what you see in it, carefully."),
-            SpecialTokens::Recognize,
-        )
+        .encode_sequence_with_media(&prompt, placeholder, placeholder)
         .unwrap();
-    host.prepare_input(tokens, &[image]).unwrap()
+    host.prepare_input(encoded.tokens, media_slots, &[image])
+        .unwrap()
 }
 
 /// Vision holds no activation or output until an image arrives: an image

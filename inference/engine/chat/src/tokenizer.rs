@@ -3,6 +3,7 @@ use magnitude_generation::TokenId;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokenizers::{
@@ -515,6 +516,106 @@ impl ByteBpeTokenizer {
             tokens,
             added_token_ends,
         })
+    }
+
+    /// Encode a model input sequence containing out-of-band media `sentinel`
+    /// markers, replacing each `sentinel` occurrence with the tokenized
+    /// `placeholder` and recording its exact token range in `media_slots`.
+    ///
+    /// Byte offsets in `added_token_ends` remain relative to `text` (with
+    /// sentinel bytes intact) so prefix-boundary probes against raw rendered
+    /// prompts align exactly.
+    pub fn encode_sequence_with_media(
+        &self,
+        text: &str,
+        sentinel: &str,
+        placeholder: &str,
+    ) -> Result<(EncodedSequence, Vec<Range<usize>>), String> {
+        if sentinel.is_empty() || placeholder.is_empty() {
+            return Err("media sentinel and placeholder must be nonempty".into());
+        }
+        let placeholder_encoding = self.encoding(placeholder, SpecialTokens::Recognize)?;
+        let placeholder_ids = placeholder_encoding.get_ids();
+        if placeholder_ids.is_empty() {
+            return Err("media placeholder produced no tokens".into());
+        }
+
+        let mut tokens = Vec::new();
+        let mut added_token_ends = Vec::new();
+        let mut media_slots = Vec::new();
+
+        let mut cursor = 0usize;
+        while cursor <= text.len() {
+            let rest = &text[cursor..];
+            let next = rest.find(sentinel);
+            let seg_end = next.map_or(text.len(), |offset| cursor + offset);
+            let segment = &text[cursor..seg_end];
+            if !segment.is_empty() {
+                let base_token = tokens.len();
+                let encoding = self.encoding(segment, SpecialTokens::Recognize)?;
+                for (index, (&id, &(_, end))) in encoding
+                    .get_ids()
+                    .iter()
+                    .zip(encoding.get_offsets())
+                    .enumerate()
+                {
+                    if matches!(
+                        self.kinds[id as usize],
+                        PieceKind::Control | PieceKind::UserDefined
+                    ) {
+                        added_token_ends.push(AddedTokenEnd {
+                            offset: cursor + end,
+                            position: base_token + index + 1,
+                        });
+                    }
+                    tokens.push(TokenId(id));
+                }
+            }
+            let Some(_) = next else {
+                break;
+            };
+            let sentinel_end = seg_end + sentinel.len();
+            let slot_start = tokens.len();
+            for (index, &id) in placeholder_ids.iter().enumerate() {
+                if matches!(
+                    self.kinds[id as usize],
+                    PieceKind::Control | PieceKind::UserDefined
+                ) {
+                    added_token_ends.push(AddedTokenEnd {
+                        offset: sentinel_end,
+                        position: slot_start + index + 1,
+                    });
+                }
+                tokens.push(TokenId(id));
+            }
+            let slot_end = tokens.len();
+            media_slots.push(slot_start..slot_end);
+            cursor = sentinel_end;
+        }
+
+        let inserted = match self.implicit_bos {
+            Some(bos) if tokens.first() != Some(&bos) => {
+                tokens.insert(0, bos);
+                1
+            }
+            _ => 0,
+        };
+        if inserted > 0 {
+            for end in &mut added_token_ends {
+                end.position += inserted;
+            }
+            for slot in &mut media_slots {
+                slot.start += inserted;
+                slot.end += inserted;
+            }
+        }
+        Ok((
+            EncodedSequence {
+                tokens,
+                added_token_ends,
+            },
+            media_slots,
+        ))
     }
     pub fn piece(&self, token: TokenId, skip_control: bool) -> Result<&[u8], String> {
         let id = token.0 as usize;

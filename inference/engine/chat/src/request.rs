@@ -2,7 +2,7 @@
 //! Messages all adapt into these values; rendering them is the one path by
 //! which a conversation becomes template input, so counting, template
 //! application and generation see identical prompts.
-use super::{schema::JsonSchema, ChatError, ChatRequest, ReasoningIntent, ToolChoice};
+use super::{schema::JsonSchema, ChatError, ChatRequest, MediaMarker, ReasoningIntent, ToolChoice};
 use serde_json::{json, Map, Value};
 use std::{collections::BTreeSet, num::NonZeroU32, sync::Arc};
 
@@ -206,16 +206,152 @@ pub struct RenderedInput {
 }
 
 impl ChatInput {
-    /// Render into the template-level request. Images become the model's media
-    /// marker; a model without one rejects image input.
-    pub fn render(&self, now: i64, media_marker: Option<&str>) -> Result<RenderedInput, ChatError> {
-        let mut images = Vec::new();
-        let mut media = |image: &ImageInput| -> Result<Value, ChatError> {
-            let marker = media_marker.ok_or_else(|| {
+    /// Whether this conversation attaches at least one real image.
+    fn has_images(&self) -> bool {
+        self.conversation.entries().iter().any(|entry| match entry {
+            Entry::User(parts) => parts.iter().any(|part| matches!(part, UserPart::Image(_))),
+            Entry::Assistant(turn) => turn.tool_calls.iter().any(|exchange| {
+                exchange
+                    .result
+                    .iter()
+                    .any(|part| matches!(part, ToolResultPart::Image(_)))
+            }),
+        })
+    }
+
+    /// Whether `needle` occurs anywhere in the textual inputs of this request
+    /// or in `placeholder`.
+    fn contains_text(&self, placeholder: &str, needle: &str) -> bool {
+        fn json_contains(value: &Value, needle: &str) -> bool {
+            match value {
+                Value::String(s) => s.contains(needle),
+                Value::Array(items) => items.iter().any(|item| json_contains(item, needle)),
+                Value::Object(map) => map
+                    .iter()
+                    .any(|(k, v)| k.contains(needle) || json_contains(v, needle)),
+                _ => false,
+            }
+        }
+        if placeholder.contains(needle)
+            || self
+                .conversation
+                .system()
+                .is_some_and(|s| s.contains(needle))
+        {
+            return true;
+        }
+        for entry in self.conversation.entries() {
+            match entry {
+                Entry::User(parts) => {
+                    if parts
+                        .iter()
+                        .any(|part| matches!(part, UserPart::Text(text) if text.contains(needle)))
+                    {
+                        return true;
+                    }
+                }
+                Entry::Assistant(turn) => {
+                    if turn.reasoning.as_deref().is_some_and(|s| s.contains(needle))
+                        || turn.text.as_deref().is_some_and(|s| s.contains(needle))
+                    {
+                        return true;
+                    }
+                    for exchange in &turn.tool_calls {
+                        if exchange.call.id.contains(needle)
+                            || exchange.call.name.contains(needle)
+                            || exchange
+                                .call
+                                .arguments
+                                .iter()
+                                .any(|(k, v)| k.contains(needle) || json_contains(v, needle))
+                            || exchange.result.iter().any(
+                                |part| matches!(part, ToolResultPart::Text(text) if text.contains(needle)),
+                            )
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        for tool in self.tools.definitions() {
+            if tool.name.contains(needle)
+                || tool
+                    .description
+                    .as_deref()
+                    .is_some_and(|s| s.contains(needle))
+                || tool
+                    .parameters
+                    .source()
+                    .iter()
+                    .any(|(k, v)| k.contains(needle) || json_contains(v, needle))
+            {
+                return true;
+            }
+        }
+        match &self.output {
+            OutputFormat::Text | OutputFormat::JsonObject => {}
+            OutputFormat::JsonSchema { name, schema } => {
+                if name.contains(needle)
+                    || schema
+                        .source()
+                        .iter()
+                        .any(|(k, v)| k.contains(needle) || json_contains(v, needle))
+                {
+                    return true;
+                }
+            }
+            OutputFormat::Grammar(grammar) => {
+                if grammar.contains(needle) {
+                    return true;
+                }
+            }
+        }
+        self.template_arguments
+            .iter()
+            .any(|(k, v)| k.contains(needle) || json_contains(v, needle))
+    }
+
+    /// Pick a pure-ASCII sentinel absent from every string in this request and
+    /// from `placeholder` itself, safe across Jinja `.strip()`, `tojson`, NFC,
+    /// and Metaspace normalization.
+    fn unique_media_sentinel(&self, placeholder: &str) -> String {
+        for counter in 0u64.. {
+            let candidate = format!("MAGNITUDE_MEDIA_MARKER_{counter}");
+            if !self.contains_text(placeholder, &candidate) {
+                return candidate;
+            }
+        }
+        unreachable!("u64 sentinel space is inexhaustible")
+    }
+
+    /// Render into the template-level request. Attached images become an
+    /// unforgeable out-of-band sentinel mapped back to the model's media
+    /// placeholder during tokenization; a model without a placeholder rejects
+    /// image input.
+    pub fn render(
+        &self,
+        now: i64,
+        media_placeholder: Option<&str>,
+    ) -> Result<RenderedInput, ChatError> {
+        let media_marker = if self.has_images() {
+            let placeholder = media_placeholder.ok_or_else(|| {
                 ChatError::InvalidRequest("the loaded model takes no image input".into())
             })?;
+            Some(MediaMarker {
+                sentinel: self.unique_media_sentinel(placeholder),
+                placeholder: placeholder.to_owned(),
+            })
+        } else {
+            None
+        };
+        let mut images = Vec::new();
+        let mut media = |image: &ImageInput| -> Result<Value, ChatError> {
+            let marker = media_marker
+                .as_ref()
+                .expect("media_marker is initialized whenever conversation contains images");
             images.push(image.clone());
-            Ok(json!({"type": "media_marker", "text": marker}))
+            Ok(json!({"type": "media_marker", "text": marker.sentinel}))
         };
         let mut messages = Vec::new();
         if let Some(system) = self.conversation.system() {
@@ -272,6 +408,7 @@ impl ChatInput {
             }
         }
         let mut request = ChatRequest::new(messages, now);
+        request.media_marker = media_marker;
         request.tools = self
             .tools
             .definitions()

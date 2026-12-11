@@ -120,7 +120,7 @@ fn generate(engine: &ReadyEngine, tokens: usize) -> Result<(Vec<TokenId>, Finish
         .tokenizer()
         .encode(PROMPT, magnitude_engine::inputs::SpecialTokens::Recognize)?;
     let input = host
-        .prepare_input(prompt, &[])
+        .prepare_input(prompt, Vec::new(), &[])
         .map_err(|error| error.to_string())?;
     let method = match engine.ready_info().model.method {
         ResolvedMethod::Plain => MethodChoice::Plain,

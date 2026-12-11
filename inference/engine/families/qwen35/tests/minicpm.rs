@@ -171,9 +171,10 @@ fn media(d: &ModelDefinition, crops: usize, layout: [i64; 2]) -> PreparedMedia {
     .unwrap()
 }
 fn plan() -> TokenPlan {
-    TokenPlan::new(
+    TokenPlan::with_media_slots(
         vec![TokenId(1), TokenId(100), TokenId(2)],
         InputLayout::new(3, Vec::new()).unwrap(),
+        Vec::from([1..2]),
     )
     .unwrap()
 }
@@ -238,9 +239,10 @@ fn sixteen_images_use_atomic_digits_for_multi_token_ids() {
         .unwrap(),
     );
     let images = PreparedMedia::new(original.processor().into(), tensors).unwrap();
-    let tokens = TokenPlan::new(
+    let tokens = TokenPlan::with_media_slots(
         vec![TokenId(100); 16],
         InputLayout::new(16, Vec::new()).unwrap(),
+        (0..16).map(|i| i..i + 1).collect(),
     )
     .unwrap();
     let prepared = minicpm::inputs::adapter(&d, &Markers)
@@ -268,7 +270,12 @@ fn minicpm_source_boundaries_and_overview_coordinates_reflect_detail_tiling() {
     let adapter = minicpm::inputs::adapter(&d, &Markers).unwrap();
     let prompt = vec![TokenId(10), TokenId(100), TokenId(11), TokenId(12)];
     let plan = |tokens: &[TokenId]| {
-        TokenPlan::new(tokens.to_vec(), InputLayout::new(tokens.len(), vec![]).unwrap()).unwrap()
+        TokenPlan::with_media_slots(
+            tokens.to_vec(),
+            InputLayout::new(tokens.len(), vec![]).unwrap(),
+            Vec::from([1..2]),
+        )
+        .unwrap()
     };
 
     // Unsliced image: overview only ([0, 0] detail grid).
@@ -310,4 +317,22 @@ fn minicpm_source_boundaries_and_overview_coordinates_reflect_detail_tiling() {
         &unsliced.coordinates()[unsliced_overview.start..unsliced_overview.end],
         &sliced.coordinates()[sliced_overview.start..sliced_overview.end]
     );
+}
+
+#[test]
+fn minicpm_accepts_literal_image_pad_without_media() {
+    let d = definition(false);
+    let adapter = minicpm::inputs::adapter(&d, &Markers).unwrap();
+    let prompt = vec![TokenId(10), TokenId(100), TokenId(11)];
+    let plan = TokenPlan::new(
+        prompt.clone(),
+        InputLayout::new(prompt.len(), Vec::new()).unwrap(),
+    )
+    .unwrap();
+    let prepared = adapter
+        .prepare(&d, plan, &[])
+        .expect("literal <|image_pad|> in text-only chat must be accepted");
+    assert_eq!(prepared.tokens(), prompt.as_slice());
+    assert!(prepared.layout().spans().is_empty());
+    assert_eq!(prepared.continuation(), prompt.len());
 }

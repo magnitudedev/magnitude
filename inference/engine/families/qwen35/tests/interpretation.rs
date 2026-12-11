@@ -822,9 +822,10 @@ fn qwen_adapter_closes_token_and_vision_coordinates() {
         Some(QwenImageTokens::new(IMAGE_PAD, VISION_START, VISION_END).unwrap()),
     );
     let tokens = vec![VISION_START, IMAGE_PAD, VISION_END, TokenId(7)];
-    let plan = TokenPlan::new(
+    let plan = TokenPlan::with_media_slots(
         tokens.clone(),
         InputLayout::new(tokens.len(), vec![]).unwrap(),
+        Vec::from([0..3]),
     )
     .unwrap();
     let media = prepared_qwen_media(&model, 1);
@@ -885,9 +886,10 @@ fn qwen_adapter_prepares_a_repeated_image_once_for_every_placement() {
     );
     let placeholder = [VISION_START, IMAGE_PAD, VISION_END];
     let tokens = [&placeholder[..], &[TokenId(7)], &placeholder[..]].concat();
-    let plan = TokenPlan::new(
+    let plan = TokenPlan::with_media_slots(
         tokens.clone(),
         InputLayout::new(tokens.len(), vec![]).unwrap(),
+        vec![0..3, 4..7],
     )
     .unwrap();
     let input = adapter
@@ -942,9 +944,10 @@ fn prepared_input_holds_exactly_the_images_its_spans_place() {
         Some(QwenImageTokens::new(IMAGE_PAD, VISION_START, VISION_END).unwrap()),
     );
     let tokens = vec![VISION_START, IMAGE_PAD, VISION_END, TokenId(7)];
-    let plan = TokenPlan::new(
+    let plan = TokenPlan::with_media_slots(
         tokens.clone(),
         InputLayout::new(tokens.len(), vec![]).unwrap(),
+        Vec::from([0..3]),
     )
     .unwrap();
     let input = adapter
@@ -1007,9 +1010,10 @@ fn qwen_adapter_rejects_media_with_wrong_processor_identity() {
         Some(QwenImageTokens::new(IMAGE_PAD, VISION_START, VISION_END).unwrap()),
     );
     let tokens = vec![VISION_START, IMAGE_PAD, VISION_END];
-    let plan = TokenPlan::new(
+    let plan = TokenPlan::with_media_slots(
         tokens.clone(),
         InputLayout::new(tokens.len(), vec![]).unwrap(),
+        Vec::from([0..3]),
     )
     .unwrap();
     let original = prepared_qwen_media(&model, 1);
@@ -1051,10 +1055,495 @@ fn qwen_adapter_rejects_out_of_vocabulary_tokens() {
         adapter
             .prepare(
                 &model,
-                plan(vec![VISION_START, IMAGE_PAD, VISION_END, TokenId(16)]),
+                TokenPlan::with_media_slots(
+                    vec![VISION_START, IMAGE_PAD, VISION_END, TokenId(16)],
+                    InputLayout::new(4, vec![]).unwrap(),
+                    Vec::from([0..3]),
+                )
+                .unwrap(),
                 &[media],
             )
             .unwrap_err(),
         InputPreparationError::TokenDomain
+    );
+}
+
+#[test]
+fn qwen_adapter_accepts_literal_vision_markers_without_media() {
+    let model = inspect_components(
+        &directory(false),
+        Some(&projector()),
+        PackageIdentity {
+            target: ArtifactIdentity([1; 32]),
+            projector: Some(ArtifactIdentity([2; 32])),
+        },
+    )
+    .unwrap();
+    let adapter = QwenInputAdapter::new(
+        FAMILY_IDS,
+        Some(QwenImageTokens::new(IMAGE_PAD, VISION_START, VISION_END).unwrap()),
+    );
+    for tokens in [
+        vec![TokenId(3), VISION_START, IMAGE_PAD, VISION_END, TokenId(7)],
+        vec![TokenId(3), IMAGE_PAD, TokenId(7)],
+        vec![VISION_START, TokenId(4), VISION_END],
+    ] {
+        let len = tokens.len();
+        let plan = TokenPlan::new(tokens.clone(), InputLayout::new(len, vec![]).unwrap()).unwrap();
+        let prepared = adapter
+            .prepare(&model, plan, &[])
+            .expect("literal vision marker tokens in text-only input must not fail InputAlignment");
+        assert_eq!(prepared.tokens(), tokens.as_slice());
+        assert!(prepared.layout().spans().is_empty());
+        assert_eq!(prepared.continuation(), len);
+        assert_eq!(
+            prepared.coordinates(),
+            &(0..len).map(|i| [i as i32; 3]).collect::<Vec<_>>()
+        );
+    }
+}
+
+#[test]
+fn sequential_image_input_accepts_literal_markers_without_media() {
+    use magnitude_artifacts::BoundaryRule;
+    use magnitude_family_contracts::{ImageMarkers, SequentialImageInput, cell_raster_controls};
+    let mut model = inspect_components(
+        &directory(false),
+        Some(&projector()),
+        PackageIdentity {
+            target: ArtifactIdentity([1; 32]),
+            projector: Some(ArtifactIdentity([2; 32])),
+        },
+    )
+    .unwrap();
+    // Clear position table so cell_raster_controls validates cleanly.
+    if let magnitude_family_contracts::VisionStem::Patch { positions, .. } =
+        &mut model.vision.as_mut().unwrap().stem
+    {
+        *positions = None;
+    }
+    // Represents Nemotron-H's plain HTML <img>/<image>/</img> or any SequentialImageInput family.
+    let markers = ImageMarkers::new(VISION_START, IMAGE_PAD, VISION_END).unwrap();
+    let adapter = SequentialImageInput::new(
+        "qwen35",
+        Some(markers),
+        BoundaryRule::Causal,
+        cell_raster_controls,
+    );
+    for tokens in [
+        vec![TokenId(3), VISION_START, IMAGE_PAD, VISION_END, TokenId(7)],
+        vec![TokenId(3), VISION_START, TokenId(4), VISION_END, TokenId(7)],
+        vec![TokenId(3), IMAGE_PAD, TokenId(7)],
+    ] {
+        let len = tokens.len();
+        let plan = TokenPlan::new(tokens.clone(), InputLayout::new(len, vec![]).unwrap()).unwrap();
+        let prepared = adapter
+            .prepare(&model, plan, &[])
+            .expect("literal markers in text-only input must not fail InputAlignment");
+        assert_eq!(prepared.tokens(), tokens.as_slice());
+        assert!(prepared.layout().spans().is_empty());
+        assert_eq!(prepared.continuation(), len);
+    }
+}
+
+#[test]
+fn minicpm_canvas_input_accepts_literal_image_pad_without_media() {
+    use magnitude_family_contracts::{
+        FamilyError, MarkerTokens, PositionSampling, VisionResize, VisionStem,
+    };
+    let mut model = inspect_components(
+        &directory(false),
+        Some(&projector()),
+        PackageIdentity {
+            target: ArtifactIdentity([1; 32]),
+            projector: Some(ArtifactIdentity([2; 32])),
+        },
+    )
+    .unwrap();
+    model.decoder.vocabulary = 256;
+    {
+        let vision = model.vision.as_mut().unwrap();
+        vision.preprocessing.resize = VisionResize::Slices {
+            resolution: 8,
+            max_slices: 4,
+        };
+        if let VisionStem::Patch { positions, .. } = &mut vision.stem {
+            let pos = positions.as_mut().unwrap();
+            pos.sampling = PositionSampling::Buckets { side: 4 };
+            pos.table.shape[0] = 16;
+        }
+    }
+    struct SyntheticMiniCpmMarkers;
+    impl MarkerTokens for SyntheticMiniCpmMarkers {
+        fn marker(&self, text: &str) -> Result<TokenId, FamilyError> {
+            Ok(match text {
+                "<|image_pad|>" => IMAGE_PAD,
+                "<image>" => TokenId(101),
+                "</image>" => TokenId(102),
+                "<slice>" => TokenId(103),
+                "</slice>" => TokenId(104),
+                "<image_id>" => TokenId(105),
+                "</image_id>" => TokenId(106),
+                "\n" => TokenId(107),
+                d if d.len() == 1 && d.as_bytes()[0].is_ascii_digit() => {
+                    TokenId(200 + u32::from(d.as_bytes()[0] - b'0'))
+                }
+                other => return Err(FamilyError::invalid(format!("unexpected marker {other}"))),
+            })
+        }
+    }
+    let adapter =
+        magnitude_family_qwen35::minicpm::inputs::adapter(&model, &SyntheticMiniCpmMarkers)
+            .unwrap();
+    let tokens = vec![TokenId(3), IMAGE_PAD, TokenId(7)];
+    let plan = TokenPlan::new(
+        tokens.clone(),
+        InputLayout::new(tokens.len(), vec![]).unwrap(),
+    )
+    .unwrap();
+    let prepared = adapter
+        .prepare(&model, plan, &[])
+        .expect("literal <|image_pad|> in text-only input must not fail InputAlignment");
+    assert_eq!(prepared.tokens(), tokens.as_slice());
+    assert!(prepared.layout().spans().is_empty());
+    assert_eq!(prepared.continuation(), tokens.len());
+}
+
+#[test]
+fn qwen_adapter_mixed_image_and_literal_markers_and_malformed_layouts() {
+    use magnitude_family_contracts::InputPreparationError;
+    let model = inspect_components(
+        &directory(false),
+        Some(&projector()),
+        PackageIdentity {
+            target: ArtifactIdentity([1; 32]),
+            projector: Some(ArtifactIdentity([2; 32])),
+        },
+    )
+    .unwrap();
+    let adapter = QwenInputAdapter::new(
+        FAMILY_IDS,
+        Some(QwenImageTokens::new(IMAGE_PAD, VISION_START, VISION_END).unwrap()),
+    );
+    let media = prepared_qwen_media(&model, 1);
+
+    // Literal vision marker triple BEFORE and AFTER the single real image slot (indices 4..7).
+    let tokens = vec![
+        VISION_START,
+        IMAGE_PAD,
+        VISION_END,
+        TokenId(5),
+        VISION_START, // slot start = 4
+        IMAGE_PAD,    // 5 -> expands to 4 merged cells
+        VISION_END,   // 6
+        TokenId(6),
+        VISION_START,
+        IMAGE_PAD,
+        VISION_END,
+    ];
+    let plan = TokenPlan::with_media_slots(
+        tokens.clone(),
+        InputLayout::new(tokens.len(), vec![]).unwrap(),
+        Vec::from([4..7]),
+    )
+    .unwrap();
+    let prepared = adapter.prepare(&model, plan, &[media.clone()]).unwrap();
+    // Expanded length: 11 - 1 + 4 = 14
+    assert_eq!(prepared.tokens().len(), 14);
+    let [span] = prepared.layout().spans() else {
+        panic!("exactly one image span expected");
+    };
+    assert_eq!((span.start, span.end), (5, 9));
+    // Literal markers before and after remain untouched as ordinary text tokens.
+    assert_eq!(&prepared.tokens()[0..4], &[VISION_START, IMAGE_PAD, VISION_END, TokenId(5)]);
+    assert_eq!(&prepared.tokens()[10..14], &[TokenId(6), VISION_START, IMAGE_PAD, VISION_END]);
+    // Coordinates: 0..4 linear (0..4), VISION_START at 4 -> [4,4,4], 4 image cells at base=5
+    // (next rotary = 5 + 2 = 7), VISION_END at 9 -> [7,7,7], trailing 4 tokens -> 8,9,10,11.
+    assert_eq!(prepared.coordinates()[0..5], [[0; 3], [1; 3], [2; 3], [3; 3], [4; 3]]);
+    assert_eq!(
+        prepared.coordinates()[5..9],
+        [[5, 5, 5], [5, 5, 6], [5, 6, 5], [5, 6, 6]]
+    );
+    assert_eq!(
+        prepared.coordinates()[9..14],
+        [[7; 3], [8; 3], [9; 3], [10; 3], [11; 3]]
+    );
+    assert_eq!(prepared.continuation(), 12);
+    // Source boundaries map every source token cleanly.
+    assert_eq!(
+        prepared.source_boundaries(),
+        &[0, 1, 2, 3, 4, 5, 9, 10, 11, 12, 13, 14]
+    );
+
+    // Malformed layouts must still be rejected with InputAlignment:
+    // 1. media.is_empty() with non-empty media_slots
+    let slot_without_media = TokenPlan::with_media_slots(
+        vec![VISION_START, IMAGE_PAD, VISION_END],
+        InputLayout::new(3, vec![]).unwrap(),
+        Vec::from([0..3]),
+    )
+    .unwrap();
+    assert_eq!(
+        adapter.prepare(&model, slot_without_media, &[]).unwrap_err(),
+        InputPreparationError::InputAlignment
+    );
+    // 2. media present with 0 media_slots (even if placeholder tokens exist in text)
+    let media_without_slot = TokenPlan::new(
+        vec![VISION_START, IMAGE_PAD, VISION_END],
+        InputLayout::new(3, vec![]).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        adapter
+            .prepare(&model, media_without_slot, &[media.clone()])
+            .unwrap_err(),
+        InputPreparationError::InputAlignment
+    );
+    // 3. Declared slot contains wrong tokens (not [VISION_START, IMAGE_PAD, VISION_END])
+    let bad_slot_tokens = TokenPlan::with_media_slots(
+        vec![VISION_START, TokenId(5), VISION_END],
+        InputLayout::new(3, vec![]).unwrap(),
+        Vec::from([0..3]),
+    )
+    .unwrap();
+    assert_eq!(
+        adapter
+            .prepare(&model, bad_slot_tokens, &[media.clone()])
+            .unwrap_err(),
+        InputPreparationError::InputAlignment
+    );
+    // 4. TokenPlan::with_media_slots rejects empty, overlapping, unordered, out-of-bounds slots
+    let layout5 = InputLayout::new(5, vec![]).unwrap();
+    let t5 = vec![TokenId(1); 5];
+    assert_eq!(
+        TokenPlan::with_media_slots(t5.clone(), layout5.clone(), Vec::from([2..2])).unwrap_err(),
+        InputPreparationError::InputAlignment
+    );
+    assert_eq!(
+        TokenPlan::with_media_slots(t5.clone(), layout5.clone(), vec![0..3, 2..4]).unwrap_err(),
+        InputPreparationError::InputAlignment
+    );
+    assert_eq!(
+        TokenPlan::with_media_slots(t5.clone(), layout5.clone(), vec![3..5, 0..2]).unwrap_err(),
+        InputPreparationError::InputAlignment
+    );
+    assert_eq!(
+        TokenPlan::with_media_slots(t5, layout5, Vec::from([3..6])).unwrap_err(),
+        InputPreparationError::InputAlignment
+    );
+}
+
+#[test]
+fn sequential_image_input_mixed_image_and_literal_markers_and_malformed_layouts() {
+    use magnitude_artifacts::BoundaryRule;
+    use magnitude_family_contracts::{
+        ImageMarkers, InputPreparationError, SequentialImageInput, cell_raster_controls,
+    };
+    let mut model = inspect_components(
+        &directory(false),
+        Some(&projector()),
+        PackageIdentity {
+            target: ArtifactIdentity([1; 32]),
+            projector: Some(ArtifactIdentity([2; 32])),
+        },
+    )
+    .unwrap();
+    if let magnitude_family_contracts::VisionStem::Patch { positions, .. } =
+        &mut model.vision.as_mut().unwrap().stem
+    {
+        *positions = None;
+    }
+    let markers = ImageMarkers::new(VISION_START, IMAGE_PAD, VISION_END).unwrap();
+    let adapter = SequentialImageInput::new(
+        "qwen35",
+        Some(markers),
+        BoundaryRule::Causal,
+        cell_raster_controls,
+    );
+    let media = prepared_qwen_media(&model, 1);
+
+    // Literal <img><image></img> before and after real image at slot 3..6.
+    let tokens = vec![
+        VISION_START,
+        IMAGE_PAD,
+        VISION_END,
+        VISION_START, // slot start = 3
+        IMAGE_PAD,
+        VISION_END,
+        VISION_START,
+        IMAGE_PAD,
+        VISION_END,
+    ];
+    let plan = TokenPlan::with_media_slots(
+        tokens.clone(),
+        InputLayout::new(tokens.len(), vec![]).unwrap(),
+        Vec::from([3..6]),
+    )
+    .unwrap();
+    let prepared = adapter.prepare(&model, plan, &[media.clone()]).unwrap();
+    assert_eq!(prepared.tokens().len(), 12);
+    let [span] = prepared.layout().spans() else {
+        panic!("one span");
+    };
+    assert_eq!((span.start, span.end), (4, 8));
+    assert_eq!(&prepared.tokens()[0..3], &[VISION_START, IMAGE_PAD, VISION_END]);
+    assert_eq!(&prepared.tokens()[9..12], &[VISION_START, IMAGE_PAD, VISION_END]);
+    assert_eq!(prepared.source_boundaries(), &[0, 1, 2, 3, 4, 8, 9, 10, 11, 12]);
+
+    // Malformed: slot without media, media without slot, bad tokens inside slot
+    assert_eq!(
+        adapter
+            .prepare(
+                &model,
+                TokenPlan::with_media_slots(
+                    vec![VISION_START, IMAGE_PAD, VISION_END],
+                    InputLayout::new(3, vec![]).unwrap(),
+                    Vec::from([0..3]),
+                )
+                .unwrap(),
+                &[],
+            )
+            .unwrap_err(),
+        InputPreparationError::InputAlignment
+    );
+    assert_eq!(
+        adapter
+            .prepare(
+                &model,
+                TokenPlan::with_media_slots(
+                    vec![VISION_START, TokenId(5), VISION_END],
+                    InputLayout::new(3, vec![]).unwrap(),
+                    Vec::from([0..3]),
+                )
+                .unwrap(),
+                &[media],
+            )
+            .unwrap_err(),
+        InputPreparationError::InputAlignment
+    );
+}
+
+#[test]
+fn minicpm_canvas_input_mixed_image_and_literal_markers_and_malformed_layouts() {
+    use magnitude_artifacts::media::{DType, PreparedMedia, PreparedTensor};
+    use magnitude_family_contracts::{
+        FamilyError, InputPreparationError, MarkerTokens, PositionSampling, VisionResize,
+        VisionStem,
+    };
+    let mut model = inspect_components(
+        &directory(false),
+        Some(&projector()),
+        PackageIdentity {
+            target: ArtifactIdentity([1; 32]),
+            projector: Some(ArtifactIdentity([2; 32])),
+        },
+    )
+    .unwrap();
+    model.decoder.vocabulary = 256;
+    {
+        let vision = model.vision.as_mut().unwrap();
+        vision.preprocessing.resize = VisionResize::Slices {
+            resolution: 8,
+            max_slices: 4,
+        };
+        if let VisionStem::Patch { positions, .. } = &mut vision.stem {
+            let pos = positions.as_mut().unwrap();
+            pos.sampling = PositionSampling::Buckets { side: 4 };
+            pos.table.shape[0] = 16;
+        }
+    }
+    struct SyntheticMiniCpmMarkers;
+    impl MarkerTokens for SyntheticMiniCpmMarkers {
+        fn marker(&self, text: &str) -> Result<TokenId, FamilyError> {
+            Ok(match text {
+                "<|image_pad|>" => IMAGE_PAD,
+                "<image>" => TokenId(101),
+                "</image>" => TokenId(102),
+                "<slice>" => TokenId(103),
+                "</slice>" => TokenId(104),
+                "<image_id>" => TokenId(105),
+                "</image_id>" => TokenId(106),
+                "\n" => TokenId(107),
+                d if d.len() == 1 && d.as_bytes()[0].is_ascii_digit() => {
+                    TokenId(200 + u32::from(d.as_bytes()[0] - b'0'))
+                }
+                other => return Err(FamilyError::invalid(format!("unexpected marker {other}"))),
+            })
+        }
+    }
+    let adapter =
+        magnitude_family_qwen35::minicpm::inputs::adapter(&model, &SyntheticMiniCpmMarkers)
+            .unwrap();
+    let vision = model.vision.as_ref().unwrap();
+    let processor = ImageProcessor::new(vision.image_processor_config().unwrap()).unwrap();
+    let media = PreparedMedia::new(
+        processor.identity().into(),
+        vec![
+            PreparedTensor::new("pixel_values".into(), DType::F32, vec![16, 24], vec![0; 16 * 24 * 4])
+                .unwrap(),
+            PreparedTensor::new(
+                "image_grid_thw".into(),
+                DType::I64,
+                vec![1, 3],
+                [1i64, 4, 4].into_iter().flat_map(i64::to_le_bytes).collect(),
+            )
+            .unwrap(),
+            PreparedTensor::new(
+                "image_slice_grid".into(),
+                DType::I64,
+                vec![1, 2],
+                [0i64, 0].into_iter().flat_map(i64::to_le_bytes).collect(),
+            )
+            .unwrap(),
+        ],
+    )
+    .unwrap();
+
+    // Literal <|image_pad|> BEFORE and AFTER the single real image slot at 2..3.
+    let tokens = vec![IMAGE_PAD, TokenId(5), IMAGE_PAD, TokenId(6), IMAGE_PAD];
+    let plan = TokenPlan::with_media_slots(
+        tokens.clone(),
+        InputLayout::new(tokens.len(), vec![]).unwrap(),
+        Vec::from([2..3]),
+    )
+    .unwrap();
+    let prepared = adapter.prepare(&model, plan, &[media.clone()]).unwrap();
+    assert_eq!(prepared.layout().spans().len(), 1);
+    assert_eq!(&prepared.tokens()[0..2], &[IMAGE_PAD, TokenId(5)]);
+    assert_eq!(
+        &prepared.tokens()[prepared.tokens().len() - 2..],
+        &[TokenId(6), IMAGE_PAD]
+    );
+
+    // Malformed: slot without media, wrong token inside slot
+    assert_eq!(
+        adapter
+            .prepare(
+                &model,
+                TokenPlan::with_media_slots(
+                    vec![IMAGE_PAD],
+                    InputLayout::new(1, vec![]).unwrap(),
+                    Vec::from([0..1]),
+                )
+                .unwrap(),
+                &[],
+            )
+            .unwrap_err(),
+        InputPreparationError::InputAlignment
+    );
+    assert_eq!(
+        adapter
+            .prepare(
+                &model,
+                TokenPlan::with_media_slots(
+                    vec![TokenId(5)],
+                    InputLayout::new(1, vec![]).unwrap(),
+                    Vec::from([0..1]),
+                )
+                .unwrap(),
+                &[media],
+            )
+            .unwrap_err(),
+        InputPreparationError::InputAlignment
     );
 }

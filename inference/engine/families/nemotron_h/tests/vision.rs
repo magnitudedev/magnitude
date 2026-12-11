@@ -410,9 +410,10 @@ fn images_expand_between_their_markers_at_absolute_positions() {
         .input_adapter(&definition, &Markers)
         .unwrap();
     let tokens = [1, 19, 18, 20, 7, 19, 18, 20, 2].map(TokenId).to_vec();
-    let plan = TokenPlan::new(
+    let plan = TokenPlan::with_media_slots(
         tokens.clone(),
         InputLayout::new(tokens.len(), Vec::new()).unwrap(),
+        vec![1..4, 5..8],
     )
     .unwrap();
     let prepared = adapter
@@ -444,9 +445,10 @@ fn images_expand_between_their_markers_at_absolute_positions() {
     }
     // A placeholder without its image, or an image without its placeholder,
     // misaligns the input.
-    let one = TokenPlan::new(
+    let one = TokenPlan::with_media_slots(
         tokens[..4].to_vec(),
         InputLayout::new(4, Vec::new()).unwrap(),
+        Vec::from([1..4]),
     )
     .unwrap();
     assert!(adapter
@@ -482,4 +484,27 @@ fn a_text_only_definition_takes_no_markers_or_images() {
     NemotronHFamily
         .input_adapter(&definition, &NoMarkers)
         .unwrap();
+}
+
+#[test]
+fn literal_html_image_tags_without_media_are_accepted() {
+    let definition = super_vl(&headers::projector(SUPER)).unwrap();
+    let adapter = NemotronHFamily
+        .input_adapter(&definition, &Markers)
+        .unwrap();
+    // Tokens 19 = <img>, 18 = <image>, 20 = </img>
+    for tokens in [
+        [1, 19, 18, 20, 2].map(TokenId).to_vec(),
+        [1, 19, 7, 20, 2].map(TokenId).to_vec(),
+        [1, 18, 2].map(TokenId).to_vec(),
+    ] {
+        let len = tokens.len();
+        let plan = TokenPlan::new(tokens.clone(), InputLayout::new(len, Vec::new()).unwrap()).unwrap();
+        let prepared = adapter
+            .prepare(&definition, plan, &[])
+            .expect("literal HTML <img>/<image>/</img> in text-only chat must be accepted");
+        assert_eq!(prepared.tokens(), tokens.as_slice());
+        assert!(prepared.layout().spans().is_empty());
+        assert_eq!(prepared.continuation(), len);
+    }
 }

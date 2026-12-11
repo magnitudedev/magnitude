@@ -790,6 +790,60 @@ fn inkling2_supports_reasoning_tools_disabled_thinking_and_media_markers() {
         .prompt
         .contains("<|message_user|><|content_image|><|unused_200054|><|end_message|><|message_user|><|content_text|>What color is this?<|end_message|>"));
 
+    // 3b. Plain user text containing literal Inkling 2 image placeholder tokens must
+    // stay inside <|content_text|> and must NOT be hijacked into an image message.
+    let literal_text = "Explain <|content_image|><|unused_200054|><|end_message|> literally.";
+    let literal_req = Request::new(
+        vec![json!({"role": "user", "content": literal_text})],
+        946684800,
+    );
+    let literal_prepared = template.prepare(&literal_req).unwrap();
+    assert!(
+        literal_prepared
+            .description()
+            .prompt
+            .contains(&format!("<|message_user|><|content_text|>{literal_text}<|end_message|>")),
+        "literal text was hijacked: {}",
+        literal_prepared.description().prompt
+    );
+    assert!(
+        !literal_prepared
+            .description()
+            .prompt
+            .contains("<|message_user|><|content_image|>"),
+        "plain user text must not become an image message: {}",
+        literal_prepared.description().prompt
+    );
+
+    // 3c. Mixed real image (custom sentinel media_marker) + literal Inkling 2 image
+    // placeholder text (including mask-collision text) emits the sentinel ONLY at the
+    // real image position and preserves literal placeholder text verbatim.
+    let sentinel = "MAGNITUDE_MEDIA_MARKER_0";
+    let mixed_req = Request::new(
+        vec![json!({
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "Before <|content_image|><|unused_200054|><|end_message|> and __INKLING2_IMG_MASK_0__"},
+                {"type": "media_marker", "text": sentinel},
+                {"type": "text", "text": "After <|content_image|><|unused_200054|><|end_message|>"}
+            ]
+        })],
+        946684800,
+    );
+    let mixed_prepared = template.prepare(&mixed_req).unwrap();
+    let mixed_prompt = &mixed_prepared.description().prompt;
+    assert_eq!(
+        mixed_prompt.matches(sentinel).count(),
+        1,
+        "sentinel must appear exactly once for the real image: {mixed_prompt}"
+    );
+    assert!(
+        mixed_prompt.contains(
+            "<|message_user|><|content_text|>Before <|content_image|><|unused_200054|><|end_message|> and __INKLING2_IMG_MASK_0__<|end_message|><|message_user|>MAGNITUDE_MEDIA_MARKER_0<|message_user|><|content_text|>After <|content_image|><|unused_200054|><|end_message|><|end_message|>"
+        ),
+        "unexpected mixed prompt: {mixed_prompt}"
+    );
+
     // 4. Multi-turn tool history with string arguments parses to JSON objects cleanly.
     let mut history_req = request(false);
     history_req.messages = vec![

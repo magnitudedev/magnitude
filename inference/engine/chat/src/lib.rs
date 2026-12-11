@@ -28,8 +28,8 @@ pub use reasoning::{ReasoningIntent, ResolvedReasoning};
 pub use request::{ChatInput, GenerationControls, GenerationRequest};
 pub use stream::{ChatStream, StopText, TokenChatStream};
 pub use templates::{
-    ChatRequest, TemplateBundle, TemplateInspection, TemplateSelection, TemplateVariant,
-    ToolChoice, TEMPLATE_FINGERPRINT_VERSION,
+    ChatRequest, MediaMarker, TemplateBundle, TemplateInspection, TemplateSelection,
+    TemplateVariant, ToolChoice, TEMPLATE_FINGERPRINT_VERSION,
 };
 pub use tokenizer::{
     AddedTokenEnd, BpeConfig, ByteBpeTokenizer, EncodedSequence, Normalization, PieceEncoding,

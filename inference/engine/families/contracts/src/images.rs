@@ -15,37 +15,16 @@ use magnitude_artifacts::{
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, btree_map::Entry};
 
-/// The three tokens an image renders as.
+/// The three tokens an image renders as inside a declared media slot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ImageMarkers {
     start: TokenId,
     row: TokenId,
     end: TokenId,
-    /// When `true`, `end` also closes non-image messages (e.g. Inkling 2's
-    /// `<|end_message|>`), so standalone occurrences outside an image triple
-    /// are treated as ordinary text tokens rather than misaligned media.
-    shared_end: bool,
 }
 
 impl ImageMarkers {
     pub fn new(start: TokenId, row: TokenId, end: TokenId) -> Result<Self, InputPreparationError> {
-        Self::build(start, row, end, false)
-    }
-
-    pub fn new_with_shared_end(
-        start: TokenId,
-        row: TokenId,
-        end: TokenId,
-    ) -> Result<Self, InputPreparationError> {
-        Self::build(start, row, end, true)
-    }
-
-    fn build(
-        start: TokenId,
-        row: TokenId,
-        end: TokenId,
-        shared_end: bool,
-    ) -> Result<Self, InputPreparationError> {
         if [start, row, end]
             .iter()
             .any(|token| token.0 > i32::MAX as u32)
@@ -55,16 +34,7 @@ impl ImageMarkers {
         {
             return Err(InputPreparationError::TokenDomain);
         }
-        Ok(Self {
-            start,
-            row,
-            end,
-            shared_end,
-        })
-    }
-
-    fn contains(&self, token: TokenId) -> bool {
-        token == self.start || token == self.row || (!self.shared_end && token == self.end)
+        Ok(Self { start, row, end })
     }
 }
 
@@ -272,17 +242,40 @@ impl ModelInputAdapter for SequentialImageInput {
         if definition.family.0 != self.family || !token_plan.layout().spans().is_empty() {
             return Err(InputPreparationError::InputAlignment);
         }
-        let (tokens, _) = token_plan.into_parts();
+        let (tokens, _, media_slots) = token_plan.into_parts();
         let (processor, images) = match media {
             [] => (String::new(), Vec::new()),
             [prepared] => image_crops(definition, prepared)?,
             _ => return Err(InputPreparationError::UnsupportedMedia),
         };
-        let markers = match (self.markers, images.is_empty()) {
-            (Some(markers), _) => Some(markers),
-            (None, true) => None,
-            (None, false) => return Err(InputPreparationError::UnsupportedMedia),
-        };
+        if images.is_empty() {
+            if !media_slots.is_empty() {
+                return Err(InputPreparationError::InputAlignment);
+            }
+            let continuation = tokens.len();
+            if continuation > i32::MAX as usize {
+                return Err(InputPreparationError::InputAlignment);
+            }
+            let coordinates = (0..continuation)
+                .map(|position| [position as i32; 3])
+                .collect();
+            let layout = InputLayout::new(continuation, Vec::new())
+                .map_err(|_| InputPreparationError::InputAlignment)?;
+            return PreparedModelInput::new(
+                definition,
+                TokenPlan::new(tokens, layout)?,
+                coordinates,
+                continuation,
+                (0..=continuation).collect(),
+                BTreeMap::new(),
+            );
+        }
+        let markers = self
+            .markers
+            .ok_or(InputPreparationError::UnsupportedMedia)?;
+        if media_slots.len() != images.len() {
+            return Err(InputPreparationError::InputAlignment);
+        }
         let cell_rows = definition
             .vision
             .as_ref()
@@ -291,57 +284,50 @@ impl ModelInputAdapter for SequentialImageInput {
         let mut source_boundaries = Vec::with_capacity(tokens.len() + 1);
         let mut spans = Vec::with_capacity(images.len());
         let mut vision_inputs = BTreeMap::new();
-        let mut images = images.into_iter();
         let mut source = 0usize;
-        while source < tokens.len() {
-            let token = tokens[source];
-            match markers {
-                Some(markers) if token == markers.start => {
-                    let image = images.next().ok_or(InputPreparationError::InputAlignment)?;
-                    if tokens.get(source + 1) != Some(&markers.row)
-                        || tokens.get(source + 2) != Some(&markers.end)
-                    {
-                        return Err(InputPreparationError::InputAlignment);
-                    }
-                    let [t, h, w] = image.grid;
-                    let rows = t * h * w / cell_rows;
-                    source_boundaries.push(expanded.len());
-                    expanded.push(markers.start);
-                    let start = expanded.len();
-                    source_boundaries.push(start);
-                    expanded.extend(std::iter::repeat_n(markers.row, rows));
-                    source_boundaries.push(expanded.len());
-                    expanded.push(markers.end);
-                    let identity = image_crop_identity(&processor, &image);
-                    spans.push(InputSpan {
-                        start,
-                        end: start + rows,
-                        identity: identity.clone(),
-                        boundaries: self.boundaries,
-                        language_history: false,
-                    });
-                    if let Entry::Vacant(entry) = vision_inputs.entry(identity) {
-                        entry.insert(PreparedVisionInput::new(
-                            definition,
-                            image.grid,
-                            image.pixels,
-                            (self.spatial)(definition, image.grid)?,
-                        )?);
-                    }
-                    source += 3;
-                }
-                Some(markers) if markers.contains(token) => {
-                    return Err(InputPreparationError::InputAlignment);
-                }
-                _ => {
-                    source_boundaries.push(expanded.len());
-                    expanded.push(token);
-                    source += 1;
-                }
+        for (slot, image) in media_slots.iter().zip(images) {
+            while source < slot.start {
+                source_boundaries.push(expanded.len());
+                expanded.push(tokens[source]);
+                source += 1;
             }
+            if tokens.get(slot.clone()) != Some(&[markers.start, markers.row, markers.end][..]) {
+                return Err(InputPreparationError::InputAlignment);
+            }
+            let [t, h, w] = image.grid;
+            let rows = t * h * w / cell_rows;
+            source_boundaries.push(expanded.len());
+            expanded.push(markers.start);
+            let start = expanded.len();
+            source_boundaries.push(start);
+            expanded.extend(std::iter::repeat_n(markers.row, rows));
+            source_boundaries.push(expanded.len());
+            expanded.push(markers.end);
+            let identity = image_crop_identity(&processor, &image);
+            spans.push(InputSpan {
+                start,
+                end: start + rows,
+                identity: identity.clone(),
+                boundaries: self.boundaries,
+                language_history: false,
+            });
+            if let Entry::Vacant(entry) = vision_inputs.entry(identity) {
+                entry.insert(PreparedVisionInput::new(
+                    definition,
+                    image.grid,
+                    image.pixels,
+                    (self.spatial)(definition, image.grid)?,
+                )?);
+            }
+            source = slot.end;
+        }
+        while source < tokens.len() {
+            source_boundaries.push(expanded.len());
+            expanded.push(tokens[source]);
+            source += 1;
         }
         source_boundaries.push(expanded.len());
-        if images.next().is_some() || expanded.len() > i32::MAX as usize {
+        if expanded.len() > i32::MAX as usize {
             return Err(InputPreparationError::InputAlignment);
         }
         let continuation = expanded.len();
@@ -365,22 +351,27 @@ impl ModelInputAdapter for SequentialImageInput {
 #[cfg(test)]
 mod tests {
     use super::ImageMarkers;
+    use crate::InputPreparationError;
     use magnitude_artifacts::TokenId;
 
     #[test]
-    fn shared_end_marker_is_allowed_outside_image_spans() {
+    fn image_markers_require_three_distinct_in_domain_tokens() {
         let start = TokenId(200005);
         let row = TokenId(200054);
         let end = TokenId(200010);
 
-        let exclusive = ImageMarkers::new(start, row, end).unwrap();
-        assert!(exclusive.contains(start));
-        assert!(exclusive.contains(row));
-        assert!(exclusive.contains(end));
-
-        let shared = ImageMarkers::new_with_shared_end(start, row, end).unwrap();
-        assert!(shared.contains(start));
-        assert!(shared.contains(row));
-        assert!(!shared.contains(end));
+        assert!(ImageMarkers::new(start, row, end).is_ok());
+        assert_eq!(
+            ImageMarkers::new(start, start, end),
+            Err(InputPreparationError::TokenDomain)
+        );
+        assert_eq!(
+            ImageMarkers::new(start, row, start),
+            Err(InputPreparationError::TokenDomain)
+        );
+        assert_eq!(
+            ImageMarkers::new(start, row, row),
+            Err(InputPreparationError::TokenDomain)
+        );
     }
 }
