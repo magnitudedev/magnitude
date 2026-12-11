@@ -138,9 +138,10 @@ extern "C" __global__ void draft_select_chain(SEISMIC_KERNEL_PARAMS) {
             }
             const u64 chosen_at = row * count + best_candidate;
             const int token = candidates[chosen_at * SEISMIC_CANDIDATES_STRIDE_0];
-            selection[row * SEISMIC_SELECTION_STRIDE_0] = token;
-            selection[row * SEISMIC_SELECTION_STRIDE_0 + SEISMIC_SELECTION_STRIDE_1] = 0;
-            shared_prev = token;
+            const bool valid = token >= 0 && u64(token) < vocab;
+            selection[row * SEISMIC_SELECTION_STRIDE_0] = valid ? token : 0;
+            selection[row * SEISMIC_SELECTION_STRIDE_0 + SEISMIC_SELECTION_STRIDE_1] = valid ? 0 : 2;
+            shared_prev = valid ? token : -1;
         }
         __syncthreads();
     }

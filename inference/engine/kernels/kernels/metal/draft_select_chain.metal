@@ -137,9 +137,10 @@ kernel void draft_select_chain(
             }
             const ulong chosen_at = row_u * count + best_candidate;
             const int token = candidates[chosen_at * SEISMIC_CANDIDATES_STRIDE_0];
-            selection[row_u * SEISMIC_SELECTION_STRIDE_0] = token;
-            selection[row_u * SEISMIC_SELECTION_STRIDE_0 + SEISMIC_SELECTION_STRIDE_1] = 0;
-            shared_prev = token;
+            const bool valid = token >= 0 && ulong(token) < vocab;
+            selection[row_u * SEISMIC_SELECTION_STRIDE_0] = valid ? token : 0;
+            selection[row_u * SEISMIC_SELECTION_STRIDE_0 + SEISMIC_SELECTION_STRIDE_1] = valid ? 0 : 2;
+            shared_prev = valid ? token : -1;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }

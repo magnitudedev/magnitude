@@ -910,7 +910,11 @@ fn dflash2_entries_match_the_host_model_on_accelerators() {
 
 #[test]
 fn partitioned_top_k_matches_full_vocabulary_on_accelerators() {
-    for device in seismic_native_tests::devices(&[BackendName::Metal, BackendName::Cuda]) {
+    for device in seismic_native_tests::devices(&[
+        BackendName::Metal,
+        BackendName::Cuda,
+        BackendName::Vulkan,
+    ]) {
         let backend = device.backend();
         for vocabulary in [8192usize, 8193, 8199, 65_536, 248_320] {
             top_k_orders_by_value_then_token(&device, vocabulary, 16);
@@ -923,7 +927,576 @@ fn partitioned_top_k_matches_full_vocabulary_on_accelerators() {
             eprintln!("{backend:?} partitioned top-k V=248320 K={count} passed exact host comparison");
         }
         top_k_breaks_heavy_ties_across_partitions(&device);
+        top_k_shortlist_sparse_matches_host(&device, 248_320, 16);
+        top_k_shortlist_sparse_matches_host(&device, 248_320, 64);
+        eprintln!("{backend:?} shortlist-sparse top-k V=248320 K=16,64 passed exact host comparison");
     }
+}
+
+/// Regression test for Issue #500: DFlash2 shortlist placement leaves 248,256
+/// entries at `-inf` and scatters at most 64 finite (or NaN) logits into
+/// `[O, 248_320]`, followed by `draft_top_k` (`K=16` and `K=64`). Every
+/// selected token must match the host reference and stay strictly in `0..V`.
+fn top_k_shortlist_sparse_matches_host(device: &Device, vocabulary: usize, count: usize) {
+    let charges = seismic::Charges::tally(device);
+    let rows = 3usize;
+    let mut logits = vec![f32::NEG_INFINITY; rows * vocabulary];
+    // Row 0: 64 finite shortlist entries scattered across the full 248,320 vocab
+    // including token 0, token V-1, and ties across workgroup lanes.
+    let sparse_tokens: Vec<usize> = (0..64)
+        .map(|i| match i {
+            0 => 0,
+            1 => vocabulary - 1,
+            _ => (i * 3877 + 131) % vocabulary,
+        })
+        .collect();
+    for (i, &tok) in sparse_tokens.iter().enumerate() {
+        logits[tok] = match i {
+            0..=3 => 12.5, // 4-way tie at the top
+            4..=19 => 10.0 - (i as f32) * 0.125,
+            _ => -5.0 + (i as f32) * 0.05,
+        };
+    }
+    // Row 1: 32 finite shortlist entries + 32 NaNs + 248,256 `-inf` entries.
+    // Even with NaNs in the shortlist, the remaining `-inf` entries have valid
+    // indices and must be chosen without manufacturing OOV tokens.
+    for (i, &tok) in sparse_tokens.iter().enumerate() {
+        logits[vocabulary + tok] = if i < 32 {
+            6.0 - (i as f32) * 0.2
+        } else {
+            f32::NAN
+        };
+    }
+    // Row 2: all `-inf` except 4 finite logits (tests fallback into `-inf` tie-breaks
+    // at tokens 0, 1, 2, ... for ranks 4..K).
+    for (i, &tok) in [123_456usize, 7, 248_318, 4096].iter().enumerate() {
+        logits[2 * vocabulary + tok] = 3.0 - (i as f32) * 0.5;
+    }
+
+    let implementation = draft_top_k::native_implementation(device)
+        .unwrap()
+        .expect("draft_top_k has a native implementation on every device");
+    let kernel = declared::prepared(
+        device,
+        &draft_top_k::native_entry(),
+        &specialization(
+            &implementation.statics,
+            |fixed| implementation.default_specialization(fixed).unwrap(),
+            &[
+                ("M", rows as u64),
+                ("V", vocabulary as u64),
+                ("K", count as u64),
+            ],
+        ),
+    )
+    .unwrap();
+    let mut candidates = tensor(
+        device,
+        Element::i32(),
+        &[rows * count, 2],
+        &i32_bytes(&vec![-7; rows * count * 2]),
+    );
+    let mut unary = tensor(
+        device,
+        Element::f32(),
+        &[rows, count],
+        &f32_bytes(&vec![0.0; rows * count]),
+    );
+    kernel
+        .call(
+            &charges,
+            draft_top_k::Args {
+                logits: &tensor(
+                    device,
+                    Element::f32(),
+                    &[rows, vocabulary],
+                    &f32_bytes(&logits),
+                ),
+                candidates: &mut candidates,
+                unary: &mut unary,
+            },
+        )
+        .unwrap();
+
+    let mut expected_tokens = Vec::new();
+    let mut expected_values = Vec::new();
+    for row in 0..rows {
+        let line = &logits[row * vocabulary..][..vocabulary];
+        let mut order = (0..vocabulary)
+            .filter(|&t| !line[t].is_nan())
+            .collect::<Vec<_>>();
+        order.sort_by(|a, b| line[*b].total_cmp(&line[*a]).then(a.cmp(b)));
+        for &token in &order[..count] {
+            expected_tokens.extend([token as i32, 0]);
+            expected_values.push(line[token]);
+        }
+    }
+    let got_candidates = i32_values(&candidates.read_to_host().unwrap());
+    let got_unary = f32_values(&unary.read_to_host().unwrap());
+    assert_eq!(
+        got_candidates,
+        expected_tokens,
+        "{:?} shortlist-sparse draft_top_k V={vocabulary} K={count} candidates",
+        device.backend()
+    );
+    assert_eq!(
+        got_unary,
+        expected_values,
+        "{:?} shortlist-sparse draft_top_k V={vocabulary} K={count} unary",
+        device.backend()
+    );
+}
+
+/// Chained `draft_top_k` -> `draft_select_chain` regression test (Issue #500):
+/// - Slot 0 has finite shortlist-sparse logits across `V = 248_320` (`K = 16`)
+///   and must select valid in-vocabulary tokens with `status = 0`.
+/// - Slot 1 has all-NaN logits on step 1 (so `draft_top_k` emits OOV sentinel
+///   candidates); `draft_select_chain` must emit `(0, 2)` (`Selected::NonFinite`)
+///   instead of leaking `0x7fffffff` or `-1` with `status = 0`, and carry a clean
+///   fallback into step 2.
+fn top_k_then_select_chain_handles_shortlist_and_nonfinite(device: &Device) {
+    let charges = seismic::Charges::tally(device);
+    let (steps, slots, count, rank, vocab) = (3usize, 2usize, 16usize, 32usize, 248_320usize);
+    let outputs = steps * slots;
+
+    let mut logits = vec![f32::NEG_INFINITY; outputs * vocab];
+    for step in 0..steps {
+        for slot in 0..slots {
+            let row = step * slots + slot;
+            if slot == 1 && step == 1 {
+                // Entire row is NaN: no valid candidate exists.
+                logits[row * vocab..(row + 1) * vocab].fill(f32::NAN);
+            } else {
+                // Sparse finite shortlist across the full 248,320 vocabulary.
+                for i in 0..32usize {
+                    let tok = ((row * 9973 + i * 7919 + 42) % vocab) as usize;
+                    logits[row * vocab + tok] = 10.0 - (i as f32) * 0.25;
+                }
+            }
+        }
+    }
+
+    let top_k_impl = draft_top_k::native_implementation(device)
+        .unwrap()
+        .expect("draft_top_k native implementation");
+    let top_k_kernel = declared::prepared(
+        device,
+        &draft_top_k::native_entry(),
+        &specialization(
+            &top_k_impl.statics,
+            |fixed| top_k_impl.default_specialization(fixed).unwrap(),
+            &[
+                ("M", outputs as u64),
+                ("V", vocab as u64),
+                ("K", count as u64),
+            ],
+        ),
+    )
+    .unwrap();
+    let mut candidates = tensor(
+        device,
+        Element::i32(),
+        &[outputs * count, 2],
+        &i32_bytes(&vec![-7; outputs * count * 2]),
+    );
+    let mut unary = tensor(
+        device,
+        Element::f32(),
+        &[outputs, count],
+        &f32_bytes(&vec![0.0; outputs * count]),
+    );
+    top_k_kernel
+        .call(
+            &charges,
+            draft_top_k::Args {
+                logits: &tensor(device, Element::f32(), &[outputs, vocab], &f32_bytes(&logits)),
+                candidates: &mut candidates,
+                unary: &mut unary,
+            },
+        )
+        .unwrap();
+
+    // Small table (bf16, all deterministic finite values) for the full V rows.
+    let table_values = (0..vocab * rank)
+        .map(|i| bf16_round(((i * 19 + 5) % 41) as f32 / 11.0 - 1.8))
+        .collect::<Vec<_>>();
+    let hidden_values = (0..outputs * rank)
+        .map(|i| bf16_round(((i * 7 + 3) % 29) as f32 / 10.0 - 1.4))
+        .collect::<Vec<_>>();
+    let successor_values = (0..outputs * count * rank)
+        .map(|i| bf16_round(((i * 13 + 7) % 31) as f32 / 10.0 - 1.5))
+        .collect::<Vec<_>>();
+    let anchors = [42i32, 0, 100, 0];
+
+    // Compute host reference from the exact `candidates` / `unary` emitted by `draft_top_k`
+    // (after first asserting finite rows produced exact in-vocabulary candidates).
+    let got_candidates = i32_values(&candidates.read_to_host().unwrap());
+    let got_unary = f32_values(&unary.read_to_host().unwrap());
+    for step in 0..steps {
+        for slot in 0..slots {
+            let row = step * slots + slot;
+            if slot == 1 && step == 1 {
+                for c in 0..count {
+                    let tok = got_candidates[(row * count + c) * 2];
+                    assert!(
+                        tok < 0 || tok as usize >= vocab,
+                        "{:?} all-NaN row expected OOV sentinel candidate, got {tok}",
+                        device.backend()
+                    );
+                }
+            } else {
+                let line = &logits[row * vocab..][..vocab];
+                let mut order = (0..vocab).collect::<Vec<_>>();
+                order.sort_by(|a, b| line[*b].total_cmp(&line[*a]).then(a.cmp(b)));
+                for c in 0..count {
+                    assert_eq!(
+                        got_candidates[(row * count + c) * 2],
+                        order[c] as i32,
+                        "{:?} chained top-k row={row} rank={c}",
+                        device.backend()
+                    );
+                }
+            }
+        }
+    }
+
+    let mut expected = vec![0i32; outputs * 2];
+    for slot in 0..slots {
+        let mut prev = anchors[slot * 2];
+        for step in 0..steps {
+            let row = step * slots + slot;
+            let mut best_score = f32::NEG_INFINITY;
+            let mut best_cand = 0usize;
+            for cand in 0..count {
+                let mut dot = 0.0f32;
+                if prev >= 0 && (prev as usize) < vocab {
+                    for r in 0..rank {
+                        let p = table_values[prev as usize * rank + r];
+                        let h = hidden_values[row * rank + r];
+                        let s = successor_values[(row * count + cand) * rank + r];
+                        dot = (p * h).mul_add(s, dot);
+                    }
+                }
+                let score = dot + got_unary[row * count + cand];
+                if score > best_score {
+                    best_score = score;
+                    best_cand = cand;
+                }
+            }
+            let chosen = got_candidates[(row * count + best_cand) * 2];
+            if chosen >= 0 && (chosen as usize) < vocab {
+                expected[row * 2] = chosen;
+                expected[row * 2 + 1] = 0;
+                prev = chosen;
+            } else {
+                expected[row * 2] = 0;
+                expected[row * 2 + 1] = 2;
+                prev = -1;
+            }
+        }
+    }
+
+    let select_entry = draft_select_chain::native_entry_with(draft_select_chain::Elements {
+        EW: Element::bf16(),
+        A: Element::bf16(),
+    });
+    let select_impl = select_entry
+        .offered(device)
+        .unwrap()
+        .expect("draft_select_chain native implementation");
+    let select_kernel = select_entry
+        .prepare(
+            device,
+            &specialization(
+                &select_impl.statics,
+                |fixed| select_impl.default_specialization(fixed).unwrap(),
+                &[
+                    ("P", steps as u64),
+                    ("S", slots as u64),
+                    ("K", count as u64),
+                    ("R", rank as u64),
+                    ("V", vocab as u64),
+                ],
+            ),
+        )
+        .unwrap();
+    let mut selection = tensor(
+        device,
+        Element::i32(),
+        &[outputs, 2],
+        &i32_bytes(&vec![-1; outputs * 2]),
+    );
+    select_kernel
+        .call(
+            &charges,
+            draft_select_chain::Args {
+                table: &tensor(
+                    device,
+                    Element::bf16(),
+                    &[vocab, rank],
+                    &bf16_bytes(&table_values),
+                ),
+                anchors: &tensor(device, Element::i32(), &[slots, 2], &i32_bytes(&anchors)),
+                candidates: &candidates,
+                unary: &unary,
+                hidden: &tensor(
+                    device,
+                    Element::bf16(),
+                    &[outputs, rank],
+                    &bf16_bytes(&hidden_values),
+                ),
+                successor: &tensor(
+                    device,
+                    Element::bf16(),
+                    &[outputs * count, rank],
+                    &bf16_bytes(&successor_values),
+                ),
+                selection: &mut selection,
+            },
+        )
+        .unwrap();
+
+    let got_selection = i32_values(&selection.read_to_host().unwrap());
+    assert_eq!(
+        got_selection,
+        expected,
+        "{:?} chained draft_top_k -> draft_select_chain (expected NonFinite status=2 on all-NaN step)",
+        device.backend()
+    );
+}
+
+#[test]
+fn draft_top_k_and_select_chain_handle_shortlist_and_nonfinite_on_cpu() {
+    for device in seismic_native_tests::devices(&[BackendName::Cpu]) {
+        top_k_then_select_chain_handles_shortlist_and_nonfinite(&device);
+    }
+}
+
+#[test]
+fn draft_top_k_and_select_chain_handle_shortlist_and_nonfinite_on_accelerators() {
+    for device in seismic_native_tests::devices(&[
+        BackendName::Metal,
+        BackendName::Cuda,
+        BackendName::Vulkan,
+    ]) {
+        top_k_then_select_chain_handles_shortlist_and_nonfinite(&device);
+    }
+}
+
+/// Regression check for Issue #500:
+/// 1. `draft_top_k` and `draft_select_chain` form cleanly and pass `spirv-val`
+///    across all Vulkan driver profiles (`default`, `AMD_PROPRIETARY` 32/64-lane,
+///    `MESA_RADV` 32/64-lane, and non-`MaximallyReconvergesKHR` floor).
+/// 2. Under `AMD_PROPRIETARY` (`inline_calls = false`, `merge_maximal_reconvergence_returns = true`),
+///    `draft_top_k` has ZERO `OpControlBarrier` instructions in helper functions
+///    (eliminating cross-call barrier/LDS races between back-to-back reduction helpers
+///    on `amdvlk64.dll` LLPC) and avoids qNaN-payload float-LDS smuggling (`0x7fffffffu - tok`).
+#[test]
+fn vulkan_dflash2_spirv_profiles_validate_and_inline_barriers() {
+    use seismic::coverage::{form_requests, Formation, Forming, Progress, Target, Toolchain, Verdict};
+    use seismic::{Entry, KernelRequest};
+    use seismic_lang::registry::Layout;
+
+    struct ProfileVerifier;
+    impl Forming for ProfileVerifier {
+        fn form(&self, formation: Formation<'_>) -> Verdict {
+            let Target::Vulkan(base) = formation.target else {
+                return Verdict::Failed("expected Vulkan target".into());
+            };
+            let is_draft_top_k = formation
+                .program
+                .entries
+                .iter()
+                .any(|entry| entry.symbol == "draft_top_k");
+
+            // `form_requests` calls `form()` for `FormationTarget::FLOOR` and
+            // every variation (including `subgroup_lanes = 32/64` and
+            // `maximal_reconvergence = false/true`), baking those `#define`s
+            // into `formation.program.text`. For each text, check the driver
+            // optimizer modes that share its prefix defines: default (NVIDIA/Intel),
+            // `AMD_PROPRIETARY` (`merge_maximal_reconvergence_returns = true`,
+            // `inline_calls = false`), and `MESA_RADV` (`inline_calls = true`).
+            let mut amd_prop = base;
+            amd_prop.merge_maximal_reconvergence_returns = base.maximal_reconvergence;
+            amd_prop.inline_calls = false;
+
+            let mut radv = base;
+            radv.merge_maximal_reconvergence_returns = false;
+            radv.inline_calls = true;
+
+            const OP_NAME: u32 = 5;
+            const OP_ENTRY_POINT: u32 = 15;
+            const OP_FUNCTION: u32 = 54;
+            const OP_FUNCTION_END: u32 = 56;
+            const OP_CONTROL_BARRIER: u32 = 224;
+            let decode_spv_str = |words: &[u32]| -> String {
+                let bytes: Vec<u8> = words
+                    .iter()
+                    .flat_map(|w| w.to_le_bytes())
+                    .take_while(|&b| b != 0)
+                    .collect();
+                String::from_utf8_lossy(&bytes).into_owned()
+            };
+
+            let suffix = format!(
+                "w{}_mr{}",
+                base.subgroup_lanes,
+                if base.maximal_reconvergence { 1 } else { 0 }
+            );
+            for (driver, target) in [
+                ("default", base),
+                ("AMD_PROPRIETARY", amd_prop),
+                ("MESA_RADV", radv),
+            ] {
+                let label = format!("{driver}_{suffix}");
+                for entry in &formation.program.entries {
+                    let module = match seismic_vulkan::formation::form(
+                        &formation.program.text,
+                        entry,
+                        target.environment(),
+                    ) {
+                        Ok(module) => module,
+                        Err(error) => {
+                            return Verdict::Failed(format!("[{label}] {}: {error}", entry.symbol));
+                        }
+                    };
+                    if let Err(error) = seismic_vulkan::formation::validate(&module) {
+                        return Verdict::Failed(format!(
+                            "[{label}] {} failed spirv-val: {error}",
+                            entry.symbol
+                        ));
+                    }
+
+                    let mut names = std::collections::HashMap::<u32, String>::new();
+                    let mut entry_fn_id = None::<u32>;
+                    let mut in_entry = false;
+                    let mut entry_barriers = 0usize;
+                    let mut helper_barriers = 0usize;
+                    let mut helper_barrier_fns = Vec::<String>::new();
+                    let mut current_fn = String::new();
+                    let mut at = 5;
+                    while at < module.len() {
+                        let words = (module[at] >> 16) as usize;
+                        let opcode = module[at] & 0xffff;
+                        match opcode {
+                            OP_NAME if words >= 3 => {
+                                let id = module[at + 1];
+                                let name = decode_spv_str(&module[at + 2..at + words]);
+                                names.insert(id, name);
+                            }
+                            OP_ENTRY_POINT if words >= 4 => {
+                                entry_fn_id = Some(module[at + 2]);
+                            }
+                            OP_FUNCTION if words >= 5 => {
+                                let fn_id = module[at + 2];
+                                let fn_name = names.get(&fn_id).map(String::as_str);
+                                current_fn = fn_name.unwrap_or("<unnamed>").to_owned();
+                                in_entry = entry_fn_id == Some(fn_id)
+                                    || fn_name.is_some_and(|n| {
+                                        n.starts_with(&format!("{}(", entry.symbol))
+                                    });
+                            }
+                            OP_FUNCTION_END => {
+                                in_entry = false;
+                            }
+                            OP_CONTROL_BARRIER => {
+                                if in_entry {
+                                    entry_barriers += 1;
+                                } else {
+                                    helper_barriers += 1;
+                                    if !helper_barrier_fns.contains(&current_fn) {
+                                        helper_barrier_fns.push(current_fn.clone());
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                        at += words;
+                    }
+                    eprintln!(
+                        "SPIR-V [{label}] {}: words={} entry_barriers={} helper_barriers={} helper_barrier_fns={:?}",
+                        entry.symbol,
+                        module.len(),
+                        entry_barriers,
+                        helper_barriers,
+                        helper_barrier_fns
+                    );
+                    if is_draft_top_k && helper_barriers > 0 {
+                        return Verdict::Failed(format!(
+                            "[{label}] {} has {helper_barriers} OpControlBarrier(s) inside helper functions {:?} (must be inlined directly in draft_top_k)",
+                            entry.symbol,
+                            helper_barrier_fns
+                        ));
+                    }
+                }
+            }
+            Verdict::Formed
+        }
+    }
+
+    let module = magnitude_kernels::module().unwrap();
+    let toolchain = Toolchain::open(BackendName::Vulkan).expect("Vulkan forms on every host");
+    let requests = vec![
+        KernelRequest {
+            backend: BackendName::Vulkan,
+            entry: draft_top_k::Entry::NAME,
+            elements: Default::default(),
+            statics: Default::default(),
+        },
+        KernelRequest {
+            backend: BackendName::Vulkan,
+            entry: draft_select_chain::Entry::NAME,
+            elements: [
+                ("EW".to_string(), Element::bf16()),
+                ("A".to_string(), Element::bf16()),
+            ]
+            .into_iter()
+            .collect(),
+            statics: [("R".to_string(), 256)].into_iter().collect(),
+        },
+        KernelRequest {
+            backend: BackendName::Vulkan,
+            entry: draft_select_chain::Entry::NAME,
+            elements: [
+                ("EW".to_string(), Element::stored("q8g32s", Layout::Rows16).unwrap()),
+                ("A".to_string(), Element::bf16()),
+            ]
+            .into_iter()
+            .collect(),
+            statics: [("R".to_string(), 256)].into_iter().collect(),
+        },
+    ];
+    let results = form_requests(&module, &toolchain, &ProfileVerifier, &requests, &Progress::default());
+    let failures = requests
+        .iter()
+        .zip(results)
+        .filter_map(|(request, result)| result.err().map(|error| format!("{request}: {error}")))
+        .collect::<Vec<_>>();
+    assert!(
+        failures.is_empty(),
+        "{} of {} Vulkan DFlash2 profile checks failed:\n{}",
+        failures.len(),
+        requests.len(),
+        failures.join("\n"),
+    );
+
+    let strip_line_comments = |src: &str| -> String {
+        src.lines()
+            .map(|line| line.split("//").next().unwrap_or(""))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let draft_top_k_code = strip_line_comments(include_str!("../kernels/vulkan/draft_top_k.comp"));
+    assert!(
+        !draft_top_k_code.contains("reduce_group_max_u32")
+            && !draft_top_k_code.contains("0x7fffffffu -"),
+        "vulkan/draft_top_k.comp must not smuggle inverted tokens (qNaN bit patterns) through float LDS via reduce_group_max_u32"
+    );
+    let reduce_code = strip_line_comments(include_str!("../kernels/vulkan/lib/core/reduce.glsl"));
+    assert!(
+        !reduce_code.contains("uintBitsToFloat(value)"),
+        "vulkan/lib/core/reduce.glsl: reduce_group_max_u32 must use seismic_shared_u32, not float LDS via uintBitsToFloat"
+    );
 }
 
 fn top_k_breaks_heavy_ties_across_partitions(device: &Device) {

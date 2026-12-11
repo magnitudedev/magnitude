@@ -50,16 +50,18 @@ float reduce_group_max(float value, const uint partials) {
 
 // Maximum of one unsigned value per invocation, as `reduce_group_max` (a
 // group's peak, `nvfp4_peak`: its bits order NaN above +Inf, which no
-// float maximum here keeps).
+// float maximum here keeps). `partials` is an offset in words into
+// `seismic_shared_u32` with room for one word per subgroup; keeping integer
+// bit patterns in `seismic_shared_u32` avoids float LDS NaN canonicalization.
 uint reduce_group_max_u32(uint value, const uint partials) {
     value = seismic_redux_max_u32(value);
     barrier();
     if (SEISMIC_LANE == 0u)
-        seismic_shared_f32[partials + SEISMIC_SUBGROUP] = uintBitsToFloat(value);
+        seismic_shared_u32[partials + SEISMIC_SUBGROUP] = value;
     barrier();
-    uint maximum = floatBitsToUint(seismic_shared_f32[partials]);
+    uint maximum = seismic_shared_u32[partials];
     for (uint s = 1u; s < SEISMIC_SUBGROUPS; ++s)
-        maximum = max(maximum, floatBitsToUint(seismic_shared_f32[partials + s]));
+        maximum = max(maximum, seismic_shared_u32[partials + s]);
     return maximum;
 }
 

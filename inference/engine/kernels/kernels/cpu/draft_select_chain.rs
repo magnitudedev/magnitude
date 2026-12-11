@@ -46,11 +46,12 @@ fn draft_select_chain<L: Isa, E: Elements>(_l: L, cx: &Context<'_, E>, group: [u
             }
         }
         let token = cx.arg_candidates().get([chosen, 0]);
+        let valid = token >= 0 && (token as usize) < vocab;
         // SAFETY: each work item owns its slot's rows across all steps.
         unsafe {
-            cx.arg_selection().set([row, 0], token);
-            cx.arg_selection().set([row, 1], 0);
+            cx.arg_selection().set([row, 0], if valid { token } else { 0 });
+            cx.arg_selection().set([row, 1], if valid { 0 } else { 2 });
         }
-        prev = token;
+        prev = if valid { token } else { -1 };
     }
 }

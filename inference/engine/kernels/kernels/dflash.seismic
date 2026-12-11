@@ -351,7 +351,9 @@ fn draft_path_step[S, K, R](candidates: &tensor[S * K, 2] i32, unary: &tensor[S,
 # or zeros when `prev < 0`), forms `joint[r] = predecessor[r] · hidden[row, r]`
 # at `row = p · S + s`, and selects the first candidate k maximizing
 #   unary[row, k] + sum_r joint[r] · successor[row · K + k, r].
-# Writes `(chosen, 0)` to `selection[row]` and feeds `chosen` into step p + 1.
+# Writes `(chosen, 0)` to `selection[row]` and feeds `chosen` into step p + 1,
+# or `(0, 2)` (`Selected::NonFinite`) with `prev = -1` when the selected token
+# is out of vocabulary (such as a sentinel from all-NaN logits).
 fn draft_select_chain[P, S, K, R, V](table: &tensor[V, R] EW, anchors: &tensor[S, 2] i32,
     candidates: &tensor[P * S * K, 2] i32, unary: &tensor[P * S, K] f32,
     hidden: &tensor[P * S, R] A, successor: &tensor[P * S * K, R] A,
@@ -361,7 +363,7 @@ fn draft_select_chain[P, S, K, R, V](table: &tensor[V, R] EW, anchors: &tensor[S
         for step in 0..P:
             let row = step * S + slot
             let mut pred = tensor[R] A
-            if prev >= 0:
+            if prev >= 0 and prev < i32(V):
                 for rank in 0..R:
                     pred[rank] = f32(table[prev, rank])
             else:
@@ -378,9 +380,14 @@ fn draft_select_chain[P, S, K, R, V](table: &tensor[V, R] EW, anchors: &tensor[S
                 if score > best:
                     best = score
                     chosen = candidates[row * K + candidate, 0]
-            selection[row, 0] = chosen
-            selection[row, 1] = 0
-            prev = chosen
+            if chosen >= 0 and chosen < i32(V):
+                selection[row, 0] = chosen
+                selection[row, 1] = 0
+                prev = chosen
+            else:
+                selection[row, 0] = 0
+                selection[row, 1] = 2
+                prev = -1
 
 # Metal, CUDA: 4 columns per thread on a (column, row) grid (CUDA caps y at
 # 65535 and strides rows). Vulkan: a grid-stride loop over every element, the
