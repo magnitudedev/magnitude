@@ -289,8 +289,10 @@ export function makeStorageIo(): Effect.Effect<
               Effect.uninterruptible
             );
             repairedByteLength = recordStart;
-            yield* Effect.logWarning(
-              "[storage] Discarded incomplete final JSONL record"
+            // A record is lost here, not merely malformed in place: the user's own work may be
+            // what was discarded, so this is an error, not a warning nobody reads.
+            yield* Effect.logError(
+              "[storage] Discarded a corrupt final JSONL record"
             ).pipe(
               Effect.annotateLogs({
                 filePath,
@@ -567,4 +569,4 @@ export function makeStorageIo(): Effect.Effect<
         }),
     };
   });
-}
+             }
