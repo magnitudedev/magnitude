@@ -130,6 +130,28 @@ pub fn generation_options(
         .reasoning_budget
         .map(|tokens| chat.reasoning_budget(tokenizer, tokens))
         .transpose()?;
+    if let Some(token) = controls
+        .suppressed_tokens
+        .iter()
+        .find(|token| token.0 as usize >= limits.vocabulary)
+    {
+        return Err(invalid(&format!(
+            "suppressed token {} is outside the model vocabulary",
+            token.0
+        )));
+    }
+    let mut suppressed_tokens = tokenizer.suppressed_tokens().clone();
+    suppressed_tokens.extend(&controls.suppressed_tokens);
+    if reasoning_budget.as_ref().is_some_and(|budget| {
+        budget
+            .end
+            .iter()
+            .any(|token| suppressed_tokens.contains(token))
+    }) {
+        return Err(invalid(
+            "the reasoning end tag cannot use a suppressed token",
+        ));
+    }
     Ok(Options {
         max_tokens: controls
             .max_output_tokens
@@ -140,7 +162,7 @@ pub fn generation_options(
         context_limit: limits.context_tokens,
         vocabulary: limits.vocabulary,
         stop_tokens: tokenizer.stop_tokens().clone(),
-        suppressed_tokens: tokenizer.suppressed_tokens().clone(),
+        suppressed_tokens,
         sampling,
         shaping,
         seed: controls.sampling.seed,

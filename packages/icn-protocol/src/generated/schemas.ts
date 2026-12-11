@@ -433,6 +433,10 @@ export const ChatCompletionRequest = S.Struct({
   enable_thinking: S.optionalWith(S.Boolean, { exact: true, as: "Option" }),
   frequency_penalty: S.optionalWith(S.Number, { exact: true, as: "Option" }),
   ignore_eos: S.optionalWith(S.Boolean, { exact: true, as: "Option" }),
+  logit_bias: S.optionalWith(S.extend(S.Struct({}), S.Record({ key: S.String, value: S.Number })), {
+    exact: true,
+    as: "Option",
+  }),
   max_completion_tokens: S.optionalWith(S.Number.pipe(S.int(), S.greaterThanOrEqualTo(0)), {
     exact: true,
     as: "Option",

@@ -345,6 +345,8 @@ pub struct GenerationControls {
     pub end_of_generation: magnitude_generation::EndOfGeneration,
     /// Hard cap on reasoning tokens, enforced by forcing reasoning closure.
     pub reasoning_budget: Option<NonZeroU32>,
+    /// Tokens the request never selects, in addition to the tokenizer's own.
+    pub suppressed_tokens: BTreeSet<magnitude_generation::TokenId>,
     pub prompt_cache: PromptCache,
 }
 

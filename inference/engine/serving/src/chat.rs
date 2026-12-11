@@ -20,7 +20,7 @@ use magnitude_chat::request::{
 };
 use magnitude_chat::schema::JsonSchema;
 use magnitude_chat::{
-    ChatInput, EndOfGeneration, GenerationRequest, ReasoningIntent, ToolChoice,
+    ChatInput, EndOfGeneration, GenerationRequest, ReasoningIntent, TokenId, ToolChoice,
     reasoning::normalize_effort,
 };
 use serde::{Deserialize, Deserializer, Serialize};
@@ -150,6 +150,10 @@ mod schema {
         pub frequency_penalty: Option<f32>,
         #[schema(nullable = false)]
         pub seed: Option<i64>,
+        /// Token ids the model never selects, mapped to `-100`. No other bias
+        /// value is supported.
+        #[schema(nullable = false)]
+        pub logit_bias: Option<BTreeMap<String, f32>>,
         /// Only one choice is generated.
         #[serde(default = "wire::one", deserialize_with = "wire::null_as_one")]
         #[schema(default = 1)]
@@ -929,6 +933,7 @@ pub(crate) fn validate_apply_template_request(
         presence_penalty: None,
         frequency_penalty: None,
         seed: None,
+        logit_bias: None,
         n: 1,
         tools: request.tools,
         tool_choice: request.tool_choice,
@@ -1007,6 +1012,7 @@ pub(crate) struct ValidatedChatRequest {
     stop: Vec<String>,
     max_tokens: Option<NonZeroU32>,
     sampling: SamplingControls,
+    suppressed_tokens: BTreeSet<TokenId>,
     prompt_cache: PromptCache,
     ignore_eos: bool,
     pub(crate) delivery: ChatDelivery,
@@ -1072,6 +1078,7 @@ pub(crate) fn validate_request(
         frequency_penalty: request.frequency_penalty,
         seed: request.seed,
     })?;
+    let suppressed_tokens = suppressed_tokens(request.logit_bias.unwrap_or_default())?;
     // A request that does not cache its prompt shares nothing, so its salt
     // is moot once validated.
     let partition = cache_salt(request.cache_salt)?;
@@ -1118,10 +1125,30 @@ pub(crate) fn validate_request(
         stop,
         max_tokens,
         sampling,
+        suppressed_tokens,
         prompt_cache,
         ignore_eos: request.ignore_eos,
         delivery,
     })
+}
+
+/// The tokens a `logit_bias` map forbids. Only `-100` is supported: it is the
+/// one bias that excludes a token outright.
+fn suppressed_tokens(logit_bias: BTreeMap<String, f32>) -> Result<BTreeSet<TokenId>, ApiError> {
+    logit_bias
+        .into_iter()
+        .map(|(key, bias)| {
+            let token = key.parse().map(TokenId).map_err(|_| {
+                ApiError::invalid(format!("logit_bias key {key:?} is not a token id"))
+            })?;
+            if bias != -100.0 {
+                return Err(ApiError::invalid(format!(
+                    "logit_bias only supports -100, got {bias} for token {key}"
+                )));
+            }
+            Ok(token)
+        })
+        .collect()
 }
 
 pub(crate) fn finalize_request(
@@ -1161,6 +1188,7 @@ pub(crate) fn finalize_request(
                 EndOfGeneration::Stop
             },
             reasoning_budget: budget,
+            suppressed_tokens: validated.suppressed_tokens,
             prompt_cache: validated.prompt_cache,
         },
     })

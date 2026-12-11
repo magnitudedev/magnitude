@@ -16,7 +16,9 @@ use magnitude_chat::reasoning::{EffortDomain, EffortMapping, ReasoningProfile};
 use magnitude_chat::request::{
     Entry, OutputFormat, PromptCache, SamplingControls, ToolCall, UserPart,
 };
-use magnitude_chat::{ChatError, ChatInput, EndOfGeneration, GenerationRequest, ReasoningIntent, ToolChoice};
+use magnitude_chat::{
+    ChatError, ChatInput, EndOfGeneration, GenerationRequest, ReasoningIntent, TokenId, ToolChoice,
+};
 use magnitude_engine::chat::{AppliedTemplate, ModelProperties};
 use magnitude_engine::error::RequestError;
 use serde_json::{Value, json};
@@ -1706,6 +1708,33 @@ fn rejects_conflicting_or_lossy_request_controls() {
     assert!(error(json!({"n": 2})).contains("n = 1"));
     assert!(error(json!({"top_p": 0})).contains("top_p"));
     assert!(error(json!({"reasoning_effort": "ultra"})).contains("reasoning_effort"));
+}
+
+#[test]
+fn logit_bias_minus_hundred_suppresses_the_token() {
+    let suppressed = |patch: Value| {
+        let mut request = minimal_request();
+        request["logit_bias"] = patch;
+        chat_request(request).unwrap().controls.suppressed_tokens
+    };
+    assert!(chat_request(minimal_request()).unwrap().controls.suppressed_tokens.is_empty());
+    assert_eq!(
+        suppressed(json!({"5": -100, "7": -100.0})),
+        BTreeSet::from([TokenId(5), TokenId(7)])
+    );
+}
+
+#[test]
+fn logit_bias_rejects_what_it_cannot_enforce() {
+    let error = |bias: Value| {
+        let mut request = minimal_request();
+        request["logit_bias"] = bias;
+        chat_request(request).unwrap_err().body.message
+    };
+    assert!(error(json!({"abc": -100})).contains("not a token id"));
+    assert!(error(json!({"-3": -100})).contains("not a token id"));
+    assert!(error(json!({"5": -50})).contains("only supports -100"));
+    assert!(error(json!({"5": 100})).contains("only supports -100"));
 }
 
 #[test]

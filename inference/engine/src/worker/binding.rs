@@ -45,7 +45,9 @@ impl GenerationBinding {
         let tokenizer = &self.tokenizer;
         if options.vocabulary != self.vocabulary.projection()
             || &options.stop_tokens != tokenizer.stop_tokens()
-            || &options.suppressed_tokens != tokenizer.suppressed_tokens()
+            || !tokenizer
+                .suppressed_tokens()
+                .is_subset(&options.suppressed_tokens)
             || tokens.iter().any(|token| {
                 token.0 as usize >= tokenizer.vocabulary()
                     || tokenizer.kind(*token).ok() == Some(PieceKind::Unused)
