@@ -8,11 +8,15 @@
 //! carries most selections while the long tail is rarely touched.
 //!
 //! **The single contained assumption.** Before a load has observed its own
-//! routing, each layer's `E` experts are ranked hottest-first with Zipf
-//! weights `w_j = j^(−α)` (`j = 1..=E`) at the canonical exponent
-//! [`LOCALITY_EXPONENT`] (`α = 1`, Zipf's law). Each expert's single-row
-//! selection probability is the unique water-filling cap
-//! `p_j = min(1, c · w_j)` with `Σ_j p_j = k`.
+//! routing, each layer's `E` experts are ranked hottest-first with
+//! scale-invariant Zipf-Mandelbrot weights `w_j = (j + β·E)^(−α)` (`j = 1..=E`)
+//! at [`LOCALITY_EXPONENT`] (`α = 1.5`) and [`LOCALITY_PLATEAU_SHARE`]
+//! (`β = 0.10`). Load-balanced MoE routers avoid pure Zipf's rank-1
+//! singularity: a warm core of width `β·E` shares traffic relatively smoothly
+//! while the cold tail falls steeply, matching both low-residency discrete
+//! GPUs (15–35% VRAM) and high-residency banks (60–85% VRAM) without
+//! scale dependence in `E`. Each expert's single-row selection probability is
+//! the unique water-filling cap `p_j = min(1, c · w_j)` with `Σ_j p_j = k`.
 //!
 //! Every quantity of the model follows directly from `{p_j}`:
 //! - [`MissModel::misses`] (`m(s)`): the cold share `1 − (Σ_{j ≤ s·E} p_j)/k`
@@ -33,12 +37,18 @@
 //! `q(s) = 1 − Π_{i < k} (H − i)/(E − i)`. A load's own reads replace it
 //! layer by layer once it has read there (`LiveDecode`).
 
-/// The single contained locality exponent of the generic miss model:
-/// canonical Zipf's law (`w_j = j^(−1)`). `0.0` recovers the uniform
-/// adversarial bound.
-pub const LOCALITY_EXPONENT: f64 = 1.0;
+/// The locality exponent `α` of the generic Zipf-Mandelbrot miss model
+/// (`w_j = (j + β·E)^(−α)`). `0.0` recovers the uniform adversarial bound.
+pub const LOCALITY_EXPONENT: f64 = 1.5;
 
-/// A layer's generic routing model ([`MissModel::of`]): Zipf-concentrated
+/// Scale-invariant warm-core plateau share `β` of the generic Zipf-Mandelbrot
+/// miss model (`q = β·E`): models load-balanced MoE routers whose top ~10%
+/// warm experts do not concentrate onto a rank-1 Zipf singularity, keeping
+/// low-VRAM (15–35% residency) hit-rate estimates honest while preserving
+/// high-VRAM (60–85% residency) locality.
+pub const LOCALITY_PLATEAU_SHARE: f64 = 0.10;
+
+/// A layer's generic routing model ([`MissModel::of`]): Zipf-Mandelbrot
 /// routing of `choices` distinct experts of `experts` per row.
 #[derive(Clone, Debug, PartialEq)]
 pub struct MissModel {
@@ -68,8 +78,9 @@ impl MissModel {
         let count = usize::try_from(experts).expect("a layer's experts fit in usize");
         let mut weights = Vec::with_capacity(count);
         let mut rem_sum = 0.;
+        let plateau = LOCALITY_PLATEAU_SHARE * experts as f64;
         for rank in 1..=count {
-            let w = if alpha == 0. { 1. } else { (rank as f64).powf(-alpha) };
+            let w = if alpha == 0. { 1. } else { (rank as f64 + plateau).powf(-alpha) };
             weights.push(w);
             rem_sum += w;
         }
@@ -113,12 +124,13 @@ impl MissModel {
         (low.min(high), low.max(high))
     }
 
-    /// Fit the exact Zipf locality exponent `α ∈ [0.0, 4.0]` matching an
-    /// observed `(share, miss_rate)` measurement from live decode via bisection.
+    /// Fit the exact Zipf-Mandelbrot locality exponent `α ∈ [0.0, 8.0]`
+    /// matching an observed `(share, miss_rate)` measurement from live decode
+    /// via bisection.
     pub fn fit_locality(experts: u64, choices: u64, share: f64, observed_miss: f64) -> f64 {
         let target = observed_miss.clamp(0.0, 1.0);
         let mut lo = 0.0_f64;
-        let mut hi = 4.0_f64;
+        let mut hi = 8.0_f64;
         if Self::with_locality(experts, choices, lo).misses(share) <= target {
             return lo;
         }
@@ -314,9 +326,14 @@ mod tests {
             assert!(zipf.misses(s) < uniform.misses(s), "at {slots}/512: zipf={} uniform={}", zipf.misses(s), uniform.misses(s));
             assert!(zipf.requests(s) <= uniform.requests(s) + 1e-12);
         }
-        // At 70% residency on E=512, k=10, Zipf α=1 gives ~5.5% misses (vs 30% uniform).
+        // At 70% residency on E=512, k=10, Zipf-Mandelbrot gives ~7.5% misses (vs 30% uniform),
+        // preserving high-VRAM accuracy while avoiding pure Zipf's rank-1 singularity at low VRAM.
         let m70 = zipf.misses(0.70);
         assert!(m70 > 0.03 && m70 < 0.10, "m(0.70) = {m70}");
+        // At 21% residency on E=256, k=8 (8 GB GPU regime), miss rate sits in the realistic
+        // 35%–45% range (measured 36%–47% on RTX 3070 8 GB) instead of pure Zipf's ~26%.
+        let m21 = MissModel::of(256, 8).misses(0.21);
+        assert!(m21 > 0.35 && m21 < 0.45, "m(0.21) = {m21}");
     }
 
     /// A single row routes `k`; independent rows at most `E`; multi-row

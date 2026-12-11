@@ -1494,7 +1494,18 @@ mod tests {
             }
         }
         if cfg!(target_arch = "x86_64") && detected.quantized_dots() >= 1 {
-            for representation in ["q4k@mma16", "q5k@mma16", "q4k@rows16", "q5k@rows16"] {
+            for representation in [
+                "q4k@mma16",
+                "q5k@mma16",
+                "q4k@rows16",
+                "q5k@rows16",
+                "iq4xs@mma16",
+                "iq4xs@rows16",
+                "iq4g32s@mma16",
+                "iq2s@mma16",
+                "iq3xxs@mma16",
+                "iq3s@mma16",
+            ] {
                 assert!(whole.contains(representation), "{representation} has no whole-tile form");
             }
         }

@@ -2657,10 +2657,11 @@ fn causal_head_sublayer_banks_when_streamable_and_falls_back_when_transformed() 
     assert_eq!(bank.layers().len(), 4, "3 target layers + 1 HeadSublayer");
     let (_, head_layer) = bank.layer(head_scope).expect("HeadSublayer is banked");
     assert!(head_layer.is_draft());
-    let head_vram = bank.layer_vram_slots(head_layer, 64);
+    let head_vram = bank.layer_vram_slots(head_layer, bank.max_slots() / 2);
     assert!(
         head_vram > 0 && head_vram < head_layer.experts,
-        "HeadSublayer must stream partially at slots=64 instead of pinning whole: got {head_vram}"
+        "HeadSublayer must stream partially at half-bank slots ({}) instead of pinning whole: got {head_vram}",
+        bank.max_slots() / 2
     );
 
     // 2. Transformed HeadSublayer (`ImportTransform::DraftQ4_0`, upload != source):

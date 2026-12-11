@@ -188,14 +188,9 @@ pub fn streamed_layers(bank: &ExpertBankPlan, costs: &ExecutorCosts, figures: &S
             .enumerate()
             .map(|(layer, &host)| {
                 let group = bank.layers()[layer].group;
-                let record_elements: u64 = bank.groups()[group]
-                    .record
-                    .iter()
-                    .map(|(_, tensor)| tensor.matrix[0].saturating_mul(tensor.matrix[1]))
-                    .sum();
                 let cpu = match figures.site.filter(|_| bank.sited(layer)) {
                     Some((form, lines)) => Some(
-                        form.lines_of(lines, host.record_bytes, record_elements)
+                        form.lines_of_record(lines, host.record_bytes, &bank.groups()[group].record)
                             .map_err(|error| StreamedError::Costs(error.to_string()))?,
                     ),
                     None => None,

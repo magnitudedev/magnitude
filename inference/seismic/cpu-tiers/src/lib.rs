@@ -8,7 +8,7 @@
 //! expanded from it.
 
 /// The version of the CPU library, part of every CPU implementation digest.
-pub const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "+cpu-library-8");
+pub const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "+cpu-library-9");
 
 /// Passes every tier, lowest first within its architecture, to the macro
 /// `$callback`, one `Token module "target_arch" ["feature", ..];` per tier:

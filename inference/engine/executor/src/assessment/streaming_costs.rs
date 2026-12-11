@@ -2122,16 +2122,33 @@ impl CpuForm {
     }
 
     /// `lines`, this form's site, for a record of `record_bytes` resident
-    /// bytes and `record_elements` total weights: scaled by the larger of the
-    /// byte ratio (memory-bandwidth Roofline) and the element-count ratio
-    /// (compute/dequantization Roofline, so sub-4-bit grid-LUT formats like
-    /// IQ2_S are never optimistically priced faster per element than Q4_K),
-    /// with the handshake preserved.
-    pub(crate) fn lines_of(
+    /// bytes and `record` tensors: scaled by the larger of the byte ratio
+    /// (memory-bandwidth Roofline) and the per-quant-weighted element ratio
+    /// (compute/dequantization Roofline via [`seismic::cpu::relative_element_time`],
+    /// so formats slower per element than the reference `Q4_K` site are never
+    /// optimistically priced at `Q4_K` speed), with the handshake preserved.
+    pub(crate) fn lines_of_record(
         &self,
         lines: magnitude_cost_model::CpuLines,
         record_bytes: u64,
-        record_elements: u64,
+        record: &RecordTensors<RecordTensor>,
+    ) -> Result<magnitude_cost_model::CpuLines, ExecutorCostsError> {
+        let ref_element = self.record.up.resident.id();
+        let weighted_elements: f64 = record
+            .iter()
+            .map(|(_, tensor)| {
+                let elems = tensor.matrix[0].saturating_mul(tensor.matrix[1]) as f64;
+                elems * seismic::cpu::relative_element_time(tensor.resident.id(), ref_element)
+            })
+            .sum();
+        self.lines_of_weighted(lines, record_bytes, weighted_elements)
+    }
+
+    fn lines_of_weighted(
+        &self,
+        lines: magnitude_cost_model::CpuLines,
+        record_bytes: u64,
+        weighted_elements: f64,
     ) -> Result<magnitude_cost_model::CpuLines, ExecutorCostsError> {
         use magnitude_cost_model::{Nanoseconds, RowCost};
         let bytes = self
@@ -2146,12 +2163,12 @@ impl CpuForm {
             .map(|(_, tensor)| tensor.matrix[0].saturating_mul(tensor.matrix[1]))
             .sum();
         let byte_ratio = record_bytes as f64 / bytes as f64;
-        let elem_ratio = if elements > 0 && record_elements > 0 {
-            record_elements as f64 / elements as f64
+        let compute_ratio = if elements > 0 && weighted_elements > 0.0 {
+            weighted_elements / elements as f64
         } else {
             0.0
         };
-        let ratio = byte_ratio.max(elem_ratio);
+        let ratio = byte_ratio.max(compute_ratio);
         let scale = |line: Nanoseconds| Nanoseconds::of(line.get() * 1e-9 * ratio).map_err(|cause| failed("a sited record's line")(&cause));
         let row = match lines.expert.row {
             RowCost::Measured(row) => RowCost::Measured(scale(row)?),
@@ -2189,6 +2206,7 @@ impl CpuForm {
             ("threads", topology.host().processors.quota().get() as u64),
         ]);
         configuration.insert(format!("tier_{:?}", seismic::cpu::Tier::detected()), 1);
+        configuration.insert(format!("cpu_lib_{}", seismic::cpu::VERSION), 1);
         // A clamped site's limit as its word; an unclamped site's key is
         // the one it had before sites clamped.
         if self.limit.is_some() {
@@ -2535,11 +2553,15 @@ mod tests {
         let bytes = form.record.iter().map(|(_, tensor)| tensor.record_bytes().unwrap()).sum::<u64>();
         let ns = |value: f64| Nanoseconds::of(value * 1e-9).unwrap();
         let lines = CpuLines { expert: RowLine { one: ns(100_000.), row: RowCost::Measured(ns(10_000.)) }, handshake: ns(30_000.) };
-        assert_eq!(form.lines_of(lines, bytes, 0).unwrap(), lines);
+        assert_eq!(form.lines_of_weighted(lines, bytes, 0.0).unwrap(), lines);
         let twice = CpuLines { expert: RowLine { one: ns(200_000.), row: RowCost::Measured(ns(20_000.)) }, handshake: ns(30_000.) };
-        assert_eq!(form.lines_of(lines, 2 * bytes, 0).unwrap(), twice);
+        assert_eq!(form.lines_of_weighted(lines, 2 * bytes, 0.0).unwrap(), twice);
         let ref_elems: u64 = form.record.iter().map(|(_, t)| t.matrix[0] * t.matrix[1]).sum();
-        assert_eq!(form.lines_of(lines, bytes / 2, ref_elems).unwrap(), lines);
+        assert_eq!(form.lines_of_weighted(lines, bytes / 2, ref_elems as f64).unwrap(), lines);
+        // Same-representation record preserves exact lines; a 2× slower compute-weighted
+        // element count scales the site time by 2× even when record_bytes is smaller.
+        assert_eq!(form.lines_of_record(lines, bytes, &form.record).unwrap(), lines);
+        assert_eq!(form.lines_of_weighted(lines, bytes / 2, 2.0 * ref_elems as f64).unwrap(), twice);
     }
 
     /// A sweep's words are the span's, each written by the reader whose

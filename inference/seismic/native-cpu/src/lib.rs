@@ -76,6 +76,135 @@ seismic_cpu_tiers::tiers!(token_exports);
 /// implementation digest; bumped in `seismic-cpu-tiers`.
 pub use seismic_cpu_tiers::VERSION;
 
+/// Measured per-element CPU dot time of `target` relative to `reference` on
+/// the host's detected ISA tier (`>= 0.25`, `1.0` when identical or
+/// unavailable).
+///
+/// Runs a small L2-resident interleaved micro-probe (`256 × 2048`) through the
+/// exact [`Weights::dot_q8_tiles`] / [`Weights::dot`] path once per unique
+/// `(target, reference)` pair and caches the median ratio in memory, so
+/// streaming cost estimators never blindly extrapolate one format's CPU speed
+/// onto a slower or unaccelerated quantization.
+pub fn relative_element_time(target: RepresentationId, reference: RepresentationId) -> f64 {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+
+    if target == reference {
+        return 1.0;
+    }
+    static CACHE: OnceLock<Mutex<HashMap<(RepresentationId, RepresentationId), f64>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock() {
+        if let Some(&cached) = guard.get(&(target, reference)) {
+            return cached;
+        }
+    }
+
+    let ratio = measure_relative_element_time(target, reference).unwrap_or(1.0);
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert((target, reference), ratio);
+    }
+    ratio
+}
+
+#[repr(align(64))]
+#[derive(Clone, Copy)]
+struct Aligned64([u8; 64]);
+
+impl Aligned64 {
+    fn as_byte_ptr(buf: &[Self]) -> *const u8 {
+        buf.first().map_or(std::ptr::null(), |block| block.0.as_ptr())
+    }
+}
+
+fn measure_relative_element_time(target: RepresentationId, reference: RepresentationId) -> Option<f64> {
+    const ROWS: usize = 256;
+    const K: usize = 2048;
+    const ITERS: usize = 4;
+    const SAMPLES: usize = 7;
+
+    let tier = Tier::detected()?;
+    let target_op = WeightOperand::of(tier, target)?;
+    let ref_op = WeightOperand::of(tier, reference)?;
+
+    let alloc = |id: RepresentationId, op: WeightOperand| -> Option<(Vec<Aligned64>, usize)> {
+        let info = registry::representation_info(id);
+        match &info.kind {
+            registry::RepresentationKind::Dense(dtype) => {
+                let stride = K.checked_mul(dtype.bytes() as usize)?;
+                let bytes = ROWS.checked_mul(stride)?;
+                Some((vec![Aligned64([0x3c; 64]); bytes.div_ceil(64)], stride))
+            }
+            registry::RepresentationKind::PackedRows(layout) => {
+                if op.dense_bytes().is_some() {
+                    return None;
+                }
+                let bytes = usize::try_from(layout.bytes(&[ROWS as u64, K as u64])?).ok()?;
+                Some((vec![Aligned64([0x3c; 64]); bytes.div_ceil(64)], 0))
+            }
+            _ => None,
+        }
+    };
+
+    let (target_buf, target_stride) = alloc(target, target_op)?;
+    let (ref_buf, ref_stride) = alloc(reference, ref_op)?;
+
+    // SAFETY: both buffers are allocated for `ROWS × K` of their representations
+    // and live for the duration of this probe.
+    let target_w = unsafe {
+        Weights::from_raw(Aligned64::as_byte_ptr(&target_buf), ROWS, K, target_stride, target_op)
+    };
+    let ref_w = unsafe {
+        Weights::from_raw(Aligned64::as_byte_ptr(&ref_buf), ROWS, K, ref_stride, ref_op)
+    };
+
+    let x: Vec<f32> = (0..K).map(|i| ((i % 31) as f32 - 15.0) / 16.0).collect();
+    let mut xq = vec![quant::Q8Block::ZERO; quant::blocks(K)];
+    quant::quantize(&x, &mut xq);
+    let mut out = vec![0.0f32; ROWS];
+
+    let run = |w: &Weights<'_>, out: &mut [f32]| {
+        if w.quantized() {
+            w.dot_q8_tiles(0, &xq, out);
+        } else {
+            let block = w.dot_block(ROWS);
+            for first in (0..ROWS).step_by(block) {
+                w.dot(first, &x, &mut out[first..first + block]);
+            }
+        }
+        std::hint::black_box(out);
+    };
+
+    // Warm up caches and branch predictors.
+    for _ in 0..2 {
+        run(&target_w, &mut out);
+        run(&ref_w, &mut out);
+    }
+
+    let mut ratios = [1.0f64; SAMPLES];
+    for slot in &mut ratios {
+        let t0 = std::time::Instant::now();
+        for _ in 0..ITERS {
+            run(&target_w, &mut out);
+        }
+        let target_s = t0.elapsed().as_secs_f64();
+
+        let t1 = std::time::Instant::now();
+        for _ in 0..ITERS {
+            run(&ref_w, &mut out);
+        }
+        let ref_s = t1.elapsed().as_secs_f64();
+
+        *slot = if ref_s > 0.0 && target_s.is_finite() {
+            (target_s / ref_s).clamp(0.25, 32.0)
+        } else {
+            1.0
+        };
+    }
+    ratios.sort_by(f64::total_cmp);
+    Some(ratios[SAMPLES / 2])
+}
+
 /// A weight buffer's element as a call reads it: its storage element, that
 /// element's resolved components (which read it in its own layout, a
 /// device's too: `weights::Placement`), whether products over it take their
@@ -518,5 +647,19 @@ mod tests {
             }
         }
         assert!(checked > 0, "expected at least one operand-recipe weight on host tier");
+    }
+
+    #[test]
+    fn relative_element_time_is_unity_for_same_and_positive_for_iq() {
+        let q4k = registry::storage("q4k", registry::Layout::Mma16).expect("q4k@mma16");
+        assert_eq!(relative_element_time(q4k, q4k), 1.0);
+        for name in ["iq4xs", "iq2s", "iq3xxs", "iq3s"] {
+            let repr = registry::storage(name, registry::Layout::Mma16).expect(name);
+            let ratio = relative_element_time(repr, q4k);
+            assert!(
+                ratio.is_finite() && (0.25..=32.0).contains(&ratio),
+                "{name}@mma16 relative_element_time={ratio}"
+            );
+        }
     }
 }

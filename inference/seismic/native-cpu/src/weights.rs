@@ -1264,6 +1264,16 @@ impl<const K: i32> Interpretation for Odd<K> {
     fn value<const BITS: u32>(raw: u32) -> i32 {
         2 * (raw as i32 - K) + 1
     }
+
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    unsafe fn values8<const BITS: u32>(raw: std::arch::x86_64::__m256i) -> std::arch::x86_64::__m256i {
+        use std::arch::x86_64::*;
+        unsafe {
+            let shifted = if K == 0 { raw } else { _mm256_sub_epi32(raw, _mm256_set1_epi32(K)) };
+            _mm256_add_epi32(_mm256_add_epi32(shifted, shifted), _mm256_set1_epi32(1))
+        }
+    }
 }
 
 impl<const ID: usize> Table<ID> {
@@ -1440,6 +1450,18 @@ pub struct PanelCodes {
     pub values: CodeValues,
 }
 
+/// How an `mma16` tile's 2-bit or 4-bit lane codes map raw codes to values
+/// for the x86 whole-tile dot (`dot_nibble_lanes_tile16`).
+#[cfg(target_arch = "x86_64")]
+#[derive(Clone, Copy, Debug)]
+pub enum NibbleLanes {
+    /// Joined raw code `r` (`low` in `{2, 4}`, `high <= 2`) is `r + offset`.
+    Affine { low: u32, high: u32, offset: i32 },
+    /// 4-bit raw code `r` (`low == 4`, `high == 0`) is `table[r]`, with every
+    /// entry satisfying `|table[r]| <= 127` (`iq4xs`, `iq4g32s`).
+    Table([i8; 16]),
+}
+
 /// A packet's 32 exact integer values: a code component.
 pub trait Codes: Copy + Send + Sync + 'static {
     /// The least and the greatest value: the registry's code domain
@@ -1454,13 +1476,13 @@ pub trait Codes: Copy + Send + Sync + 'static {
     /// entries are none.
     const PANEL: Option<PanelCodes> = None;
 
-    /// Where an `mma16` tile's codes are 2-bit or 4-bit lanes (with a high
-    /// plane of `HIGH` bits a code, at most 2) whose joined raw code `r` is
-    /// the value `r + offset`: `(LOW, HIGH, offset)`, which a 16-row tile's
-    /// quantized dot reads with no unpermuting (`Hier::dot_tile16`). None for
-    /// any other codes.
+    /// Where an `mma16` tile's codes are 2-bit or 4-bit lanes (either affine
+    /// `r + offset` with a high plane of at most 2 bits, or a 4-bit codebook
+    /// `table[r]` with `|v| <= 127`), which a 16-row tile's quantized dot
+    /// reads with no unpermuting (`dot_nibble_lanes_tile16`). None for any
+    /// other codes.
     #[cfg(target_arch = "x86_64")]
-    const NIBBLE_LANES: Option<(u32, u32, i32)> = None;
+    const NIBBLE_LANES: Option<NibbleLanes> = None;
 
     /// The values of packet `at`, in element order.
     ///
@@ -1573,10 +1595,17 @@ pub trait Codes: Copy + Send + Sync + 'static {
     /// Where `x86_records_kblock` dots 8 pre-unpacked grid entries (one
     /// 64-column k-block = 2 packets) directly into 4 half-packet `i32` step
     /// sums `[p0_lo, p0_hi, p1_lo, p1_hi]` of `(values - offset) * activations`,
-    /// holds `Some(offset)` (0 for signed-magnitude grids like `iq2xxs`/`iq2xs`,
-    /// `LEAST` for delta-trit grids like `iq1m`); `None` for other codes.
+    /// holds `Some(offset)` (0 for signed-magnitude grids like `iq2xxs`/`iq2xs`/
+    /// `iq2s`/`iq3xxs`/`iq3s`, `LEAST` for delta-trit grids like `iq1m`);
+    /// `None` for other codes.
     #[cfg(target_arch = "x86_64")]
     const RECORDS_GRID_OFFSET: Option<i32> = None;
+
+    /// `(BYTES, HIGH)` of a `Grid` code's per-entry storage in `Placement::Mma16`
+    /// (`grids == true`), where each row of a k-block stores 8 contiguous
+    /// `BYTES`-byte low entries and `HIGH` bytes of high bits (`0`, `2`, `4`).
+    #[cfg(target_arch = "x86_64")]
+    const GRID_ENTRY_LAYOUT: Option<(usize, u32)> = None;
 
     /// Dot 8 pre-unpacked grid entries (`entries[0..4]` = packet `2*kb`,
     /// `entries[4..8]` = packet `2*kb + 1`) against 64 activation bytes at
@@ -1974,8 +2003,13 @@ impl<const LOW: u32, const HIGH: u32, I: ByteValues<LOW, HIGH>, const LEAST: i32
     const GREATEST: i32 = Self::DOMAIN.1;
     const PANEL: Option<PanelCodes> = Some(PanelCodes { low: LOW, high: HIGH, values: I::VALUES });
     #[cfg(target_arch = "x86_64")]
-    const NIBBLE_LANES: Option<(u32, u32, i32)> = match I::VALUES {
-        CodeValues::Affine { double: false, offset } if (LOW == 4 || LOW == 2) && HIGH <= 2 => Some((LOW, HIGH, offset as i32)),
+    const NIBBLE_LANES: Option<NibbleLanes> = match I::VALUES {
+        CodeValues::Affine { double: false, offset } if (LOW == 4 || LOW == 2) && HIGH <= 2 => {
+            Some(NibbleLanes::Affine { low: LOW, high: HIGH, offset: offset as i32 })
+        }
+        CodeValues::Table(table) if LOW == 4 && HIGH == 0 && -Self::DOMAIN.0 <= 127 && Self::DOMAIN.1 <= 127 => {
+            Some(NibbleLanes::Table(table))
+        }
         _ => None,
     };
 
@@ -2434,7 +2468,7 @@ impl<
 
     #[cfg(target_arch = "x86_64")]
     const RECORDS_GRID_OFFSET: Option<i32> = match Self::POINTS {
-        tables::GridPoints::Lanes8(_) if Self::SIGN_BITS > 0 && D::BITS == 0 => Some(0),
+        tables::GridPoints::Lanes8(_) | tables::GridPoints::Lanes4(_) if Self::SIGN_BITS > 0 && D::BITS == 0 => Some(0),
         tables::GridPoints::Lanes8(_)
             if Self::SIGN_BITS == 0
                 && D::BITS == 1
@@ -2444,6 +2478,9 @@ impl<
         }
         _ => None,
     };
+
+    #[cfg(target_arch = "x86_64")]
+    const GRID_ENTRY_LAYOUT: Option<(usize, u32)> = Some((BYTES, HIGH));
 
     #[cfg(target_arch = "x86_64")]
     #[inline(always)]
@@ -2470,16 +2507,28 @@ impl<
             }
             tbl
         };
-        let tables::GridPoints::Lanes8(table) = Self::POINTS else {
-            unreachable!("RECORDS_GRID_OFFSET is only set for Lanes8 grids");
-        };
-        let base = table.as_ptr();
         let mask = ((1u32 << INDEX_BITS) - 1) as i32;
+        let sign_shift = match Self::POINTS {
+            tables::GridPoints::Lanes8(_) => INDEX_BITS,
+            tables::GridPoints::Lanes4(_) => 2 * INDEX_BITS,
+        };
         unsafe {
-            let idx = _mm256_and_si256(entries_vec, _mm256_set1_epi32(mask));
-            let v512 = _mm512_i32gather_epi64::<8>(idx, base.cast());
+            let v512 = match Self::POINTS {
+                tables::GridPoints::Lanes8(table) => {
+                    let idx = _mm256_and_si256(entries_vec, _mm256_set1_epi32(mask));
+                    _mm512_i32gather_epi64::<8>(idx, table.as_ptr().cast())
+                }
+                tables::GridPoints::Lanes4(table) => {
+                    let mask_v = _mm256_set1_epi32(mask);
+                    let lo_idx = _mm256_and_si256(entries_vec, mask_v);
+                    let hi_idx = _mm256_and_si256(_mm256_srl_epi32(entries_vec, _mm_cvtsi32_si128(INDEX_BITS as i32)), mask_v);
+                    let perm_idx = _mm512_setr_epi32(0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23);
+                    let idx16 = _mm512_permutex2var_epi32(_mm512_castsi256_si512(lo_idx), perm_idx, _mm512_castsi256_si512(hi_idx));
+                    _mm512_i32gather_epi32::<4>(idx16, table.as_ptr().cast())
+                }
+            };
             let dots512 = if Self::SIGN_BITS > 0 {
-                let shifted = _mm256_srl_epi32(entries_vec, _mm_cvtsi32_si128(INDEX_BITS as i32));
+                let shifted = _mm256_srl_epi32(entries_vec, _mm_cvtsi32_si128(sign_shift as i32));
                 let s_masked = _mm256_and_si256(shifted, _mm256_set1_epi32(Self::SIGN_MASK as i32));
                 // Pack the low byte of each of the 8 u32 lanes into a u64.
                 let shuf = _mm256_setr_epi8(
@@ -2536,30 +2585,47 @@ impl<
                 return Self::x86_records_kblock_avx512::<V>(entries_vec, act512, neg_act512);
             }
         }
-        let tables::GridPoints::Lanes8(table) = Self::POINTS else {
-            unreachable!("RECORDS_GRID_OFFSET is only set for Lanes8 grids");
-        };
-        let base = table.as_ptr();
         let mask = (1u32 << INDEX_BITS) - 1;
-        let mut pts = [0u64; 8];
-        for e in 0..8 {
-            // SAFETY: `(entries[e] & mask) < (1 << INDEX_BITS) <= table.len()`.
-            pts[e] = unsafe { *base.add((entries[e] & mask) as usize) };
-        }
+        let sign_shift = match Self::POINTS {
+            tables::GridPoints::Lanes8(_) => INDEX_BITS,
+            tables::GridPoints::Lanes4(_) => 2 * INDEX_BITS,
+        };
         unsafe {
+            let v_vecs = match Self::POINTS {
+                tables::GridPoints::Lanes8(table) => {
+                    let base = table.as_ptr();
+                    let mut pts = [0u64; 8];
+                    for e in 0..8 {
+                        // SAFETY: `(entries[e] & mask) < (1 << INDEX_BITS) <= table.len()`.
+                        pts[e] = *base.add((entries[e] & mask) as usize);
+                    }
+                    [
+                        _mm256_loadu_si256(pts.as_ptr().cast()),
+                        _mm256_loadu_si256(pts.as_ptr().add(4).cast()),
+                    ]
+                }
+                tables::GridPoints::Lanes4(table) => {
+                    let base = table.as_ptr();
+                    let mut pts = [0u32; 16];
+                    for e in 0..8 {
+                        // SAFETY: both masked indices are `< (1 << INDEX_BITS) <= table.len()`.
+                        pts[2 * e] = *base.add((entries[e] & mask) as usize);
+                        pts[2 * e + 1] = *base.add(((entries[e] >> INDEX_BITS) & mask) as usize);
+                    }
+                    [
+                        _mm256_loadu_si256(pts.as_ptr().cast()),
+                        _mm256_loadu_si256(pts.as_ptr().add(8).cast()),
+                    ]
+                }
+            };
             let mut dots = [_mm256_setzero_si256(); 2];
             for p in 0..2 {
-                let v256 = _mm256_set_epi64x(
-                    pts[4 * p + 3] as i64,
-                    pts[4 * p + 2] as i64,
-                    pts[4 * p + 1] as i64,
-                    pts[4 * p] as i64,
-                );
+                let v256 = v_vecs[p];
                 let act256 = packed_x86::load(act_ptr.add(32 * p));
                 dots[p] = if Self::SIGN_BITS > 0 {
                     let mut signs = 0u32;
                     for e in 0..4 {
-                        signs |= ((entries[4 * p + e] >> INDEX_BITS) & Self::SIGN_MASK) << (8 * e);
+                        signs |= ((entries[4 * p + e] >> sign_shift) & Self::SIGN_MASK) << (8 * e);
                     }
                     let neg = packed_x86::lane_masks(Self::SIGNED.lanes4(signs));
                     let signed_act = _mm256_sign_epi8(act256, _mm256_or_si256(neg, _mm256_set1_epi8(1)));
@@ -2933,6 +2999,206 @@ unsafe fn permuted_activations(x: *const i8) -> [std::arch::x86_64::__m256i; 2] 
         }
     }
     out
+}
+
+/// Computes the exact integer step sums `steps[r][block]` (four 16-column
+/// steps per 64-column k-block, in column order) and the per-weight offset for
+/// the 16 rows of one `mma16` nibble-lane tile (`Codes::NIBBLE_LANES`) over
+/// `packets` packets of block `b`, using pre-permuted `activations`.
+///
+/// Shared single-owner kernel for both `Hier::dot_tile16` (`q4k`, `q5k`,
+/// `q3k`, `q2k`, `iq4xs`) and `Direct::dot_q8_tiles` (`iq4g32s`, `q4g32`,
+/// `q4g64`, `q2g64`).
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn dot_nibble_lanes_tile16<C: Codes, V: Vectors>(
+    row: &Row,
+    stride: usize,
+    b: usize,
+    packets: usize,
+    activations: &[[std::arch::x86_64::__m256i; 2]],
+) -> ([[std::arch::x86_64::__m128i; 4]; 16], i32) {
+    use std::arch::x86_64::*;
+    let lanes_kind = C::NIBBLE_LANES.expect("nibble lanes");
+    let high = match lanes_kind {
+        NibbleLanes::Affine { high, .. } => high,
+        NibbleLanes::Table(_) => 0,
+    };
+    let blocks = packets / 2;
+    let mma16 = row.mma16.as_ref().expect("an mma16 tile");
+    let first = (mma16.first_packet + b * (Q8_BLOCK / PACKET)) / 2;
+    let [low_plane, high_plane] = &mma16.planes;
+    // Each k-block's lanes `4g .. 4g + 4` of each code plane: together
+    // (`Row::lanes_whole`), wherever the k-block's lanes lie.
+    let mut low = [[std::ptr::null(); 8]; 4];
+    let mut highs = [[std::ptr::null(); 8]; 4];
+    for block in 0..blocks {
+        let lanes = 32 * (first + block);
+        for (plane, quads) in [(low_plane, &mut low[block]), (high_plane, &mut highs[block])]
+            .into_iter()
+            .take(1 + (high > 0) as usize)
+        {
+            *quads = plane.quads(lanes);
+            // Lines read ahead, so a cold matrix streams instead of
+            // stalling a call at a time: this tile's next storage
+            // group's same lanes, which this call reads next, and the
+            // next tile's, which the next tile reads (a prefetch past
+            // the matrix is a hint, never a fault).
+            let next = plane.quads(lanes + 128);
+            for g in 0..8 {
+                for at in [next[g], quads[g].wrapping_add(16 * stride)] {
+                    unsafe { _mm_prefetch::<_MM_HINT_T0>(at.cast()) };
+                }
+            }
+        }
+    }
+    let mut steps = [[unsafe { _mm_setzero_si128() }; 4]; 16];
+    let offset = match lanes_kind {
+        NibbleLanes::Affine { low: low_bits, high, offset } => {
+            for block in 0..blocks {
+                let activations = activations[block];
+                for pairs in 0..4 {
+                    unsafe {
+                        let nibble = _mm256_set1_epi8(0x0f);
+                        let mut products = [[_mm256_setzero_si256(); 2]; 2];
+                        for half in 0..2 {
+                            for (pair, products) in products.iter_mut().enumerate() {
+                                let g = 2 * pairs + pair;
+                                // Lanes `4g + 2 half` and the next.
+                                let (mut first, mut second) = if low_bits == 4 {
+                                    let bytes = _mm256_loadu_si256(low[block][g].add(2 * half * low_plane.unit).cast());
+                                    (_mm256_and_si256(bytes, nibble), _mm256_and_si256(_mm256_srli_epi16::<4>(bytes), nibble))
+                                } else {
+                                    let packed = _mm_loadu_si128(low[block][g].add(2 * half * low_plane.unit).cast());
+                                    let lo_nib = _mm_and_si128(packed, _mm_set1_epi8(0x0f));
+                                    let hi_nib = _mm_and_si128(_mm_srli_epi16::<4>(packed), _mm_set1_epi8(0x0f));
+                                    let unpacked = _mm256_set_m128i(_mm_unpackhi_epi8(lo_nib, hi_nib), _mm_unpacklo_epi8(lo_nib, hi_nib));
+                                    let two = _mm256_set1_epi8(0x03);
+                                    (_mm256_and_si256(unpacked, two), _mm256_and_si256(_mm256_srli_epi16::<2>(unpacked), two))
+                                };
+                                if high > 0 {
+                                    let [first_high, second_high] = high_bits(highs[block][g].add(2 * half * high_plane.unit), low_bits, high);
+                                    first = _mm256_or_si256(first, first_high);
+                                    second = _mm256_or_si256(second, second_high);
+                                }
+                                // Codes below 64 times activations of at most
+                                // 127: two products a pair and two pairs fit 16
+                                // bits.
+                                products[0] = _mm256_add_epi16(products[0], _mm256_maddubs_epi16(first, activations[half]));
+                                products[1] = _mm256_add_epi16(products[1], _mm256_maddubs_epi16(second, activations[half]));
+                            }
+                        }
+                        let ones = _mm256_set1_epi16(1);
+                        for (pair, products) in products.iter().enumerate() {
+                            for upper in 0..2 {
+                                // Lanes `[s0..s4 | s0..s4]` of lanes t and
+                                // t + 1: their halves added, the k-block's four
+                                // steps.
+                                let lanes = _mm256_madd_epi16(products[upper], ones);
+                                steps[2 * pairs + pair + 8 * upper][block] =
+                                    _mm_add_epi32(_mm256_castsi256_si128(lanes), _mm256_extracti128_si256::<1>(lanes));
+                            }
+                        }
+                    }
+                }
+            }
+            offset
+        }
+        NibbleLanes::Table(table) => {
+            if V::QUANTIZED_DOTS == 2 {
+                // VNNI (`vpdpbusd`): shift codebook entries into unsigned bytes
+                // `table[r] - C::LEAST` (`<= 255`) so every 32 weights need only
+                // one `pshufb` + one `vpdpbusd` with exact i32 accumulation.
+                let least = C::LEAST;
+                let mut shifted = [0i8; 16];
+                for i in 0..16 {
+                    shifted[i] = (i32::from(table[i]) - least) as u8 as i8;
+                }
+                let lut = unsafe { _mm256_broadcastsi128_si256(_mm_loadu_si128(shifted.as_ptr().cast())) };
+                let nibble = unsafe { _mm256_set1_epi8(0x0f) };
+                for block in 0..blocks {
+                    let activations = activations[block];
+                    for pairs in 0..4 {
+                        unsafe {
+                            let mut acc = [[_mm256_setzero_si256(); 2]; 2];
+                            for half in 0..2 {
+                                let act = activations[half];
+                                for (pair, acc) in acc.iter_mut().enumerate() {
+                                    let g = 2 * pairs + pair;
+                                    let bytes = _mm256_loadu_si256(low[block][g].add(2 * half * low_plane.unit).cast());
+                                    let first = _mm256_shuffle_epi8(lut, _mm256_and_si256(bytes, nibble));
+                                    let second = _mm256_shuffle_epi8(lut, _mm256_and_si256(_mm256_srli_epi16::<4>(bytes), nibble));
+                                    acc[0] = packed_x86::dpbusd::<V>(acc[0], first, act);
+                                    acc[1] = packed_x86::dpbusd::<V>(acc[1], second, act);
+                                }
+                            }
+                            for (pair, acc) in acc.iter().enumerate() {
+                                for upper in 0..2 {
+                                    steps[2 * pairs + pair + 8 * upper][block] = _mm_add_epi32(
+                                        _mm256_castsi256_si128(acc[upper]),
+                                        _mm256_extracti128_si256::<1>(acc[upper]),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+                least
+            } else {
+                // AVX2 (`pmaddubsw`): split codebook into unsigned magnitudes
+                // `|table[r]| <= 127` and signs `±1` so each pair sum fits i16
+                // without saturation (`2 * 127 * 127 = 32258 <= 32767`), then
+                // widen immediately to i32. No offset correction needed (`0`).
+                let mut mag = [0i8; 16];
+                let mut sgn = [0i8; 16];
+                for i in 0..16 {
+                    mag[i] = table[i].unsigned_abs() as i8;
+                    sgn[i] = if table[i] < 0 { -1 } else { 1 };
+                }
+                let mag_lut = unsafe { _mm256_broadcastsi128_si256(_mm_loadu_si128(mag.as_ptr().cast())) };
+                let sgn_lut = unsafe { _mm256_broadcastsi128_si256(_mm_loadu_si128(sgn.as_ptr().cast())) };
+                let nibble = unsafe { _mm256_set1_epi8(0x0f) };
+                let ones = unsafe { _mm256_set1_epi16(1) };
+                for block in 0..blocks {
+                    let activations = activations[block];
+                    for pairs in 0..4 {
+                        unsafe {
+                            let mut acc = [[_mm256_setzero_si256(); 2]; 2];
+                            for half in 0..2 {
+                                let act = activations[half];
+                                for (pair, acc) in acc.iter_mut().enumerate() {
+                                    let g = 2 * pairs + pair;
+                                    let bytes = _mm256_loadu_si256(low[block][g].add(2 * half * low_plane.unit).cast());
+                                    let r0 = _mm256_and_si256(bytes, nibble);
+                                    let r1 = _mm256_and_si256(_mm256_srli_epi16::<4>(bytes), nibble);
+                                    let p0 = _mm256_maddubs_epi16(
+                                        _mm256_shuffle_epi8(mag_lut, r0),
+                                        _mm256_sign_epi8(act, _mm256_shuffle_epi8(sgn_lut, r0)),
+                                    );
+                                    let p1 = _mm256_maddubs_epi16(
+                                        _mm256_shuffle_epi8(mag_lut, r1),
+                                        _mm256_sign_epi8(act, _mm256_shuffle_epi8(sgn_lut, r1)),
+                                    );
+                                    acc[0] = _mm256_add_epi32(acc[0], _mm256_madd_epi16(p0, ones));
+                                    acc[1] = _mm256_add_epi32(acc[1], _mm256_madd_epi16(p1, ones));
+                                }
+                            }
+                            for (pair, acc) in acc.iter().enumerate() {
+                                for upper in 0..2 {
+                                    steps[2 * pairs + pair + 8 * upper][block] = _mm_add_epi32(
+                                        _mm256_castsi256_si128(acc[upper]),
+                                        _mm256_extracti128_si256::<1>(acc[upper]),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+                0
+            }
+        }
+    };
+    (steps, offset)
 }
 
 /// The high bits of an `mma16` lane pair's codes at `bytes` (`high` bits a
@@ -3449,6 +3715,98 @@ impl<S: Scale, const GROUP: usize, const BIAS: bool, const CODE_EXPONENT: i32> C
         } else {
             [first, first]
         }
+    }
+
+    #[inline(always)]
+    unsafe fn dot_q8_tiles<C: Codes, V: Vectors>(first: *const u8, geometry: &RowGeometry, x: &[Q8Block], k: usize, out: &mut [f32]) -> bool {
+        #[cfg(target_arch = "x86_64")]
+        if V::QUANTIZED_DOTS >= 1
+            && !BIAS
+            && (GROUP == 32 || GROUP == 64)
+            && k % 64 == 0
+            && out.len() % 16 == 0
+            && C::NIBBLE_LANES.is_some()
+            && matches!(geometry.placement, Placement::Mma16 { .. })
+            && geometry.matrix_rows % 16 == 0
+        {
+            let row = geometry.row(first);
+            let packets_per_sb = 8 / geometry.group_packets;
+            if row.lanes_whole()
+                && row.mma16.as_ref().is_some_and(|mma16| {
+                    mma16.row == 0
+                        && mma16.tile_factors.is_some()
+                        && mma16.first_group % packets_per_sb == 0
+                })
+            {
+                use std::arch::x86_64::*;
+                const CHUNK: usize = 8;
+                out.fill(0.0);
+                for (chunk, blocks) in x.chunks(CHUNK).enumerate() {
+                    let mut activations = [[unsafe { _mm256_setzero_si256() }; 2]; 4 * CHUNK];
+                    for (index, block) in blocks.iter().enumerate() {
+                        for kblock in 0..4 {
+                            activations[4 * index + kblock] =
+                                unsafe { permuted_activations(block.codes.as_ptr().add(64 * kblock)) };
+                        }
+                    }
+                    for (tile, out) in out.chunks_exact_mut(16).enumerate() {
+                        let first_row = row.shifted(16 * tile * geometry.stride);
+                        let mma16 = first_row.mma16.as_ref().expect("an mma16 tile");
+                        let (base, group_bytes, row_groups) = mma16.tile_factors.expect("direct tile factors");
+                        for (index, block) in blocks.iter().enumerate() {
+                            let b = CHUNK * chunk + index;
+                            let packets = block_packets(b, k).len();
+                            let kblocks = packets / 2;
+                            let (steps, offset) = unsafe {
+                                dot_nibble_lanes_tile16::<C, V>(&first_row, geometry.stride, b, packets, &activations[4 * index..])
+                            };
+                            let sb = mma16.first_group / packets_per_sb + b;
+                            let sb_packets = packets_per_sb.min(row_groups - sb * packets_per_sb);
+                            let sb_base = base.wrapping_add(sb * packets_per_sb * group_bytes * 16);
+                            let scale_fold = if CODE_EXPONENT == 0 { 1.0f32 } else { const { fold::<S>(CODE_EXPONENT) } };
+                            for r in 0..16 {
+                                let place = registry::PackedRowLayout::record_factor(r as u64) as usize;
+                                let row_scales = sb_base.wrapping_add(place * sb_packets * group_bytes);
+                                let mut sum = 0.0f32;
+                                for kb in 0..kblocks {
+                                    let mut st = [0i32; 4];
+                                    unsafe { _mm_storeu_si128(st.as_mut_ptr().cast(), steps[r][kb]) };
+                                    let p0 = 2 * kb;
+                                    let p1 = 2 * kb + 1;
+                                    let mut raw0 = st[0] + st[1];
+                                    let mut raw1 = st[2] + st[3];
+                                    if offset != 0 {
+                                        let sum0 = i32::from(block.sums[2 * p0]) + i32::from(block.sums[2 * p0 + 1]);
+                                        let sum1 = i32::from(block.sums[2 * p1]) + i32::from(block.sums[2 * p1 + 1]);
+                                        raw0 += offset * sum0;
+                                        raw1 += offset * sum1;
+                                    }
+                                    let (s0, s1) = if GROUP == 32 {
+                                        let s0 = unsafe { S::read(row_scales.wrapping_add(p0 * group_bytes)) };
+                                        let s1 = unsafe { S::read(row_scales.wrapping_add(p1 * group_bytes)) };
+                                        (s0, s1)
+                                    } else {
+                                        let s = unsafe { S::read(row_scales.wrapping_add(kb * group_bytes)) };
+                                        (s, s)
+                                    };
+                                    let (s0, s1) = if CODE_EXPONENT == 0 {
+                                        (s0, s1)
+                                    } else {
+                                        (s0 * scale_fold, s1 * scale_fold)
+                                    };
+                                    sum = block.d[p0].mul_add(s0 * raw0 as f32, sum);
+                                    sum = block.d[p1].mul_add(s1 * raw1 as f32, sum);
+                                }
+                                out[r] += sum;
+                            }
+                        }
+                    }
+                }
+                return true;
+            }
+        }
+        let _ = (first, geometry, x, k, out);
+        false
     }
 
     #[inline(always)]
@@ -4250,7 +4608,7 @@ impl<F: Scale, const EXPONENT: i32, const CODE_EXPONENT: i32, L: Locals, const G
     /// [`Hier::dot_rows`]'s result bit for bit.
     #[cfg(target_arch = "x86_64")]
     #[inline(always)]
-    unsafe fn dot_tile16<C: Codes>(
+    unsafe fn dot_tile16<C: Codes, V: Vectors>(
         row: &Row,
         stride: usize,
         b: usize,
@@ -4259,84 +4617,7 @@ impl<F: Scale, const EXPONENT: i32, const CODE_EXPONENT: i32, L: Locals, const G
         activations: &[[std::arch::x86_64::__m256i; 2]],
         groups: &[std::arch::x86_64::__m256i; 2],
     ) -> [f32; 16] {
-        use std::arch::x86_64::*;
-        let (low_bits, high, offset) = C::NIBBLE_LANES.expect("nibble lanes");
-        let blocks = packets / 2;
-        let mma16 = row.mma16.as_ref().expect("an mma16 tile");
-        let first = (mma16.first_packet + b * mma16.group_packets) / 2;
-        let [low_plane, high_plane] = &mma16.planes;
-        // Each k-block's lanes `4g ..4g + 4` of each code plane: together
-        // (`Row::lanes_whole`), wherever the k-block's lanes lie.
-        let mut low = [[std::ptr::null(); 8]; 4];
-        let mut highs = [[std::ptr::null(); 8]; 4];
-        for block in 0..blocks {
-            let lanes = 32 * (first + block);
-            for (plane, quads) in [(low_plane, &mut low[block]), (high_plane, &mut highs[block])].into_iter().take(1 + (high > 0) as usize) {
-                *quads = plane.quads(lanes);
-                // Lines read ahead, so a cold matrix streams instead of
-                // stalling a call at a time: this tile's next storage
-                // group's same lanes, which this call reads next, and the
-                // next tile's, which the next tile reads (a prefetch past
-                // the matrix is a hint, never a fault).
-                let next = plane.quads(lanes + 128);
-                for g in 0..8 {
-                    for at in [next[g], quads[g].wrapping_add(16 * stride)] {
-                        unsafe { _mm_prefetch::<_MM_HINT_T0>(at.cast()) };
-                    }
-                }
-            }
-        }
-        // Each row's step sums, k-block `block`'s four in lanes `4 block`
-        // on: `[steps 0..8, steps 8..16]`. Two row pairs an iteration, so
-        // their loads and multiplies overlap.
-        let mut steps = [[unsafe { _mm_setzero_si128() }; 4]; 16];
-        for block in 0..blocks {
-            let activations = activations[block];
-            for pairs in 0..4 {
-                unsafe {
-                    let nibble = _mm256_set1_epi8(0x0f);
-                    let mut products = [[_mm256_setzero_si256(); 2]; 2];
-                    for half in 0..2 {
-                        for (pair, products) in products.iter_mut().enumerate() {
-                            let g = 2 * pairs + pair;
-                            // Lanes `4g + 2 half` and the next.
-                            let (mut first, mut second) = if low_bits == 4 {
-                                let bytes = _mm256_loadu_si256(low[block][g].add(2 * half * low_plane.unit).cast());
-                                (_mm256_and_si256(bytes, nibble), _mm256_and_si256(_mm256_srli_epi16::<4>(bytes), nibble))
-                            } else {
-                                let packed = _mm_loadu_si128(low[block][g].add(2 * half * low_plane.unit).cast());
-                                let lo_nib = _mm_and_si128(packed, _mm_set1_epi8(0x0f));
-                                let hi_nib = _mm_and_si128(_mm_srli_epi16::<4>(packed), _mm_set1_epi8(0x0f));
-                                let unpacked = _mm256_set_m128i(_mm_unpackhi_epi8(lo_nib, hi_nib), _mm_unpacklo_epi8(lo_nib, hi_nib));
-                                let two = _mm256_set1_epi8(0x03);
-                                (_mm256_and_si256(unpacked, two), _mm256_and_si256(_mm256_srli_epi16::<2>(unpacked), two))
-                            };
-                            if high > 0 {
-                                let [first_high, second_high] = high_bits(highs[block][g].add(2 * half * high_plane.unit), low_bits, high);
-                                first = _mm256_or_si256(first, first_high);
-                                second = _mm256_or_si256(second, second_high);
-                            }
-                            // Codes below 64 times activations of at most
-                            // 127: two products a pair and two pairs fit 16
-                            // bits.
-                            products[0] = _mm256_add_epi16(products[0], _mm256_maddubs_epi16(first, activations[half]));
-                            products[1] = _mm256_add_epi16(products[1], _mm256_maddubs_epi16(second, activations[half]));
-                        }
-                    }
-                    let ones = _mm256_set1_epi16(1);
-                    for (pair, products) in products.iter().enumerate() {
-                        for upper in 0..2 {
-                            // Lanes `[s0..s4 | s0..s4]` of lanes t and
-                            // t + 1: their halves added, the k-block's four
-                            // steps.
-                            let lanes = _mm256_madd_epi16(products[upper], ones);
-                            steps[2 * pairs + pair + 8 * upper][block] =
-                                _mm_add_epi32(_mm256_castsi256_si128(lanes), _mm256_extracti128_si256::<1>(lanes));
-                        }
-                    }
-                }
-            }
-        }
+        let (steps, offset) = unsafe { dot_nibble_lanes_tile16::<C, V>(row, stride, b, packets, activations) };
         unsafe { Self::combine_tile16(row, stride, b, packets, x, &steps, groups, offset) }
     }
 
@@ -4469,7 +4750,7 @@ impl<F: Scale, const EXPONENT: i32, const CODE_EXPONENT: i32, L: Locals, const G
     /// as [`dot_q8_rows`].
     #[cfg(target_arch = "x86_64")]
     #[inline(always)]
-    unsafe fn tiles16<C: Codes>(row: &Row, stride: usize, x: &[Q8Block], k: usize, out: &mut [f32]) {
+    unsafe fn tiles16<C: Codes, V: Vectors>(row: &Row, stride: usize, x: &[Q8Block], k: usize, out: &mut [f32]) {
         use std::arch::x86_64::*;
         // Blocks a chunk at a time, on the stack: each chunk's activations
         // permuted and group sums formed once for every tile.
@@ -4489,7 +4770,7 @@ impl<F: Scale, const EXPONENT: i32, const CODE_EXPONENT: i32, L: Locals, const G
                 for (index, block) in blocks.iter().enumerate() {
                     let b = CHUNK * chunk + index;
                     let packets = block_packets(b, k).len();
-                    let values = unsafe { Self::dot_tile16::<C>(&first, stride, b, packets, block, &activations[4 * index..], &groups[index]) };
+                    let values = unsafe { Self::dot_tile16::<C, V>(&first, stride, b, packets, block, &activations[4 * index..], &groups[index]) };
                     for (sum, value) in out.iter_mut().zip(values) {
                         *sum += value;
                     }
@@ -4499,16 +4780,18 @@ impl<F: Scale, const EXPONENT: i32, const CODE_EXPONENT: i32, L: Locals, const G
     }
 
     /// [`Coefficients::dot_q8_tiles`] on x86 of rows each whole in its own
-    /// bytes (`Placement::Rows`: `rows16`), from `first`, whose values less
-    /// `least` are unsigned bytes (`packed_x86::shift`): every 16 rows of
+    /// bytes (`Placement::Rows`: `rows16`), from `first`: every 16 rows of
     /// `out` a tile, each row's exact step sums of every k-block formed from
-    /// its shifted values in column order (`Codes::x86_pair`) against the
-    /// activations where they lie, then [`Hier::combine_tile16`]; each
-    /// tile's blocks summed in block order as [`dot_q8_rows`].
+    /// its values in column order (`Codes::x86_pair`) against the activations
+    /// where they lie (shifted unsigned bytes when `shift` is `Some(least)`,
+    /// else exact magnitude × signed activation for `|v| <= 127` such as
+    /// `iq4xs@rows16` on AVX2), then [`Hier::combine_tile16`]; each tile's
+    /// blocks summed in block order as [`dot_q8_rows`].
     #[cfg(target_arch = "x86_64")]
     #[inline(always)]
-    unsafe fn tiles_rows<C: Codes>(first: *const u8, geometry: &RowGeometry, x: &[Q8Block], k: usize, out: &mut [f32], least: i32) {
+    unsafe fn tiles_rows<C: Codes, V: Vectors>(first: *const u8, geometry: &RowGeometry, x: &[Q8Block], k: usize, out: &mut [f32], shift: Option<i32>) {
         use std::arch::x86_64::*;
+        let offset = shift.unwrap_or(0);
         out.fill(0.0);
         for (tile, out) in out.chunks_exact_mut(16).enumerate() {
             let rows = geometry.rows::<16>(first.wrapping_add(16 * tile * geometry.stride));
@@ -4526,15 +4809,20 @@ impl<F: Scale, const EXPONENT: i32, const CODE_EXPONENT: i32, L: Locals, const G
                     let group = At::group(row, b);
                     for (kblock, steps) in steps.iter_mut().enumerate().take(kblocks) {
                         unsafe {
-                            let ones = _mm256_set1_epi16(1);
+                            let zero = _mm256_setzero_si256();
                             // Per 32-bit lane, four columns' products: lanes
                             // 0..4 a packet's step 0, lanes 4..8 its step 1.
                             let [first, second] = C::x86_pair(group.packet(2 * kblock));
-                            let [first, second] = [packed_x86::operands(first, least), packed_x86::operands(second, least)];
-                            let [first, second] = [
-                                _mm256_madd_epi16(_mm256_maddubs_epi16(first, activations[2 * kblock]), ones),
-                                _mm256_madd_epi16(_mm256_maddubs_epi16(second, activations[2 * kblock + 1]), ones),
-                            ];
+                            let [first, second] = match shift {
+                                Some(least) => [
+                                    packed_x86::dot::<V>(zero, packed_x86::operands(first, least), activations[2 * kblock]),
+                                    packed_x86::dot::<V>(zero, packed_x86::operands(second, least), activations[2 * kblock + 1]),
+                                ],
+                                None => [
+                                    packed_x86::dot::<V>(zero, _mm256_abs_epi8(first), _mm256_sign_epi8(activations[2 * kblock], first)),
+                                    packed_x86::dot::<V>(zero, _mm256_abs_epi8(second), _mm256_sign_epi8(activations[2 * kblock + 1], second)),
+                                ],
+                            };
                             // Each 128-bit half summed within: low
                             // `[s0, s2, ..]`, high `[s1, s3, ..]`.
                             let pairs = _mm256_hadd_epi32(first, second);
@@ -4544,7 +4832,7 @@ impl<F: Scale, const EXPONENT: i32, const CODE_EXPONENT: i32, L: Locals, const G
                     }
                 }
                 let values =
-                    unsafe { Self::combine_tile16(&rows[0], geometry.stride, b, packets, block, &steps, &Self::group_sums(block), least) };
+                    unsafe { Self::combine_tile16(&rows[0], geometry.stride, b, packets, block, &steps, &Self::group_sums(block), offset) };
                 for (sum, value) in out.iter_mut().zip(values) {
                     *sum += value;
                 }
@@ -4821,6 +5109,155 @@ impl<F: Scale, const EXPONENT: i32, const CODE_EXPONENT: i32, L: Locals, const G
         out
     }
 
+    /// Unpack one storage group's 16-row `Placement::Mma16` (`grids == true`)
+    /// tile entries (`iq2s@mma16`, `iq3xxs@mma16`, `iq3s@mma16`) in sequential
+    /// `[k-block][row 0..16]` cache-line order, hoisting activations across all
+    /// 16 rows and combining with `TileFactors` via [`Self::combine_tile16`].
+    ///
+    /// Bit-for-bit identical to `Hier::dot_rows`.
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    unsafe fn dot_grid_tile16<C: Codes, const M: usize, V: Vectors>(
+        row: &Row,
+        stride: usize,
+        b: usize,
+        packets: usize,
+        x: [&Q8Block; M],
+    ) -> [[f32; M]; 16] {
+        use std::arch::x86_64::*;
+        let offset = C::RECORDS_GRID_OFFSET.expect("RECORDS_GRID_OFFSET");
+        let (entry_bytes, high_bits) = C::GRID_ENTRY_LAYOUT.expect("GRID_ENTRY_LAYOUT");
+        let kblocks = packets / 2;
+        let mma16 = row.mma16.as_ref().expect("an mma16 grid tile");
+        let first = (mma16.first_packet + b * mma16.group_packets) / 2;
+        let [low_plane, high_plane] = &mma16.planes;
+        let mut steps = [[[[unsafe { _mm_setzero_si128() }; 4]; 16]; M]; 1][0];
+
+        // Hoist all k-blocks' 512-bit activation vectors and negated vectors
+        // ONCE per storage group across all 16 rows on AVX-512 VNNI.
+        let mut act512 = [[unsafe { _mm512_setzero_si512() }; 4]; M];
+        let mut neg_act512 = [[unsafe { _mm512_setzero_si512() }; 4]; M];
+        if V::AVX512_VNNI {
+            for m in 0..M {
+                for kb in 0..kblocks {
+                    unsafe {
+                        let a = _mm512_loadu_si512(x[m].codes.as_ptr().add(64 * kb).cast());
+                        act512[m][kb] = a;
+                        neg_act512[m][kb] = _mm512_sub_epi8(_mm512_setzero_si512(), a);
+                    }
+                }
+            }
+        }
+
+        let shuf3 = unsafe {
+            _mm256_setr_epi8(
+                0, 1, 2, -1, 3, 4, 5, -1, 6, 7, 8, -1, 9, 10, 11, -1,
+                0, 1, 2, -1, 3, 4, 5, -1, 6, 7, 8, -1, 9, 10, 11, -1,
+            )
+        };
+        let high2_shifts = unsafe { _mm256_setr_epi32(0, 2, 4, 6, 8, 10, 12, 14) };
+        let high4_shifts = unsafe { _mm256_setr_epi32(0, 4, 8, 12, 16, 20, 24, 28) };
+
+        for kb in 0..kblocks {
+            let block_unit = 16 * (first + kb);
+            let grid_base = low_plane.unit(block_unit);
+            let high_base = high_plane.unit(block_unit);
+            // Prefetch next storage group's same k-block and next tile's.
+            let next_grid = low_plane.unit(block_unit + 64);
+            unsafe {
+                _mm_prefetch::<_MM_HINT_T0>(next_grid.cast());
+                _mm_prefetch::<_MM_HINT_T0>(next_grid.wrapping_add(128).cast());
+                _mm_prefetch::<_MM_HINT_T0>(next_grid.wrapping_add(256).cast());
+                if stride > 0 {
+                    _mm_prefetch::<_MM_HINT_T0>(grid_base.wrapping_add(16 * stride).cast());
+                }
+                if high_bits > 0 {
+                    _mm_prefetch::<_MM_HINT_T0>(high_plane.unit(block_unit + 64).cast());
+                }
+            }
+            for r in 0..16 {
+                let ptr = grid_base.wrapping_add(r * low_plane.unit);
+                let mut entries_vec = unsafe {
+                    match entry_bytes {
+                        1 => _mm256_cvtepu8_epi32(_mm_loadl_epi64(ptr.cast())),
+                        2 => _mm256_cvtepu16_epi32(_mm_loadu_si128(ptr.cast())),
+                        _ => {
+                            let lo16 = _mm_loadu_si128(ptr.cast());
+                            let hi8 = _mm_loadl_epi64(ptr.add(16).cast());
+                            let hi12 = _mm_alignr_epi8::<12>(hi8, lo16);
+                            _mm256_shuffle_epi8(_mm256_set_m128i(hi12, lo16), shuf3)
+                        }
+                    }
+                };
+                if high_bits > 0 {
+                    let hp = high_base.wrapping_add(r * high_plane.unit);
+                    unsafe {
+                        let h_vec = match high_bits {
+                            2 => {
+                                let h = u32::from(hp.cast::<u16>().read_unaligned().to_le());
+                                _mm256_and_si256(_mm256_srlv_epi32(_mm256_set1_epi32(h as i32), high2_shifts), _mm256_set1_epi32(3))
+                            }
+                            4 => {
+                                let h = hp.cast::<u32>().read_unaligned().to_le();
+                                _mm256_and_si256(_mm256_srlv_epi32(_mm256_set1_epi32(h as i32), high4_shifts), _mm256_set1_epi32(15))
+                            }
+                            _ => unreachable!("grid high bits of 2 or 4"),
+                        };
+                        let shifted = match entry_bytes {
+                            1 => _mm256_slli_epi32::<8>(h_vec),
+                            2 => _mm256_slli_epi32::<16>(h_vec),
+                            _ => _mm256_slli_epi32::<24>(h_vec),
+                        };
+                        entries_vec = _mm256_or_si256(entries_vec, shifted);
+                    }
+                }
+                if V::AVX512_VNNI {
+                    for m in 0..M {
+                        steps[m][r][kb] = unsafe {
+                            C::x86_records_kblock_avx512::<V>(entries_vec, act512[m][kb], neg_act512[m][kb])
+                        };
+                    }
+                } else {
+                    let mut entries = [0u32; 8];
+                    unsafe { _mm256_storeu_si256(entries.as_mut_ptr().cast(), entries_vec) };
+                    for m in 0..M {
+                        steps[m][r][kb] = unsafe {
+                            C::x86_records_kblock::<V>(entries, x[m].codes.as_ptr().add(64 * kb))
+                        };
+                    }
+                }
+            }
+        }
+
+        let mut out = [[0.0f32; M]; 16];
+        for m in 0..M {
+            let groups = unsafe { Self::group_sums(x[m]) };
+            let vals = unsafe { Self::combine_tile16(row, 0, b, packets, x[m], &steps[m], &groups, offset) };
+            for r in 0..16 {
+                out[r][m] = vals[r];
+            }
+        }
+        out
+    }
+
+    /// [`Coefficients::dot_q8_tiles`] on x86 for `Placement::Mma16` grid tiles
+    /// (`iq2s@mma16`, `iq3xxs@mma16`, `iq3s@mma16`).
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    unsafe fn tiles_grid<C: Codes, V: Vectors>(row: &Row, stride: usize, x: &[Q8Block], k: usize, out: &mut [f32]) {
+        out.fill(0.0);
+        for (tile, out) in out.chunks_exact_mut(16).enumerate() {
+            let tile_row = row.shifted(16 * tile * stride);
+            for (b, block) in x.iter().enumerate() {
+                let packets = block_packets(b, k).len();
+                let values = unsafe { Self::dot_grid_tile16::<C, 1, V>(&tile_row, stride, b, packets, [block]) };
+                for (sum, [value]) in out.iter_mut().zip(values) {
+                    *sum += value;
+                }
+            }
+        }
+    }
+
     /// [`Coefficients::dot_q8_tiles`] on x86 for `Placement::Records` tiles
     /// (`iq2xxs@mma16`, `iq2xs@mma16`, `iq1m@mma16`).
     #[cfg(target_arch = "x86_64")]
@@ -4862,19 +5299,32 @@ impl<F: Scale, const EXPONENT: i32, const CODE_EXPONENT: i32, L: Locals, const G
             && V::QUANTIZED_DOTS >= 1
             && packets % 2 == 0
             && C::RECORDS_GRID_OFFSET.is_some()
-            && (L::X86_GROUPS || (L::CARRIED_GROUP32 && GROUP == 32 && !Self::BIASED))
         {
-            if let Some((0, entry_group, entry_bits)) = rows[0].record {
-                if (entry_bits == 16 || entry_bits == 12) && (entry_group == 32 || entry_group == 16) {
-                    let vals = unsafe {
-                        Self::dot_records_tile16::<C, M, V>(&rows[0], b, packets, entry_group, entry_bits, x)
-                    };
-                    let mut out = [[0.0f32; M]; R];
-                    for r in 0..R {
-                        out[r] = vals[r];
+            if L::X86_GROUPS || (L::CARRIED_GROUP32 && GROUP == 32 && !Self::BIASED) {
+                if let Some((0, entry_group, entry_bits)) = rows[0].record {
+                    if (entry_bits == 16 || entry_bits == 12) && (entry_group == 32 || entry_group == 16) {
+                        let vals = unsafe {
+                            Self::dot_records_tile16::<C, M, V>(&rows[0], b, packets, entry_group, entry_bits, x)
+                        };
+                        let mut out = [[0.0f32; M]; R];
+                        for r in 0..R {
+                            out[r] = vals[r];
+                        }
+                        return out;
                     }
-                    return out;
                 }
+            }
+            if L::X86_GROUPS
+                && (GROUP == 16 || GROUP == 32)
+                && C::GRID_ENTRY_LAYOUT.is_some()
+                && rows[0].mma16.as_ref().is_some_and(|m| m.row == 0 && m.planes[0].grid)
+            {
+                let vals = unsafe { Self::dot_grid_tile16::<C, M, V>(&rows[0], 0, b, packets, x) };
+                let mut out = [[0.0f32; M]; R];
+                for r in 0..R {
+                    out[r] = vals[r];
+                }
+                return out;
             }
         }
         let whole = const { groups_per_packet(GROUP) } == 1;
@@ -5043,7 +5493,20 @@ impl<F: Scale, const EXPONENT: i32, const CODE_EXPONENT: i32, L: Locals, const G
                 Placement::Mma16 { .. } if L::X86_GROUPS && C::NIBBLE_LANES.is_some() && geometry.matrix_rows % 16 == 0 => {
                     let row = geometry.row(first);
                     if row.lanes_whole() && row.mma16.as_ref().is_some_and(|mma16| mma16.row == 0) {
-                        unsafe { Self::tiles16::<C>(&row, geometry.stride, x, k, out) };
+                        unsafe { Self::tiles16::<C, V>(&row, geometry.stride, x, k, out) };
+                        return true;
+                    }
+                }
+                Placement::Mma16 { .. }
+                    if L::X86_GROUPS
+                        && geometry.grids
+                        && C::RECORDS_GRID_OFFSET.is_some()
+                        && C::GRID_ENTRY_LAYOUT.is_some()
+                        && geometry.matrix_rows % 16 == 0 =>
+                {
+                    let row = geometry.row(first);
+                    if row.mma16.as_ref().is_some_and(|mma16| mma16.row == 0 && mma16.planes[0].grid) {
+                        unsafe { Self::tiles_grid::<C, V>(&row, geometry.stride, x, k, out) };
                         return true;
                     }
                 }
@@ -5061,8 +5524,11 @@ impl<F: Scale, const EXPONENT: i32, const CODE_EXPONENT: i32, L: Locals, const G
                     }
                 }
                 Placement::Rows if L::X86_GROUPS => {
-                    if let Some(least) = const { packed_x86::shift::<C>(packed_x86::Products::Bytes16) } {
-                        unsafe { Self::tiles_rows::<C>(first, geometry, x, k, out, least) };
+                    if let Some(least) = const { packed_x86::shift::<C>(packed_x86::Products::of::<V>()) } {
+                        unsafe { Self::tiles_rows::<C, V>(first, geometry, x, k, out, Some(least)) };
+                        return true;
+                    } else if const { -C::LEAST <= 127 && C::GREATEST <= 127 } {
+                        unsafe { Self::tiles_rows::<C, V>(first, geometry, x, k, out, None) };
                         return true;
                     }
                 }
