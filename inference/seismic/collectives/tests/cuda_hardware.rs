@@ -209,12 +209,12 @@ fn graph_replay_1000_steps_epoch_rollover_and_cancel_safety() {
 
     // First verify single-replay bit-exactness across the u32::MAX -> 0 boundary.
     let graph = cuda
-        .build_decode_graph(dtype, count, &[b0.device_ptr(), b1.device_ptr()], 1)
+        .build_low_latency_graph(dtype, count, &[b0.device_ptr(), b1.device_ptr()], 1)
         .unwrap();
     for step in 0..8 {
         cuda.context(0).upload_sync(b0.device_ptr(), &h0).unwrap();
         cuda.context(1).upload_sync(b1.device_ptr(), &h1).unwrap();
-        let flight = cuda.launch_decode_graph(&graph).unwrap();
+        let flight = cuda.launch_low_latency_graph(&graph).unwrap();
         cuda.drain(flight).unwrap();
 
         let mut out0 = vec![0u8; payload_bytes];
@@ -230,7 +230,7 @@ fn graph_replay_1000_steps_epoch_rollover_and_cancel_safety() {
     cuda.context(0).upload_sync(b0.device_ptr(), &zeros).unwrap();
     cuda.context(1).upload_sync(b1.device_ptr(), &zeros).unwrap();
     for _ in 0..1000 {
-        let _ = cuda.launch_decode_graph(&graph).unwrap();
+        let _ = cuda.launch_low_latency_graph(&graph).unwrap();
     }
     cuda.drain_all().unwrap();
 }
@@ -954,9 +954,9 @@ fn batch_mem_op_peer_context_teardown_survives_alloc_churn() {
 
             // Graphed BatchMemOp decode AllReduce.
             let graph = cuda
-                .build_decode_graph(CollectiveDType::Bf16, 4096, &ptrs, 4)
+                .build_low_latency_graph(CollectiveDType::Bf16, 4096, &ptrs, 4)
                 .unwrap();
-            let gf = cuda.launch_decode_graph(&graph).unwrap();
+            let gf = cuda.launch_low_latency_graph(&graph).unwrap();
             cuda.drain(gf).unwrap();
             drop(graph);
 

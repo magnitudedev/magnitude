@@ -21,13 +21,16 @@ pub use group::{
     CollectiveWirePrecision, CudaCollectiveConfig, CudaCollectiveGraph, CudaCollectiveGroup,
     FailedRankDisposition, FlightTicket, HostSyncMode, PipelinedAllReduceDagOps,
     PipelinedRxChunkOp, PipelinedTxChunkOp, ReduceRounding, ReduceWriteMode,
-    StreamCollectiveTicket, StreamPhaseProfiler, WholeStepGate, LOW_LATENCY_THRESHOLD_BYTES,
+    StreamCollectiveTicket, StreamPhaseProfiler, WholeStepGate, DEFAULT_LOW_LATENCY_THRESHOLD_BYTES,
     PREFILL_PIPE_CHUNKS,
 };
 pub use links::{
-    measure_links, DirectedLinkKey, GroupScheduleKey, LinkCurve, LinkMeasureError,
-    LinkParticipant, LinkRecordKey, MeasureLinksOptions, PairwiseLinks, DEFAULT_PROBE_PAYLOADS,
+    measure_links, CollectiveAlgorithm, DirectedLinkKey, GroupScheduleKey, LinkCurve,
+    LinkCurveSelectError, LinkMeasureError, LinkParticipant, LinkRecordKey, LinkRegime,
+    LinkTransportKind, MeasureLinksOptions, PairwiseLinks, TransportCurve,
+    DEFAULT_PROBE_PAYLOADS, LINK_REGIME_CROSSOVER_BYTES,
 };
+pub use seismic_topology::InterconnectKind;
 pub use ring::{
     cyclic_geq, CollectiveRing, CommittedFlight, FlightLayout, RingError, StagedFlight,
     DEFAULT_RING_SLOTS,

@@ -1,0 +1,21 @@
+[package]
+name = "seismic-schedule"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+seismic-collectives.workspace = true
+seismic-lang.workspace = true
+seismic-loop-ir = { path = "../loop-ir" }
+seismic-measure.workspace = true
+seismic-memory.workspace = true
+seismic-operand = { path = "../operand" }
+seismic-topology.workspace = true
+serde.workspace = true
+
+[dev-dependencies]
+seismic-std.workspace = true
+
+[lints]
+workspace = true

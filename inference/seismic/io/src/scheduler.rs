@@ -9,15 +9,19 @@ use std::sync::Arc;
 use std::time::Instant;
 
 mod engine;
+mod fixed;
 mod handle;
 mod queue;
 #[cfg(target_os = "linux")]
 mod uring;
 
 pub use engine::{engine_work, io_uring_active, read_buffers, read_workers, EngineWork, Flight, Outstanding};
+pub use fixed::{register_staging_buffers, RegisteredBuffers};
 pub use handle::{Ending, Handle};
 
-pub(crate) use engine::{need, reading, totals, Buffers, Need, Reading, MAX_WORKERS};
+pub(crate) use engine::{need, reading, totals, Buffers, Need, Reading};
+#[cfg(not(target_os = "linux"))]
+pub(crate) use engine::MAX_WORKERS;
 pub(crate) use handle::RequestState;
 pub(crate) use queue::{pieces, Part, Piece, Queued, Span};
 #[cfg(test)]

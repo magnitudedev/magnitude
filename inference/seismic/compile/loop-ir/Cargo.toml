@@ -1,0 +1,12 @@
+[package]
+name = "seismic-loop-ir"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+seismic-lang.workspace = true
+serde.workspace = true
+
+[lints]
+workspace = true

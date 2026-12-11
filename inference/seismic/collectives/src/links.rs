@@ -11,9 +11,10 @@
 use crate::dtype::CollectiveDType;
 use crate::group::{
     CollectiveError, CollectiveGraph, CollectiveGroup, CollectiveTransport, CudaCollectiveConfig,
-    CudaCollectiveGroup, LOW_LATENCY_THRESHOLD_BYTES,
+    CudaCollectiveGroup, DEFAULT_LOW_LATENCY_THRESHOLD_BYTES,
 };
 use seismic_cuda::peer::{PeerContext, PeerDeviceBuffer, PeerEvent, PeerStream, PortableMapped};
+use seismic_lang::v2::CollectiveOp;
 use seismic_measure::{
     measure, Gauge, InvalidLine, Measure, Pending, Record, RecordStore, Stop, StoreError, Sums,
     Terms, Timing, Work,
@@ -25,8 +26,8 @@ use std::collections::BTreeMap;
 use std::time::Instant;
 use thiserror::Error;
 
-/// Default payload sizes (bytes) spanning low-latency decode (`8 KB..80 KB`)
-/// and high-bandwidth prefill (`1 MB..16 MB`).
+/// Default payload sizes (bytes) spanning the low-latency regime (`8 KB..80 KB`)
+/// and the high-bandwidth bulk regime (`1 MB..16 MB`).
 pub const DEFAULT_PROBE_PAYLOADS: &[usize] = &[
     8 * 1024,
     16 * 1024,
@@ -77,43 +78,322 @@ pub enum LinkMeasureError {
     InvalidLine(#[from] InvalidLine),
 }
 
-/// Fitted two-regime cost curve for a directed link or collective group.
-///
-/// Separate linear models cover the low-latency decode regime
-/// (`bytes <= LOW_LATENCY_THRESHOLD_BYTES`, amortized mapped-pinned / P2P
-/// graph replay) and the high-bandwidth prefill regime
-/// (`bytes > LOW_LATENCY_THRESHOLD_BYTES`, async DMA), so a transport
-/// crossover never distorts predictions on either side.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct LinkCurve {
-    interconnect: InterconnectKind,
-    decode: Terms<2>,
-    prefill: Terms<2>,
+/// Compute the payload crossover (in bytes) where the bulk regime becomes
+/// faster than the low-latency regime: `(t0_bulk - t0_low) / (s_low - s_bulk)`.
+/// Falls back to [`DEFAULT_LOW_LATENCY_THRESHOLD_BYTES`] when the two lines do
+/// not intersect in `(0, ∞)`.
+fn compute_crossover_bytes(low_latency: Terms<2>, bulk: Terms<2>) -> usize {
+    let dt0 = bulk.fixed() - low_latency.fixed();
+    let ds = low_latency.slope() - bulk.slope();
+    if dt0 > 0.0 && ds > 0.0 {
+        let cross = dt0 / ds;
+        if cross.is_finite() && cross >= 1.0 && cross <= (usize::MAX as f64) {
+            return cross.round() as usize;
+        }
+    }
+    DEFAULT_LOW_LATENCY_THRESHOLD_BYTES
 }
 
-impl LinkCurve {
-    /// Construct a single-regime curve directly from validated `Terms<2>`
-    /// (`fixed = t_0`, `slope = 1 / B_link`).
-    pub const fn from_terms(interconnect: InterconnectKind, terms: Terms<2>) -> Self {
+/// Default payload crossover (`128 KiB`) separating the low-latency decode
+/// collective regime (`<= 128 KiB`) from the high-bandwidth bulk regime (`> 128 KiB`).
+pub const LINK_REGIME_CROSSOVER_BYTES: u64 = DEFAULT_LOW_LATENCY_THRESHOLD_BYTES as u64;
+
+const fn default_max_world_size() -> u32 {
+    8
+}
+
+/// One linear collective cost line `(t_0, B_link)` for a single executed
+/// transport regime (either low-latency decode or high-bandwidth prefill).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct LinkRegime {
+    /// Fixed per-collective latency `t_0` in seconds.
+    pub latency_seconds: f64,
+    /// Sustained collective algorithmic bandwidth `B_link` in bytes/sec.
+    pub bandwidth_bytes_per_sec: f64,
+}
+
+impl LinkRegime {
+    /// Construct a regime line from fixed latency `t_0` and bandwidth `B_link`.
+    pub const fn new(latency_seconds: f64, bandwidth_bytes_per_sec: f64) -> Self {
         Self {
-            interconnect,
-            decode: terms,
-            prefill: terms,
+            latency_seconds,
+            bandwidth_bytes_per_sec,
         }
     }
 
-    /// Construct a two-regime curve from explicit decode (`<= 128 KB`) and
-    /// prefill (`> 128 KB`) `Terms<2>`.
-    pub const fn from_regime_terms(
+    /// Construct a regime line from `seismic_measure::Terms<2>`.
+    pub fn from_terms(terms: Terms<2>) -> Self {
+        let slope = terms.slope();
+        let bw = if slope > 0.0 {
+            1.0 / slope
+        } else {
+            f64::INFINITY
+        };
+        Self {
+            latency_seconds: terms.fixed(),
+            bandwidth_bytes_per_sec: bw,
+        }
+    }
+
+    /// Convert this regime line into `seismic_measure::Terms<2>`.
+    pub fn to_terms(self) -> Terms<2> {
+        let slope = if self.bandwidth_bytes_per_sec.is_finite()
+            && self.bandwidth_bytes_per_sec > 0.0
+        {
+            1.0 / self.bandwidth_bytes_per_sec
+        } else {
+            0.0
+        };
+        Terms::new([self.latency_seconds.max(0.0), slope])
+            .unwrap_or_else(|_| Terms::new([0.0, 0.0]).expect("zero terms valid"))
+    }
+
+    /// Whether latency is finite non-negative and bandwidth is positive finite.
+    pub fn is_valid(&self) -> bool {
+        self.latency_seconds.is_finite()
+            && self.latency_seconds >= 0.0
+            && self.bandwidth_bytes_per_sec.is_finite()
+            && self.bandwidth_bytes_per_sec > 0.0
+    }
+
+    /// Collective duration in seconds for `payload_bytes` on this regime line.
+    pub fn seconds(&self, payload_bytes: u64) -> f64 {
+        if payload_bytes == 0 {
+            return 0.0;
+        }
+        let transfer = if self.bandwidth_bytes_per_sec > 0.0 {
+            payload_bytes as f64 / self.bandwidth_bytes_per_sec
+        } else {
+            f64::INFINITY
+        };
+        self.latency_seconds + transfer
+    }
+}
+
+/// Physical transport mechanism backing one segment of a [`LinkCurve`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum LinkTransportKind {
+    /// Low-latency direct peer-to-peer loads/stores (NVLink / XGMI / PCIe P2P).
+    DirectP2p,
+    /// Asynchronous bulk ring DMA across peer links.
+    RingDma,
+    /// Asynchronous tree / butterfly DMA across peer links.
+    TreeDma,
+    /// Host-memory staged fallback when peer BAR/P2P is unavailable.
+    HostStaged,
+}
+
+/// Collective communication algorithm selected from [`LinkCurve`] physics.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum CollectiveAlgorithm {
+    /// Single-rank degenerate case (`world_size <= 1`): zero link traffic.
+    LocalNoOp,
+    /// Single-step direct peer exchange / reduction (low-latency regime).
+    DirectAllToAll,
+    /// Bandwidth-optimal ring (`2*(P-1)` latency steps for AllReduce, `P-1` for AllGather/ReduceScatter).
+    Ring,
+    /// Logarithmic-latency recursive halving-doubling / tree (`ceil(log2 P)` steps).
+    RecursiveHalvingDoubling,
+    /// Point-to-point `SendRecv` between two ranks.
+    PointToPoint,
+}
+
+/// Measured linear latency-bandwidth model for one physical transport mechanism:
+/// `time_us(bytes) = latency_us + bytes / (bandwidth_gb_s * 1e3)`.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TransportCurve {
+    pub mechanism: LinkTransportKind,
+    /// Fixed per-step startup / barrier latency in microseconds (`>= 0`).
+    pub latency_us: f64,
+    /// Sustained per-link unidirectional bandwidth in GB/s (`10^9 B/s`, strictly `> 0`).
+    pub bandwidth_gb_s: f64,
+    /// Whether this transport preserves deterministic cross-rank reduction ordering
+    /// (e.g. non-atomic fixed-order reduction vs unordered atomic P2P accumulation).
+    pub deterministic_order: bool,
+}
+
+impl TransportCurve {
+    pub fn validate(&self) -> Result<(), LinkCurveSelectError> {
+        if !self.latency_us.is_finite() || self.latency_us < 0.0 {
+            return Err(LinkCurveSelectError::InvalidLinkCurve(
+                "TransportCurve::latency_us must be finite and >= 0".into(),
+            ));
+        }
+        if !self.bandwidth_gb_s.is_finite() || self.bandwidth_gb_s <= 0.0 {
+            return Err(LinkCurveSelectError::InvalidLinkCurve(
+                "TransportCurve::bandwidth_gb_s must be finite and > 0".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Analytical point-to-point transfer time in microseconds for `bytes`.
+    #[inline]
+    pub fn point_to_point_us(&self, bytes: u64) -> f64 {
+        self.latency_us + (bytes as f64) / (self.bandwidth_gb_s * 1e3)
+    }
+}
+
+/// Errors returned by [`LinkCurve::select_best`] and [`LinkCurve::validate`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LinkCurveSelectError {
+    InvalidLinkCurve(String),
+    WorldSizeExceedsLink {
+        world_size: u32,
+        max_world_size: u32,
+    },
+    NoAdmissibleTransport {
+        require_deterministic: bool,
+    },
+}
+
+/// Single canonical measured collective link curve shared across
+/// `seismic-collectives`, `magnitude-cost-model`, `seismic-schedule::v2`, and
+/// `seismic-runtime::v2`.
+///
+/// Covers both two-regime executed-line pricing (`decode_regime` for
+/// `<= crossover_bytes`, `prefill_regime` for `> crossover_bytes`, plus
+/// `exposed_submit_overhead_seconds`) and multi-transport collective algorithm
+/// selection (`transports`, `max_world_size`, [`Self::select_best`]).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct LinkCurve {
+    /// Physical interconnect kind governing contention domains.
+    pub interconnect: InterconnectKind,
+    /// Payload threshold in bytes separating `decode_regime` (`<= crossover_bytes`)
+    /// from `prefill_regime` (`> crossover_bytes`).
+    pub crossover_bytes: u64,
+    /// Executed-regime line for low-latency payloads (`<= crossover_bytes`).
+    pub decode_regime: LinkRegime,
+    /// Executed-regime line for high-bandwidth bulk payloads (`> crossover_bytes`).
+    pub prefill_regime: LinkRegime,
+    /// Exposed multi-GPU host submission / synchronization overhead per step in seconds.
+    #[serde(default)]
+    pub exposed_submit_overhead_seconds: f64,
+    /// Optional explicit per-transport curves for multi-transport collective selection.
+    #[serde(default)]
+    pub transports: Vec<TransportCurve>,
+    /// Maximum world size supported by this link curve (`>= 1`).
+    #[serde(default = "default_max_world_size")]
+    pub max_world_size: u32,
+}
+
+impl LinkCurve {
+    /// Construct a single-regime link curve where both sides of the crossover
+    /// share the same `(t_0, B_link)` line.
+    pub const fn single_regime(
         interconnect: InterconnectKind,
-        decode: Terms<2>,
-        prefill: Terms<2>,
+        latency_seconds: f64,
+        bandwidth_bytes_per_sec: f64,
+        exposed_submit_overhead_seconds: f64,
+    ) -> Self {
+        let regime = LinkRegime::new(latency_seconds, bandwidth_bytes_per_sec);
+        Self {
+            interconnect,
+            crossover_bytes: LINK_REGIME_CROSSOVER_BYTES,
+            decode_regime: regime,
+            prefill_regime: regime,
+            exposed_submit_overhead_seconds,
+            transports: Vec::new(),
+            max_world_size: default_max_world_size(),
+        }
+    }
+
+    /// Construct a two-regime link curve with distinct decode (`<= crossover_bytes`)
+    /// and prefill (`> crossover_bytes`) lines.
+    pub const fn two_regime(
+        interconnect: InterconnectKind,
+        crossover_bytes: u64,
+        decode_regime: LinkRegime,
+        prefill_regime: LinkRegime,
+        exposed_submit_overhead_seconds: f64,
     ) -> Self {
         Self {
             interconnect,
-            decode,
-            prefill,
+            crossover_bytes,
+            decode_regime,
+            prefill_regime,
+            exposed_submit_overhead_seconds,
+            transports: Vec::new(),
+            max_world_size: default_max_world_size(),
         }
+    }
+
+    /// Construct a multi-transport link curve from explicit [`TransportCurve`]s
+    /// and `max_world_size`.
+    pub fn from_transports(transports: Vec<TransportCurve>, max_world_size: u32) -> Self {
+        let interconnect = if transports
+            .iter()
+            .any(|t| matches!(t.mechanism, LinkTransportKind::DirectP2p))
+        {
+            InterconnectKind::PcieP2p
+        } else if transports
+            .iter()
+            .any(|t| matches!(t.mechanism, LinkTransportKind::RingDma | LinkTransportKind::TreeDma))
+        {
+            InterconnectKind::NvLink
+        } else {
+            InterconnectKind::HostStaged
+        };
+        let low = transports
+            .iter()
+            .min_by(|a, b| a.latency_us.total_cmp(&b.latency_us))
+            .copied();
+        let bulk = transports
+            .iter()
+            .max_by(|a, b| a.bandwidth_gb_s.total_cmp(&b.bandwidth_gb_s))
+            .copied();
+        let decode_regime = low.map_or(LinkRegime::new(0.0, 0.0), |t| {
+            LinkRegime::new(t.latency_us * 1e-6, t.bandwidth_gb_s * 1e9)
+        });
+        let prefill_regime = bulk.map_or(decode_regime, |t| {
+            LinkRegime::new(t.latency_us * 1e-6, t.bandwidth_gb_s * 1e9)
+        });
+        let crossover_bytes = match (low, bulk) {
+            (Some(a), Some(b)) => {
+                Self::transport_crossover_bytes(&a, &b).unwrap_or(LINK_REGIME_CROSSOVER_BYTES)
+            }
+            _ => LINK_REGIME_CROSSOVER_BYTES,
+        };
+        Self {
+            interconnect,
+            crossover_bytes,
+            decode_regime,
+            prefill_regime,
+            exposed_submit_overhead_seconds: decode_regime.latency_seconds,
+            transports,
+            max_world_size,
+        }
+    }
+
+    /// Construct a single-regime curve directly from validated `Terms<2>`
+    /// (`fixed = t_0`, `slope = 1 / B_link`).
+    pub fn from_terms(interconnect: InterconnectKind, terms: Terms<2>) -> Self {
+        let regime = LinkRegime::from_terms(terms);
+        Self::single_regime(
+            interconnect,
+            regime.latency_seconds,
+            regime.bandwidth_bytes_per_sec,
+            regime.latency_seconds,
+        )
+    }
+
+    /// Construct a two-regime curve from explicit low-latency and bulk `Terms<2>`,
+    /// computing their measured crossover payload in bytes.
+    pub fn from_regime_terms(
+        interconnect: InterconnectKind,
+        low_latency: Terms<2>,
+        bulk: Terms<2>,
+    ) -> Self {
+        let crossover_bytes = compute_crossover_bytes(low_latency, bulk) as u64;
+        let decode_regime = LinkRegime::from_terms(low_latency);
+        let prefill_regime = LinkRegime::from_terms(bulk);
+        Self::two_regime(
+            interconnect,
+            crossover_bytes,
+            decode_regime,
+            prefill_regime,
+            decode_regime.latency_seconds,
+        )
     }
 
     fn fit_single_regime(samples: &[(usize, f64)]) -> Option<Terms<2>> {
@@ -130,9 +410,10 @@ impl LinkCurve {
         None
     }
 
-    /// Fit separate decode (`<= LOW_LATENCY_THRESHOLD_BYTES`) and prefill
-    /// (`> LOW_LATENCY_THRESHOLD_BYTES`) lines from `(payload_bytes, seconds)`
-    /// samples using `seismic_measure::Sums<2>`.
+    /// Fit separate low-latency (`<= DEFAULT_LOW_LATENCY_THRESHOLD_BYTES`) and
+    /// bulk (`> DEFAULT_LOW_LATENCY_THRESHOLD_BYTES`) lines from
+    /// `(payload_bytes, seconds)` samples using `seismic_measure::Sums<2>`, and
+    /// derive the measured regime crossover from their intersection.
     pub fn fit(
         interconnect: InterconnectKind,
         samples: &[(usize, f64)],
@@ -145,45 +426,37 @@ impl LinkCurve {
         let small: Vec<(usize, f64)> = valid
             .iter()
             .copied()
-            .filter(|&(b, _)| b <= LOW_LATENCY_THRESHOLD_BYTES)
+            .filter(|&(b, _)| b <= DEFAULT_LOW_LATENCY_THRESHOLD_BYTES)
             .collect();
         let large: Vec<(usize, f64)> = valid
             .iter()
             .copied()
-            .filter(|&(b, _)| b > LOW_LATENCY_THRESHOLD_BYTES)
+            .filter(|&(b, _)| b > DEFAULT_LOW_LATENCY_THRESHOLD_BYTES)
             .collect();
 
-        let decode_fit = Self::fit_single_regime(&small);
-        let prefill_fit = Self::fit_single_regime(&large);
+        let low_latency_fit = Self::fit_single_regime(&small);
+        let bulk_fit = Self::fit_single_regime(&large);
 
-        match (decode_fit, prefill_fit) {
-            (Some(decode), Some(prefill)) => Ok(Self {
+        match (low_latency_fit, bulk_fit) {
+            (Some(low_latency), Some(bulk)) => Ok(Self::from_regime_terms(
                 interconnect,
-                decode,
-                prefill,
-            }),
-            (Some(decode), None) => Ok(Self {
-                interconnect,
-                decode,
-                prefill: decode,
-            }),
-            (None, Some(prefill)) => {
-                let decode = if !small.is_empty() {
-                    let slope = prefill.slope();
+                low_latency,
+                bulk,
+            )),
+            (Some(low_latency), None) => Ok(Self::from_terms(interconnect, low_latency)),
+            (None, Some(bulk)) => {
+                let low_latency = if !small.is_empty() {
+                    let slope = bulk.slope();
                     let t0 = small
                         .iter()
                         .map(|&(b, s)| (s - (b as f64) * slope).max(0.0))
                         .sum::<f64>()
                         / (small.len() as f64);
-                    Terms::new([t0, slope]).unwrap_or(prefill)
+                    Terms::new([t0, slope]).unwrap_or(bulk)
                 } else {
-                    prefill
+                    bulk
                 };
-                Ok(Self {
-                    interconnect,
-                    decode,
-                    prefill,
-                })
+                Ok(Self::from_regime_terms(interconnect, low_latency, bulk))
             }
             (None, None) => {
                 let mut sums = Sums::<2>::default();
@@ -192,39 +465,236 @@ impl LinkCurve {
                     sums.add([1.0, bytes as f64], seconds, weight);
                 }
                 let terms = sums.fit().ok_or(LinkMeasureError::Underdetermined)??;
-                Ok(Self {
-                    interconnect,
-                    decode: terms,
-                    prefill: terms,
-                })
+                Ok(Self::from_terms(interconnect, terms))
             }
         }
     }
 
-    /// Predicted transfer / collective time in seconds for `bytes`, evaluated
-    /// strictly within the executed transport regime.
-    pub fn seconds(&self, bytes: usize) -> f64 {
-        if bytes <= LOW_LATENCY_THRESHOLD_BYTES {
-            self.decode.at([1.0, bytes as f64])
+    /// Whether both regime lines and exposed submit overhead are finite and valid.
+    pub fn is_valid(&self) -> bool {
+        self.decode_regime.is_valid()
+            && self.prefill_regime.is_valid()
+            && self.exposed_submit_overhead_seconds.is_finite()
+            && self.exposed_submit_overhead_seconds >= 0.0
+    }
+
+    /// Validate multi-transport collective parameters.
+    pub fn validate(&self) -> Result<(), LinkCurveSelectError> {
+        if self.max_world_size == 0 {
+            return Err(LinkCurveSelectError::InvalidLinkCurve(
+                "LinkCurve::max_world_size must be >= 1".into(),
+            ));
+        }
+        if !self.transports.is_empty() {
+            for t in &self.transports {
+                t.validate()?;
+            }
+            return Ok(());
+        }
+        if !self.is_valid() {
+            return Err(LinkCurveSelectError::InvalidLinkCurve(
+                "LinkCurve must contain valid transport curves or valid decode/prefill regimes"
+                    .into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Analytically derive the crossover payload size (in bytes) where transport `a`
+    /// and transport `b` have equal single-step transfer time:
+    /// `lat_a + B / (bw_a * 1e3) == lat_b + B / (bw_b * 1e3)`.
+    ///
+    /// Returns `None` if one transport strictly dominates the other for all payload sizes.
+    pub fn transport_crossover_bytes(a: &TransportCurve, b: &TransportCurve) -> Option<u64> {
+        let inv_bw_diff = (1.0 / a.bandwidth_gb_s) - (1.0 / b.bandwidth_gb_s);
+        if !inv_bw_diff.is_finite() || inv_bw_diff.abs() < 1e-15 {
+            return None;
+        }
+        let bytes = ((b.latency_us - a.latency_us) / inv_bw_diff) * 1e3;
+        if bytes.is_finite() && bytes > 0.0 && bytes <= (u64::MAX as f64) {
+            Some(bytes.round() as u64)
         } else {
-            self.prefill.at([1.0, bytes as f64])
+            None
         }
     }
 
-    /// Low-latency decode intercept `t_0` in seconds.
+    fn effective_transports(&self) -> Vec<TransportCurve> {
+        if !self.transports.is_empty() {
+            return self.transports.clone();
+        }
+        let low_mech = match self.interconnect {
+            InterconnectKind::NvLink | InterconnectKind::PcieP2p => LinkTransportKind::DirectP2p,
+            InterconnectKind::HostStaged => LinkTransportKind::HostStaged,
+        };
+        let bulk_mech = match self.interconnect {
+            InterconnectKind::NvLink | InterconnectKind::PcieP2p => LinkTransportKind::RingDma,
+            InterconnectKind::HostStaged => LinkTransportKind::HostStaged,
+        };
+        let mut out = vec![TransportCurve {
+            mechanism: low_mech,
+            latency_us: self.decode_regime.latency_seconds * 1e6,
+            bandwidth_gb_s: self.decode_regime.bandwidth_bytes_per_sec * 1e-9,
+            deterministic_order: true,
+        }];
+        if self.prefill_regime != self.decode_regime || bulk_mech != low_mech {
+            out.push(TransportCurve {
+                mechanism: bulk_mech,
+                latency_us: self.prefill_regime.latency_seconds * 1e6,
+                bandwidth_gb_s: self.prefill_regime.bandwidth_bytes_per_sec * 1e-9,
+                deterministic_order: true,
+            });
+        }
+        out
+    }
+
+    /// Predict the minimum-time `(CollectiveAlgorithm, LinkTransportKind, predicted_us)`
+    /// for `(op, payload_bytes, world_size)` subject to determinism constraints.
+    pub fn select_best(
+        &self,
+        op: CollectiveOp,
+        payload_bytes: u64,
+        world_size: u32,
+        require_deterministic: bool,
+    ) -> Result<(CollectiveAlgorithm, LinkTransportKind, f64), LinkCurveSelectError> {
+        self.validate()?;
+        if world_size > self.max_world_size {
+            return Err(LinkCurveSelectError::WorldSizeExceedsLink {
+                world_size,
+                max_world_size: self.max_world_size,
+            });
+        }
+        let transports = self.effective_transports();
+        if world_size <= 1 {
+            return Ok((
+                CollectiveAlgorithm::LocalNoOp,
+                transports[0].mechanism,
+                0.0,
+            ));
+        }
+
+        let p = world_size as f64;
+        let frac = (p - 1.0) / p;
+        let log2_steps = (world_size as f64).log2().ceil().max(1.0);
+        let bytes = payload_bytes as f64;
+
+        let mut best: Option<(CollectiveAlgorithm, LinkTransportKind, f64)> = None;
+
+        for t in &transports {
+            if require_deterministic && !t.deterministic_order {
+                continue;
+            }
+            let bw_b_per_us = t.bandwidth_gb_s * 1e3;
+            match op {
+                CollectiveOp::SendRecv => {
+                    let us = t.latency_us + bytes / bw_b_per_us;
+                    if best.is_none_or(|(_, _, b_us)| us < b_us) {
+                        best = Some((CollectiveAlgorithm::PointToPoint, t.mechanism, us));
+                    }
+                }
+                CollectiveOp::AllReduce(_) => {
+                    let ring_us =
+                        2.0 * (p - 1.0) * t.latency_us + 2.0 * frac * bytes / bw_b_per_us;
+                    let tree_us =
+                        2.0 * log2_steps * t.latency_us + 2.0 * frac * bytes / bw_b_per_us;
+                    if t.mechanism == LinkTransportKind::DirectP2p
+                        && (!require_deterministic || world_size == 2)
+                    {
+                        let direct_us = t.latency_us + (p - 1.0) * bytes / bw_b_per_us;
+                        for (alg, us) in [
+                            (CollectiveAlgorithm::DirectAllToAll, direct_us),
+                            (CollectiveAlgorithm::RecursiveHalvingDoubling, tree_us),
+                            (CollectiveAlgorithm::Ring, ring_us),
+                        ] {
+                            if best.is_none_or(|(_, _, b_us)| us < b_us) {
+                                best = Some((alg, t.mechanism, us));
+                            }
+                        }
+                    } else {
+                        for (alg, us) in [
+                            (CollectiveAlgorithm::RecursiveHalvingDoubling, tree_us),
+                            (CollectiveAlgorithm::Ring, ring_us),
+                        ] {
+                            if best.is_none_or(|(_, _, b_us)| us < b_us) {
+                                best = Some((alg, t.mechanism, us));
+                            }
+                        }
+                    }
+                }
+                CollectiveOp::AllGather | CollectiveOp::ReduceScatter(_) => {
+                    let ring_us = (p - 1.0) * t.latency_us + frac * bytes / bw_b_per_us;
+                    let tree_us = log2_steps * t.latency_us + frac * bytes / bw_b_per_us;
+                    if t.mechanism == LinkTransportKind::DirectP2p {
+                        let direct_us = t.latency_us + frac * bytes / bw_b_per_us;
+                        for (alg, us) in [
+                            (CollectiveAlgorithm::DirectAllToAll, direct_us),
+                            (CollectiveAlgorithm::RecursiveHalvingDoubling, tree_us),
+                            (CollectiveAlgorithm::Ring, ring_us),
+                        ] {
+                            if best.is_none_or(|(_, _, b_us)| us < b_us) {
+                                best = Some((alg, t.mechanism, us));
+                            }
+                        }
+                    } else {
+                        for (alg, us) in [
+                            (CollectiveAlgorithm::RecursiveHalvingDoubling, tree_us),
+                            (CollectiveAlgorithm::Ring, ring_us),
+                        ] {
+                            if best.is_none_or(|(_, _, b_us)| us < b_us) {
+                                best = Some((alg, t.mechanism, us));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        best.ok_or(LinkCurveSelectError::NoAdmissibleTransport {
+            require_deterministic,
+        })
+    }
+
+    /// Measured payload crossover (bytes) separating the low-latency regime
+    /// from the high-bandwidth bulk regime.
+    pub const fn crossover_bytes(&self) -> usize {
+        self.crossover_bytes as usize
+    }
+
+    /// Predicted transfer / collective time in seconds for `payload_bytes`,
+    /// evaluated strictly within the executed transport regime.
+    pub fn seconds(&self, payload_bytes: u64) -> f64 {
+        if payload_bytes == 0 {
+            return 0.0;
+        }
+        if payload_bytes <= self.crossover_bytes {
+            self.decode_regime.seconds(payload_bytes)
+        } else {
+            self.prefill_regime.seconds(payload_bytes)
+        }
+    }
+
+    /// AllReduce duration in seconds for `rows` tokens of width `hidden` with
+    /// `activation_bytes_per_elem` bytes per activation element, charging the
+    /// collective strictly once on its executed regime line.
+    pub fn allreduce_rows_seconds(
+        &self,
+        rows: u64,
+        hidden: u64,
+        activation_bytes_per_elem: u64,
+    ) -> f64 {
+        let payload = rows
+            .saturating_mul(hidden)
+            .saturating_mul(activation_bytes_per_elem);
+        self.seconds(payload)
+    }
+
+    /// Low-latency intercept `t_0` in seconds.
     pub fn latency_seconds(&self) -> f64 {
-        self.decode.fixed()
+        self.decode_regime.latency_seconds
     }
 
-    /// High-bandwidth prefill asymptotic link bandwidth `B_link` in bytes/sec
-    /// (`1 / prefill.slope()`).
+    /// High-bandwidth bulk asymptotic link bandwidth `B_link` in bytes/sec.
     pub fn bandwidth_bytes_per_sec(&self) -> f64 {
-        let slope = self.prefill.slope();
-        if slope > 0.0 {
-            1.0 / slope
-        } else {
-            f64::INFINITY
-        }
+        self.prefill_regime.bandwidth_bytes_per_sec
     }
 
     /// Physical interconnect fabric class of this link.
@@ -232,19 +702,19 @@ impl LinkCurve {
         self.interconnect
     }
 
-    /// Underlying decode-regime `seismic-measure` `Terms<2>`.
-    pub fn decode_terms(&self) -> Terms<2> {
-        self.decode
+    /// Underlying low-latency-regime `seismic-measure` `Terms<2>`.
+    pub fn low_latency_terms(&self) -> Terms<2> {
+        self.decode_regime.to_terms()
     }
 
-    /// Underlying prefill-regime `seismic-measure` `Terms<2>`.
-    pub fn prefill_terms(&self) -> Terms<2> {
-        self.prefill
+    /// Underlying bulk-regime `seismic-measure` `Terms<2>`.
+    pub fn bulk_terms(&self) -> Terms<2> {
+        self.prefill_regime.to_terms()
     }
 
-    /// Underlying prefill `Terms<2>` (alias retained for single-regime callers).
+    /// Underlying bulk `Terms<2>` (alias retained for single-regime callers).
     pub fn terms(&self) -> Terms<2> {
-        self.prefill
+        self.bulk_terms()
     }
 }
 
@@ -322,8 +792,8 @@ pub struct LinkParticipant {
 pub struct MeasureLinksOptions {
     /// Payload sizes in bytes to probe.
     pub payloads: Vec<usize>,
-    /// Number of `AllReduce` steps captured per low-latency decode graph launch.
-    pub decode_graph_steps: u32,
+    /// Number of `AllReduce` steps captured per low-latency graph launch.
+    pub low_latency_graph_steps: u32,
     /// `seismic-measure` sampling policy per payload point.
     pub measure: Measure,
     /// Whether to also measure directed pairwise copy curves in addition to
@@ -335,7 +805,7 @@ impl Default for MeasureLinksOptions {
     fn default() -> Self {
         Self {
             payloads: DEFAULT_PROBE_PAYLOADS.to_vec(),
-            decode_graph_steps: 32,
+            low_latency_graph_steps: 32,
             measure: Measure {
                 stop: Stop::Within {
                     error_rate: 0.05,
@@ -378,7 +848,7 @@ pub fn measure_links(
         .iter()
         .copied()
         .max()
-        .unwrap_or(LOW_LATENCY_THRESHOLD_BYTES);
+        .unwrap_or(DEFAULT_LOW_LATENCY_THRESHOLD_BYTES);
 
     let mut dev_bufs: Vec<PeerDeviceBuffer> = Vec::with_capacity(participants.len());
     for rank in 0..participants.len() {
@@ -406,7 +876,7 @@ pub fn measure_links(
                 cuda,
                 &dev_ptrs,
                 bytes,
-                options.decode_graph_steps,
+                options.low_latency_graph_steps,
                 &options.measure,
             )?;
             store.store(&key, &Record::Measured(timing))?;
@@ -489,12 +959,12 @@ impl Pending<CollectiveError> for CompletedTiming {
     }
 }
 
-struct GroupDecodeWork<'a> {
+struct GroupLowLatencyWork<'a> {
     cuda: RefCell<&'a mut CudaCollectiveGroup>,
     graph: CollectiveGraph,
 }
 
-impl Work for GroupDecodeWork<'_> {
+impl Work for GroupLowLatencyWork<'_> {
     type Error = CollectiveError;
     type Pending = CompletedTiming;
     type Clock = ();
@@ -506,7 +976,7 @@ impl Work for GroupDecodeWork<'_> {
         };
         let start = Instant::now();
         for _ in 0..passes {
-            let _ = cuda.launch_decode_graph(cg)?;
+            let _ = cuda.launch_low_latency_graph(cg)?;
         }
         cuda.drain_all()?;
         Ok(CompletedTiming {
@@ -535,13 +1005,13 @@ impl Work for GroupDecodeWork<'_> {
     }
 }
 
-struct GroupPrefillWork<'a> {
+struct GroupBulkWork<'a> {
     cuda: RefCell<&'a mut CudaCollectiveGroup>,
     dev_ptrs: &'a [u64],
     count: usize,
 }
 
-impl Work for GroupPrefillWork<'_> {
+impl Work for GroupBulkWork<'_> {
     type Error = CollectiveError;
     type Pending = CompletedTiming;
     type Clock = ();
@@ -583,28 +1053,28 @@ fn measure_group_point(
     cuda: &mut CudaCollectiveGroup,
     dev_ptrs: &[u64],
     bytes: usize,
-    decode_graph_steps: u32,
+    low_latency_graph_steps: u32,
     how: &Measure,
 ) -> Result<Timing, CollectiveError> {
     let count = bytes / CollectiveDType::Bf16.element_bytes();
-    if bytes <= LOW_LATENCY_THRESHOLD_BYTES {
-        let graph = CollectiveGraph::Cuda(Box::new(cuda.build_decode_graph(
+    if bytes <= DEFAULT_LOW_LATENCY_THRESHOLD_BYTES {
+        let graph = CollectiveGraph::Cuda(Box::new(cuda.build_low_latency_graph(
             CollectiveDType::Bf16,
             count,
             dev_ptrs,
-            decode_graph_steps,
+            low_latency_graph_steps,
         )?));
-        let work = GroupDecodeWork {
+        let work = GroupLowLatencyWork {
             cuda: RefCell::new(cuda),
             graph,
         };
         let measurement = measure(work, how, None)?;
         Ok(measurement.timing())
     } else {
-        // Warmup once so lazy prefill staging allocation is outside timing.
+        // Warmup once so lazy bulk staging allocation is outside timing.
         let warmup = cuda.all_reduce_sum(CollectiveDType::Bf16, count, dev_ptrs)?;
         cuda.drain(warmup)?;
-        let work = GroupPrefillWork {
+        let work = GroupBulkWork {
             cuda: RefCell::new(cuda),
             dev_ptrs,
             count,
@@ -849,11 +1319,14 @@ mod tests {
         let pred_80k = curve.seconds(80 * 1024);
         let truth_80k = dec_t0 + (80 * 1024) as f64 / dec_bw;
         assert!((pred_80k - truth_80k).abs() / truth_80k < 1e-4);
-        // Check prefill side (2 MB & 16 MB)
+        // Check bulk side (2 MB & 16 MB)
         let pred_2m = curve.seconds(2 * 1024 * 1024);
         let truth_2m = pre_t0 + (2 * 1024 * 1024) as f64 / pre_bw;
         assert!((pred_2m - truth_2m).abs() / truth_2m < 1e-4);
         assert!((curve.bandwidth_bytes_per_sec() - pre_bw).abs() / pre_bw < 1e-4);
+        // Crossover is derived from the measured intersection (~683 KB), not hardcoded 128 KB.
+        let expected_cross = ((pre_t0 - dec_t0) / (1.0 / dec_bw - 1.0 / pre_bw)).round() as usize;
+        assert!((curve.crossover_bytes() as isize - expected_cross as isize).abs() <= 1024);
     }
 
     #[test]

@@ -24,7 +24,7 @@ use crate::dtype::{
     reduce_allreduce_sum_into, CollectiveDType,
 };
 use crate::group::{
-    CollectiveError, CollectiveTransport, HostSyncMode, ReduceWriteMode, LOW_LATENCY_THRESHOLD_BYTES,
+    CollectiveError, CollectiveTransport, HostSyncMode, ReduceWriteMode, DEFAULT_LOW_LATENCY_THRESHOLD_BYTES,
 };
 use crate::ring::{
     cyclic_geq, CollectiveRing, CommittedFlight, StagedFlight, DEFAULT_RING_SLOTS,
@@ -43,7 +43,7 @@ const PING_PONG_SUBSLOTS: usize = 2;
 #[derive(Clone, Debug)]
 pub struct HostStagedConfig {
     /// Maximum low-latency decode payload per collective in bytes (default 128 KB).
-    pub max_decode_bytes: usize,
+    pub max_low_latency_bytes: usize,
     /// Number of pipelined ring slots (default 4).
     pub ring_slots: usize,
     /// Initial epoch word value (default 0; set near `u32::MAX` to test rollover).
@@ -54,7 +54,7 @@ impl HostStagedConfig {
     /// Default configuration (`128 KB` decode staging, 4 ring slots, epoch 0).
     pub const fn new() -> Self {
         Self {
-            max_decode_bytes: LOW_LATENCY_THRESHOLD_BYTES,
+            max_low_latency_bytes: DEFAULT_LOW_LATENCY_THRESHOLD_BYTES,
             ring_slots: DEFAULT_RING_SLOTS,
             initial_epoch: 0,
         }
@@ -589,8 +589,8 @@ struct HostStagingRing {
 }
 
 impl HostStagingRing {
-    fn new(ring_slots: usize, ranks: usize, max_decode_bytes: usize, initial_epoch: u32) -> Self {
-        let slot_stride_bytes = align_up(max_decode_bytes.max(64), 64);
+    fn new(ring_slots: usize, ranks: usize, max_low_latency_bytes: usize, initial_epoch: u32) -> Self {
+        let slot_stride_bytes = align_up(max_low_latency_bytes.max(64), 64);
         let slots = (0..ring_slots)
             .map(|_| SlotStagingBuffer::new(ranks, slot_stride_bytes))
             .collect();
@@ -747,7 +747,7 @@ pub struct HostStagedCollectiveGroup {
     endpoints: Vec<Box<dyn HostStagedEndpoint>>,
     ring: CollectiveRing,
     staging: HostStagingRing,
-    max_decode_bytes: usize,
+    max_low_latency_bytes: usize,
     slot_flights: Vec<Option<CommittedFlight>>,
     slot_drained_mask: Vec<u64>,
     /// Slots permanently quarantined after a drain failure: never marked
@@ -790,14 +790,14 @@ impl HostStagedCollectiveGroup {
         let staging = HostStagingRing::new(
             config.ring_slots,
             ranks,
-            config.max_decode_bytes,
+            config.max_low_latency_bytes,
             config.initial_epoch,
         );
         Ok(Self {
             endpoints,
             ring,
             staging,
-            max_decode_bytes: config.max_decode_bytes,
+            max_low_latency_bytes: config.max_low_latency_bytes,
             slot_flights: vec![None; config.ring_slots],
             slot_drained_mask: vec![0; config.ring_slots],
             slot_quarantined: vec![false; config.ring_slots],
@@ -1080,7 +1080,7 @@ impl HostStagedCollectiveGroup {
             .payload_bytes(count)
             .ok_or(CollectiveError::CountOverflow { count })?;
 
-        // Grow staging capacity for prefill payloads (> max_decode_bytes) only
+        // Grow staging capacity for prefill payloads (> max_low_latency_bytes) only
         // after draining all in-flight slots (and refusing if any slot is
         // quarantined) so no live transfer can see a reallocated buffer.
         if payload_bytes > self.staging.slot_stride_bytes {
@@ -1172,7 +1172,7 @@ impl HostStagedCollectiveGroup {
 
     /// Build a reusable low-latency decode replay descriptor capturing
     /// `steps_per_graph` `AllReduce(SUM)` steps across all `P` participants.
-    pub fn build_decode_graph(
+    pub fn build_low_latency_graph(
         &self,
         dtype: CollectiveDType,
         count: usize,
@@ -1194,10 +1194,10 @@ impl HostStagedCollectiveGroup {
         let payload_bytes = dtype
             .payload_bytes(count)
             .ok_or(CollectiveError::CountOverflow { count })?;
-        if payload_bytes > self.max_decode_bytes {
+        if payload_bytes > self.max_low_latency_bytes {
             return Err(CollectiveError::DecodePayloadTooLarge {
                 bytes: payload_bytes,
-                max: self.max_decode_bytes,
+                max: self.max_low_latency_bytes,
             });
         }
         Ok(HostStagedCollectiveGraph {
@@ -1213,7 +1213,7 @@ impl HostStagedCollectiveGroup {
 
     /// Launch one replay of `graph` on the next ring slot, advancing cyclic
     /// `u32` epochs across each step with ping-pong sub-slots.
-    pub fn launch_decode_graph(
+    pub fn launch_low_latency_graph(
         &mut self,
         graph: &HostStagedCollectiveGraph,
     ) -> Result<CommittedFlight, CollectiveError> {
@@ -1549,12 +1549,12 @@ mod tests {
         group.drain(ticket).unwrap();
 
         let graph = group
-            .build_decode_graph(CollectiveDType::Bf16, 1024, &[0], 32)
+            .build_low_latency_graph(CollectiveDType::Bf16, 1024, &[0], 32)
             .unwrap();
         assert!(matches!(graph, CollectiveGraph::Local));
         assert_eq!(graph.nodes_per_rank(), 0);
         assert_eq!(graph.steps_per_graph(), 0);
-        let g_ticket = group.launch_decode_graph(&graph).unwrap();
+        let g_ticket = group.launch_low_latency_graph(&graph).unwrap();
         assert_eq!(g_ticket, FlightTicket::Local);
         group.drain(g_ticket).unwrap();
     }
@@ -1670,12 +1670,12 @@ mod tests {
         s_vk.lock().unwrap()[..payload].copy_from_slice(&v1);
 
         let graph = group
-            .build_decode_graph(CollectiveDType::F32, count, &[0, 0], 4)
+            .build_low_latency_graph(CollectiveDType::F32, count, &[0, 0], 4)
             .unwrap();
         assert_eq!(graph.steps_per_graph(), 4);
         assert_eq!(graph.nodes_per_rank(), 12);
 
-        let ticket = group.launch_decode_graph(&graph).unwrap();
+        let ticket = group.launch_low_latency_graph(&graph).unwrap();
         group.drain(ticket).unwrap();
 
         for i in 0..count {
@@ -1762,10 +1762,10 @@ mod tests {
 
         // Also exercise pipelined multi-step decode graph replay across ring wraparound.
         let graph = group
-            .build_decode_graph(CollectiveDType::Bf16, count, &[0, 0], 2)
+            .build_low_latency_graph(CollectiveDType::Bf16, count, &[0, 0], 2)
             .unwrap();
         for _ in 0..16 {
-            let _ = group.launch_decode_graph(&graph).unwrap();
+            let _ = group.launch_low_latency_graph(&graph).unwrap();
         }
         group.as_host_staged_mut().unwrap().drain_all().unwrap();
     }
@@ -2009,9 +2009,9 @@ mod tests {
         let next_epoch = hs.last_committed_epoch().wrapping_add(1);
         st0.lock().unwrap().fail_scatter_on_epoch = Some(next_epoch.wrapping_add(1));
         let graph = hs
-            .build_decode_graph(CollectiveDType::F32, 16, &[0, 0, 0], 2)
+            .build_low_latency_graph(CollectiveDType::F32, 16, &[0, 0, 0], 2)
             .unwrap();
-        let replay_err = hs.launch_decode_graph(&graph);
+        let replay_err = hs.launch_low_latency_graph(&graph);
         assert!(matches!(replay_err, Err(CollectiveError::Backend(_))));
         assert!(!hs.has_quarantined_slots());
         assert_eq!(st0.lock().unwrap().drain_calls.len(), 1);
@@ -2026,7 +2026,7 @@ mod tests {
         // and staging reallocation for prefill is refused.
         let mut cfg = HostStagedConfig::new();
         cfg.ring_slots = 2;
-        cfg.max_decode_bytes = 256;
+        cfg.max_low_latency_bytes = 256;
         let (e0, st0) = FaultEndpoint::new(HostStagedParticipantInfo::vulkan("vk-0"), 1024);
         let (e1, st1) = FaultEndpoint::new(HostStagedParticipantInfo::cuda("cuda:0"), 1024);
         let mut hs = HostStagedCollectiveGroup::new(cfg, vec![Box::new(e0), Box::new(e1)]).unwrap();
@@ -2040,7 +2040,7 @@ mod tests {
         assert_eq!(st0.lock().unwrap().drain_calls.len(), 1);
         assert_eq!(st1.lock().unwrap().drain_calls.len(), 1);
 
-        // Prefill payload (> max_decode_bytes) MUST refuse staging reallocation
+        // Prefill payload (> max_low_latency_bytes) MUST refuse staging reallocation
         // while slot 0 is quarantined.
         let resize_err = hs.all_reduce_sum(CollectiveDType::F32, 128, &[0, 0]);
         assert!(matches!(

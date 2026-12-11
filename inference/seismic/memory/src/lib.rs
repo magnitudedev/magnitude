@@ -274,6 +274,20 @@ pub fn host_page() -> Result<u64, AllocationFailure> {
     host::page().map(|page| page as u64)
 }
 
+/// 2 MiB static hugepage size used for Linux `MAP_HUGETLB | MAP_HUGE_2MB`.
+#[cfg(target_os = "linux")]
+const HUGETLB_2MB: usize = 2 << 20;
+
+/// Which Linux hugepage mechanism backs a whole-large-page [`HostBlock`].
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LargeBacking {
+    /// Explicit static 2 MiB hugepages (`MAP_HUGETLB | MAP_HUGE_2MB`).
+    Hugetlb,
+    /// 2 MiB-aligned anonymous `mmap` with THP advice (`MADV_HUGEPAGE`).
+    Transparent,
+}
+
 impl HostBlock {
     /// A block of `bytes` (at least one) in whole host pages, in pages of
     /// `pages`, every page backed and zero, none wired.
@@ -284,18 +298,41 @@ impl HostBlock {
             .and_then(|bytes| bytes.max(1).checked_next_multiple_of(page))
             .ok_or(AllocationFailure::Unrepresentable)?;
         let large_page = large_page()?.filter(|&large| pages == PageSize::Large && bytes % large == 0);
+        #[cfg(target_os = "linux")]
+        let (base, large_backing) = match large_page {
+            Some(large) => {
+                let (base, backing) = host::map_large(bytes, large)?;
+                (base, Some(backing))
+            }
+            None => (host::map(bytes, page)?, None),
+        };
+        #[cfg(not(target_os = "linux"))]
         let base = host::map(bytes, large_page.unwrap_or(page))?;
         // Unmapped by its drop from here, whatever fails.
         let mut block = Self { base, bytes, large_page: None };
         #[cfg(target_os = "linux")]
-        if large_page.is_some() {
-            match host::thp_defrag().advice() {
-                HugePageAdvice::Prefer => unsafe { host::prefer_large(base.as_ptr(), bytes)? },
-                HugePageAdvice::Default => {}
-                HugePageAdvice::Avoid => unsafe { host::avoid_large(base.as_ptr(), bytes) },
+        let fault_stride = match (large_page, large_backing) {
+            (Some(large), Some(LargeBacking::Hugetlb)) => {
+                // Already backed by explicit 2 MiB static hugepages (`MAP_HUGETLB`);
+                // never invoke `madvise(MADV_HUGEPAGE/NOHUGEPAGE)` (which fails
+                // `EINVAL` on hugetlbfs VMAs) and fault one byte per hugepage.
+                large
             }
-        }
-        fault_in(base, bytes, page);
+            (Some(_), Some(LargeBacking::Transparent)) => {
+                match host::thp_defrag().advice() {
+                    HugePageAdvice::Prefer if host::thp_supported() => unsafe {
+                        host::prefer_large(base.as_ptr(), bytes)?;
+                    },
+                    HugePageAdvice::Prefer | HugePageAdvice::Default => {}
+                    HugePageAdvice::Avoid => unsafe { host::avoid_large(base.as_ptr(), bytes) },
+                }
+                page
+            }
+            _ => page,
+        };
+        #[cfg(not(target_os = "linux"))]
+        let fault_stride = page;
+        fault_in(base, bytes, fault_stride);
         if let Some(large_page) = large_page {
             let mut live = live_large_blocks().lock().unwrap_or_else(PoisonError::into_inner);
             let prev = live.insert(base.as_ptr() as usize, (bytes, large_page));
@@ -669,21 +706,90 @@ mod host {
         }
     }
 
-    /// The large page transparent huge pages back memory in ([`thp_size`]),
-    /// where the kernel accepts `MADV_HUGEPAGE`: probed on a block of its
-    /// own. None where the kernel refuses the range large pages (`EINVAL`
-    /// from a kernel without transparent huge pages, or a filter refusing
-    /// the call).
+    /// Whether the kernel accepted `MADV_HUGEPAGE` during [`large_page`] probing.
+    #[cfg(target_os = "linux")]
+    static THP_SUPPORTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn thp_supported() -> bool {
+        THP_SUPPORTED.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Try to map `bytes` (a positive multiple of 2 MiB) via explicit static
+    /// 2 MiB hugepages (`MAP_HUGETLB | MAP_HUGE_2MB`).
+    ///
+    /// Returns `Ok(None)` ONLY on `ENOMEM` (hugepage pool unprovisioned or
+    /// exhausted) or `EINVAL` (kernel lacks 2 MiB hugetlb support) so callers
+    /// can fall back cleanly to 2 MiB-aligned anonymous `mmap` + `MADV_HUGEPAGE`.
+    /// Any other errno is returned as `Err(AllocationFailure::OutOfMemory)`.
+    #[cfg(target_os = "linux")]
+    fn map_hugetlb_2mb(bytes: usize) -> Result<Option<NonNull<u8>>, AllocationFailure> {
+        debug_assert!(bytes >= super::HUGETLB_2MB && bytes.is_multiple_of(super::HUGETLB_2MB));
+        // SAFETY: anonymous private mapping; kernel returns 2 MiB-aligned zeroed
+        // memory on success or `MAP_FAILED` when static hugepages are unavailable.
+        let ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                bytes,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_HUGETLB | libc::MAP_HUGE_2MB,
+                -1,
+                0,
+            )
+        };
+        if ptr != libc::MAP_FAILED {
+            if let Some(base) = NonNull::new(ptr.cast::<u8>()) {
+                if (base.as_ptr() as usize).is_multiple_of(super::HUGETLB_2MB) {
+                    return Ok(Some(base));
+                }
+            }
+            // SAFETY: `ptr` was just returned by `mmap` with `bytes`.
+            unsafe { libc::munmap(ptr, bytes) };
+            return Ok(None);
+        }
+        match std::io::Error::last_os_error().raw_os_error() {
+            Some(libc::ENOMEM | libc::EINVAL) => Ok(None),
+            _ => Err(AllocationFailure::OutOfMemory),
+        }
+    }
+
+    /// Map `bytes` (a multiple of `large`) for a `PageSize::Large` block on
+    /// Linux: tries explicit `MAP_HUGETLB | MAP_HUGE_2MB` first when `large`
+    /// is 2 MiB, falling back cleanly on `ENOMEM`/`EINVAL` to `large`-aligned
+    /// anonymous `mmap` (`LargeBacking::Transparent`).
+    #[cfg(target_os = "linux")]
+    pub(super) fn map_large(bytes: usize, large: usize) -> Result<(NonNull<u8>, super::LargeBacking), AllocationFailure> {
+        if large == super::HUGETLB_2MB && bytes >= super::HUGETLB_2MB && bytes.is_multiple_of(super::HUGETLB_2MB) {
+            if let Some(base) = map_hugetlb_2mb(bytes)? {
+                return Ok((base, super::LargeBacking::Hugetlb));
+            }
+        }
+        let base = map(bytes, large)?;
+        Ok((base, super::LargeBacking::Transparent))
+    }
+
+    /// The large page Linux backs memory in: explicit 2 MiB `MAP_HUGETLB` or
+    /// transparent huge pages ([`thp_size`] where the kernel accepts
+    /// `MADV_HUGEPAGE`). None where neither mechanism is supported.
     #[cfg(target_os = "linux")]
     pub(super) fn large_page() -> Result<Option<usize>, AllocationFailure> {
         let large = thp_size(std::fs::read_to_string(THP_SIZE), page()?);
         let base = map(large, large)?;
-        let supported = unsafe {
-            let supported = prefer_large(base.as_ptr(), large).is_ok();
+        let thp_ok = unsafe {
+            let ok = prefer_large(base.as_ptr(), large).is_ok();
             unmap(base, large);
-            supported
+            ok
         };
-        Ok(supported.then_some(large))
+        THP_SUPPORTED.store(thp_ok, std::sync::atomic::Ordering::Release);
+        if thp_ok {
+            return Ok(Some(large));
+        }
+        if let Some(hugetlb_base) = map_hugetlb_2mb(super::HUGETLB_2MB)? {
+            // SAFETY: `hugetlb_base` was just mapped with `HUGETLB_2MB`.
+            unsafe { unmap(hugetlb_base, super::HUGETLB_2MB) };
+            return Ok(Some(super::HUGETLB_2MB));
+        }
+        Ok(None)
     }
     #[cfg(not(target_os = "linux"))]
     pub(super) fn large_page() -> Result<Option<usize>, AllocationFailure> {
@@ -801,7 +907,10 @@ mod host {
                         }
                     }
                 } else if let Some((vma_start, vma_end)) = current_vma {
-                    if let Some(rest) = line.strip_prefix("AnonHugePages:") {
+                    let huge_rest = line
+                        .strip_prefix("AnonHugePages:")
+                        .or_else(|| line.strip_prefix("Private_Hugetlb:"));
+                    if let Some(rest) = huge_rest {
                         if let Some(kb) = rest.split_whitespace().next().and_then(|s| s.parse::<usize>().ok()) {
                             let huge_bytes = kb.saturating_mul(1024);
                             let vma_len = vma_end.saturating_sub(vma_start);
@@ -1437,6 +1546,10 @@ AnonHugePages:         0 kB
 30000000-30800000 rw-p 00000000 00:00 0
 Size:               8192 kB
 AnonHugePages:      8192 kB
+50000000-50400000 rw-p 00000000 00:00 0
+Size:               4096 kB
+AnonHugePages:         0 kB
+Private_Hugetlb:    4096 kB
 ";
         let l = large as u64;
         // Exact single VMA with 2 of 3 huge pages backed.
@@ -1459,6 +1572,11 @@ AnonHugePages:      8192 kB
             host::parse_smaps_large_pages_batch(smaps.as_bytes(), &[(0x4000_0000, 2 * large, large)]),
             LargePageBacking { large_bytes: 0, small_bytes: 2 * l },
         );
+        // Explicit `MAP_HUGETLB` VMA (`Private_Hugetlb:`) counts as large-page backed.
+        assert_eq!(
+            host::parse_smaps_large_pages_batch(smaps.as_bytes(), &[(0x5000_0000, 2 * large, large)]),
+            LargePageBacking { large_bytes: 2 * l, small_bytes: 0 },
+        );
         // Single-pass batch across all ranges, including two adjacent blocks sharing a merged VMA.
         assert_eq!(
             host::parse_smaps_large_pages_batch(
@@ -1469,9 +1587,10 @@ AnonHugePages:      8192 kB
                     (0x3000_0000, 2 * large, large),
                     (0x3040_0000, 2 * large, large),
                     (0x4000_0000, 2 * large, large),
+                    (0x5000_0000, 2 * large, large),
                 ],
             ),
-            LargePageBacking { large_bytes: 7 * l, small_bytes: 4 * l },
+            LargePageBacking { large_bytes: 9 * l, small_bytes: 4 * l },
         );
     }
 

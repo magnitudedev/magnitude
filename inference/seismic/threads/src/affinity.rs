@@ -306,6 +306,18 @@ fn allowed_cores_and_siblings() -> Option<Vec<(usize, Vec<usize>)>> {
     Some(cores)
 }
 
+/// Returns all distinct physical-core primary CPUs in the calling thread's
+/// current affinity mask, in ascending CPU order. Returns `None` if
+/// `sched_getaffinity` fails or yields no CPUs.
+pub fn physical_cpus() -> Option<Vec<usize>> {
+    let cores = allowed_cores_and_siblings()?;
+    if cores.is_empty() {
+        None
+    } else {
+        Some(cores.into_iter().map(|(primary, _)| primary).collect())
+    }
+}
+
 /// Returns `count` distinct physical-core CPUs from the calling thread's
 /// current affinity mask when SMT siblings are present and at least `count`
 /// distinct physical cores are available.

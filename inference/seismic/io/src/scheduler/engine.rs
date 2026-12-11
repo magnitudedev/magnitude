@@ -1,3 +1,4 @@
+use super::fixed::FixedBufferRegistry;
 use super::queue::{Piece, Queue, Returned};
 use crate::disk::{VolumeReads, LEAST_READ};
 #[cfg(doc)]
@@ -54,7 +55,7 @@ pub struct EngineWork {
 /// look misses a piece between them.
 pub fn engine_work() -> EngineWork {
     let engine = engine();
-    let mut reading: Vec<Flight> = engine
+    let reading: Vec<Flight> = engine
         .flights
         .lock()
         .expect("read workers' flights")
@@ -62,9 +63,13 @@ pub fn engine_work() -> EngineWork {
         .filter_map(|flight| flight.lock().expect("a read worker's flight").clone())
         .collect();
     #[cfg(target_os = "linux")]
-    if let Backend::Uring(ctl) = &engine.backend {
-        ctl.snapshot_flights(&mut reading);
-    }
+    let reading = {
+        let mut reading = reading;
+        if let Backend::Uring(ctl) = &engine.backend {
+            ctl.snapshot_flights(&mut reading);
+        }
+        reading
+    };
     let queue = engine.queue();
     let ended = queue.links.values().map(|link| link.book.requests()).sum();
     let last_ended = queue.links.iter().filter_map(|(volume, link)| Some((*volume, link.book.last_ended()?))).collect();
@@ -136,7 +141,21 @@ pub(crate) struct Engine {
     /// Each worker's piece in flight ([`engine_work`]).
     pub(crate) flights: Mutex<Vec<InFlight>>,
     pub(crate) buffers: Buffers,
+    pub(crate) fixed_registry: FixedBufferRegistry,
     backend: Backend,
+}
+
+pub(crate) fn register_staging_buffers_inner(buffers: Vec<Arc<dyn crate::Destination>>) -> u64 {
+    let engine = engine();
+    let id = engine.fixed_registry.register(buffers);
+    engine.wake_all();
+    id
+}
+
+pub(crate) fn unregister_staging_buffers(id: u64) {
+    let engine = engine();
+    engine.fixed_registry.unregister(id);
+    engine.wake_all();
 }
 
 /// Whether the process's read engine is currently using Linux `io_uring`.
@@ -224,6 +243,7 @@ impl Engine {
             pool: Mutex::new(Pool::default()),
             flights: Mutex::new(Vec::new()),
             buffers: Buffers::default(),
+            fixed_registry: FixedBufferRegistry::default(),
             backend,
         }
     }
@@ -327,10 +347,11 @@ impl Engine {
 
     /// Start the workers the pool counted out for its target under its
     /// lock (`pool`, released here), each past it ([`Pool::starting`]).
-    fn grow(&'static self, mut pool: MutexGuard<'_, Pool>) -> Result<(), Error> {
+    fn grow(&'static self, pool: MutexGuard<'_, Pool>) -> Result<(), Error> {
         match &self.backend {
             #[cfg(target_os = "linux")]
             Backend::Uring(ctl) if !ctl.is_failed() => {
+                let mut pool = pool;
                 if pool.started == 0 && pool.target() > 0 {
                     let ring = ctl.open_ring().map_err(Error::ThreadStart)?;
                     pool.started = 1;

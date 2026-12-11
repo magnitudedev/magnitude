@@ -27,7 +27,7 @@ pub use kind::{HostReads, Kind, KindMemory, KindReport, NativeKind, Reach};
 pub use model::{
     resolve, AccessPath, AccessPathId, AllocationLimit, Availability, CacheSize, DeviceMemory,
     DeviceTopology, Diagnostic, DiagnosticSource, Executor, ExecutorId, ExecutorKind, Grant,
-    GrantKind, GrantSource, Host, Identity, InterconnectKind, KindId, Limits, NativeAllocations,
+    GrantKind, GrantSource, GraphReplayPolicy, Host, Identity, InterconnectKind, KindId, Limits, NativeAllocations,
     PhysicalDevice, PhysicalDeviceId, PhysicalIdentity, Reported, ReportedBy, Revision, Store,
     StoreId, StoreIdentity, StoreKind, TransferPath, TransferPathId, VolumeId,
 };

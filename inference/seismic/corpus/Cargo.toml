@@ -16,9 +16,5 @@ seismic-lang.workspace = true
 seismic = { workspace = true, features = ["fixtures"] }
 seismic-std.workspace = true
 
-[[test]]
-name = "public"
-path = "tests/public.rs"
-
 [lints]
 workspace = true

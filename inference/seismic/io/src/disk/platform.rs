@@ -1,4 +1,5 @@
 use super::file::Through;
+use super::CacheResidency;
 use crate::Volume;
 #[cfg(doc)]
 use super::Reader;
@@ -7,25 +8,155 @@ use std::fs::File;
 use std::io;
 use std::path::Path;
 
-/// The pages wholly within `length` bytes at `offset` of the file at `path`
-/// that the file cache holds, and all those pages (`mincore` of a read-only
-/// mapping of them, which faults none in). A page the range shares with the
-/// bytes beside it is not the range's alone, so it is not counted.
-#[cfg(unix)]
-pub fn cached_pages(path: &Path, offset: u64, length: u64) -> Result<(u64, u64), Error> {
+/// Whether Linux's `mincore` result on an open file descriptor can be trusted
+/// from its `fstat` metadata (`st_uid`, `st_gid`, `st_mode`), the calling
+/// process's effective identity (`euid`, `egid`, and whether `st_gid` is in the
+/// process's supplementary groups), and whether the descriptor itself was
+/// opened with write access (`fd_writable`).
+///
+/// Since Linux 5.0 (CVE-2019-5489, `mm/mincore.c`), `mincore` on a non-owned
+/// read-only file reports all pages resident regardless of actual cache state.
+/// Under POSIX DAC (`acl_permission_check`), permission classes are mutually
+/// exclusive: if the caller matches the file's group (`st_gid == egid` or in
+/// supplementary groups), ONLY the group write bit (`0o020`) applies — the
+/// world-write bit (`0o002`, e.g. mode `0o646`) is NOT consulted.
+/// Checking only the open descriptor avoids any pathname TOCTOU race.
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+pub(crate) const fn linux_mincore_trusted(
+    st_uid: u32,
+    st_gid: u32,
+    st_mode: u32,
+    euid: u32,
+    egid: u32,
+    in_supplementary_group: bool,
+    fd_writable: bool,
+) -> bool {
+    if st_uid == euid || fd_writable {
+        return true;
+    }
+    if st_gid == egid || in_supplementary_group {
+        (st_mode & 0o020) != 0
+    } else {
+        (st_mode & 0o002) != 0
+    }
+}
+
+/// Returns whether `gid` is in the calling process's supplementary group list.
+/// Returns `Err` if `getgroups` fails (callers must fail closed).
+#[cfg(target_os = "linux")]
+fn in_supplementary_groups(gid: libc::gid_t) -> io::Result<bool> {
+    // SAFETY: `getgroups(0, NULL)` queries the supplementary group count.
+    let count = unsafe { libc::getgroups(0, std::ptr::null_mut()) };
+    if count < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if count == 0 {
+        return Ok(false);
+    }
+    let mut groups = vec![0 as libc::gid_t; count as usize];
+    // SAFETY: `groups` has capacity `count` matching the length argument.
+    let actual = unsafe { libc::getgroups(count, groups.as_mut_ptr()) };
+    if actual < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(groups[..actual as usize].contains(&gid))
+}
+
+/// Whether `mincore` on the open descriptor `file` reflects true OS page-cache
+/// residency. Determined strictly from `fstat(fd)` and `fcntl(fd, F_GETFL)` —
+/// never by pathname.
+#[cfg(target_os = "linux")]
+fn mincore_is_trustworthy(file: &File) -> io::Result<bool> {
     use std::os::fd::AsRawFd;
-    let file = File::open(path)?;
+    let fd = file.as_raw_fd();
+    let mut stat = std::mem::MaybeUninit::<libc::stat>::zeroed();
+    // SAFETY: `file` is a valid open descriptor and `stat` is a valid out-ptr.
+    if unsafe { libc::fstat(fd, stat.as_mut_ptr()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `fstat` succeeded and initialized `stat`.
+    let stat = unsafe { stat.assume_init() };
+    // SAFETY: `geteuid` and `getegid` have no preconditions.
+    let euid = unsafe { libc::geteuid() };
+    let egid = unsafe { libc::getegid() };
+    // SAFETY: `F_GETFL` takes no additional arguments on a valid open descriptor.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    let access_mode = flags & libc::O_ACCMODE;
+    let fd_writable = access_mode == libc::O_WRONLY || access_mode == libc::O_RDWR;
+    // Only query supplementary groups when non-owner, non-writable, and egid differs.
+    // Fail closed if `getgroups` fails (never fall through to world-write check).
+    let in_supp_group = if stat.st_uid == euid || fd_writable || stat.st_gid == egid {
+        false
+    } else {
+        match in_supplementary_groups(stat.st_gid) {
+            Ok(found) => found,
+            Err(_) => return Ok(false),
+        }
+    };
+    Ok(linux_mincore_trusted(
+        stat.st_uid,
+        stat.st_gid,
+        u32::from(stat.st_mode),
+        euid,
+        egid,
+        in_supp_group,
+        fd_writable,
+    ))
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn mincore_is_trustworthy(_file: &File) -> io::Result<bool> {
+    Ok(true)
+}
+
+/// Normalize `(offset, length)` byte ranges into sorted, coalesced full-page
+/// `[start, end)` byte spans aligned to `page`. Partial edge pages shared with
+/// bytes outside a range are excluded, matching [`cached_pages`].
+#[cfg_attr(not(any(unix, test)), allow(dead_code))]
+pub(crate) fn coalesce_page_ranges(ranges: &[(u64, u64)], page: u64) -> Result<Vec<(u64, u64)>, Error> {
+    let outside = || Error::Invalid("the range exceeds the host file domain".into());
+    let mut spans = Vec::with_capacity(ranges.len());
+    for &(offset, length) in ranges {
+        let end = offset.checked_add(length).ok_or_else(outside)? / page * page;
+        let start = offset.checked_next_multiple_of(page).ok_or_else(outside)?;
+        if end > start {
+            spans.push((start, end));
+        }
+    }
+    spans.sort_unstable();
+    let mut merged: Vec<(u64, u64)> = Vec::with_capacity(spans.len());
+    for (start, end) in spans {
+        if let Some(last) = merged.last_mut() {
+            if start <= last.1 {
+                last.1 = last.1.max(end);
+                continue;
+            }
+        }
+        merged.push((start, end));
+    }
+    Ok(merged)
+}
+
+/// The pages wholly within `length` bytes at `offset` of `file` that the OS
+/// file cache holds, and all those pages (`mincore` of a read-only mapping of
+/// them, which faults none in). A page the range shares with the bytes beside
+/// it is not the range's alone, so it is not counted.
+#[cfg(unix)]
+pub(crate) fn cached_pages_of_file(file: &File, offset: u64, length: u64) -> Result<(u64, u64), Error> {
+    use std::os::fd::AsRawFd;
     // SAFETY: `sysconf` reads a constant of the system.
     let page = u64::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) })
         .map_err(|_| std::io::Error::last_os_error())?;
-    let outside = || Error::Invalid("the range exceeds the host file domain".into());
-    let end = offset.checked_add(length).ok_or_else(outside)? / page * page;
-    let start = offset.checked_next_multiple_of(page).ok_or_else(outside)?;
-    if end <= start {
+    let spans = coalesce_page_ranges(&[(offset, length)], page)?;
+    let Some(&(start, end)) = spans.first() else {
         return Ok((0, 0));
-    }
+    };
     let span = usize::try_from(end - start)
         .map_err(|_| Error::Invalid("the range exceeds the host address range".into()))?;
+    let outside = || Error::Invalid("the range exceeds the host file domain".into());
     let first = libc::off_t::try_from(start).map_err(|_| outside())?;
     let mut pages = vec![0; span.div_ceil(page as usize)];
     // SAFETY: a read-only shared mapping of an open file, unmapped before
@@ -53,9 +184,67 @@ pub fn cached_pages(path: &Path, offset: u64, length: u64) -> Result<(u64, u64),
     Ok((cached as u64, pages.len() as u64))
 }
 
+/// Probe OS page-cache residency across the coalesced full pages of `ranges`
+/// in the open descriptor `file`. Returns [`CacheResidency::Unknown`] when
+/// `mincore` is unavailable or untrustworthy (e.g. Linux non-owned read-only
+/// files).
+#[cfg(unix)]
+pub(crate) fn cache_residency_of_ranges(
+    file: &File,
+    ranges: &[(u64, u64)],
+) -> Result<CacheResidency, Error> {
+    if !mincore_is_trustworthy(file)? {
+        return Ok(CacheResidency::Unknown);
+    }
+    // SAFETY: `sysconf` reads a constant of the system.
+    let page = u64::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) })
+        .map_err(|_| std::io::Error::last_os_error())?;
+    let spans = coalesce_page_ranges(ranges, page)?;
+    if spans.is_empty() {
+        return Ok(CacheResidency::Known { cached: 0, total: 0 });
+    }
+    let mut cached_total = 0u64;
+    let mut pages_total = 0u64;
+    for (start, end) in spans {
+        let (cached, total) = cached_pages_of_file(file, start, end - start)?;
+        cached_total = cached_total.saturating_add(cached);
+        pages_total = pages_total.saturating_add(total);
+    }
+    Ok(CacheResidency::Known {
+        cached: cached_total,
+        total: pages_total,
+    })
+}
+
+/// The pages wholly within `length` bytes at `offset` of the file at `path`
+/// that the file cache holds, and all those pages (`mincore` of a read-only
+/// mapping of them, which faults none in). A page the range shares with the
+/// bytes beside it is not the range's alone, so it is not counted.
+#[cfg(unix)]
+pub fn cached_pages(path: &Path, offset: u64, length: u64) -> Result<(u64, u64), Error> {
+    let file = File::open(path)?;
+    cached_pages_of_file(&file, offset, length)
+}
+
 /// [`Reader::evict_cached`] of the `size` bytes of `file`.
 pub(crate) fn evict(file: &File, size: u64) -> Result<(), Error> {
     Ok(drop_pages(file, 0, size)?)
+}
+
+/// [`cached_pages_of_file`] where the platform has no `mincore`.
+#[cfg(not(unix))]
+pub(crate) fn cached_pages_of_file(_file: &File, _offset: u64, _length: u64) -> Result<(u64, u64), Error> {
+    Err(Error::Invalid(
+        "the file cache's pages are read only on unix".into(),
+    ))
+}
+
+#[cfg(not(unix))]
+pub(crate) fn cache_residency_of_ranges(
+    _file: &File,
+    _ranges: &[(u64, u64)],
+) -> Result<CacheResidency, Error> {
+    Ok(CacheResidency::Unknown)
 }
 
 /// [`cached_pages`] where the platform has no `mincore`.
@@ -876,5 +1065,55 @@ mod windows_tests {
 
         drop(base);
         let _ = std::fs::remove_file(&path);
+    }
+}
+
+#[cfg(test)]
+mod residency_probe_tests {
+    use super::{coalesce_page_ranges, linux_mincore_trusted};
+
+    #[test]
+    fn linux_mincore_trust_requires_fd_ownership_or_write_permission() {
+        // Owner matches effective UID: trusted even when mode is read-only and fd is O_RDONLY.
+        assert!(linux_mincore_trusted(1000, 100, 0o444, 1000, 100, false, false));
+        // Descriptor itself opened writable (O_WRONLY / O_RDWR): trusted regardless of uid/mode.
+        assert!(linux_mincore_trusted(0, 0, 0o400, 1000, 100, false, true));
+        // Non-owner, matching effective GID with group-write bit set: trusted.
+        assert!(linux_mincore_trusted(0, 100, 0o660, 1000, 100, false, false));
+        // Non-owner, matching effective GID without group-write bit: untrusted.
+        assert!(!linux_mincore_trusted(0, 100, 0o640, 1000, 100, false, false));
+        // Non-owner, matching effective GID without group-write bit even when other-write is set (0o646):
+        // POSIX DAC only checks the group class and never falls through to other bits.
+        assert!(!linux_mincore_trusted(0, 100, 0o646, 1000, 100, false, false));
+        // Non-owner, matching supplementary GID without group-write bit even with 0o646: untrusted.
+        assert!(!linux_mincore_trusted(0, 200, 0o646, 1000, 100, true, false));
+        // Non-owner, matching supplementary GID with group-write bit set (0o660): trusted.
+        assert!(linux_mincore_trusted(0, 200, 0o660, 1000, 100, true, false));
+        // Non-owner, different effective & supplementary GID even with group-write bit: untrusted.
+        assert!(!linux_mincore_trusted(0, 200, 0o660, 1000, 100, false, false));
+        // Non-owner, not in file's group, world-writable bit set (0o646): trusted.
+        assert!(linux_mincore_trusted(0, 0, 0o646, 1000, 100, false, false));
+        // Non-owner, owner-write bit only (0o644) or read-only (0o444): untrusted.
+        assert!(!linux_mincore_trusted(0, 0, 0o644, 1000, 100, false, false));
+        assert!(!linux_mincore_trusted(0, 0, 0o444, 1000, 100, false, false));
+    }
+
+    #[test]
+    fn coalesce_page_ranges_merges_overlapping_and_adjacent_full_pages() {
+        let page = 4096u64;
+        // Overlapping and adjacent full-page ranges collapse into a single span;
+        // sub-page ranges (not spanning a full page) are dropped.
+        let spans = coalesce_page_ranges(
+            &[
+                (100, 500),           // sub-page -> excluded
+                (page * 2, page * 2), // [2p, 4p)
+                (page * 3, page * 2), // [3p, 5p) -> merges to [2p, 5p)
+                (page * 5, page),     // [5p, 6p) -> adjacent, merges to [2p, 6p)
+                (page * 10, page),    // [10p, 11p) -> separate span
+            ],
+            page,
+        )
+        .expect("coalesce_page_ranges");
+        assert_eq!(spans, vec![(page * 2, page * 6), (page * 10, page * 11)]);
     }
 }

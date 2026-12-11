@@ -172,6 +172,74 @@ fn cancel_queued_and_inflight_speculative_reads_beside_demand() {
     }
 }
 
+/// Registering hugepage-backed staging buffers with `register_staging_buffers`
+/// serves direct reads into registered slices (`IORING_OP_READ_FIXED` on Linux
+/// `io_uring`) alongside unregistered external buffers (`IORING_OP_READ`), and
+/// cleans up cleanly when the guard drops.
+#[test]
+fn registered_hugepage_staging_and_unregistered_fallback_reads() {
+    let size = 4 * MIB;
+    let (temp, expected) = create_test_file("fixed-staging", size);
+    let reader = Reader::open(&temp.0, CachePolicy::Uncached).expect("open reader");
+
+    let staging = Arc::new(Buffer::new_hugepage(seismic_io::HUGEPAGE_SIZE));
+    #[cfg(target_os = "linux")]
+    assert!(staging.is_hugepage_aligned(), "Linux hugepage staging buffer must be 2 MiB aligned");
+
+    let guard = seismic_io::register_staging_buffers(vec![staging.clone()]);
+
+    let chunk = 64 * 1024;
+    let unreg = Arc::new(Buffer::new(chunk));
+
+    // Read into an interior slice of the registered staging buffer and into an unregistered buffer.
+    let ranges = vec![
+        Range { offset: 0, length: chunk, into: staging.clone(), at: 0 },
+        Range { offset: chunk as u64, length: chunk, into: staging.clone(), at: chunk },
+    ];
+    // SAFETY: disjoint slices in `staging` held until `wait()`.
+    let h_fixed = unsafe { reader.request(ranges, Want::now()) }.expect("submit fixed");
+    // SAFETY: `unreg` held exclusively until `wait()`.
+    let h_unreg = unsafe {
+        reader.request(
+            vec![Range { offset: (2 * chunk) as u64, length: chunk, into: unreg.clone(), at: 0 }],
+            Want::now(),
+        )
+    }
+    .expect("submit unregistered");
+
+    match h_fixed.wait() {
+        Ended::Read { failed } => assert!(failed.is_empty(), "fixed read failed: {failed:?}"),
+        Ended::Panicked(p) => p.resume(),
+    }
+    match h_unreg.wait() {
+        Ended::Read { failed } => assert!(failed.is_empty(), "unregistered read failed: {failed:?}"),
+        Ended::Panicked(p) => p.resume(),
+    }
+
+    // SAFETY: both requests ended.
+    unsafe {
+        assert_eq!(&staging.bytes()[..2 * chunk], &expected[..2 * chunk]);
+        assert_eq!(unreg.bytes(), &expected[2 * chunk..3 * chunk]);
+    }
+
+    // Dropping the guard unregisters cleanly; subsequent reads into the same buffer still succeed.
+    drop(guard);
+    // SAFETY: `staging` held exclusively until `wait()`.
+    let h_after = unsafe {
+        reader.request(
+            vec![Range { offset: (3 * chunk) as u64, length: chunk, into: staging.clone(), at: 0 }],
+            Want::now(),
+        )
+    }
+    .expect("submit after unregister");
+    match h_after.wait() {
+        Ended::Read { failed } => assert!(failed.is_empty(), "post-unregister read failed: {failed:?}"),
+        Ended::Panicked(p) => p.resume(),
+    }
+    // SAFETY: request ended.
+    assert_eq!(&unsafe { staging.bytes() }[..chunk], &expected[3 * chunk..4 * chunk]);
+}
+
 /// Throughput microbenchmark comparing `io_uring` vs `pread` worker pool at
 /// QD = 16 and QD = 32 on 1 MiB and 2 MiB `O_DIRECT` reads.
 ///

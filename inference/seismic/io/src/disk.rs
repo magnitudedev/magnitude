@@ -23,10 +23,8 @@ pub use storage::{StorageProbe, FULL_DEPTH, FULL_READ, LONE_READ, STORAGE_PROBE_
 pub use volume::{adopt_earlier, adopt_volume, link_shape, probe_volume, read_cores, EarlierChoice, Shape};
 
 pub(crate) use file::{Fetched, SourceFile, Through};
-#[cfg(unix)]
-pub(crate) use file::build_iovecs;
 #[cfg(target_os = "linux")]
-pub(crate) use file::truncated;
+pub(crate) use file::{build_iovecs, truncated};
 #[cfg(target_os = "linux")]
 pub(crate) use platform::{refuses_direct, refuses_direct_sink};
 pub(crate) use probe::LEAST_READ;
@@ -104,6 +102,27 @@ impl OpenFile {
     pub fn size(&self) -> u64 {
         self.size
     }
+
+    /// Pages wholly within `[offset, offset + length)` currently resident in
+    /// the OS file cache, and all such pages (`mincore` on this open descriptor,
+    /// faulting none in).
+    pub fn cached_pages(&self, offset: u64, length: u64) -> Result<(u64, u64), Error> {
+        platform::cached_pages_of_file(&self.file, offset, length)
+    }
+
+    /// Observe OS page-cache residency across the specified `(offset, length)`
+    /// byte ranges of this file. Returns [`CacheResidency::Unknown`] when
+    /// `mincore` is unavailable or untrustworthy (e.g. Linux non-owned
+    /// read-only files).
+    pub fn cache_residency(&self, ranges: &[(u64, u64)]) -> Result<CacheResidency, Error> {
+        platform::cache_residency_of_ranges(&self.file, ranges)
+    }
+
+    /// Whether at least [`WARM_CACHE_THRESHOLD_PERCENT`]% of this file's full
+    /// pages are reliably known to be resident in the OS file cache.
+    pub fn is_warm(&self) -> Result<bool, Error> {
+        Ok(self.cache_residency(&[(0, self.size)])?.is_warm())
+    }
 }
 
 impl AsRef<OpenFile> for OpenFile {
@@ -125,6 +144,53 @@ impl std::fmt::Display for Volume {
     }
 }
 
+/// Minimum percentage of full OS pages that must already be resident in the
+/// OS file cache for a file to be treated as warm for resident weight loading
+/// (enabling whole-file zero-copy `mmap` on Metal UMA and cached `pread`
+/// instead of `O_DIRECT` on Linux).
+pub const WARM_CACHE_THRESHOLD_PERCENT: u64 = 80;
+
+/// Whether `(cached, total)` pages from [`cached_pages`] meet the warm-cache
+/// threshold ([`WARM_CACHE_THRESHOLD_PERCENT`]%). Empty or sub-page ranges
+/// (`total == 0`) are never considered warm.
+pub const fn is_warm_cache(cached: u64, total: u64) -> bool {
+    total > 0 && cached.saturating_mul(100) >= total.saturating_mul(WARM_CACHE_THRESHOLD_PERCENT)
+}
+
+/// Observed OS page-cache residency of a file or set of byte ranges.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CacheResidency {
+    /// Exact count of full OS pages currently resident (`cached`) out of
+    /// `total` full OS pages inspected via `mincore`.
+    Known { cached: u64, total: u64 },
+    /// Residency cannot be reliably determined (e.g. non-Unix platform, or
+    /// Linux `mincore` on a non-owned read-only file where the kernel reports
+    /// all pages resident regardless of actual cache state).
+    Unknown,
+}
+
+impl CacheResidency {
+    /// Whether residency is reliably known and meets
+    /// [`WARM_CACHE_THRESHOLD_PERCENT`]%.
+    pub const fn is_warm(self) -> bool {
+        match self {
+            Self::Known { cached, total } => is_warm_cache(cached, total),
+            Self::Unknown => false,
+        }
+    }
+
+    /// Select the reader policy for a one-shot resident weight load: warm
+    /// known residency reads through the OS page cache, while cold or
+    /// [`Self::Unknown`] residency stays on [`CachePolicy::Uncached`].
+    pub const fn resident_load_policy(self) -> CachePolicy {
+        if self.is_warm() {
+            CachePolicy::Cached
+        } else {
+            CachePolicy::Uncached
+        }
+    }
+}
+
 /// Whether a reader's reads fill the file cache.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum CachePolicy {
@@ -132,6 +198,21 @@ pub enum CachePolicy {
     Uncached,
     /// Through the file cache, keeping the pages read.
     Cached,
+}
+
+impl CachePolicy {
+    /// Select the reader policy for a one-shot resident weight load given its
+    /// `(cached, total)` page residency from [`cached_pages`]: warm files
+    /// (`>= 80%` cached) read through the OS page cache instead of bypassing it
+    /// with `O_DIRECT`, while cold files stay uncached so they do not pollute
+    /// the page cache and hit full NVMe throughput.
+    pub const fn for_resident_load(cached: u64, total: u64) -> Self {
+        if is_warm_cache(cached, total) {
+            Self::Cached
+        } else {
+            Self::Uncached
+        }
+    }
 }
 
 /// A file opened for reads by one [`CachePolicy`], its due pieces cut as

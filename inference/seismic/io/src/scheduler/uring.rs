@@ -16,17 +16,18 @@
 //!   `SEISMIC_IO_DISABLE_URING=1`.
 
 use super::engine::{Engine, Flight};
+use super::fixed::{FixedBufferTable, ReadDispatch, MAX_REGISTERED_BUFFERS};
 use super::queue::Taken;
 use super::UringSizing;
-use crate::disk::{build_iovecs, refuses_direct, refuses_direct_sink, truncated, Shape};
-use crate::{Buffer, Error, ALIGNMENT};
+use crate::disk::{build_iovecs, refuses_direct, refuses_direct_sink, truncated, Shape, SourceFile};
+use crate::{Buffer, Destination, Error, ALIGNMENT, HUGEPAGE_SIZE};
 use std::collections::{BTreeSet, HashSet};
 use std::io;
 use std::mem::size_of;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::ptr::{self, NonNull};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Instant;
 
 // ---------------------------------------------------------------------------
@@ -37,15 +38,34 @@ const IORING_OFF_SQ_RING: i64 = 0;
 const IORING_OFF_CQ_RING: i64 = 0x8000_0000;
 const IORING_OFF_SQES: i64 = 0x1000_0000;
 
+const IORING_SETUP_SQPOLL: u32 = 1 << 1;
+const IORING_SETUP_R_DISABLED: u32 = 1 << 6;
+const IORING_SETUP_SINGLE_ISSUER: u32 = 1 << 12;
+const IORING_SETUP_DEFER_TASKRUN: u32 = 1 << 13;
+
 const IORING_FEAT_SINGLE_MMAP: u32 = 1 << 0;
 const IORING_ENTER_GETEVENTS: u32 = 1 << 0;
+const IORING_SQ_TASKRUN: u32 = 1 << 1;
+
+const IORING_REGISTER_BUFFERS: libc::c_uint = 0;
+const IORING_UNREGISTER_BUFFERS: libc::c_uint = 1;
+const IORING_REGISTER_FILES: libc::c_uint = 2;
+const IORING_UNREGISTER_FILES: libc::c_uint = 3;
+const IORING_REGISTER_FILES_UPDATE: libc::c_uint = 6;
 const IORING_REGISTER_PROBE: libc::c_uint = 8;
+const IORING_REGISTER_ENABLE_RINGS: libc::c_uint = 12;
 const IO_URING_OP_SUPPORTED: u16 = 1 << 0;
 
+const IOSQE_FIXED_FILE: u8 = 1 << 0;
+
 const IORING_OP_READV: u8 = 1;
+const IORING_OP_READ_FIXED: u8 = 4;
 const IORING_OP_POLL_ADD: u8 = 6;
 const IORING_OP_ASYNC_CANCEL: u8 = 14;
 const IORING_OP_READ: u8 = 22;
+
+/// Number of sparse fixed-file slots registered per ring via `IORING_REGISTER_FILES`.
+const MAX_REGISTERED_FILES: usize = 64;
 
 /// Minimum power-of-two ring size used strictly for kernel `IORING_REGISTER_PROBE`.
 const PROBE_RING_ENTRIES: u32 = 8;
@@ -145,13 +165,29 @@ struct IoUringProbe {
     ops: [IoUringProbeOp; PROBE_OPS_LEN],
 }
 
+#[repr(C)]
+#[derive(Default, Copy, Clone)]
+struct IoUringFilesUpdate {
+    offset: u32,
+    resv: u32,
+    fds: u64,
+}
+
 const _: () = assert!(size_of::<IoSqringOffsets>() == 40);
 const _: () = assert!(size_of::<IoCqringOffsets>() == 40);
 const _: () = assert!(size_of::<IoUringParams>() == 120);
 const _: () = assert!(size_of::<IoUringSqe>() == 64);
 const _: () = assert!(size_of::<IoUringCqe>() == 16);
+const _: () = assert!(size_of::<IoUringFilesUpdate>() == 16);
 
 fn sys_io_uring_setup(entries: u32, params: &mut IoUringParams) -> io::Result<OwnedFd> {
+    // Never enable `IORING_SETUP_SQPOLL`: it pins a kernel polling thread and
+    // adds latency jitter without improving NVMe O_DIRECT throughput.
+    debug_assert_eq!(
+        params.flags & IORING_SETUP_SQPOLL,
+        0,
+        "io_uring must never enable SQPOLL"
+    );
     // SAFETY: `params` is a valid mutable `IoUringParams` struct for the syscall.
     let fd = unsafe { libc::syscall(libc::SYS_io_uring_setup, entries, params as *mut IoUringParams) };
     if fd < 0 {
@@ -159,6 +195,30 @@ fn sys_io_uring_setup(entries: u32, params: &mut IoUringParams) -> io::Result<Ow
     }
     // SAFETY: `io_uring_setup` returned a fresh file descriptor owned by us.
     Ok(unsafe { OwnedFd::from_raw_fd(fd as RawFd) })
+}
+
+/// Set up an `io_uring` fd with `IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_DEFER_TASKRUN`
+/// (plus `IORING_SETUP_R_DISABLED` when `defer_enable` is true so the ring can
+/// be moved to its dedicated worker thread before binding `submitter_task`).
+/// Falls back cleanly to `flags = 0` ONLY on `EINVAL` (Linux kernels < 6.1);
+/// all other errors are returned unmodified.
+fn setup_ring_fd(entries: u32, defer_enable: bool) -> io::Result<(OwnedFd, IoUringParams, u32)> {
+    let preferred_flags = IORING_SETUP_SINGLE_ISSUER
+        | IORING_SETUP_DEFER_TASKRUN
+        | if defer_enable { IORING_SETUP_R_DISABLED } else { 0 };
+    let mut params = IoUringParams {
+        flags: preferred_flags,
+        ..IoUringParams::default()
+    };
+    match sys_io_uring_setup(entries, &mut params) {
+        Ok(fd) => Ok((fd, params, preferred_flags)),
+        Err(err) if err.raw_os_error() == Some(libc::EINVAL) => {
+            let mut fallback = IoUringParams::default();
+            let fd = sys_io_uring_setup(entries, &mut fallback)?;
+            Ok((fd, fallback, 0))
+        }
+        Err(err) => Err(err),
+    }
 }
 
 fn sys_io_uring_register_probe(ring_fd: RawFd) -> io::Result<IoUringProbe> {
@@ -185,7 +245,7 @@ fn sys_io_uring_register_probe(ring_fd: RawFd) -> io::Result<IoUringProbe> {
     Ok(probe)
 }
 
-fn probe_supports_required_ops(ring_fd: RawFd) -> io::Result<()> {
+fn probe_supports_required_ops(ring_fd: RawFd) -> io::Result<bool> {
     let probe = sys_io_uring_register_probe(ring_fd)?;
     let supported = |op: u8| -> bool {
         let idx = op as usize;
@@ -198,7 +258,7 @@ fn probe_supports_required_ops(ring_fd: RawFd) -> io::Result<()> {
         && supported(IORING_OP_POLL_ADD)
         && supported(IORING_OP_ASYNC_CANCEL)
     {
-        Ok(())
+        Ok(supported(IORING_OP_READ_FIXED))
     } else {
         Err(io::Error::from_raw_os_error(libc::ENOSYS))
     }
@@ -217,6 +277,7 @@ pub(crate) struct IoUring {
 
     sq_head: *const AtomicU32,
     sq_tail_kernel: *const AtomicU32,
+    sq_flags: *const AtomicU32,
     sq_mask: u32,
     sq_entries: u32,
     sq_array: *mut u32,
@@ -228,26 +289,73 @@ pub(crate) struct IoUring {
     cq_mask: u32,
     cqes: *const IoUringCqe,
     cq_head: u32,
+
+    setup_flags: u32,
+    supports_read_fixed: bool,
+    buffers_registered: bool,
+    files_registered: bool,
 }
 
-// SAFETY: `IoUring` is constructed on the spawning thread and moved exclusively
-// to the single `seismic-uring` thread; it is never accessed concurrently.
-unsafe impl Send for IoUring {}
+/// An `IoUring` created on the spawning thread (with `IORING_SETUP_R_DISABLED`
+/// when `IORING_SETUP_SINGLE_ISSUER` is active) awaiting handoff to its single
+/// owner thread. Calling [`Self::enable`] on the worker thread binds the
+/// kernel's `submitter_task` to that thread before any SQE is submitted.
+pub(crate) struct PendingRing(IoUring);
+
+// SAFETY: `PendingRing` has not yet been enabled on any thread; it is moved
+// exclusively to the single `seismic-uring` thread before [`PendingRing::enable`].
+unsafe impl Send for PendingRing {}
+
+impl PendingRing {
+    /// Enable the ring on the current thread (`IORING_REGISTER_ENABLE_RINGS`
+    /// when created with `IORING_SETUP_R_DISABLED`), binding `SINGLE_ISSUER`
+    /// ownership to this thread.
+    pub(crate) fn enable(mut self) -> io::Result<IoUring> {
+        if (self.0.setup_flags & IORING_SETUP_R_DISABLED) != 0 {
+            // SAFETY: enables our owned ring on its dedicated owner thread.
+            let ret = unsafe {
+                libc::syscall(
+                    libc::SYS_io_uring_register,
+                    self.0.fd.as_raw_fd(),
+                    IORING_REGISTER_ENABLE_RINGS,
+                    ptr::null::<libc::c_void>(),
+                    0 as libc::c_uint,
+                )
+            };
+            if ret < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            self.0.setup_flags &= !IORING_SETUP_R_DISABLED;
+        }
+        Ok(self.0)
+    }
+}
 
 impl IoUring {
     /// Probe whether the kernel supports `io_uring` at our working ring size
     /// with the ops we require (verifying both kernel support and `RLIMIT_MEMLOCK`).
     pub(crate) fn probe() -> io::Result<()> {
-        let mut params = IoUringParams::default();
-        let fd = sys_io_uring_setup(PROBE_RING_ENTRIES, &mut params)?;
-        probe_supports_required_ops(fd.as_raw_fd())
+        let (fd, _, _) = setup_ring_fd(PROBE_RING_ENTRIES, false)?;
+        probe_supports_required_ops(fd.as_raw_fd()).map(|_| ())
     }
 
-    /// Create and mmap a new `io_uring` ring with `entries` SQ slots.
+    /// Create and mmap a new `io_uring` ring with `entries` SQ slots for
+    /// immediate use on the current thread.
+    #[cfg(test)]
     pub(crate) fn new(entries: u32) -> io::Result<Self> {
-        let mut params = IoUringParams::default();
-        let fd = sys_io_uring_setup(entries, &mut params)?;
-        probe_supports_required_ops(fd.as_raw_fd())?;
+        Self::new_inner(entries, false)
+    }
+
+    /// Create and mmap a new `io_uring` ring configured for handoff to a
+    /// dedicated worker thread (`IORING_SETUP_R_DISABLED` when `SINGLE_ISSUER`
+    /// is active).
+    pub(crate) fn new_pending(entries: u32) -> io::Result<PendingRing> {
+        Self::new_inner(entries, true).map(PendingRing)
+    }
+
+    fn new_inner(entries: u32, defer_enable: bool) -> io::Result<Self> {
+        let (fd, params, setup_flags) = setup_ring_fd(entries, defer_enable)?;
+        let supports_read_fixed = probe_supports_required_ops(fd.as_raw_fd())?;
 
         let sq_size = params.sq_off.array as usize + params.sq_entries as usize * size_of::<u32>();
         let cq_size = params.cq_off.cqes as usize + params.cq_entries as usize * size_of::<IoUringCqe>();
@@ -305,6 +413,7 @@ impl IoUring {
         unsafe {
             let sq_head = sq_ptr.add(params.sq_off.head as usize).cast::<AtomicU32>();
             let sq_tail_kernel = sq_ptr.add(params.sq_off.tail as usize).cast::<AtomicU32>();
+            let sq_flags = sq_ptr.add(params.sq_off.flags as usize).cast::<AtomicU32>();
             let sq_mask = *sq_ptr.add(params.sq_off.ring_mask as usize).cast::<u32>();
             let sq_entries = *sq_ptr.add(params.sq_off.ring_entries as usize).cast::<u32>();
             let sq_array = sq_ptr.add(params.sq_off.array as usize).cast::<u32>();
@@ -327,6 +436,7 @@ impl IoUring {
                 sqes_size,
                 sq_head,
                 sq_tail_kernel,
+                sq_flags,
                 sq_mask,
                 sq_entries,
                 sq_array,
@@ -337,8 +447,156 @@ impl IoUring {
                 cq_mask,
                 cqes,
                 cq_head,
+                setup_flags,
+                supports_read_fixed,
+                buffers_registered: false,
+                files_registered: false,
             })
         }
+    }
+
+    fn has_defer_taskrun(&self) -> bool {
+        (self.setup_flags & IORING_SETUP_DEFER_TASKRUN) != 0
+    }
+
+    #[cfg(test)]
+    fn has_single_issuer(&self) -> bool {
+        (self.setup_flags & IORING_SETUP_SINGLE_ISSUER) != 0
+    }
+
+    fn sq_flags_load(&self) -> u32 {
+        // SAFETY: `sq_flags` points into the live SQ ring mapping.
+        unsafe { (*self.sq_flags).load(Ordering::Acquire) }
+    }
+
+    fn supports_read_fixed(&self) -> bool {
+        self.supports_read_fixed
+    }
+
+    /// Register `iovecs` with the kernel (`IORING_REGISTER_BUFFERS`) after
+    /// unregistering any previously active table. Callers must keep every
+    /// buffer backing alive until [`Self::unregister_buffers`] or [`Drop`].
+    fn register_buffers(&mut self, iovecs: &[libc::iovec]) -> io::Result<()> {
+        if self.buffers_registered {
+            self.unregister_buffers()?;
+        }
+        if iovecs.is_empty() {
+            return Ok(());
+        }
+        // SAFETY: `iovecs` points to `iovecs.len()` valid `libc::iovec` structs
+        // whose backing allocations remain mapped while registered.
+        let ret = unsafe {
+            libc::syscall(
+                libc::SYS_io_uring_register,
+                self.fd.as_raw_fd(),
+                IORING_REGISTER_BUFFERS,
+                iovecs.as_ptr().cast::<libc::c_void>(),
+                iovecs.len() as libc::c_uint,
+            )
+        };
+        if ret < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        self.buffers_registered = true;
+        Ok(())
+    }
+
+    /// Unregister the active fixed buffer table (`IORING_UNREGISTER_BUFFERS`).
+    fn unregister_buffers(&mut self) -> io::Result<()> {
+        if !self.buffers_registered {
+            return Ok(());
+        }
+        // SAFETY: unregisters fixed buffers on our owned ring `fd`.
+        let ret = unsafe {
+            libc::syscall(
+                libc::SYS_io_uring_register,
+                self.fd.as_raw_fd(),
+                IORING_UNREGISTER_BUFFERS,
+                ptr::null::<libc::c_void>(),
+                0 as libc::c_uint,
+            )
+        };
+        self.buffers_registered = false;
+        if ret < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    /// Pre-register a sparse fixed-file table of `count` empty slots (`-1`)
+    /// via `IORING_REGISTER_FILES`, enabling zero-`fget`/`fput` `IOSQE_FIXED_FILE`
+    /// reads updated incrementally via [`Self::update_registered_file`].
+    fn register_files_sparse(&mut self, count: usize) -> io::Result<()> {
+        if self.files_registered {
+            self.unregister_files()?;
+        }
+        if count == 0 {
+            return Ok(());
+        }
+        let sparse = vec![-1i32; count];
+        // SAFETY: `sparse` contains `count` valid `-1` sparse fd entries.
+        let ret = unsafe {
+            libc::syscall(
+                libc::SYS_io_uring_register,
+                self.fd.as_raw_fd(),
+                IORING_REGISTER_FILES,
+                sparse.as_ptr().cast::<libc::c_void>(),
+                count as libc::c_uint,
+            )
+        };
+        if ret < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        self.files_registered = true;
+        Ok(())
+    }
+
+    /// Update a single slot in the registered fixed-file table
+    /// (`IORING_REGISTER_FILES_UPDATE`). Passing `fd = -1` clears the slot.
+    fn update_registered_file(&mut self, slot: u32, fd: RawFd) -> io::Result<()> {
+        debug_assert!(self.files_registered, "update_registered_file requires registered file table");
+        let fds = [fd];
+        let update = IoUringFilesUpdate {
+            offset: slot,
+            resv: 0,
+            fds: fds.as_ptr() as u64,
+        };
+        // SAFETY: `update` points to a live 1-element `RawFd` array for the syscall.
+        let ret = unsafe {
+            libc::syscall(
+                libc::SYS_io_uring_register,
+                self.fd.as_raw_fd(),
+                IORING_REGISTER_FILES_UPDATE,
+                (&raw const update).cast::<libc::c_void>(),
+                1 as libc::c_uint,
+            )
+        };
+        if ret < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    /// Unregister the active fixed-file table (`IORING_UNREGISTER_FILES`).
+    fn unregister_files(&mut self) -> io::Result<()> {
+        if !self.files_registered {
+            return Ok(());
+        }
+        // SAFETY: unregisters fixed files on our owned ring `fd`.
+        let ret = unsafe {
+            libc::syscall(
+                libc::SYS_io_uring_register,
+                self.fd.as_raw_fd(),
+                IORING_UNREGISTER_FILES,
+                ptr::null::<libc::c_void>(),
+                0 as libc::c_uint,
+            )
+        };
+        self.files_registered = false;
+        if ret < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
     }
 
     fn sq_space(&self) -> usize {
@@ -436,7 +694,10 @@ impl IoUring {
         if to_submit == 0 && min_complete == 0 {
             return Ok(0);
         }
-        let flags = if min_complete > 0 { IORING_ENTER_GETEVENTS } else { 0 };
+        let mut flags = if min_complete > 0 { IORING_ENTER_GETEVENTS } else { 0 };
+        if self.has_defer_taskrun() && (self.sq_flags_load() & IORING_SQ_TASKRUN) != 0 {
+            flags |= IORING_ENTER_GETEVENTS;
+        }
         loop {
             // SAFETY: valid `io_uring_enter` syscall on our owned `fd`.
             let ret = unsafe {
@@ -467,6 +728,8 @@ impl IoUring {
 
 impl Drop for IoUring {
     fn drop(&mut self) {
+        let _ = self.unregister_files();
+        let _ = self.unregister_buffers();
         // SAFETY: all pointers were mapped in `IoUring::new` with these exact sizes.
         unsafe {
             libc::munmap(self.sqes_ptr.cast(), self.sqes_size);
@@ -546,9 +809,9 @@ impl UringCtl {
         self.failed.store(true, Ordering::Release);
     }
 
-    /// Create a fresh `IoUring` for the ring thread.
-    pub(crate) fn open_ring(&self) -> io::Result<IoUring> {
-        IoUring::new(self.sizing.ring_entries)
+    /// Create a fresh `PendingRing` for handoff to the dedicated ring thread.
+    pub(crate) fn open_ring(&self) -> io::Result<PendingRing> {
+        IoUring::new_pending(self.sizing.ring_entries)
     }
 
     /// Coalesced wakeup: signals `eventfd` at most once until the ring thread
@@ -613,6 +876,9 @@ enum OpMode {
     DirectVectored { iovecs: Box<[libc::iovec]>, idx: usize },
     /// Read into an aligned host bounce buffer, copied to parts on completion.
     Bounced(Buffer),
+    /// Read into the ring's registered 2 MiB hugepage bounce buffer (`READ_FIXED`),
+    /// copied to parts on completion.
+    FixedBounced(Arc<Buffer>),
 }
 
 // SAFETY: `DirectSingle::sink` and `DirectVectored::iovecs` point into
@@ -629,16 +895,142 @@ enum OpSubmission {
     InFlight,
 }
 
+/// Ring-local fixed-file table (`IORING_REGISTER_FILES` /
+/// `IORING_REGISTER_FILES_UPDATE`) owned exclusively by the `seismic-uring`
+/// thread. Keys each slot by `(Arc::as_ptr(&SourceFile), RawFd)` guarded by a
+/// `Weak<SourceFile>` so a closed-and-reused OS `RawFd` can never alias a
+/// different open file.
+struct FileSlot {
+    file_ptr: usize,
+    weak: Weak<SourceFile>,
+    fd: RawFd,
+    inflight: u32,
+    last_used: u64,
+}
+
+impl FileSlot {
+    fn empty() -> Self {
+        Self {
+            file_ptr: 0,
+            weak: Weak::new(),
+            fd: -1,
+            inflight: 0,
+            last_used: 0,
+        }
+    }
+}
+
+struct FixedFileTable {
+    slots: Vec<FileSlot>,
+    clock: u64,
+}
+
+impl FixedFileTable {
+    fn new(ring: &mut IoUring) -> Self {
+        match ring.register_files_sparse(MAX_REGISTERED_FILES) {
+            Ok(()) => Self {
+                slots: (0..MAX_REGISTERED_FILES).map(|_| FileSlot::empty()).collect(),
+                clock: 0,
+            },
+            Err(err) => {
+                tracing::info!(
+                    error = %err,
+                    count = MAX_REGISTERED_FILES,
+                    "io_uring IORING_REGISTER_FILES failed; falling back to unregistered fds"
+                );
+                Self {
+                    slots: Vec::new(),
+                    clock: 0,
+                }
+            }
+        }
+    }
+
+    /// Acquire a fixed-file slot for `(file, fd)`, registering it lazily via
+    /// `IORING_REGISTER_FILES_UPDATE` on cache miss. Returns `None` if fixed
+    /// files are unavailable or all slots are currently in flight.
+    fn acquire(&mut self, ring: &mut IoUring, file: &Arc<SourceFile>, fd: RawFd) -> Option<u32> {
+        if self.slots.is_empty() {
+            return None;
+        }
+        let file_ptr = Arc::as_ptr(file) as usize;
+        self.clock = self.clock.wrapping_add(1);
+        let tick = self.clock;
+
+        // Fast path: already registered and the owning `SourceFile` is still alive.
+        for (idx, slot) in self.slots.iter_mut().enumerate() {
+            if slot.fd == fd && slot.file_ptr == file_ptr && slot.weak.strong_count() > 0 {
+                slot.inflight += 1;
+                slot.last_used = tick;
+                return Some(idx as u32);
+            }
+        }
+
+        // Pick an idle victim: prefer empty, then dead `Weak`, then LRU idle.
+        let mut empty_victim: Option<usize> = None;
+        let mut dead_victim: Option<usize> = None;
+        let mut lru_victim: Option<(usize, u64)> = None;
+        for (idx, slot) in self.slots.iter().enumerate() {
+            if slot.inflight > 0 {
+                continue;
+            }
+            if slot.fd == -1 {
+                empty_victim = Some(idx);
+                break;
+            }
+            if slot.weak.strong_count() == 0 {
+                dead_victim.get_or_insert(idx);
+            } else if lru_victim.is_none_or(|(_, best)| slot.last_used < best) {
+                lru_victim = Some((idx, slot.last_used));
+            }
+        }
+        let victim = empty_victim.or(dead_victim).or(lru_victim.map(|(idx, _)| idx))?;
+
+        if ring.update_registered_file(victim as u32, fd).is_err() {
+            return None;
+        }
+        let slot = &mut self.slots[victim];
+        slot.file_ptr = file_ptr;
+        slot.weak = Arc::downgrade(file);
+        slot.fd = fd;
+        slot.inflight = 1;
+        slot.last_used = tick;
+        Some(victim as u32)
+    }
+
+    fn release(&mut self, slot: Option<u32>) {
+        if let Some(idx) = slot {
+            let entry = &mut self.slots[idx as usize];
+            debug_assert!(entry.inflight > 0, "fixed file slot inflight underflow");
+            entry.inflight = entry.inflight.saturating_sub(1);
+        }
+    }
+
+    /// Release kernel `struct file` references for any idle slots whose
+    /// `SourceFile` has already been dropped.
+    fn sweep_dead(&mut self, ring: &mut IoUring) {
+        for (idx, slot) in self.slots.iter_mut().enumerate() {
+            if slot.fd != -1 && slot.inflight == 0 && slot.weak.strong_count() == 0 {
+                if ring.update_registered_file(idx as u32, -1).is_ok() {
+                    *slot = FileSlot::empty();
+                }
+            }
+        }
+    }
+}
+
 struct InFlightOp {
     user_data: u64,
     taken: Taken,
     fd: RawFd,
+    fixed_file_slot: Option<u32>,
     span: usize,
     wanted: usize,
     done: usize,
     direct: bool,
     drop_after: bool,
     cancelling: bool,
+    is_fixed: bool,
     submission: OpSubmission,
     mode: OpMode,
 }
@@ -648,6 +1040,7 @@ struct InFlightOp {
 #[allow(dead_code)]
 enum Quarantined {
     Bounce(Buffer),
+    FixedBounce(Arc<Buffer>),
     DirectOp(InFlightOp),
 }
 
@@ -668,51 +1061,83 @@ fn promote_consumed_sqes(ring: &IoUring, slots: &mut [Option<InFlightOp>]) {
 }
 
 impl InFlightOp {
-    /// Build the next SQE for this op (initial submission or short-read / fallback retry).
-    fn build_sqe(&self) -> io::Result<IoUringSqe> {
+    /// Build the next SQE for this op (initial submission or short-read / fallback retry),
+    /// returning `(sqe, is_fixed)`. When the target slice lies inside a buffer registered
+    /// in `fixed_table`, dispatches `IORING_OP_READ_FIXED`; otherwise falls back cleanly
+    /// to `IORING_OP_READ` / `IORING_OP_READV`.
+    fn build_sqe(&self, fixed_table: &FixedBufferTable) -> io::Result<(IoUringSqe, bool)> {
         let offset = self.taken.piece.start + self.done as u64;
         let remaining = self.span - self.done;
         let len = u32::try_from(remaining)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "read piece exceeds u32::MAX"))?;
+        let (sqe_fd, sqe_flags) = match self.fixed_file_slot {
+            Some(slot) => (slot as i32, IOSQE_FIXED_FILE),
+            None => (self.fd, 0),
+        };
+        let single_sqe = |ptr: NonNull<u8>| -> (IoUringSqe, bool) {
+            match fixed_table.dispatch(ptr, remaining) {
+                ReadDispatch::Fixed(slice) => (
+                    IoUringSqe {
+                        opcode: IORING_OP_READ_FIXED,
+                        flags: sqe_flags,
+                        fd: sqe_fd,
+                        off: offset,
+                        addr: slice.addr,
+                        len: slice.len,
+                        buf_index: slice.buf_index,
+                        user_data: self.user_data,
+                        ..IoUringSqe::default()
+                    },
+                    true,
+                ),
+                ReadDispatch::Unregistered => (
+                    IoUringSqe {
+                        opcode: IORING_OP_READ,
+                        flags: sqe_flags,
+                        fd: sqe_fd,
+                        off: offset,
+                        addr: ptr.as_ptr() as u64,
+                        len,
+                        user_data: self.user_data,
+                        ..IoUringSqe::default()
+                    },
+                    false,
+                ),
+            }
+        };
         match &self.mode {
             OpMode::DirectSingle { sink } => {
                 // SAFETY: `self.done < self.span`, stays within the part's destination slice.
-                let ptr = unsafe { sink.as_ptr().add(self.done) };
-                Ok(IoUringSqe {
-                    opcode: IORING_OP_READ,
-                    fd: self.fd,
-                    off: offset,
-                    addr: ptr as u64,
-                    len,
-                    user_data: self.user_data,
-                    ..IoUringSqe::default()
-                })
+                let ptr = unsafe { NonNull::new_unchecked(sink.as_ptr().add(self.done)) };
+                Ok(single_sqe(ptr))
             }
             OpMode::Bounced(buffer) => {
                 // SAFETY: `self.done < self.span <= buffer.len()`.
-                let base = crate::Destination::region(buffer).0.as_ptr();
-                let ptr = unsafe { base.add(self.done) };
-                Ok(IoUringSqe {
-                    opcode: IORING_OP_READ,
-                    fd: self.fd,
-                    off: offset,
-                    addr: ptr as u64,
-                    len,
-                    user_data: self.user_data,
-                    ..IoUringSqe::default()
-                })
+                let base = Destination::region(buffer).0.as_ptr();
+                let ptr = unsafe { NonNull::new_unchecked(base.add(self.done)) };
+                Ok(single_sqe(ptr))
+            }
+            OpMode::FixedBounced(buffer) => {
+                // SAFETY: `self.done < self.span <= buffer.len()`.
+                let base = Destination::region(buffer.as_ref()).0.as_ptr();
+                let ptr = unsafe { NonNull::new_unchecked(base.add(self.done)) };
+                Ok(single_sqe(ptr))
             }
             OpMode::DirectVectored { iovecs, idx } => {
                 let rem = &iovecs[*idx..];
-                Ok(IoUringSqe {
-                    opcode: IORING_OP_READV,
-                    fd: self.fd,
-                    off: offset,
-                    addr: rem.as_ptr() as u64,
-                    len: rem.len() as u32,
-                    user_data: self.user_data,
-                    ..IoUringSqe::default()
-                })
+                Ok((
+                    IoUringSqe {
+                        opcode: IORING_OP_READV,
+                        flags: sqe_flags,
+                        fd: sqe_fd,
+                        off: offset,
+                        addr: rem.as_ptr() as u64,
+                        len: rem.len() as u32,
+                        user_data: self.user_data,
+                        ..IoUringSqe::default()
+                    },
+                    false,
+                ))
             }
         }
     }
@@ -757,7 +1182,15 @@ fn drain_scratch(local: &mut Vec<Buffer>, engine: &Engine) {
     }
 }
 
-fn complete_success(engine: &Engine, ctl: &UringCtl, op: InFlightOp, local_scratch: &mut Vec<Buffer>) {
+fn complete_success(
+    engine: &Engine,
+    ctl: &UringCtl,
+    op: InFlightOp,
+    local_scratch: &mut Vec<Buffer>,
+    fixed_bounce_busy: &mut bool,
+    fixed_files: &mut FixedFileTable,
+) {
+    fixed_files.release(op.fixed_file_slot);
     let now = Instant::now();
     let piece = &op.taken.piece;
     crate::timeline::note_at(
@@ -766,7 +1199,7 @@ fn complete_success(engine: &Engine, ctl: &UringCtl, op: InFlightOp, local_scrat
         0,
         (piece.start as i64, (piece.end - piece.start) as i64, 0),
     );
-    let direct = !matches!(op.mode, OpMode::Bounced(_));
+    let direct = !matches!(op.mode, OpMode::Bounced(_) | OpMode::FixedBounced(_));
     engine.read_returned_uring(op.taken.returned(now, direct));
     ctl.remove_flight((op.user_data & 0xFF) as usize);
 
@@ -785,6 +1218,21 @@ fn complete_success(engine: &Engine, ctl: &UringCtl, op: InFlightOp, local_scrat
             return_scratch(local_scratch, engine, buffer, ctl.sizing.max_local_scratch);
             res
         }
+        OpMode::FixedBounced(buffer) => {
+            let res = op.taken.state.submitter.run(|| {
+                // SAFETY: `fixed_bounce_busy` guarantees exclusive ownership of
+                // `buffer` for this single completed read.
+                let bytes = unsafe { buffer.bytes() };
+                for part in &piece.parts {
+                    // SAFETY: `part.length` bytes of the part's sink, owned by this request until it ends.
+                    unsafe {
+                        ptr::copy_nonoverlapping(bytes[part.from..].as_ptr(), part.sink.as_ptr(), part.length);
+                    }
+                }
+            });
+            *fixed_bounce_busy = false;
+            res
+        }
     };
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match land_result {
         Ok(()) => op.taken.state.pieces_ended(1, [], None),
@@ -792,9 +1240,23 @@ fn complete_success(engine: &Engine, ctl: &UringCtl, op: InFlightOp, local_scrat
     }));
 }
 
-fn complete_cancelled(engine: &Engine, ctl: &UringCtl, op: InFlightOp, local_scratch: &mut Vec<Buffer>) {
-    if let OpMode::Bounced(buffer) = op.mode {
-        return_scratch(local_scratch, engine, buffer, ctl.sizing.max_local_scratch);
+fn complete_cancelled(
+    engine: &Engine,
+    ctl: &UringCtl,
+    op: InFlightOp,
+    local_scratch: &mut Vec<Buffer>,
+    fixed_bounce_busy: &mut bool,
+    fixed_files: &mut FixedFileTable,
+) {
+    fixed_files.release(op.fixed_file_slot);
+    match op.mode {
+        OpMode::Bounced(buffer) => {
+            return_scratch(local_scratch, engine, buffer, ctl.sizing.max_local_scratch);
+        }
+        OpMode::FixedBounced(_) => {
+            *fixed_bounce_busy = false;
+        }
+        OpMode::DirectSingle { .. } | OpMode::DirectVectored { .. } => {}
     }
     let now = Instant::now();
     let piece = &op.taken.piece;
@@ -821,9 +1283,18 @@ fn complete_failure(
     op: InFlightOp,
     error: Error,
     local_scratch: &mut Vec<Buffer>,
+    fixed_bounce_busy: &mut bool,
+    fixed_files: &mut FixedFileTable,
 ) {
-    if let OpMode::Bounced(buffer) = op.mode {
-        return_scratch(local_scratch, engine, buffer, ctl.sizing.max_local_scratch);
+    fixed_files.release(op.fixed_file_slot);
+    match op.mode {
+        OpMode::Bounced(buffer) => {
+            return_scratch(local_scratch, engine, buffer, ctl.sizing.max_local_scratch);
+        }
+        OpMode::FixedBounced(_) => {
+            *fixed_bounce_busy = false;
+        }
+        OpMode::DirectSingle { .. } | OpMode::DirectVectored { .. } => {}
     }
     let piece = &op.taken.piece;
     let file = &op.taken.file;
@@ -889,6 +1360,11 @@ fn complete_terminal_failure(
                 quarantine(Quarantined::Bounce(buffer));
             } else {
                 return_scratch(local_scratch, engine, buffer, ctl.sizing.max_local_scratch);
+            }
+        }
+        OpMode::FixedBounced(buffer) => {
+            if quarantine_bounce {
+                quarantine(Quarantined::FixedBounce(buffer));
             }
         }
         OpMode::DirectSingle { .. } | OpMode::DirectVectored { .. } => {}
@@ -1001,6 +1477,8 @@ fn abort_ring_fatal(
     mut ring: IoUring,
     mut slots: Vec<Option<InFlightOp>>,
     mut local_scratch: Vec<Buffer>,
+    registered_owners: Vec<Arc<dyn Destination>>,
+    fixed_bounce: Option<Arc<Buffer>>,
     err: io::Error,
 ) {
     tracing::error!(
@@ -1012,9 +1490,12 @@ fn abort_ring_fatal(
     // 1. Drive already-submitted ops to proven CQE quiescence if possible.
     quiesce_ring_for_fatal(&mut ring, &mut slots);
 
-    // 2. Drop the ring (unmapping rings and closing `ring.fd`) BEFORE returning
-    //    any scratch buffers, signalling terminal failure, or starting fallback.
+    // 2. Drop the ring (unregistering fixed buffers, unmapping rings, and
+    //    closing `ring.fd`) BEFORE releasing registered owners, returning any
+    //    scratch buffers, signalling terminal failure, or starting fallback.
     drop(ring);
+    drop(registered_owners);
+    drop(fixed_bounce);
 
     // 3. Retire proven-quiescent / never-submitted ops, and quarantine any
     //    unquiesced `InFlight` backing so kernel writes can never race reuse.
@@ -1038,7 +1519,7 @@ fn abort_ring_fatal(
                 );
             }
             OpSubmission::InFlight => match &op.mode {
-                OpMode::Bounced(_) => {
+                OpMode::Bounced(_) | OpMode::FixedBounced(_) => {
                     // Kernel only received the bounce buffer, never `part.sink`:
                     // quarantine the bounce buffer and signal terminal failure.
                     quarantined_bounced += 1;
@@ -1074,15 +1555,86 @@ fn abort_ring_fatal(
     engine.fallback_from_uring();
 }
 
+/// Synchronize `ring`'s `IORING_REGISTER_BUFFERS` table with the engine's
+/// external staging registry plus the ring's optional 2 MiB hugepage bounce
+/// buffer. Caller MUST ensure `inflight_fixed == 0`.
+fn sync_registered_buffers(
+    ring: &mut IoUring,
+    engine: &Engine,
+    fixed_bounce: &Option<Arc<Buffer>>,
+    fixed_table: &mut FixedBufferTable,
+    registered_owners: &mut Vec<Arc<dyn Destination>>,
+    registered_gen: &mut u64,
+    fixed_dirty: &mut bool,
+) {
+    let (gen, mut snapshot) = engine.fixed_registry.snapshot();
+    if let Some(buf) = fixed_bounce {
+        snapshot.push(Arc::clone(buf) as Arc<dyn Destination>);
+    }
+
+    let mut owners = Vec::with_capacity(snapshot.len().min(MAX_REGISTERED_BUFFERS));
+    let mut regions = Vec::with_capacity(snapshot.len().min(MAX_REGISTERED_BUFFERS));
+    let mut iovecs = Vec::with_capacity(snapshot.len().min(MAX_REGISTERED_BUFFERS));
+    for owner in snapshot {
+        if iovecs.len() >= MAX_REGISTERED_BUFFERS {
+            break;
+        }
+        let (base, len) = owner.region();
+        if len == 0 {
+            continue;
+        }
+        iovecs.push(libc::iovec {
+            iov_base: base.as_ptr().cast::<libc::c_void>(),
+            iov_len: len,
+        });
+        regions.push((base, len));
+        owners.push(owner);
+    }
+
+    match ring.register_buffers(&iovecs) {
+        Ok(()) => {
+            *fixed_table = FixedBufferTable::from_regions(&regions);
+            *registered_owners = owners;
+            *registered_gen = gen;
+            *fixed_dirty = false;
+        }
+        Err(err) => {
+            tracing::info!(
+                error = %err,
+                count = iovecs.len(),
+                "io_uring IORING_REGISTER_BUFFERS failed; falling back to unregistered IORING_OP_READ"
+            );
+            *fixed_table = FixedBufferTable::default();
+            registered_owners.clear();
+            *registered_gen = gen;
+            *fixed_dirty = false;
+        }
+    }
+}
+
 /// Main loop for the dedicated `seismic-uring` thread.
-pub(crate) fn run_ring(engine: &'static Engine, ctl: &'static UringCtl, mut ring: IoUring) {
+pub(crate) fn run_ring(engine: &'static Engine, ctl: &'static UringCtl, pending_ring: PendingRing) {
     crate::waited_on();
+
+    let mut ring = match pending_ring.enable() {
+        Ok(ring) => ring,
+        Err(err) => {
+            tracing::error!(
+                error = %err,
+                "io_uring IORING_REGISTER_ENABLE_RINGS failed; falling back to thread pool"
+            );
+            ctl.mark_failed();
+            engine.fallback_from_uring();
+            return;
+        }
+    };
 
     let max_inflight = ctl.sizing.max_inflight;
     let max_local_scratch = ctl.sizing.max_local_scratch;
     let mut slots: Vec<Option<InFlightOp>> = (0..max_inflight).map(|_| None).collect();
     let mut free_slots: Vec<usize> = (0..max_inflight).rev().collect();
     let mut inflight_count: usize = 0;
+    let mut inflight_fixed: usize = 0;
     let mut generation: u64 = 1;
     let mut poll_armed = false;
 
@@ -1092,6 +1644,30 @@ pub(crate) fn run_ring(engine: &'static Engine, ctl: &'static UringCtl, mut ring
     let mut cancel_set: HashSet<u64> = HashSet::new();
     let mut batch_taken: Vec<Taken> = Vec::with_capacity(max_inflight);
     let mut local_scratch: Vec<Buffer> = Vec::with_capacity(max_local_scratch);
+
+    // Registered fixed-buffer and fixed-file state (external staging pools +
+    // optional 2 MiB hugepage internal bounce buffer + open `SourceFile` fds).
+    // Declared before any sync so `ring` is always dropped before
+    // `registered_owners` and `fixed_bounce` on exit.
+    let mut fixed_files = FixedFileTable::new(&mut ring);
+    let mut fixed_table = FixedBufferTable::default();
+    let mut registered_owners: Vec<Arc<dyn Destination>> = Vec::new();
+    let mut registered_gen: u64 = 0;
+    let mut fixed_bounce: Option<Arc<Buffer>> = None;
+    let mut fixed_bounce_busy = false;
+    let mut fixed_dirty = false;
+
+    if ring.supports_read_fixed() && engine.fixed_registry.generation() != 0 {
+        sync_registered_buffers(
+            &mut ring,
+            engine,
+            &fixed_bounce,
+            &mut fixed_table,
+            &mut registered_owners,
+            &mut registered_gen,
+            &mut fixed_dirty,
+        );
+    }
 
     loop {
         // 1. Drain all completed CQEs from the ring (zero syscalls).
@@ -1116,6 +1692,13 @@ pub(crate) fn run_ring(engine: &'static Engine, ctl: &'static UringCtl, mut ring
                 continue;
             }
 
+            if let Some(op) = slots[slot_idx].as_mut() {
+                if op.is_fixed {
+                    inflight_fixed -= 1;
+                    op.is_fixed = false;
+                }
+            }
+
             if cqe.res == -libc::EINTR || cqe.res == -libc::EAGAIN {
                 if let Some(op) = slots[slot_idx].as_mut() {
                     op.submission = OpSubmission::Idle;
@@ -1127,7 +1710,7 @@ pub(crate) fn run_ring(engine: &'static Engine, ctl: &'static UringCtl, mut ring
                 let op = slots[slot_idx].take().expect("matched slot");
                 free_slots.push(slot_idx);
                 inflight_count -= 1;
-                complete_cancelled(engine, ctl, op, &mut local_scratch);
+                complete_cancelled(engine, ctl, op, &mut local_scratch, &mut fixed_bounce_busy, &mut fixed_files);
                 continue;
             }
             if cqe.res < 0 {
@@ -1146,11 +1729,22 @@ pub(crate) fn run_ring(engine: &'static Engine, ctl: &'static UringCtl, mut ring
                             op.taken.piece.start, op.done
                         ),
                     );
-                    complete_failure(engine, ctl, op, err.into(), &mut local_scratch);
+                    complete_failure(
+                        engine,
+                        ctl,
+                        op,
+                        err.into(),
+                        &mut local_scratch,
+                        &mut fixed_bounce_busy,
+                        &mut fixed_files,
+                    );
                     continue;
                 }
 
-                if op.direct && refuses_direct_sink(&io_err) && !matches!(op.mode, OpMode::Bounced(_)) {
+                if op.direct
+                    && refuses_direct_sink(&io_err)
+                    && !matches!(op.mode, OpMode::Bounced(_) | OpMode::FixedBounced(_))
+                {
                     // Direct I/O into device-mapped sink (`VM_IO`/`VM_PFNMAP`) failed `EFAULT`;
                     // bounce through aligned host scratch while keeping `O_DIRECT` active.
                     let buf = take_scratch(&mut local_scratch, engine, op.span);
@@ -1164,7 +1758,10 @@ pub(crate) fn run_ring(engine: &'static Engine, ctl: &'static UringCtl, mut ring
                 if op.direct && refuses_direct(&io_err) {
                     match op.taken.file.activate_direct_fallback(&io_err) {
                         Ok(cached) => {
-                            op.fd = cached.as_raw_fd();
+                            let new_fd = cached.as_raw_fd();
+                            fixed_files.release(op.fixed_file_slot.take());
+                            op.fd = new_fd;
+                            op.fixed_file_slot = fixed_files.acquire(&mut ring, &op.taken.file, new_fd);
                             op.direct = false;
                             op.drop_after = true;
                             op.done = 0;
@@ -1183,7 +1780,15 @@ pub(crate) fn run_ring(engine: &'static Engine, ctl: &'static UringCtl, mut ring
                             let op = slots[slot_idx].take().expect("matched slot");
                             free_slots.push(slot_idx);
                             inflight_count -= 1;
-                            complete_failure(engine, ctl, op, err, &mut local_scratch);
+                            complete_failure(
+                                engine,
+                                ctl,
+                                op,
+                                err,
+                                &mut local_scratch,
+                                &mut fixed_bounce_busy,
+                                &mut fixed_files,
+                            );
                             continue;
                         }
                     }
@@ -1192,7 +1797,15 @@ pub(crate) fn run_ring(engine: &'static Engine, ctl: &'static UringCtl, mut ring
                 let op = slots[slot_idx].take().expect("matched slot");
                 free_slots.push(slot_idx);
                 inflight_count -= 1;
-                complete_failure(engine, ctl, op, io_err.into(), &mut local_scratch);
+                complete_failure(
+                    engine,
+                    ctl,
+                    op,
+                    io_err.into(),
+                    &mut local_scratch,
+                    &mut fixed_bounce_busy,
+                    &mut fixed_files,
+                );
                 continue;
             }
 
@@ -1204,12 +1817,20 @@ pub(crate) fn run_ring(engine: &'static Engine, ctl: &'static UringCtl, mut ring
                     let op = slots[slot_idx].take().expect("matched slot");
                     free_slots.push(slot_idx);
                     inflight_count -= 1;
-                    complete_failure(engine, ctl, op, truncated().into(), &mut local_scratch);
+                    complete_failure(
+                        engine,
+                        ctl,
+                        op,
+                        truncated().into(),
+                        &mut local_scratch,
+                        &mut fixed_bounce_busy,
+                        &mut fixed_files,
+                    );
                 } else {
                     let op = slots[slot_idx].take().expect("matched slot");
                     free_slots.push(slot_idx);
                     inflight_count -= 1;
-                    finish_read(engine, ctl, op, &mut local_scratch);
+                    finish_read(engine, ctl, op, &mut local_scratch, &mut fixed_bounce_busy, &mut fixed_files);
                 }
                 continue;
             }
@@ -1222,36 +1843,74 @@ pub(crate) fn run_ring(engine: &'static Engine, ctl: &'static UringCtl, mut ring
                 let op = slots[slot_idx].take().expect("matched slot");
                 free_slots.push(slot_idx);
                 inflight_count -= 1;
-                finish_read(engine, ctl, op, &mut local_scratch);
+                finish_read(engine, ctl, op, &mut local_scratch, &mut fixed_bounce_busy, &mut fixed_files);
             }
+        }
+
+        // 1b. Sync `IORING_REGISTER_BUFFERS` whenever no `READ_FIXED` is in flight
+        //     and the external staging registry or internal bounce buffer changed.
+        if ring.supports_read_fixed()
+            && inflight_fixed == 0
+            && (fixed_dirty || engine.fixed_registry.generation() != registered_gen)
+        {
+            sync_registered_buffers(
+                &mut ring,
+                engine,
+                &fixed_bounce,
+                &mut fixed_table,
+                &mut registered_owners,
+                &mut registered_gen,
+                &mut fixed_dirty,
+            );
         }
 
         // 2. Re-queue short-read continuations and fallback retries.
         for slot_idx in resubmit.drain(..) {
             if let Some(op) = slots[slot_idx].as_ref() {
-                match op.build_sqe() {
-                    Ok(sqe) => {
+                match op.build_sqe(&fixed_table) {
+                    Ok((sqe, is_fixed)) => {
                         let sq_seq = match ring.push_sqe(sqe) {
                             Some(seq) => seq,
                             None => {
                                 let res = ring.submit_and_wait(0);
                                 promote_consumed_sqes(&ring, &mut slots);
                                 if let Err(err) = res {
-                                    abort_ring_fatal(engine, ctl, ring, slots, local_scratch, err);
+                                    abort_ring_fatal(
+                                        engine,
+                                        ctl,
+                                        ring,
+                                        slots,
+                                        local_scratch,
+                                        registered_owners,
+                                        fixed_bounce,
+                                        err,
+                                    );
                                     return;
                                 }
                                 ring.push_sqe(sqe)
                                     .expect("io_uring SQ remained full after flush")
                             }
                         };
-                        slots[slot_idx].as_mut().expect("slot present").submission =
-                            OpSubmission::Staged { sq_seq };
+                        let op_mut = slots[slot_idx].as_mut().expect("slot present");
+                        op_mut.submission = OpSubmission::Staged { sq_seq };
+                        op_mut.is_fixed = is_fixed;
+                        if is_fixed {
+                            inflight_fixed += 1;
+                        }
                     }
                     Err(err) => {
                         let op = slots[slot_idx].take().expect("slot present");
                         free_slots.push(slot_idx);
                         inflight_count -= 1;
-                        complete_failure(engine, ctl, op, err.into(), &mut local_scratch);
+                        complete_failure(
+                            engine,
+                            ctl,
+                            op,
+                            err.into(),
+                            &mut local_scratch,
+                            &mut fixed_bounce_busy,
+                            &mut fixed_files,
+                        );
                     }
                 }
             }
@@ -1279,7 +1938,16 @@ pub(crate) fn run_ring(engine: &'static Engine, ctl: &'static UringCtl, mut ring
                     let res = ring.submit_and_wait(0);
                     promote_consumed_sqes(&ring, &mut slots);
                     if let Err(err) = res {
-                        abort_ring_fatal(engine, ctl, ring, slots, local_scratch, err);
+                        abort_ring_fatal(
+                            engine,
+                            ctl,
+                            ring,
+                            slots,
+                            local_scratch,
+                            registered_owners,
+                            fixed_bounce,
+                            err,
+                        );
                         return;
                     }
                 }
@@ -1308,6 +1976,11 @@ pub(crate) fn run_ring(engine: &'static Engine, ctl: &'static UringCtl, mut ring
             if batch_taken.is_empty() && inflight_count == 0 {
                 if engine.retire_uring(&queue) {
                     drop(queue);
+                    drop(ring);
+                    drop(registered_owners);
+                    if let Some(buf) = fixed_bounce.take().and_then(|a| Arc::try_unwrap(a).ok()) {
+                        local_scratch.push(buf);
+                    }
                     drain_scratch(&mut local_scratch, engine);
                     return;
                 }
@@ -1315,8 +1988,29 @@ pub(crate) fn run_ring(engine: &'static Engine, ctl: &'static UringCtl, mut ring
             }
         }
         if should_drain_scratch {
-            // Return all retained bounce buffers while idle so `read_buffers()`
-            // drops to 0 once the last reader closes.
+            // Unregister any idle fixed bounce buffer first, then return all
+            // retained bounce buffers to `engine.buffers` so `read_buffers()`
+            // stays > 0 while readers are open and drops to 0 when the last
+            // reader closes.
+            if inflight_fixed == 0 && !fixed_bounce_busy && fixed_bounce.is_some() {
+                let held = fixed_bounce.take();
+                fixed_dirty = true;
+                if ring.supports_read_fixed() {
+                    sync_registered_buffers(
+                        &mut ring,
+                        engine,
+                        &fixed_bounce,
+                        &mut fixed_table,
+                        &mut registered_owners,
+                        &mut registered_gen,
+                        &mut fixed_dirty,
+                    );
+                }
+                if let Some(buf) = held.and_then(|a| Arc::try_unwrap(a).ok()) {
+                    local_scratch.push(buf);
+                }
+            }
+            fixed_files.sweep_dead(&mut ring);
             drain_scratch(&mut local_scratch, engine);
         }
 
@@ -1340,12 +2034,38 @@ pub(crate) fn run_ring(engine: &'static Engine, ctl: &'static UringCtl, mut ring
                     [part] => OpMode::DirectSingle { sink: part.sink },
                     parts => {
                         let (arr, count) = build_iovecs(parts);
-                        OpMode::DirectVectored {
-                            iovecs: arr[..count].to_vec().into_boxed_slice(),
-                            idx: 0,
+                        if count == 1 {
+                            // Contiguous parts coalesced to a single span; use
+                            // `DirectSingle` so registered buffers hit `READ_FIXED`.
+                            let sink = NonNull::new(arr[0].iov_base.cast::<u8>())
+                                .expect("non-null coalesced iovec base");
+                            OpMode::DirectSingle { sink }
+                        } else {
+                            OpMode::DirectVectored {
+                                iovecs: arr[..count].to_vec().into_boxed_slice(),
+                                idx: 0,
+                            }
                         }
                     }
                 }
+            } else if ring.supports_read_fixed() && !fixed_bounce_busy && span <= HUGEPAGE_SIZE {
+                if fixed_bounce.is_none() {
+                    fixed_bounce = Some(Arc::new(take_scratch(&mut local_scratch, engine, HUGEPAGE_SIZE)));
+                    fixed_dirty = true;
+                    if inflight_fixed == 0 {
+                        sync_registered_buffers(
+                            &mut ring,
+                            engine,
+                            &fixed_bounce,
+                            &mut fixed_table,
+                            &mut registered_owners,
+                            &mut registered_gen,
+                            &mut fixed_dirty,
+                        );
+                    }
+                }
+                fixed_bounce_busy = true;
+                OpMode::FixedBounced(Arc::clone(fixed_bounce.as_ref().expect("initialized above")))
             } else {
                 OpMode::Bounced(take_scratch(&mut local_scratch, engine, span))
             };
@@ -1364,36 +2084,56 @@ pub(crate) fn run_ring(engine: &'static Engine, ctl: &'static UringCtl, mut ring
             };
             ctl.insert_flight(slot_idx, flight);
 
+            let fixed_file_slot = if wanted > 0 {
+                fixed_files.acquire(&mut ring, &taken.file, fd)
+            } else {
+                None
+            };
+
             let mut op = InFlightOp {
                 user_data,
                 taken,
                 fd,
+                fixed_file_slot,
                 span,
                 wanted,
                 done: 0,
                 direct,
                 drop_after,
                 cancelling: false,
+                is_fixed: false,
                 submission: OpSubmission::Idle,
                 mode,
             };
 
             if op.wanted == 0 {
                 free_slots.push(slot_idx);
-                finish_read(engine, ctl, op, &mut local_scratch);
+                finish_read(engine, ctl, op, &mut local_scratch, &mut fixed_bounce_busy, &mut fixed_files);
                 continue;
             }
 
-            match op.build_sqe() {
-                Ok(sqe) => {
+            match op.build_sqe(&fixed_table) {
+                Ok((sqe, is_fixed)) => {
                     let sq_seq = ring.push_sqe(sqe).expect("sq_budget guaranteed SQ space");
                     op.submission = OpSubmission::Staged { sq_seq };
+                    op.is_fixed = is_fixed;
+                    if is_fixed {
+                        inflight_fixed += 1;
+                    }
                     slots[slot_idx] = Some(op);
                     inflight_count += 1;
                 }
                 Err(err) => {
                     free_slots.push(slot_idx);
-                    complete_failure(engine, ctl, op, err.into(), &mut local_scratch);
+                    complete_failure(
+                        engine,
+                        ctl,
+                        op,
+                        err.into(),
+                        &mut local_scratch,
+                        &mut fixed_bounce_busy,
+                        &mut fixed_files,
+                    );
                 }
             }
         }
@@ -1419,21 +2159,37 @@ pub(crate) fn run_ring(engine: &'static Engine, ctl: &'static UringCtl, mut ring
             let res = ring.submit_and_wait(min_complete);
             promote_consumed_sqes(&ring, &mut slots);
             if let Err(err) = res {
-                abort_ring_fatal(engine, ctl, ring, slots, local_scratch, err);
+                abort_ring_fatal(
+                    engine,
+                    ctl,
+                    ring,
+                    slots,
+                    local_scratch,
+                    registered_owners,
+                    fixed_bounce,
+                    err,
+                );
                 return;
             }
         }
     }
 }
 
-fn finish_read(engine: &Engine, ctl: &UringCtl, op: InFlightOp, local_scratch: &mut Vec<Buffer>) {
+fn finish_read(
+    engine: &Engine,
+    ctl: &UringCtl,
+    op: InFlightOp,
+    local_scratch: &mut Vec<Buffer>,
+    fixed_bounce_busy: &mut bool,
+    fixed_files: &mut FixedFileTable,
+) {
     if op.drop_after {
         if let Err(err) = op.taken.file.drop_cached_pages(op.taken.piece.start, op.taken.piece.end) {
-            complete_failure(engine, ctl, op, err, local_scratch);
+            complete_failure(engine, ctl, op, err, local_scratch, fixed_bounce_busy, fixed_files);
             return;
         }
     }
-    complete_success(engine, ctl, op, local_scratch);
+    complete_success(engine, ctl, op, local_scratch, fixed_bounce_busy, fixed_files);
 }
 
 #[cfg(test)]
@@ -1567,6 +2323,145 @@ mod tests {
 
         // 4. Drop ring before cleanup.
         drop(ring);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn io_uring_register_hugepage_buffers_and_read_fixed() {
+        if IoUring::probe().is_err() {
+            return;
+        }
+        let path = std::env::temp_dir().join(format!(
+            "seismic-uring-read-fixed-{}.bin",
+            std::process::id()
+        ));
+        let mut payload = vec![0u8; 64 * 1024];
+        for (i, b) in payload.iter_mut().enumerate() {
+            *b = ((i * 53 + 11) & 0xff) as u8;
+        }
+        {
+            let mut f = std::fs::File::create(&path).unwrap();
+            f.write_all(&payload).unwrap();
+            f.sync_all().unwrap();
+        }
+        let file = std::fs::File::open(&path).unwrap();
+        let mut ring = IoUring::new(32).unwrap();
+        if !ring.supports_read_fixed() {
+            let _ = std::fs::remove_file(&path);
+            return;
+        }
+
+        let buf = Buffer::new_hugepage(HUGEPAGE_SIZE);
+        assert!(buf.is_hugepage_aligned());
+        let (base, len) = buf.region();
+        let iovecs = [libc::iovec {
+            iov_base: base.as_ptr().cast::<libc::c_void>(),
+            iov_len: len,
+        }];
+        if ring.register_buffers(&iovecs).is_err() {
+            // Skip if RLIMIT_MEMLOCK prevents buffer registration in this environment.
+            let _ = std::fs::remove_file(&path);
+            return;
+        }
+
+        let table = FixedBufferTable::from_regions(&[(base, len)]);
+        // Issue two interior READ_FIXED slices into the single registered 2 MiB hugepage.
+        for i in 0..2usize {
+            // SAFETY: offsets 0 and 32 KiB lie strictly within the 2 MiB buffer.
+            let dst = unsafe { NonNull::new_unchecked(base.as_ptr().add(i * 32 * 1024)) };
+            let ReadDispatch::Fixed(slice) = table.dispatch(dst, 32 * 1024) else {
+                panic!("registered hugepage slice must dispatch via READ_FIXED");
+            };
+            let sqe = IoUringSqe {
+                opcode: IORING_OP_READ_FIXED,
+                fd: file.as_raw_fd(),
+                off: (i * 32 * 1024) as u64,
+                addr: slice.addr,
+                len: slice.len,
+                buf_index: slice.buf_index,
+                user_data: 2000 + i as u64,
+                ..IoUringSqe::default()
+            };
+            assert!(ring.push_sqe(sqe).is_some());
+        }
+
+        let mut completed = 0usize;
+        let mut cqes = Vec::new();
+        while completed < 2 {
+            ring.submit_and_wait(1).unwrap();
+            ring.drain_cqes(&mut cqes);
+            for cqe in &cqes {
+                assert_eq!(cqe.res, 32 * 1024);
+                completed += 1;
+            }
+        }
+        // SAFETY: both READ_FIXED ops completed above.
+        assert_eq!(&unsafe { buf.bytes() }[..64 * 1024], &payload[..]);
+
+        ring.unregister_buffers().unwrap();
+        drop(ring);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn io_uring_pending_ring_handoff_single_issuer_defer_taskrun_and_fixed_files() {
+        if IoUring::probe().is_err() {
+            return;
+        }
+        let path = std::env::temp_dir().join(format!(
+            "seismic-uring-fixed-file-{}.bin",
+            std::process::id()
+        ));
+        let mut payload = vec![0u8; 32 * 1024];
+        for (i, b) in payload.iter_mut().enumerate() {
+            *b = ((i * 41 + 19) & 0xff) as u8;
+        }
+        {
+            let mut f = std::fs::File::create(&path).unwrap();
+            f.write_all(&payload).unwrap();
+            f.sync_all().unwrap();
+        }
+        let file = std::fs::File::open(&path).unwrap();
+        // Create `PendingRing` on this thread and hand it off to a worker thread,
+        // exercising `IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_DEFER_TASKRUN | IORING_SETUP_R_DISABLED`
+        // + `IORING_REGISTER_ENABLE_RINGS` + `IORING_REGISTER_FILES` + `IOSQE_FIXED_FILE`.
+        let pending = IoUring::new_pending(32).unwrap();
+        let expected = payload.clone();
+        let handle = std::thread::spawn(move || {
+            let mut ring = pending.enable().expect("enable pending ring on worker thread");
+            // `SINGLE_ISSUER` and `DEFER_TASKRUN` are always enabled or disabled together.
+            assert_eq!(ring.has_single_issuer(), ring.has_defer_taskrun());
+
+            ring.register_files_sparse(8).expect("register sparse fixed-file table");
+            ring.update_registered_file(0, file.as_raw_fd())
+                .expect("update fixed-file slot 0");
+
+            let mut buf = Buffer::new(32 * 1024);
+            let sqe = IoUringSqe {
+                opcode: IORING_OP_READ,
+                flags: IOSQE_FIXED_FILE,
+                fd: 0, // fixed-file slot 0, not raw fd
+                off: 0,
+                addr: buf.bytes_mut().as_mut_ptr() as u64,
+                len: 32 * 1024,
+                user_data: 3001,
+                ..IoUringSqe::default()
+            };
+            assert!(ring.push_sqe(sqe).is_some());
+            ring.submit_and_wait(1).expect("submit fixed-file read");
+
+            let mut cqes = Vec::new();
+            ring.drain_cqes(&mut cqes);
+            assert_eq!(cqes.len(), 1);
+            assert_eq!(cqes[0].user_data, 3001);
+            assert_eq!(cqes[0].res, 32 * 1024);
+            // SAFETY: fixed-file read completed above.
+            assert_eq!(unsafe { buf.bytes() }, expected.as_slice());
+
+            ring.update_registered_file(0, -1).expect("clear fixed-file slot 0");
+            ring.unregister_files().expect("unregister fixed files");
+        });
+        handle.join().expect("worker thread panicked");
         let _ = std::fs::remove_file(&path);
     }
 }

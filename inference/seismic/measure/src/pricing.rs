@@ -14,7 +14,7 @@
 //!   ([`HistoryFigure`]), or at the activation rate where no attention entry
 //!   reads it;
 //! - arithmetic: the rows' matmul FLOPs over their format's throughput, in
-//!   a decode form no faster than its row line ([`DecodeLine`]), and
+//!   a small-row form no faster than its row line ([`RowSlopeLine`]), and
 //!   attention's over the activation format's;
 //! - launches: the call's native launches times the launch cost.
 //!
@@ -88,10 +88,10 @@ pub struct Bytes {
     pub bytes: u64,
 }
 
-/// The expert slabs a routed call reads: `selected` of `experts` equal
+/// The routed slabs a call reads: `selected` of `experts` equal
 /// slabs per row, the union of the rows' choices once per call.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Experts {
+pub struct RoutedSlabs {
     pub experts: u64,
     pub selected: u64,
     /// One expert's bytes over every expert tensor the call reads, by
@@ -107,7 +107,7 @@ pub struct Experts {
 pub struct Work {
     /// Weights read whole, once per call, by format.
     pub weights: Vec<Bytes>,
-    pub experts: Option<Experts>,
+    pub experts: Option<RoutedSlabs>,
     /// Device bytes each row reads and writes.
     pub row_bytes: u64,
     /// Upload bytes each row reads.
@@ -174,16 +174,16 @@ pub struct HistoryLine {
     pub seconds_per_byte: f64,
 }
 
-/// A history layout's ladder: one token's bytes, and each rung read, its
-/// depth in tokens and one call's seconds there, each at least that of
-/// every rung below it, as a call over more history takes no less time.
+/// A depth-indexed piecewise-linear cost ladder: one unit's bytes, and each
+/// rung read, its depth in units and one call's seconds there, each at least
+/// that of every rung below it, as a call over greater depth takes no less time.
 #[derive(Clone, Debug, PartialEq)]
-pub struct HistoryLadder {
+pub struct DepthLadder {
     per_token: u64,
     rungs: Vec<(f64, f64)>,
 }
 
-impl HistoryLadder {
+impl DepthLadder {
     /// The ladder of `per_token` bytes a token whose rungs read `rungs`,
     /// `(depth, seconds)` strictly ascending in positive depth.
     pub fn new(per_token: u64, rungs: impl IntoIterator<Item = (u64, f64)>) -> Self {
@@ -235,7 +235,7 @@ impl HistoryLadder {
 /// a kernel reads no faster than the path its history lies along.
 #[derive(Clone, Debug, PartialEq)]
 pub struct HistoryFigure {
-    pub ladder: HistoryLadder,
+    pub ladder: DepthLadder,
     pub along: f64,
     pub slowdown: f64,
 }
@@ -265,18 +265,17 @@ pub struct Rates {
     pub flops: Vec<(Format, f64)>,
     pub history: Vec<(Layout, Result<HistoryFigure, PriceError>)>,
     pub launch: f64,
-    pub decode: Option<DecodeLine>,
+    pub decode: Option<RowSlopeLine>,
 }
 
-/// What a decode form's rows cost in arithmetic, whatever the weights'
-/// format: a decode form (a GEMV over a few rows) issues each row's
-/// activation words apart, so its arithmetic grows by a fixed time a FLOP
-/// per row from its intercept (`fixed + row · rows` seconds a FLOP of one
-/// row), not at the matrix units' throughput. Measured on a projection's
-/// slope over its decode rows; none where it was not, a decode form's rows
-/// then priced at the matrix throughput alone.
+/// What a small-row form's rows cost in arithmetic, whatever the weights'
+/// format: a small-row GEMV issues each row's activation words apart, so its
+/// arithmetic grows by a fixed time a FLOP per row from its intercept
+/// (`fixed + row · rows` seconds a FLOP of one row), not at the matrix units'
+/// throughput. Measured on a projection's slope over small row counts; none
+/// where it was not, small-row forms then priced at matrix throughput alone.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct DecodeLine {
+pub struct RowSlopeLine {
     pub fixed: f64,
     pub row: f64,
 }
@@ -354,7 +353,7 @@ impl Rates {
     /// The seconds of `rows` rows of `flops` each in a decode form: at a
     /// single row (`rows <= 1`), single-row GEMV is priced by its own format's
     /// weight rate and matrix throughput alone (never by the multi-row
-    /// [`DecodeLine`] fitted at 4 and 8 rows); at multiple rows (`rows > 1`),
+    /// [`RowSlopeLine`] fitted at 4 and 8 rows); at multiple rows (`rows > 1`),
     /// no faster than the matrix throughput nor than the decode row line
     /// where it was measured.
     pub fn decode_compute(&self, flops: &[Flops], rows: f64) -> f64 {
@@ -488,13 +487,13 @@ pub struct ExpertRead {
 impl ExpertRead {
     /// `rows` rows routing independently, each computing every pick
     /// ([`expert_union`]).
-    pub fn independent(experts: &Experts, rows: u64) -> Self {
+    pub fn independent(experts: &RoutedSlabs, rows: u64) -> Self {
         Self::picked(experts, rows * experts.selected)
     }
 
     /// `picks` picks routing independently, `selected` to a row, each
     /// computed.
-    pub fn picked(experts: &Experts, picks: u64) -> Self {
+    pub fn picked(experts: &RoutedSlabs, picks: u64) -> Self {
         Self { experts: picked_union(experts.experts, experts.selected, picks), picks: picks as f64 }
     }
 }

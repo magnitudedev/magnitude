@@ -556,6 +556,562 @@ pub fn place(buffers: &[Buffer]) -> Placed {
     placed
 }
 
+// ---- Partial-Order Interference Graph (POIG) DAG Workspace Allocator ----
+
+/// Directed acyclic happens-before graph over `node_count` nodes, plus optional
+/// full-barrier cut indices (`barriers`: every node `< k` happens-before every
+/// node `>= k`, e.g. timeline operations or marks).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DagTopology {
+    pub node_count: usize,
+    pub edges: Vec<(usize, usize)>,
+    pub barriers: Vec<usize>,
+}
+
+/// Lifetime of one workspace buffer in a [`DagTopology`]: the node(s) that
+/// produce/write it and the node(s) that touch it (`producers ∪ consumers`).
+///
+/// - An empty `producers` list denotes a prewritten buffer (live before node 0):
+///   no other buffer can strictly precede it.
+/// - An empty `last_touches` list denotes an untouched buffer: it never strictly
+///   precedes any other buffer (conservative).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DagBufferLife {
+    pub producers: Vec<usize>,
+    pub last_touches: Vec<usize>,
+}
+
+/// One workspace buffer to place in a [`DagTopology`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DagBuffer {
+    pub life: DagBufferLife,
+    pub bytes: u64,
+}
+
+/// Flat bitset transitive closure of a [`DagTopology`].
+///
+/// Bit `v` of row `u` is `1` iff there is a non-empty directed happens-before
+/// path `u ->+ v`.
+#[derive(Clone, Debug)]
+pub struct ReachBitset {
+    node_count: usize,
+    words: usize,
+    bits: Vec<u64>,
+    /// Topological rank of each node (`u -> v` implies `topo_rank[u] < topo_rank[v]`).
+    topo_rank: Vec<usize>,
+}
+
+#[inline]
+fn set_tail_bits(row: &mut [u64], start: usize, end: usize) {
+    if start >= end {
+        return;
+    }
+    let first_word = start >> 6;
+    let last_word = (end - 1) >> 6;
+    let first_mask = !0u64 << (start & 63);
+    let last_rem = end & 63;
+    let last_mask = if last_rem == 0 { !0u64 } else { (1u64 << last_rem) - 1 };
+    if first_word == last_word {
+        row[first_word] |= first_mask & last_mask;
+    } else {
+        row[first_word] |= first_mask;
+        for word in &mut row[(first_word + 1)..last_word] {
+            *word = !0u64;
+        }
+        row[last_word] |= last_mask;
+    }
+}
+
+impl ReachBitset {
+    /// Compute the exact transitive closure of `topology` in
+    /// `O((V + E) * ceil(V / 64))` bitset operations.
+    pub fn of(topology: &DagTopology) -> Self {
+        let n = topology.node_count;
+        if n == 0 {
+            return Self {
+                node_count: 0,
+                words: 0,
+                bits: Vec::new(),
+                topo_rank: Vec::new(),
+            };
+        }
+        let words = n.div_ceil(64);
+        let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
+        let mut already_topo = true;
+        for &(u, v) in &topology.edges {
+            assert!(
+                u < n && v < n,
+                "invariant violated: DagTopology edge ({u}, {v}) out of bounds for node_count={n}"
+            );
+            if u == v {
+                continue;
+            }
+            if u > v {
+                already_topo = false;
+            }
+            adj[u].push(v);
+        }
+
+        let mut bits = vec![0u64; n * words];
+        let mut topo_rank = vec![0usize; n];
+        if already_topo {
+            for (u, rank) in topo_rank.iter_mut().enumerate() {
+                *rank = u;
+            }
+            for u in (0..n).rev() {
+                let u_base = u * words;
+                for &w in &adj[u] {
+                    bits[u_base + (w >> 6)] |= 1u64 << (w & 63);
+                    let w_base = w * words;
+                    for word in 0..words {
+                        let val = bits[w_base + word];
+                        bits[u_base + word] |= val;
+                    }
+                }
+            }
+        } else {
+            let mut in_deg = vec![0usize; n];
+            for neighbors in &adj {
+                for &v in neighbors {
+                    in_deg[v] += 1;
+                }
+            }
+            let mut queue: Vec<usize> = (0..n).filter(|&u| in_deg[u] == 0).collect();
+            let mut head = 0usize;
+            while head < queue.len() {
+                let u = queue[head];
+                head += 1;
+                for &v in &adj[u] {
+                    in_deg[v] -= 1;
+                    if in_deg[v] == 0 {
+                        queue.push(v);
+                    }
+                }
+            }
+            assert_eq!(
+                queue.len(),
+                n,
+                "invariant violated: DagTopology contains a cycle"
+            );
+            for (pos, &u) in queue.iter().enumerate() {
+                topo_rank[u] = pos;
+            }
+            for &u in queue.iter().rev() {
+                let u_base = u * words;
+                for &w in &adj[u] {
+                    bits[u_base + (w >> 6)] |= 1u64 << (w & 63);
+                    let w_base = w * words;
+                    for word in 0..words {
+                        let val = bits[w_base + word];
+                        bits[u_base + word] |= val;
+                    }
+                }
+            }
+        }
+
+        if !topology.barriers.is_empty() {
+            let mut barriers: Vec<usize> = topology
+                .barriers
+                .iter()
+                .copied()
+                .filter(|&k| k > 0 && k < n)
+                .collect();
+            barriers.sort_unstable();
+            barriers.dedup();
+            if !barriers.is_empty() {
+                for u in 0..n {
+                    let idx = barriers.partition_point(|&b| b <= u);
+                    if let Some(&k) = barriers.get(idx) {
+                        let row = &mut bits[u * words..(u + 1) * words];
+                        set_tail_bits(row, k, n);
+                    }
+                }
+            }
+        }
+
+        Self {
+            node_count: n,
+            words,
+            bits,
+            topo_rank,
+        }
+    }
+
+    /// Topological rank of node `u` (`0..node_count`).
+    #[inline]
+    pub fn topo_rank(&self, u: usize) -> usize {
+        self.topo_rank[u]
+    }
+
+    /// Whether there is a non-empty directed happens-before path `u ->+ v`.
+    #[inline]
+    pub fn reaches(&self, u: usize, v: usize) -> bool {
+        debug_assert!(u < self.node_count && v < self.node_count);
+        let word = self.bits[u * self.words + (v >> 6)];
+        ((word >> (v & 63)) & 1) != 0
+    }
+
+    pub fn node_count(&self) -> usize {
+        self.node_count
+    }
+
+    pub fn words(&self) -> usize {
+        self.words
+    }
+
+    #[inline]
+    pub fn row(&self, u: usize) -> &[u64] {
+        let base = u * self.words;
+        &self.bits[base..base + self.words]
+    }
+}
+
+/// Precompiled Partial-Order Interference Graph (POIG) structure for one DAG
+/// topology and set of buffer lifetimes, reusable across varying slice byte
+/// lengths ([`Self::arena_bytes`], [`Self::place_padded`], [`Self::liveness_floor`]).
+#[derive(Clone, Debug)]
+pub struct CompiledDagPlacement {
+    len: usize,
+    words: usize,
+    /// `dead_before[a]` = bitwise AND of `reach[u]` over `u ∈ last_touches[a]`.
+    /// Bit `v` is 1 iff every touch of buffer `a` strictly happens-before `v`.
+    dead_before: Vec<u64>,
+    /// Flattened producer node indices across all buffers.
+    producers_pool: Vec<u32>,
+    /// Per-buffer `[start, end)` range into `producers_pool`.
+    producer_ranges: Vec<(u32, u32)>,
+    /// Earliest producer node index per buffer (0 for prewritten/untouched).
+    min_producer: Vec<u32>,
+    /// Latest touch node index per buffer (0 for untouched).
+    max_touch: Vec<u32>,
+    /// Topological span `max_touch - min_producer` per buffer (tie-breaker).
+    topo_span: Vec<u32>,
+    /// Precompiled step ranges for O(B + S) liveness floor computation.
+    floor_steps: usize,
+    floor_life: Vec<Range<usize>>,
+}
+
+impl CompiledDagPlacement {
+    /// Precompile bitset reachability and per-buffer `dead_before` masks once
+    /// from the DAG topology and buffer lifetimes.
+    pub fn of(topology: &DagTopology, lives: &[DagBufferLife]) -> Self {
+        let reach = ReachBitset::of(topology);
+        let n = topology.node_count;
+        let len = lives.len();
+        let words = reach.words();
+        let mut dead_before = vec![0u64; len * words];
+        let mut producers_pool = Vec::with_capacity(len);
+        let mut producer_ranges = Vec::with_capacity(len);
+        let mut min_producer = Vec::with_capacity(len);
+        let mut max_touch = Vec::with_capacity(len);
+        let mut topo_span = Vec::with_capacity(len);
+        let mut spans: Vec<Option<Span>> = Vec::with_capacity(len);
+
+        for (i, life) in lives.iter().enumerate() {
+            let p_start = producers_pool.len() as u32;
+            let mut p_min = usize::MAX;
+            for &p in &life.producers {
+                assert!(
+                    p < n,
+                    "invariant violated: buffer {i} producer {p} out of bounds for node_count={n}"
+                );
+                producers_pool.push(p as u32);
+                p_min = p_min.min(reach.topo_rank(p));
+            }
+            let p_end = producers_pool.len() as u32;
+            producer_ranges.push((p_start, p_end));
+
+            if let Some((&first, rest)) = life.last_touches.split_first() {
+                assert!(
+                    first < n,
+                    "invariant violated: buffer {i} touch {first} out of bounds for node_count={n}"
+                );
+                let mut t_max = reach.topo_rank(first);
+                let dst = &mut dead_before[i * words..(i + 1) * words];
+                dst.copy_from_slice(reach.row(first));
+                for &t in rest {
+                    assert!(
+                        t < n,
+                        "invariant violated: buffer {i} touch {t} out of bounds for node_count={n}"
+                    );
+                    t_max = t_max.max(reach.topo_rank(t));
+                    let src = reach.row(t);
+                    for (d, &s) in dst.iter_mut().zip(src) {
+                        *d &= s;
+                    }
+                }
+                let lo = if p_min == usize::MAX { 0 } else { p_min };
+                let hi = t_max.max(lo);
+                min_producer.push(lo as u32);
+                max_touch.push(hi as u32);
+                topo_span.push((hi - lo) as u32);
+                spans.push(Some(Span { start: lo, end: hi }));
+            } else {
+                let lo = if p_min == usize::MAX { 0 } else { p_min };
+                min_producer.push(lo as u32);
+                max_touch.push(lo as u32);
+                topo_span.push(0);
+                spans.push(if p_min == usize::MAX {
+                    None
+                } else {
+                    Some(Span { start: lo, end: lo })
+                });
+            }
+        }
+
+        let mut step_values: Vec<usize> = spans
+            .iter()
+            .filter_map(|span| span.map(|s| s.start))
+            .collect();
+        step_values.sort_unstable();
+        step_values.dedup();
+        let floor_life = spans
+            .iter()
+            .map(|span| match span {
+                Some(span) => {
+                    step_values.partition_point(|&step| step < span.start)
+                        ..step_values.partition_point(|&step| step <= span.end)
+                }
+                None => 0..0,
+            })
+            .collect();
+
+        Self {
+            len,
+            words,
+            dead_before,
+            producers_pool,
+            producer_ranges,
+            min_producer,
+            max_touch,
+            topo_span,
+            floor_steps: step_values.len(),
+            floor_life,
+        }
+    }
+
+    /// True iff every touch of buffer `a` strictly happens-before every producer
+    /// of buffer `b` in the DAG (zero WAR/WAW hazard when `b` reuses `a`'s bytes).
+    #[inline]
+    pub fn strictly_precedes(&self, a: usize, b: usize) -> bool {
+        let (start, end) = self.producer_ranges[b];
+        if start == end || self.words == 0 {
+            return false;
+        }
+        let base = a * self.words;
+        if end - start == 1 {
+            let v = self.producers_pool[start as usize] as usize;
+            return ((self.dead_before[base + (v >> 6)] >> (v & 63)) & 1) != 0;
+        }
+        self.producers_pool[start as usize..end as usize]
+            .iter()
+            .all(|&v| {
+                let v = v as usize;
+                ((self.dead_before[base + (v >> 6)] >> (v & 63)) & 1) != 0
+            })
+    }
+
+    /// True iff buffers `a` and `b` cannot share any byte without introducing a
+    /// data or false WAR/WAW hazard.
+    #[inline]
+    pub fn interferes(&self, a: usize, b: usize) -> bool {
+        !self.strictly_precedes(a, b) && !self.strictly_precedes(b, a)
+    }
+
+    fn greedy_first_fit(
+        &self,
+        order: &[usize],
+        padded_bytes: &[u64],
+        intervals: &mut Vec<(u64, u64)>,
+        placed_active: &mut Vec<(usize, u64, u64)>,
+    ) -> Placed {
+        let mut offsets = vec![0u64; self.len];
+        let mut arena = 0u64;
+        placed_active.clear();
+        for &i in order {
+            let len = padded_bytes[i];
+            if len == 0 {
+                offsets[i] = 0;
+                continue;
+            }
+            intervals.clear();
+            for &(j, off_j, end_j) in placed_active.iter() {
+                if self.interferes(i, j) {
+                    intervals.push((off_j, end_j));
+                }
+            }
+            intervals.sort_unstable_by_key(|&(s, _)| s);
+            let mut candidate = 0u64;
+            for &(s, e) in intervals.iter() {
+                let cand_end = candidate
+                    .checked_add(len)
+                    .expect("workspace bytes overflow");
+                if cand_end <= s {
+                    break;
+                }
+                if candidate < e {
+                    candidate = aligned(e);
+                }
+            }
+            let end = candidate
+                .checked_add(len)
+                .expect("workspace bytes overflow");
+            offsets[i] = candidate;
+            arena = arena.max(end);
+            placed_active.push((i, candidate, end));
+        }
+        Placed {
+            offsets,
+            bytes: aligned(arena),
+        }
+    }
+
+    /// Place all buffers with pre-aligned `padded_bytes` using Deterministic
+    /// Multi-Order Greedy First-Fit (`LargestFirst`, `WeightedNeighborhoodFirst`,
+    /// `TopoFirst`, and `ReverseTopoFirst` — keeping the smallest aligned arena).
+    pub fn place_padded(&self, padded_bytes: &[u64]) -> Placed {
+        assert_eq!(
+            padded_bytes.len(),
+            self.len,
+            "a padded byte count for each buffer"
+        );
+        if self.len == 0 {
+            return Placed {
+                offsets: Vec::new(),
+                bytes: 0,
+            };
+        }
+
+        let mut order_largest: Vec<usize> = (0..self.len).collect();
+        order_largest.sort_unstable_by_key(|&i| {
+            (
+                std::cmp::Reverse(padded_bytes[i]),
+                std::cmp::Reverse(self.topo_span[i]),
+                i,
+            )
+        });
+
+        let mut order_topo: Vec<usize> = (0..self.len).collect();
+        order_topo.sort_unstable_by_key(|&i| {
+            (
+                self.min_producer[i],
+                std::cmp::Reverse(padded_bytes[i]),
+                std::cmp::Reverse(self.topo_span[i]),
+                i,
+            )
+        });
+
+        let mut order_rev_topo: Vec<usize> = (0..self.len).collect();
+        order_rev_topo.sort_unstable_by_key(|&i| {
+            (
+                std::cmp::Reverse(self.max_touch[i]),
+                std::cmp::Reverse(padded_bytes[i]),
+                std::cmp::Reverse(self.topo_span[i]),
+                i,
+            )
+        });
+
+        // Closed-neighborhood byte weight: `padded_bytes[i] + sum_{j interferes i} padded_bytes[j]`.
+        // Every member of a peak clique shares the clique's total weight, with
+        // ties broken by largest buffer first so peak bottlenecks pack cleanly.
+        let mut wdeg = padded_bytes.to_vec();
+        for a in 0..self.len {
+            let ba = padded_bytes[a];
+            if ba == 0 {
+                continue;
+            }
+            for b in (a + 1)..self.len {
+                let bb = padded_bytes[b];
+                if bb != 0 && self.interferes(a, b) {
+                    wdeg[a] = wdeg[a].saturating_add(bb);
+                    wdeg[b] = wdeg[b].saturating_add(ba);
+                }
+            }
+        }
+        let mut order_wdeg: Vec<usize> = (0..self.len).collect();
+        order_wdeg.sort_unstable_by_key(|&i| {
+            (
+                std::cmp::Reverse(wdeg[i]),
+                std::cmp::Reverse(padded_bytes[i]),
+                i,
+            )
+        });
+
+        let mut intervals = Vec::new();
+        let mut placed_active = Vec::with_capacity(self.len);
+        let mut best =
+            self.greedy_first_fit(&order_largest, padded_bytes, &mut intervals, &mut placed_active);
+        for order in [&order_wdeg, &order_topo, &order_rev_topo] {
+            let cand = self.greedy_first_fit(order, padded_bytes, &mut intervals, &mut placed_active);
+            if cand.bytes < best.bytes {
+                best = cand;
+            }
+        }
+        let placed = best;
+
+        #[cfg(debug_assertions)]
+        for a in 0..self.len {
+            if padded_bytes[a] == 0 {
+                continue;
+            }
+            let a_start = placed.offsets[a];
+            let a_end = a_start + padded_bytes[a];
+            debug_assert!(
+                a_end <= placed.bytes,
+                "invariant violated: POIG buffer {a} [{a_start}, {a_end}) exceeds arena {}",
+                placed.bytes
+            );
+            for b in (a + 1)..self.len {
+                if padded_bytes[b] == 0 {
+                    continue;
+                }
+                if self.interferes(a, b) {
+                    let b_start = placed.offsets[b];
+                    let b_end = b_start + padded_bytes[b];
+                    debug_assert!(
+                        a_end <= b_start || b_end <= a_start,
+                        "invariant violated: interfering POIG buffers {a} [{a_start}, {a_end}) and {b} [{b_start}, {b_end}) alias"
+                    );
+                }
+            }
+        }
+
+        placed
+    }
+
+    /// The aligned arena byte count that [`place_dag`] produces for buffers of
+    /// these lifetimes and `padded_bytes`.
+    pub fn arena_bytes(&self, padded_bytes: &[u64]) -> u64 {
+        self.place_padded(padded_bytes).bytes
+    }
+
+    /// Peak simultaneously live bytes over the topological sweep (every peak
+    /// set is a clique in the POIG interference graph, so no valid POIG
+    /// placement can go below this floor).
+    pub fn liveness_floor(&self, raw_bytes: &[u64]) -> u64 {
+        assert_eq!(raw_bytes.len(), self.len, "a byte count for each buffer");
+        liveness_floor_with_life(self.floor_steps, &self.floor_life, raw_bytes)
+    }
+}
+
+/// Place `buffers` over `topology` using the deterministic POIG Dual-Order
+/// Greedy First-Fit allocator: zero false WAR/WAW hazards across horizontal
+/// siblings and tight hole-backfilling reuse across strictly ordered stages.
+///
+/// Every non-zero buffer is rounded up to a [`BUFFER_ALIGNMENT`] multiple;
+/// zero-byte buffers are placed at offset `0` with `0` footprint (callers that
+/// require a minimum 1-byte padded footprint should pass `padded(bytes)` via
+/// [`CompiledDagPlacement::place_padded`]).
+pub fn place_dag(topology: &DagTopology, buffers: &[DagBuffer]) -> Placed {
+    let lives: Vec<DagBufferLife> = buffers.iter().map(|b| b.life.clone()).collect();
+    let padded_bytes: Vec<u64> = buffers
+        .iter()
+        .map(|b| if b.bytes == 0 { 0 } else { aligned(b.bytes) })
+        .collect();
+    let compiled = CompiledDagPlacement::of(topology, &lives);
+    compiled.place_padded(&padded_bytes)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -709,5 +1265,260 @@ mod tests {
                 Colour::End(Side::Bottom),
             ]
         );
+    }
+
+    #[test]
+    fn poig_diamond_siblings_never_alias_and_serial_reuses() {
+        // Diamond: 0 -> {1, 2, 3} -> 4 (e.g. norm -> Q/K/V -> merge).
+        let topo = DagTopology {
+            node_count: 5,
+            edges: vec![(0, 1), (0, 2), (0, 3), (1, 4), (2, 4), (3, 4)],
+            barriers: Vec::new(),
+        };
+        let buffers = vec![
+            // 0: node 0 scratch (4 KiB)
+            DagBuffer {
+                life: DagBufferLife { producers: vec![0], last_touches: vec![0] },
+                bytes: 4096,
+            },
+            // 1: node 0 result -> read by 1, 2, 3 (2 KiB)
+            DagBuffer {
+                life: DagBufferLife { producers: vec![0], last_touches: vec![0, 1, 2, 3] },
+                bytes: 2048,
+            },
+            // 2, 3, 4: sibling scratch for 1, 2, 3 (each 1 KiB)
+            DagBuffer {
+                life: DagBufferLife { producers: vec![1], last_touches: vec![1] },
+                bytes: 1024,
+            },
+            DagBuffer {
+                life: DagBufferLife { producers: vec![2], last_touches: vec![2] },
+                bytes: 1024,
+            },
+            DagBuffer {
+                life: DagBufferLife { producers: vec![3], last_touches: vec![3] },
+                bytes: 1024,
+            },
+            // 5, 6, 7: sibling results 1, 2, 3 -> read by 4 (each 1 KiB)
+            DagBuffer {
+                life: DagBufferLife { producers: vec![1], last_touches: vec![1, 4] },
+                bytes: 1024,
+            },
+            DagBuffer {
+                life: DagBufferLife { producers: vec![2], last_touches: vec![2, 4] },
+                bytes: 1024,
+            },
+            DagBuffer {
+                life: DagBufferLife { producers: vec![3], last_touches: vec![3, 4] },
+                bytes: 1024,
+            },
+            // 8: node 4 scratch (4 KiB) — strictly after 0, 1, 2, 3 scratch & node 0 result!
+            DagBuffer {
+                life: DagBufferLife { producers: vec![4], last_touches: vec![4] },
+                bytes: 4096,
+            },
+        ];
+
+        let lives: Vec<DagBufferLife> = buffers.iter().map(|b| b.life.clone()).collect();
+        let compiled = CompiledDagPlacement::of(&topo, &lives);
+        // Siblings 1, 2, 3 interfere pairwise.
+        assert!(compiled.interferes(2, 3));
+        assert!(compiled.interferes(2, 4));
+        assert!(compiled.interferes(3, 4));
+        assert!(compiled.interferes(5, 6));
+        assert!(compiled.interferes(5, 7));
+        assert!(compiled.interferes(6, 7));
+        // Node 4 scratch strictly follows node 0 scratch, node 0 result, and sibling scratches.
+        assert!(compiled.strictly_precedes(0, 8));
+        assert!(compiled.strictly_precedes(1, 8));
+        assert!(compiled.strictly_precedes(2, 8));
+        assert!(compiled.strictly_precedes(3, 8));
+        assert!(compiled.strictly_precedes(4, 8));
+
+        let placed = place_dag(&topo, &buffers);
+        let padded_bytes: Vec<u64> = buffers.iter().map(|b| aligned(b.bytes)).collect();
+        assert_eq!(compiled.arena_bytes(&padded_bytes), placed.bytes);
+        let raw_bytes: Vec<u64> = buffers.iter().map(|b| b.bytes).collect();
+        assert!(compiled.liveness_floor(&raw_bytes) <= placed.bytes);
+        // Peak simultaneous live bytes: during siblings {1,2,3}, node 0 result (2K) + 3*scratch (3K) + 3*result (3K) = 8K.
+        // Multi-order POIG hits the exact 8 KiB liveness floor (down from 16 KiB raw sum).
+        assert_eq!(placed.bytes, 8192);
+    }
+
+    #[test]
+    fn poig_barriers_order_segments_and_enable_reuse() {
+        let topo = DagTopology {
+            node_count: 2,
+            edges: Vec::new(),
+            barriers: vec![1],
+        };
+        let buffers = vec![
+            DagBuffer {
+                life: DagBufferLife { producers: vec![0], last_touches: vec![0] },
+                bytes: 2048,
+            },
+            DagBuffer {
+                life: DagBufferLife { producers: vec![1], last_touches: vec![1] },
+                bytes: 2048,
+            },
+        ];
+        let placed = place_dag(&topo, &buffers);
+        assert_eq!(placed.offsets, vec![0, 0]);
+        assert_eq!(placed.bytes, 2048);
+    }
+
+    #[test]
+    fn poig_non_topological_edges_handled_by_kahn() {
+        // Reversed numbering: 2 -> 1 -> 0.
+        let topo = DagTopology {
+            node_count: 3,
+            edges: vec![(2, 1), (1, 0)],
+            barriers: Vec::new(),
+        };
+        let reach = ReachBitset::of(&topo);
+        assert!(reach.reaches(2, 1));
+        assert!(reach.reaches(2, 0));
+        assert!(reach.reaches(1, 0));
+        assert!(!reach.reaches(0, 2));
+        let buffers = vec![
+            DagBuffer {
+                life: DagBufferLife { producers: vec![2], last_touches: vec![2] },
+                bytes: 1024,
+            },
+            DagBuffer {
+                life: DagBufferLife { producers: vec![1], last_touches: vec![1] },
+                bytes: 1024,
+            },
+            DagBuffer {
+                life: DagBufferLife { producers: vec![0], last_touches: vec![0] },
+                bytes: 1024,
+            },
+        ];
+        let placed = place_dag(&topo, &buffers);
+        assert_eq!(placed.offsets, vec![0, 0, 0]);
+        assert_eq!(placed.bytes, 1024);
+    }
+
+    #[test]
+    fn poig_packs_512_nodes_1024_buffers_cleanly_and_fast() {
+        // 64 transformer-like layers x 8 nodes = 512 nodes, 1024 buffers (result + scratch per node).
+        const LAYERS: usize = 64;
+        const NODES_PER_LAYER: usize = 8;
+        let node_count = LAYERS * NODES_PER_LAYER;
+        let mut edges = Vec::new();
+        let mut lives = Vec::with_capacity(node_count * 2);
+        let mut padded_bytes = Vec::with_capacity(node_count * 2);
+
+        for layer in 0..LAYERS {
+            let base = layer * NODES_PER_LAYER;
+            // 0: norm -> {1: Q, 2: K, 3: V} -> 4: attn -> {5: gate, 6: up} -> 7: down
+            if layer > 0 {
+                edges.push((base - 1, base));
+            }
+            edges.push((base, base + 1));
+            edges.push((base, base + 2));
+            edges.push((base, base + 3));
+            edges.push((base + 1, base + 4));
+            edges.push((base + 2, base + 4));
+            edges.push((base + 3, base + 4));
+            edges.push((base + 4, base + 5));
+            edges.push((base + 4, base + 6));
+            edges.push((base + 5, base + 7));
+            edges.push((base + 6, base + 7));
+
+            // Residual skip from previous layer down to attn and down.
+            let consumers: [Vec<usize>; NODES_PER_LAYER] = [
+                vec![base, base + 1, base + 2, base + 3],
+                vec![base + 1, base + 4],
+                vec![base + 2, base + 4],
+                vec![base + 3, base + 4],
+                vec![base + 4, base + 5, base + 6],
+                vec![base + 5, base + 7],
+                vec![base + 6, base + 7],
+                if layer + 1 < LAYERS {
+                    vec![base + 7, base + NODES_PER_LAYER]
+                } else {
+                    vec![base + 7]
+                },
+            ];
+            let res_sizes: [u64; NODES_PER_LAYER] = [
+                8192, 8192, 2048, 2048, 8192, 28672, 28672, 8192,
+            ];
+            let scr_sizes: [u64; NODES_PER_LAYER] = [
+                1024, 4096, 2048, 2048, 65536, 4096, 4096, 4096,
+            ];
+            for local in 0..NODES_PER_LAYER {
+                let u = base + local;
+                lives.push(DagBufferLife {
+                    producers: vec![u],
+                    last_touches: consumers[local].clone(),
+                });
+                padded_bytes.push(padded(res_sizes[local]));
+                lives.push(DagBufferLife {
+                    producers: vec![u],
+                    last_touches: vec![u],
+                });
+                padded_bytes.push(padded(scr_sizes[local]));
+            }
+        }
+        assert_eq!(node_count, 512);
+        assert_eq!(lives.len(), 1024);
+
+        let topo = DagTopology {
+            node_count,
+            edges,
+            barriers: Vec::new(),
+        };
+        let t0 = std::time::Instant::now();
+        let compiled = CompiledDagPlacement::of(&topo, &lives);
+        let placed = compiled.place_padded(&padded_bytes);
+        let elapsed = t0.elapsed();
+
+        let floor = compiled.liveness_floor(&padded_bytes);
+        assert!(placed.bytes >= floor, "arena {} < floor {}", placed.bytes, floor);
+        // Arena should stay well within 1.25x of peak layer liveness (never bloating across 64 layers!).
+        assert!(
+            placed.bytes <= 256 * 1024,
+            "64-layer arena bloated to {} B (floor {} B)",
+            placed.bytes,
+            floor
+        );
+        // Even in debug mode, 512 nodes / 1024 buffers should finish well under 500 ms (and < 1 ms in release).
+        assert!(
+            elapsed < std::time::Duration::from_millis(500),
+            "POIG pack took {:?} for V=512, B=1024",
+            elapsed
+        );
+    }
+
+    #[test]
+    fn liveness_floor_uses_topological_order_for_non_topo_chain() {
+        // Non-topological chain 0 -> 2 -> 1 -> 3:
+        // topo ranks are 0:0, 2:1, 1:2, 3:3.
+        // Buffer A (0 -> 2) has topo span [0, 1]; Buffer B (1 -> 3) has topo span [2, 3].
+        // They are disjoint in topological order, so liveness_floor must be 256 B (not 512 B).
+        let topo = DagTopology {
+            node_count: 4,
+            edges: vec![(0, 2), (2, 1), (1, 3)],
+            barriers: Vec::new(),
+        };
+        let lives = vec![
+            DagBufferLife {
+                producers: vec![0],
+                last_touches: vec![2],
+            },
+            DagBufferLife {
+                producers: vec![1],
+                last_touches: vec![3],
+            },
+        ];
+        let compiled = CompiledDagPlacement::of(&topo, &lives);
+        let floor = compiled.liveness_floor(&[256, 256]);
+        assert_eq!(
+            floor, 256,
+            "non-topological chain 0->2->1->3 must report 256 B liveness floor, got {floor}"
+        );
+        let placed = compiled.place_padded(&[256, 256]);
+        assert_eq!(placed.bytes, 256);
     }
 }

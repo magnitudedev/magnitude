@@ -33,7 +33,7 @@ use thiserror::Error;
 
 /// Payload threshold separating low-latency mapped/graph decode collectives
 /// from high-bandwidth async DMA prefill collectives.
-pub const LOW_LATENCY_THRESHOLD_BYTES: usize = 128 * 1024;
+pub const DEFAULT_LOW_LATENCY_THRESHOLD_BYTES: usize = 128 * 1024;
 
 /// Cache-line stride (bytes) for per-rank epoch words (prevents false sharing).
 const EPOCH_WORD_STRIDE: usize = 64;
@@ -213,7 +213,7 @@ pub struct CudaCollectiveConfig {
     /// reduction order.
     pub ordinals: Vec<u32>,
     /// Maximum low-latency decode payload per collective in bytes (default 128 KB).
-    pub max_decode_bytes: usize,
+    pub max_low_latency_bytes: usize,
     /// Number of pipelined ring slots (default 4).
     pub ring_slots: usize,
     /// Initial epoch word value (default 0; set near `u32::MAX` to test rollover).
@@ -234,7 +234,7 @@ impl CudaCollectiveConfig {
     pub fn new(ordinals: Vec<u32>) -> Self {
         Self {
             ordinals,
-            max_decode_bytes: LOW_LATENCY_THRESHOLD_BYTES,
+            max_low_latency_bytes: DEFAULT_LOW_LATENCY_THRESHOLD_BYTES,
             ring_slots: DEFAULT_RING_SLOTS,
             initial_epoch: 0,
             force_sync_mode: None,
@@ -811,7 +811,7 @@ impl CollectiveGroup {
 
     /// Build a reusable low-latency decode graph capturing `steps_per_graph`
     /// `AllReduce(SUM)` steps per launch. For `Local`, emits zero graph nodes.
-    pub fn build_decode_graph(
+    pub fn build_low_latency_graph(
         &self,
         dtype: CollectiveDType,
         count: usize,
@@ -829,26 +829,26 @@ impl CollectiveGroup {
                 Ok(CollectiveGraph::Local)
             }
             Self::Cuda(g) => g
-                .build_decode_graph(dtype, count, device_ptrs, steps_per_graph)
+                .build_low_latency_graph(dtype, count, device_ptrs, steps_per_graph)
                 .map(|graph| CollectiveGraph::Cuda(Box::new(graph))),
             Self::HostStagedCrossBackend(g) => g
-                .build_decode_graph(dtype, count, device_ptrs, steps_per_graph)
+                .build_low_latency_graph(dtype, count, device_ptrs, steps_per_graph)
                 .map(|graph| CollectiveGraph::HostStaged(Box::new(graph))),
         }
     }
 
     /// Launch one replay of `graph` on the next ring slot.
-    pub fn launch_decode_graph(
+    pub fn launch_low_latency_graph(
         &mut self,
         graph: &CollectiveGraph,
     ) -> Result<FlightTicket, CollectiveError> {
         match (self, graph) {
             (Self::Local, CollectiveGraph::Local) => Ok(FlightTicket::Local),
             (Self::Cuda(g), CollectiveGraph::Cuda(cg)) => {
-                g.launch_decode_graph(cg).map(FlightTicket::Cuda)
+                g.launch_low_latency_graph(cg).map(FlightTicket::Cuda)
             }
             (Self::HostStagedCrossBackend(g), CollectiveGraph::HostStaged(hg)) => {
-                g.launch_decode_graph(hg).map(FlightTicket::HostStaged)
+                g.launch_low_latency_graph(hg).map(FlightTicket::HostStaged)
             }
             _ => Err(CollectiveError::GraphMismatch),
         }
@@ -1675,7 +1675,7 @@ impl PrefillStaging {
             )));
         }
         let peer_count = ranks - 1;
-        let min_bytes = bytes.max(LOW_LATENCY_THRESHOLD_BYTES * 2);
+        let min_bytes = bytes.max(DEFAULT_LOW_LATENCY_THRESHOLD_BYTES * 2);
         let cap = checked_align_up(min_bytes, 4096).ok_or_else(|| {
             CollectiveError::InvalidShape(format!(
                 "PrefillStaging capacity {min_bytes} overflows 4096-byte alignment"
@@ -2210,7 +2210,7 @@ pub struct CudaCollectiveGroup {
     wire_precision: CollectiveWirePrecision,
     ring: CollectiveRing,
     slot_stride_bytes: usize,
-    max_decode_bytes: usize,
+    max_low_latency_bytes: usize,
     /// Portable mapped decode staging (retained on Drop if any stream sub-slot
     /// is quarantined):
     /// `[slot][sub][rank]` -> offset `(slot * 2 + sub) * P * slot_stride_bytes + rank * slot_stride_bytes`.
@@ -2670,8 +2670,8 @@ where
 /// `launched_ranks..ranks` across all ping-pong sub-slots used by a freshly
 /// drained ring `slot` (`steps_per_graph` steps starting at `start_epoch`).
 ///
-/// Safe by construction for `launch_decode_graph`:
-/// - `launch_decode_graph` drains `slot` via `drain_next_slot_if_busy()` before
+/// Safe by construction for `launch_low_latency_graph`:
+/// - `launch_low_latency_graph` drains `slot` via `drain_next_slot_if_busy()` before
 ///   launching, so no prior flight is using `slot`.
 /// - Only ranks `launched_ranks..ranks` (which were never launched) have their
 ///   flag words written from host memory, so there is zero race with any GPU
@@ -2708,7 +2708,7 @@ unsafe fn release_unlaunched_graph_epoch_flags(
 /// events across `0..ranks`. If a partial launch occurs (`0 < launched < ranks`),
 /// invoke `release_unlaunched(launched)` BEFORE draining `0..launched` so
 /// already-launched graphs unblock and finish cleanly before returning `Err`.
-fn launch_decode_graph_ranks_with_cleanup<FLaunch, FRecord, FRelease, FDrain>(
+fn launch_low_latency_graph_ranks_with_cleanup<FLaunch, FRecord, FRelease, FDrain>(
     ranks: usize,
     mut launch_rank: FLaunch,
     mut record_done: FRecord,
@@ -3181,7 +3181,7 @@ impl CudaCollectiveGroup {
             config.ring_slots,
             config.initial_epoch,
         )?;
-        let slot_stride_bytes = align_up(config.max_decode_bytes.max(64), 64);
+        let slot_stride_bytes = align_up(config.max_low_latency_bytes.max(64), 64);
 
         let mut contexts = Vec::with_capacity(ranks);
         let mut streams = Vec::with_capacity(ranks);
@@ -3358,7 +3358,7 @@ impl CudaCollectiveGroup {
             wire_precision: config.wire_precision,
             ring,
             slot_stride_bytes,
-            max_decode_bytes: config.max_decode_bytes,
+            max_low_latency_bytes: config.max_low_latency_bytes,
             decode_stage: Some(decode_stage),
             decode_stage_dev_ptrs,
             epoch_flags: Some(epoch_flags),
@@ -3560,7 +3560,7 @@ impl CudaCollectiveGroup {
             return Ok(flight);
         }
 
-        let res = if payload_bytes <= self.max_decode_bytes {
+        let res = if payload_bytes <= self.max_low_latency_bytes {
             self.submit_decode_direct(flight, dtype, count_u32, payload_bytes, device_ptrs)
         } else {
             self.submit_prefill_dma(flight, dtype, count_u32, payload_bytes, device_ptrs)
@@ -4396,7 +4396,7 @@ impl CudaCollectiveGroup {
             return Ok(StreamCollectiveTicket::Cuda { epoch, sub });
         }
 
-        if payload_bytes <= self.max_decode_bytes {
+        if payload_bytes <= self.max_low_latency_bytes {
             let slot = self.stream_slot;
 
             if self.uses_batch_mem_op() {
@@ -4530,7 +4530,7 @@ impl CudaCollectiveGroup {
 
     /// Build a reusable CUDA Graph capturing `steps_per_graph` low-latency
     /// `AllReduce(SUM)` steps across all `P` ranks and all ring slots.
-    pub fn build_decode_graph(
+    pub fn build_low_latency_graph(
         &self,
         dtype: CollectiveDType,
         count: usize,
@@ -4551,10 +4551,10 @@ impl CudaCollectiveGroup {
         let payload_bytes = dtype
             .payload_bytes(count)
             .ok_or(CollectiveError::CountOverflow { count })?;
-        if payload_bytes > self.max_decode_bytes {
+        if payload_bytes > self.max_low_latency_bytes {
             return Err(CollectiveError::DecodePayloadTooLarge {
                 bytes: payload_bytes,
-                max: self.max_decode_bytes,
+                max: self.max_low_latency_bytes,
             });
         }
 
@@ -4717,7 +4717,7 @@ impl CudaCollectiveGroup {
 
     /// Launch one replay of `graph` on the next ring slot, updating `BatchMemOp`
     /// epoch parameters in place via `cuGraphExecBatchMemOpNodeSetParams`.
-    pub fn launch_decode_graph(
+    pub fn launch_low_latency_graph(
         &mut self,
         graph: &CudaCollectiveGraph,
     ) -> Result<CommittedFlight, CollectiveError> {
@@ -4754,7 +4754,7 @@ impl CudaCollectiveGroup {
                     graph.execs[slot][rank].set_batch_mem_op_node(node, &ops)?;
                 }
             }
-            launch_decode_graph_ranks_with_cleanup(
+            launch_low_latency_graph_ranks_with_cleanup(
                 ranks,
                 |rank| {
                     graph.execs[slot][rank].launch(&self.streams[rank])?;
@@ -6992,11 +6992,11 @@ mod tests {
         group.drain(ticket).unwrap();
 
         let graph = group
-            .build_decode_graph(CollectiveDType::Bf16, 5120, &[0x1000], 64)
+            .build_low_latency_graph(CollectiveDType::Bf16, 5120, &[0x1000], 64)
             .unwrap();
         assert_eq!(graph.nodes_per_rank(), 0);
         assert_eq!(graph.steps_per_graph(), 0);
-        let g_ticket = group.launch_decode_graph(&graph).unwrap();
+        let g_ticket = group.launch_low_latency_graph(&graph).unwrap();
         assert_eq!(g_ticket, FlightTicket::Local);
         group.drain(g_ticket).unwrap();
 
@@ -7311,7 +7311,7 @@ mod tests {
     #[test]
     fn captured_decode_partial_launch_releases_only_unlaunched_rank_waits_before_drain() {
         // Hold 3 regression test:
-        // When launch_decode_graph launches rank 0 (and optionally rank 1) and
+        // When launch_low_latency_graph launches rank 0 (and optionally rank 1) and
         // fails on the next rank, it MUST release ONLY the unlaunched ranks'
         // epoch_flags across every used ping-pong sub-slot BEFORE draining the
         // already-launched ranks.
@@ -7334,7 +7334,7 @@ mod tests {
         let steps_per_graph = 5u32;
         reset_slab(host_ptr, 0xDEAD);
         let mut drained = Vec::new();
-        let err = launch_decode_graph_ranks_with_cleanup(
+        let err = launch_low_latency_graph_ranks_with_cleanup(
             ranks,
             |rank| {
                 if rank == 1 {
@@ -7395,7 +7395,7 @@ mod tests {
         reset_slab(host_ptr, 0xCAFE);
         let mut release_called = false;
         let mut drain_called = false;
-        let err = launch_decode_graph_ranks_with_cleanup(
+        let err = launch_low_latency_graph_ranks_with_cleanup(
             ranks,
             |_rank| Err(CollectiveError::Backend("rank 0 launch failed".into())),
             |_rank| Ok(()),
@@ -7411,7 +7411,7 @@ mod tests {
         // release MUST NOT run (all ranks signal on GPU), all 3 ranks drain.
         let mut release_called = false;
         let mut drained = Vec::new();
-        let err = launch_decode_graph_ranks_with_cleanup(
+        let err = launch_low_latency_graph_ranks_with_cleanup(
             ranks,
             |_rank| Ok(()),
             |rank| {
@@ -9651,7 +9651,7 @@ mod tests {
         for is_p2p in [false, true] {
             for ranks in [3usize, 4usize] {
             let elems = 4usize;
-            let payload_bytes = 256 * 1024; // > LOW_LATENCY_THRESHOLD_BYTES (prefill path)
+            let payload_bytes = 256 * 1024; // > DEFAULT_LOW_LATENCY_THRESHOLD_BYTES (prefill path)
             let mut sim = SimState::new(ranks, elems);
             let initial_tables = sim.sub_ptr_tables.clone();
 

@@ -413,6 +413,17 @@ struct Placed {
     paths: Vec<AccessPathId>,
 }
 
+/// Policy for submitting large multi-kernel step graphs on an executor.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum GraphReplayPolicy {
+    /// Replay captured graphs across all batch sizes (default).
+    #[default]
+    AlwaysGraphed,
+    /// Prefer direct stream-ordered launches for large compute-bound bulk
+    /// steps while keeping small latency-sensitive steps graphed.
+    DirectBulkLaunch,
+}
+
 /// One backend's handle on a physical device.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Executor {
@@ -425,9 +436,8 @@ pub struct Executor {
     driver: String,
     limits: Limits,
     tensor_operations: bool,
-    /// Whether large compute-heavy prefill runs should bypass CUDA graph
-    /// replay and execute as direct stream launches (`sm_121` / GB10).
-    prefers_direct_prefill: bool,
+    /// Policy for submitting large multi-kernel step graphs on this executor.
+    graph_replay_policy: GraphReplayPolicy,
     /// Whether this executor exposes a distinct side queue for async transfers
     /// / fill DMA beside compute (CUDA: always true; Vulkan: true when
     /// `DeviceInfo::side_family.is_some()`; Metal / CPU: false).
@@ -489,11 +499,9 @@ impl Executor {
     pub fn forms_tensor_operations(&self) -> bool {
         self.tensor_operations
     }
-    /// Whether large compute-heavy prefill runs bypass CUDA graph replay and
-    /// execute as direct stream launches (`sm_121` / GB10). Always false on
-    /// other devices and backends.
-    pub fn prefers_direct_prefill(&self) -> bool {
-        self.prefers_direct_prefill
+    /// Policy for submitting large multi-kernel step graphs on this executor.
+    pub fn graph_replay_policy(&self) -> GraphReplayPolicy {
+        self.graph_replay_policy
     }
     /// Whether this executor exposes a distinct side queue for async transfers
     /// / fill DMA beside compute (CUDA: always true; Vulkan: true iff
@@ -1073,7 +1081,7 @@ impl Builder {
             driver: executor.driver,
             limits: executor.limits,
             tensor_operations: executor.tensor_operations,
-            prefers_direct_prefill: executor.prefers_direct_prefill,
+            graph_replay_policy: executor.graph_replay_policy,
             has_side_queue: executor.has_side_queue,
             wddm: executor.wddm,
             properties: executor.properties,
@@ -1131,8 +1139,8 @@ pub(crate) struct ExecutorReport {
     pub(crate) limits: Limits,
     /// Metal tensor operations; false for every other backend.
     pub(crate) tensor_operations: bool,
-    /// Bypass CUDA graph replay for large prefill runs (`sm_121` / GB10).
-    pub(crate) prefers_direct_prefill: bool,
+    /// Policy for submitting large multi-kernel step graphs on this executor.
+    pub(crate) graph_replay_policy: GraphReplayPolicy,
     /// Distinct side queue for async transfers / fill DMA beside compute.
     pub(crate) has_side_queue: bool,
     /// Windows WDDM display driver model (`CudaReport::luid.is_some()` on CUDA
