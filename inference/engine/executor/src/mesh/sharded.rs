@@ -116,15 +116,23 @@ pub const fn sharded_mesh_unsupported_output_form_for(output: &OutputForm) -> Op
 }
 
 /// Returns `Some(label)` when `definition` contains a decoder residual,
-/// sublayer, output form, or attention feature not yet supported by
+/// sublayer, output form, attention, or draft feature not yet supported by
 /// [`ShardedMeshExecutor`], so multi-device assessment, planning, preview,
 /// search, and execution all collapse cleanly to `P = 1`.
 pub fn sharded_mesh_unsupported_feature(definition: &ModelDefinition) -> Option<&'static str> {
     use magnitude_family_contracts::{
-        HistoryReads, HistoryRows, IndexerKeys, RowProducer, Selection,
+        HistoryReads, HistoryRows, IndexerKeys, RowProducer, Selection, TapPoint,
     };
     if definition.decoder.entry.per_layer.is_some() {
         return Some("PerLayerEmbedding");
+    }
+    if matches!(definition.decoder.residual, ResidualForm::HyperConnections(_))
+        && definition
+            .draft
+            .as_ref()
+            .is_some_and(|draft| draft.taps.iter().any(|t| matches!(t, TapPoint::Sublayer(_))))
+    {
+        return Some("MultiStreamSublayerDraftTaps");
     }
     for block in &definition.decoder.blocks {
         for sublayer in &block.sublayers {
@@ -28423,6 +28431,59 @@ mod tests {
             sharded_mesh_unsupported_feature(&reused),
             Some("PickedPooledAttention")
         );
+    }
+
+    #[test]
+    fn sharded_mesh_unsupported_feature_gates_multistream_sublayer_draft_taps() {
+        use crate::planning::fixtures::{
+            qwen4exp_fixture_definition, separate_draft_fixture, sinkhorn_fixture_definition_of,
+        };
+        use magnitude_family_contracts::{ExitSite, SinkhornInput, SublayerIndex, TapPoint};
+
+        let (single_stream_base, _) = separate_draft_fixture(false);
+        let exit_only_draft = single_stream_base
+            .draft
+            .clone()
+            .expect("separate_draft_fixture includes draft");
+        let mut sublayer_draft = exit_only_draft.clone();
+        sublayer_draft.taps = vec![
+            TapPoint::Sublayer(SublayerIndex {
+                block: 0,
+                sublayer: 0,
+            }),
+            TapPoint::Exit,
+        ];
+
+        // Multi-stream LowRankGated (Qwen4): plain and Exit-only draft remain eligible;
+        // sublayer-tap draft (DFlash2) collapses to P = 1.
+        let mut qwen = qwen4exp_fixture_definition();
+        assert_eq!(sharded_mesh_unsupported_feature(&qwen), None);
+
+        qwen.draft = Some(exit_only_draft.clone());
+        assert_eq!(sharded_mesh_unsupported_feature(&qwen), None);
+
+        qwen.draft = Some(sublayer_draft.clone());
+        assert_eq!(
+            sharded_mesh_unsupported_feature(&qwen),
+            Some("MultiStreamSublayerDraftTaps")
+        );
+
+        // Multi-stream Sinkhorn: Exit-only draft remains eligible; sublayer-tap draft collapses to P = 1.
+        let mut sinkhorn =
+            sinkhorn_fixture_definition_of(1, SinkhornInput::OwnSite, ExitSite::Mean);
+        sinkhorn.draft = Some(exit_only_draft);
+        assert_eq!(sharded_mesh_unsupported_feature(&sinkhorn), None);
+
+        sinkhorn.draft = Some(sublayer_draft.clone());
+        assert_eq!(
+            sharded_mesh_unsupported_feature(&sinkhorn),
+            Some("MultiStreamSublayerDraftTaps")
+        );
+
+        // Single-stream decoder with sublayer-tap draft remains eligible for P >= 2.
+        let mut single = single_stream_base;
+        single.draft = Some(sublayer_draft);
+        assert_eq!(sharded_mesh_unsupported_feature(&single), None);
     }
 
     #[test]
