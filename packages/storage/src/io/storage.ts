@@ -3,6 +3,7 @@ import * as Path from "@effect/platform/Path";
 import { SystemError, type PlatformError } from "@effect/platform/Error";
 import { randomUUID } from "node:crypto";
 import { Effect, Schema, SynchronizedRef } from "effect";
+import { rotateJsonLinesIfFull } from "./jsonl-rotation";
 
 // =============================================================================
 // Error types
@@ -533,7 +534,12 @@ export function makeStorageIo(): Effect.Effect<
           if (entries.length === 0) return;
           yield* ensureParentDir(filePath);
           const encoded = yield* encodeJsonLines(filePath, entries);
-          yield* fs.writeFileString(filePath, encoded.join("\n") + "\n", {
+          const content = encoded.join("\n") + "\n";
+          yield* rotateJsonLinesIfFull(
+            filePath,
+            new TextEncoder().encode(content).byteLength
+          ).pipe(Effect.provideService(FileSystem.FileSystem, fs));
+          yield* fs.writeFileString(filePath, content, {
             flag: "a",
           });
         }),
@@ -567,4 +573,4 @@ export function makeStorageIo(): Effect.Effect<
         }),
     };
   });
-}
+                                       }
