@@ -1,5 +1,7 @@
 #include "parsers.h"
 
+#include "unicode.h"
+
 #include <algorithm>
 #include <cstddef>
 #include <cstdio>
@@ -199,21 +201,41 @@ void foreach_parameter(const json & function, const std::function<void(const com
     }
 }
 
+static std::vector<uint32_t> utf8_codepoints(const std::string & s) {
+    std::vector<uint32_t> out;
+    size_t pos = 0;
+    while (pos < s.size()) {
+        auto parsed = common_parse_utf8_codepoint(s, pos);
+        if (parsed.status == utf8_parse_result::SUCCESS) {
+            out.push_back(parsed.codepoint);
+            pos += parsed.bytes_consumed;
+        } else {
+            out.push_back(static_cast<unsigned char>(s[pos]));
+            pos += 1;
+        }
+    }
+    return out;
+}
+
 // The rules are the product of a prefix check for `open` and a scanner for
-// `close`.
+// `close`. Both markers are decoded as Unicode codepoints so multi-byte
+// delimiters (e.g. DeepSeek's `<｜DSML｜...>`) match GBNF character classes.
 void unopened_text_grammar(const common_grammar_builder & builder,
                            const std::string &            name,
                            const std::string &            open,
                            const std::string &            close,
                            bool                           including) {
-    std::set<char> letters(close.begin(), close.end());
-    letters.insert(open.begin(), open.end());
+    const std::vector<uint32_t> open_cps  = utf8_codepoints(open);
+    const std::vector<uint32_t> close_cps = utf8_codepoints(close);
+    std::set<uint32_t> letters(close_cps.begin(), close_cps.end());
+    letters.insert(open_cps.begin(), open_cps.end());
     // Progress through `open` (-1 once it can no longer match), and through `close`.
     using state = std::pair<int, size_t>;
-    const auto advance_close = [&](size_t matched, char c) {
-        const std::string text = close.substr(0, matched) + c;
-        for (size_t length = std::min(text.size(), close.size()); length > 0; length--) {
-            if (text.compare(text.size() - length, length, close, 0, length) == 0) {
+    const auto advance_close = [&](size_t matched, uint32_t c) {
+        std::vector<uint32_t> text(close_cps.begin(), close_cps.begin() + static_cast<std::ptrdiff_t>(matched));
+        text.push_back(c);
+        for (size_t length = std::min(text.size(), close_cps.size()); length > 0; length--) {
+            if (std::equal(text.end() - static_cast<std::ptrdiff_t>(length), text.end(), close_cps.begin())) {
                 return length;
             }
         }
@@ -231,11 +253,17 @@ void unopened_text_grammar(const common_grammar_builder & builder,
         pending.push_back(s);
         return rule;
     };
-    const auto char_class = [](const std::set<char> & chars, bool negated) {
+    const auto char_class = [](const std::set<uint32_t> & chars, bool negated) {
         std::string out = negated ? "[^" : "[";
-        for (char c : chars) {
-            char escaped[5];
-            std::snprintf(escaped, sizeof(escaped), "\\x%02X", (unsigned char) c);
+        for (uint32_t c : chars) {
+            char escaped[12];
+            if (c <= 0xFF) {
+                std::snprintf(escaped, sizeof(escaped), "\\x%02X", c);
+            } else if (c <= 0xFFFF) {
+                std::snprintf(escaped, sizeof(escaped), "\\u%04X", c);
+            } else {
+                std::snprintf(escaped, sizeof(escaped), "\\U%08X", c);
+            }
             out += escaped;
         }
         return out + "]";
@@ -247,16 +275,16 @@ void unopened_text_grammar(const common_grammar_builder & builder,
         if (!including) {
             alternatives.push_back("");
         }
-        for (char c : letters) {
+        for (uint32_t c : letters) {
             int next_open = -1;
-            if (opened >= 0 && c == open[opened]) {
-                if ((size_t) opened + 1 == open.size()) {
+            if (opened >= 0 && (size_t) opened < open_cps.size() && c == open_cps[opened]) {
+                if ((size_t) opened + 1 == open_cps.size()) {
                     continue;  // the text begins with the opener
                 }
                 next_open = opened + 1;
             }
             const auto next_close = advance_close(closed, c);
-            if (next_close < close.size()) {
+            if (next_close < close_cps.size()) {
                 alternatives.push_back(char_class({ c }, false) + " " + name_of({ next_open, next_close }));
             } else if (including) {
                 alternatives.push_back(char_class({ c }, false));

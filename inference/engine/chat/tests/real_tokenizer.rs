@@ -722,3 +722,148 @@ fn glm53_disables_thinking_by_closing_open_think_block() {
         serde_json::json!({"city": "Paris"})
     );
 }
+
+/// Regression test for #512: GLM-5.3-Flash with Hermes's 3-tool deferred
+/// bridge (`tool_search`, `tool_describe`, `tool_call` with a recursive
+/// `"arguments": {"type": "object"}` parameter) must certify with zero
+/// character-level lexemes and bind over GLM-5.3-Flash's real 154,880-token
+/// vocabulary without hitting llguidance's 50,000-item mask limit.
+#[test]
+fn glm53_hermes_deferred_tools_bind_without_character_lexemes() {
+    let (tokenizer, templates, reference) = glm53();
+    let tokenizer = Arc::new(tokenizer);
+
+    let hermes_tools = vec![
+        serde_json::json!({
+            "type": "function",
+            "function": {
+                "name": "tool_search",
+                "description": "Search available deferred tools by keyword or capability.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "query": {"type": "string", "description": "Search query"},
+                        "limit": {"type": "integer", "description": "Max results"}
+                    },
+                    "required": ["query"]
+                }
+            }
+        }),
+        serde_json::json!({
+            "type": "function",
+            "function": {
+                "name": "tool_describe",
+                "description": "Fetch the full parameter schema for a deferred tool.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "name": {"type": "string", "description": "Tool name"}
+                    },
+                    "required": ["name"]
+                }
+            }
+        }),
+        serde_json::json!({
+            "type": "function",
+            "function": {
+                "name": "tool_call",
+                "description": "Invoke a deferred tool by name with a JSON arguments object.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "name": {"type": "string", "description": "Tool name"},
+                        "arguments": {"type": "object", "description": "Arguments object"}
+                    },
+                    "required": ["name", "arguments"]
+                }
+            }
+        }),
+    ];
+
+    let mut request = ChatRequest::new(
+        vec![serde_json::json!({"role": "user", "content": "Say OK or invoke a deferred tool."})],
+        reference.now,
+    );
+    request.tools = hermes_tools;
+    request.parallel_tool_calls = true;
+
+    let prepared = PreparedChat::prepare(
+        &templates,
+        &tokenizer,
+        &request,
+        &TemplateSelection::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        prepared.constraint().unwrap().report.character_lexemes,
+        0,
+        "GLM-5.3-Flash recursive tool grammar degraded to character lexemes"
+    );
+
+    let plan = prepared.input().constraint.clone().unwrap();
+    let mut vocabulary = Vocabulary::new(
+        tokenizer.clone(),
+        tokenizer.vocabulary(),
+        CacheLimits {
+            entries: 0,
+            bytes: 0,
+        },
+    )
+    .unwrap();
+    // Binding over GLM-5.3-Flash's full 154,880-token vocabulary computes the
+    // initial token mask; previously this failed with `Too many items (limit 50000; mask)`.
+    vocabulary.bind(&plan.grammar, &plan.prefix).unwrap();
+
+    // 1. Plain reply after closing the pre-opened `<think>` block.
+    let plain = Generated::new(
+        &tokenizer,
+        &templates,
+        &request,
+        "No tool needed.</think>OK.",
+        "<|endoftext|>",
+    );
+    plain.admitted().unwrap();
+    let parsed_plain = plain.parsed().unwrap();
+    assert_eq!(parsed_plain.reasoning, "No tool needed.");
+    assert_eq!(parsed_plain.content, "OK.");
+    assert!(parsed_plain.calls.is_empty());
+
+    // 2. Tool call with a deeply nested recursive `arguments` object.
+    let call = Generated::new(
+        &tokenizer,
+        &templates,
+        &request,
+        "Call the deferred tool.</think><tool_call>tool_call<arg_key>name</arg_key><arg_value>read_file</arg_value><arg_key>arguments</arg_key><arg_value>{\"path\": \"README.md\", \"options\": {\"range\": [1, 20], \"meta\": {\"encoding\": \"utf-8\"}}}</arg_value></tool_call>",
+        "<|endoftext|>",
+    );
+    call.admitted().unwrap();
+    let parsed_call = call.parsed().unwrap();
+    assert_eq!(parsed_call.reasoning, "Call the deferred tool.");
+    assert_eq!(parsed_call.content, "");
+    assert_eq!(parsed_call.calls.len(), 1);
+    assert_eq!(parsed_call.calls[0].name, "tool_call");
+    assert_eq!(
+        Value::Object(parsed_call.calls[0].arguments.clone()),
+        serde_json::json!({
+            "name": "read_file",
+            "arguments": {
+                "path": "README.md",
+                "options": {"range": [1, 20], "meta": {"encoding": "utf-8"}}
+            }
+        })
+    );
+
+    // 3. Unclosed reasoning ending directly at EOS (no call required).
+    let unclosed = Generated::new(
+        &tokenizer,
+        &templates,
+        &request,
+        "Still thinking about which tool to pick",
+        "<|endoftext|>",
+    );
+    unclosed.admitted().unwrap();
+    let parsed_unclosed = unclosed.parsed().unwrap();
+    assert_eq!(parsed_unclosed.reasoning, "Still thinking about which tool to pick");
+    assert_eq!(parsed_unclosed.content, "");
+    assert!(parsed_unclosed.calls.is_empty());
+}

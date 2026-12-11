@@ -223,14 +223,25 @@ struct tool_id_analysis {
 struct analyze_content;
 struct analyze_reasoning;
 
+struct unopened_text_rule {
+    std::string name;
+    std::string open;
+    std::string close;
+};
+
 struct parser_build_context {
     common_chat_peg_builder & p;
     const generation_params &         inputs;
     common_peg_parser                 reasoning_parser;
+    // Closed reasoning block (non-optional), when the format extracts reasoning.
+    std::optional<common_peg_parser>  closed_reasoning_parser;
     // Reasoning that opens and never closes, ending the output, when the
     // format extracts tagged reasoning.
     std::optional<common_peg_parser>  unclosed_reasoning_parser;
+    // Grammar rules that must be populated via unopened_text_grammar(..., false).
+    std::vector<unopened_text_rule> * unopened_rules       = nullptr;
     bool                              extracting_reasoning = false;
+    bool                              reasoning_opened     = false;
     const analyze_reasoning *         reasoning            = nullptr;
     const analyze_content *           content              = nullptr;
 
@@ -416,7 +427,9 @@ struct autoparser {
     void analyze_template(const common_chat_template & tmpl);
 
     // Build the PEG parser for this template
-    common_peg_arena build_parser(const generation_params & inputs, const std::string & generation_prompt) const;
+    common_peg_arena build_parser(const generation_params &         inputs,
+                                  const std::string &               generation_prompt,
+                                  std::vector<unopened_text_rule> * unopened_rules = nullptr) const;
 
   private:
     // Collect tokens from entire analysis to preserve

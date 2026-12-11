@@ -1,5 +1,7 @@
 #include "parsers.h"
 
+static const std::string MINIMAX_M3_UNTHOUGHT_TEXT = "unthought-content";
+
 common_chat_params common_chat_params_init_minimax_m3(const common_chat_template &          tmpl,
                                                              const autoparser::generation_params & inputs) {
     common_chat_params data;
@@ -43,6 +45,13 @@ common_chat_params common_chat_params_init_minimax_m3(const common_chat_template
     auto include_grammar     = has_response_format || (has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE);
 
     const std::string GEN_PROMPT = data.generation_prompt;
+    const auto think_pos         = GEN_PROMPT.rfind(THINK_START);
+    const bool thinking          = extract_reasoning && inputs.enable_thinking.value_or(true);
+    const bool thinking_opened   =
+        thinking &&
+        think_pos != std::string::npos &&
+        GEN_PROMPT.find(THINK_END, think_pos + THINK_START.size()) == std::string::npos;
+    const bool require_tools     = inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED;
 
     using mm3 = common_chat_peg_minimax_m3_mapper;
 
@@ -62,17 +71,18 @@ common_chat_params common_chat_params_init_minimax_m3(const common_chat_template
         auto generation_prompt = p.prefix(GEN_PROMPT, THINK_START);
         auto end = p.end();
 
-        const bool thinking = extract_reasoning && inputs.enable_thinking.value_or(true);
         auto reasoning      = p.eps();
         auto reasoning_text = p.eps();
+        auto block          = p.eps();
         if (thinking) {
             reasoning_text = p.reasoning(p.until(THINK_END));
         }
         if (extract_reasoning) {
-            auto block = thinking
-                             ? p.literal(THINK_START) + p.space() +
-                                   p.ac(reasoning_text + p.literal(THINK_END), THINK_END)
-                             : p.literal(THINK_START) + p.ac(p.until(THINK_END) + p.literal(THINK_END), THINK_END);
+            block = p.rule("reasoning-block",
+                thinking
+                    ? p.literal(THINK_START) + p.space() +
+                          p.ac(reasoning_text + p.literal(THINK_END), THINK_END)
+                    : p.literal(THINK_START) + p.ac(p.until(THINK_END) + p.literal(THINK_END), THINK_END));
 
             // A turn without reasoning is prefixed with a bare </mm:think>, written either by the
             // generation prompt (thinking_mode = "disabled") or by the model itself.
@@ -84,7 +94,7 @@ common_chat_params common_chat_params_init_minimax_m3(const common_chat_template
                 p.literal("```json") + p.space() +
                 p.content(p.schema(p.json(), "response-format-schema", inputs.json_schema)) +
                 p.space() + p.literal("```"));
-            return generation_prompt + reasoning + response_format + end;
+            return generation_prompt + (thinking_opened ? block : reasoning) + response_format + end;
         }
 
         if (!has_tools || inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_NONE) {
@@ -200,8 +210,6 @@ common_chat_params common_chat_params_init_minimax_m3(const common_chat_template
             tool_choice |= p.rule("tool-" + name, func_parser);
         });
 
-        auto require_tools = inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED;
-
         common_peg_parser tool_calls = p.eps();
         if (inputs.parallel_tool_calls) {
             tool_calls = p.trigger_rule("tool-call",
@@ -216,12 +224,28 @@ common_chat_params common_chat_params_init_minimax_m3(const common_chat_template
             tool_calls = p.optional(tool_calls);
         }
 
-        auto content_before_tools = p.text_before_calls(p.content(p.until(FC_START)), inputs.tool_choice);
-        if (thinking && !require_tools) {
-            // Reasoning that never closes ends with the output. It is read
-            // first: content beginning with the reasoning tag would take it.
-            auto unclosed = p.literal(THINK_START) + p.space() + reasoning_text + end;
-            return generation_prompt + (unclosed | (reasoning + content_before_tools + tool_calls)) + end;
+        auto content_before_tools = p.text_before_calls(p.rule("content-text", p.content(p.until(FC_START))), inputs.tool_choice);
+        if (thinking_opened) {
+            auto turn = block + content_before_tools + tool_calls;
+            if (!require_tools) {
+                auto unclosed = p.literal(THINK_START) + p.space() + reasoning_text + end;
+                return generation_prompt + (unclosed | turn) + end;
+            }
+            return generation_prompt + turn + end;
+        }
+        if (extract_reasoning && !require_tools) {
+            // Text beginning with <mm:think> reads as reasoning whenever it can, so
+            // content that no reasoning precedes never begins with it.
+            auto preamble = p.gbnf(
+                reasoning + content_before_tools,
+                "((reasoning-block | \"" + THINK_END + "\") content-text | " + MINIMAX_M3_UNTHOUGHT_TEXT + ")");
+            if (thinking) {
+                // Reasoning that never closes ends with the output. It is read
+                // first: content beginning with the reasoning tag would take it.
+                auto unclosed = p.literal(THINK_START) + p.space() + reasoning_text + end;
+                return generation_prompt + (unclosed | (preamble + tool_calls)) + end;
+            }
+            return generation_prompt + preamble + tool_calls + end;
         }
         return generation_prompt + reasoning + content_before_tools + tool_calls + end;
     });
@@ -232,6 +256,11 @@ common_chat_params common_chat_params_init_minimax_m3(const common_chat_template
         data.grammar_lazy = false;  // Enforce the whole completion, including trigger bytes.
         data.grammar      = build_grammar([&](const common_grammar_builder & builder) {
             parser.build_grammar(builder, data.grammar_lazy);
+            if (!has_response_format && has_tools &&
+                inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE &&
+                !require_tools && extract_reasoning && !thinking_opened) {
+                unopened_text_grammar(builder, MINIMAX_M3_UNTHOUGHT_TEXT, THINK_START, FC_START, false);
+            }
         });
 
         data.grammar_triggers = {

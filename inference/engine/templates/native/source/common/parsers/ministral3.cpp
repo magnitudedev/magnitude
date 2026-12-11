@@ -1,5 +1,7 @@
 #include "parsers.h"
 
+static const std::string MINISTRAL3_UNTHOUGHT_TEXT = "unthought-content";
+
 common_chat_params common_chat_params_init_ministral_3(const common_chat_template &    tmpl,
                                                               const autoparser::generation_params & inputs) {
     common_chat_params data;
@@ -80,7 +82,7 @@ common_chat_params common_chat_params_init_ministral_3(const common_chat_templat
         auto reasoning         = p.eps();
         if (extract_reasoning) {
             reasoning_text = p.reasoning(p.until("[/THINK]"));
-            reasoning      = p.optional("[THINK]" + reasoning_text + "[/THINK]");
+            reasoning      = p.optional(p.rule("reasoning-block", ("[THINK]" + reasoning_text + "[/THINK]") + p.space()));
         }
 
         // Response format parser
@@ -106,14 +108,17 @@ common_chat_params common_chat_params_init_ministral_3(const common_chat_templat
             auto max_calls  = inputs.parallel_tool_calls ? -1 : 1;
             auto tool_calls = p.trigger_rule("tool-call", p.repeat("[TOOL_CALLS]" + tool_choice, min_calls, max_calls));
 
-            auto turn = reasoning << p.text_before_calls(p.content(p.until("[TOOL_CALLS]")), inputs.tool_choice)
-                                  << tool_calls;
+            auto content  = p.text_before_calls(p.rule("content-text", p.content(p.until("[TOOL_CALLS]"))), inputs.tool_choice);
+            auto preamble = reasoning + content;
             if (extract_reasoning && min_calls == 0) {
+                // Text beginning with [THINK] reads as reasoning whenever it can, so
+                // content that no reasoning precedes never begins with it.
+                preamble = p.gbnf(preamble, "(reasoning-block content-text | " + MINISTRAL3_UNTHOUGHT_TEXT + ")");
                 // Reasoning that never closes ends with the output. It is read
                 // first: content beginning with [THINK] would take it.
-                return generation_prompt + (("[THINK]" + reasoning_text + p.end()) | turn);
+                return generation_prompt + (("[THINK]" + reasoning_text + p.end()) | (preamble + tool_calls)) + p.end();
             }
-            return generation_prompt + turn;
+            return generation_prompt + preamble + tool_calls + p.end();
         }
 
         // Content only parser
@@ -128,6 +133,11 @@ common_chat_params common_chat_params_init_ministral_3(const common_chat_templat
 
         data.grammar = build_grammar([&](const common_grammar_builder & builder) {
             parser.build_grammar(builder, data.grammar_lazy);
+            if (!has_response_format && has_tools &&
+                inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE &&
+                inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_REQUIRED && extract_reasoning) {
+                unopened_text_grammar(builder, MINISTRAL3_UNTHOUGHT_TEXT, "[THINK]", "[TOOL_CALLS]", false);
+            }
         });
 
         data.grammar_triggers = {

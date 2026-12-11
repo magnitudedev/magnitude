@@ -1,5 +1,7 @@
 #include "parsers.h"
 
+static const std::string DEEPSEEK_UNTHOUGHT_TEXT = "unthought-content";
+
 // The DeepSeek V4 reference implementation renders consecutive tool results into a single
 // user block, ordered by the tool call order of the preceding assistant message (matched
 // by tool call id) rather than by the order they appear in the conversation.
@@ -236,14 +238,14 @@ common_chat_params common_chat_params_init_deepseek_v3_2(const common_chat_templ
         auto thought_text = p.eps();
         if (thinking) {
             thought_text = p.reasoning(p.until(THINK_END));
-            reasoning = p.optional(THINK_START + thought_text + THINK_END);
+            reasoning    = p.optional(p.rule("reasoning-block", THINK_START + thought_text + THINK_END));
         } else if (extract_reasoning) {
             // Thinking disabled but reasoning extraction requested: the generation prompt
             // contains an empty <think></think> pair (V3.2) or a bare </think> (V4) that
             // must still be consumed.
             reasoning = is_v4
                 ? p.optional(p.literal(THINK_END))
-                : p.optional(p.literal(THINK_START) + p.until(THINK_END) + p.literal(THINK_END));
+                : p.optional(p.rule("reasoning-block", p.literal(THINK_START) + p.until(THINK_END) + p.literal(THINK_END)));
         }
 
         if (has_response_format) {
@@ -261,7 +263,8 @@ common_chat_params common_chat_params_init_deepseek_v3_2(const common_chat_templ
         // Content may begin with anything, `<think>` included: the reasoning
         // before it, if any, has closed.
         auto content_before_tools = p.text_before_calls(
-            p.content(p.until_one_of({ TC_SEPARATOR + FC_START, FC_START })) + p.space(), inputs.tool_choice);
+            p.rule("content-text", p.content(p.until_one_of({ TC_SEPARATOR + FC_START, FC_START })) + p.space()),
+            inputs.tool_choice);
         if (opened) {
             // The end of output also ends the reasoning when no call is
             // required; as the last alternative, nothing follows it in the
@@ -273,11 +276,19 @@ common_chat_params common_chat_params_init_deepseek_v3_2(const common_chat_templ
             }
             return generation_prompt + THINK_START + reasoning_text + after_reasoning + end;
         }
-        if (thinking && !require_tools) {
-            // Reasoning the model opens and never closes ends with the output.
-            // It is read first: content beginning with `<think>` would take it.
-            auto unclosed = THINK_START + thought_text + end;
-            return generation_prompt + (unclosed | (reasoning + content_before_tools + tool_calls)) + end;
+        if ((thinking || (extract_reasoning && !is_v4)) && !require_tools) {
+            // Text beginning with `<think>` reads as reasoning whenever it can, so
+            // content that no reasoning precedes never begins with it.
+            auto preamble = p.gbnf(
+                reasoning + content_before_tools,
+                "(reasoning-block content-text | " + DEEPSEEK_UNTHOUGHT_TEXT + ")");
+            if (thinking) {
+                // Reasoning the model opens and never closes ends with the output.
+                // It is read first: content beginning with `<think>` would take it.
+                auto unclosed = THINK_START + thought_text + end;
+                return generation_prompt + (unclosed | (preamble + tool_calls)) + end;
+            }
+            return generation_prompt + preamble + tool_calls + end;
         }
         return generation_prompt + reasoning + content_before_tools + tool_calls + end;
     });
@@ -288,6 +299,10 @@ common_chat_params common_chat_params_init_deepseek_v3_2(const common_chat_templ
         data.grammar_lazy = false;  // Enforce the whole completion, including trigger bytes.
         data.grammar      = build_grammar([&](const common_grammar_builder & builder) {
             parser.build_grammar(builder, data.grammar_lazy);
+            if (!has_response_format && has_tool_calls && !opened &&
+                (thinking || (extract_reasoning && !is_v4)) && !require_tools) {
+                unopened_text_grammar(builder, DEEPSEEK_UNTHOUGHT_TEXT, THINK_START, FC_START, false);
+            }
         });
 
         data.grammar_triggers = {

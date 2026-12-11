@@ -191,6 +191,20 @@ adds iterative O(1)-stack `value_t` destruction for deeply nested values; and bo
 execution steps, output bytes, `tojson`/`indent` widths, and collection sizes (with tighter
 budgets during `caps_get` model-inspection probes).
 
+Patch 0043 makes reasoning-and-content tool preambles unambiguous across the differential autoparser
+and the Ministral 3, MiniMax-M3, and DeepSeek specialized handlers (#512). When a tool has a
+recursive schema (such as `"arguments": {"type": "object"}`), an optional reasoning block followed by
+unguarded `until(tool_marker)` lets content without reasoning begin with the reasoning opener and
+overrun unclosed or closed reasoning in GBNF, degrading the grammar to character-level Earley rules
+that can exceed llguidance's item limit over large vocabularies (e.g. GLM-5.3-Flash). When the
+generation prompt already leaves the reasoning opener unclosed (or the format is delimiter-only with
+no opening tag), closed reasoning is now mandatory before content and tool calls; when the model
+chooses whether to open reasoning, unwrapped content on the no-reasoning path is guarded with
+`unopened_text_grammar` and tool turns join directly without inserting leading `space` before the
+reasoning/content choice. `unopened_text_grammar` now decodes UTF-8 codepoints instead of raw bytes
+so multi-byte delimiters (such as DeepSeek's `<｜DSML｜...>`) emit valid Unicode GBNF character
+classes.
+
 To refresh the extraction, use the provenance record and patch series in a maintainer workflow,
 then check in the resulting patched sources. Source preparation is deliberately not part of a
 consumer build.
