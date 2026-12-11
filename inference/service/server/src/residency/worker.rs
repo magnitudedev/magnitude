@@ -542,7 +542,7 @@ fn drain_diagnostics(
             let text = String::from_utf8_lossy(line);
             let text = text.trim_end();
             if !text.is_empty() {
-                tracing::warn!(worker.pid = pid, message = %text, "inference worker");
+                relay_worker_line(pid, text);
             }
         };
         loop {
@@ -558,6 +558,39 @@ fn drain_diagnostics(
         lines.finish(log);
     })
     .map(drop)
+}
+
+/// Log one line of a worker's standard error at the level the worker wrote it at, so the
+/// service's log filter (`RUST_LOG`) applies to the worker's events as to its own. A line that
+/// names no level (a panic's message, a native library's output) is logged as a warning.
+fn relay_worker_line(pid: u32, text: &str) {
+    use tracing::Level;
+    match worker_line_level(text) {
+        Some(Level::ERROR) => tracing::error!(worker.pid = pid, message = %text, "inference worker"),
+        Some(Level::INFO) => tracing::info!(worker.pid = pid, message = %text, "inference worker"),
+        Some(Level::DEBUG) => tracing::debug!(worker.pid = pid, message = %text, "inference worker"),
+        Some(Level::TRACE) => tracing::trace!(worker.pid = pid, message = %text, "inference worker"),
+        Some(Level::WARN) | None => tracing::warn!(worker.pid = pid, message = %text, "inference worker"),
+    }
+}
+
+/// The level of a line the worker's subscriber wrote ([`crate::telemetry::init_worker`]): its
+/// formatter opens every event with the event's UTC time, then its level. `None` for any other
+/// line.
+fn worker_line_level(line: &str) -> Option<tracing::Level> {
+    let mut words = line.split_whitespace();
+    let time = words.next()?;
+    if !(time.contains('T') && time.ends_with('Z')) {
+        return None;
+    }
+    match words.next()? {
+        "ERROR" => Some(tracing::Level::ERROR),
+        "WARN" => Some(tracing::Level::WARN),
+        "INFO" => Some(tracing::Level::INFO),
+        "DEBUG" => Some(tracing::Level::DEBUG),
+        "TRACE" => Some(tracing::Level::TRACE),
+        _ => None,
+    }
 }
 
 /// The longest diagnostic line logged as one record; longer output is logged in pieces.
@@ -686,6 +719,19 @@ mod tests {
         assert!(seen[2].starts_with(b"partial"));
         assert_eq!(seen[3], vec![b'x'; 7]);
         assert_eq!(seen.len(), 4);
+    }
+
+    #[test]
+    fn worker_lines_keep_the_level_the_worker_wrote() {
+        use tracing::Level;
+        let line = "2026-12-08T20:30:34.483883Z  INFO magnitude_scheduler::owner: memory released micros=7121";
+        assert_eq!(worker_line_level(line), Some(Level::INFO));
+        assert_eq!(worker_line_level("2026-12-08T20:30:34.483883Z ERROR magnitude_engine: lost"), Some(Level::ERROR));
+        assert_eq!(worker_line_level("2026-12-08T20:30:34.483883Z  WARN seismic_vulkan: refused"), Some(Level::WARN));
+        // A panic's message and other output that is not the subscriber's carry no level.
+        assert_eq!(worker_line_level("thread 'seismic-read-0' panicked at seismic/io/src/waited.rs:27:9:"), None);
+        assert_eq!(worker_line_level("glslang INFO compiling shader"), None);
+        assert_eq!(worker_line_level("2026-12-08T20:30:34.483883Z"), None);
     }
 
     #[test]
