@@ -1,0 +1,22 @@
+[package]
+name = "seismic-codegen"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+seismic-lang.workspace = true
+seismic-loop-ir = { path = "../loop-ir" }
+seismic-operand = { path = "../operand" }
+seismic-schedule = { path = "../schedule" }
+seismic-threads.workspace = true
+seismic-topology.workspace = true
+serde.workspace = true
+sha2.workspace = true
+
+[dev-dependencies]
+magnitude-ggml.workspace = true
+seismic-build = { path = "../../build" }
+
+[lints]
+workspace = true

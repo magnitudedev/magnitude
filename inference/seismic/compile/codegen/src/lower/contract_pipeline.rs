@@ -1,0 +1,12256 @@
+#[allow(unused_imports)]
+use std::cell::RefCell;
+#[allow(unused_imports)]
+use std::collections::{HashMap, HashSet};
+#[allow(unused_imports)]
+use std::fmt;
+
+#[allow(unused_imports)]
+use seismic_lang::intrinsics::AtomicOp;
+#[allow(unused_imports)]
+use seismic_lang::reference_math::ReferenceScalar;
+#[allow(unused_imports)]
+use seismic_lang::registry::{
+    representation_info, Layout, PackedRowLayout, RepresentationKind, RowPlaneContent,
+};
+#[allow(unused_imports)]
+use seismic_lang::syntax::ast::UnaryOp;
+#[allow(unused_imports)]
+use seismic_lang::types::DType;
+#[allow(unused_imports)]
+use seismic_loop_ir::{
+    AxisId, Block, LoopProgram, PureBinaryOp, PureExpr, PureMathOp, RegionParam, RegionValue, Stmt,
+    StmtId, SymExpr, SyncScope, TensorDecl, TensorId, TensorRole, ValId, WorkDomainId,
+};
+#[allow(unused_imports)]
+use seismic_operand::{
+    AddrExpr64, AddrParam, BlockPlaneLayout, BoundPhysicalView, BoundViewOrigin, CodeSemantics,
+    CoeffSemantics, ExecutableOperandRecipe, MmaElem, MmaSpec, NarrowCode, NibbleOrder,
+    OperandFormat, OperandView, PackedFloat, PhysicalAddressPlan, ResidentCodeOrder,
+    ResidentRowGeometry, ResidentScaleOrder, ScaleLayout,
+};
+#[allow(unused_imports)]
+use seismic_schedule::{
+    AxisBinding, CtaSwizzlePolicy, DagScratchPlan, DispatchGrid, ExecutionMapping, GlobalSlot,
+    GpuAxisDim, LinearRecurrenceFactorization, MmaFragmentOwnership, MultiRowWarpMapping,
+    PartialMergeSpec, ProtocolNode,
+    RootExecutionMode, ScheduledGraph, ScheduledKernel, ScheduledNode, ScheduledNodeKind,
+    ScratchPrivatizationMode, ScratchTier, ScratchValueKey, SharedSlot, TileAsyncLoadKind,
+    TilePipelineSpec, ValueReplicationScope, ValueResidency, WarpRoleSplit,
+};
+
+#[allow(unused_imports)]
+use crate::{
+    AtomicRmw, KernelMeta, MemScope, MmaFragRole, MmaOperand, MmaScaleOperand, PdlPolicy,
+    SimtBuilder, SimtCmp,
+};
+
+#[allow(unused_imports)]
+use super::*;
+
+/// Resolved contraction extent `(runtime B::U32, optional static constant u32)`.
+/// Constant-folded when `SymExpr::Const` or explicit `LoweringContext` override;
+/// dynamic otherwise (`static_val == None`, forcing guarded tail paths and
+/// runtime grid/stride arithmetic).
+pub(super) struct ResolvedExtent<B: SimtBuilder> {
+    pub(super) runtime: B::U32,
+    pub(super) static_val: Option<u32>,
+}
+
+impl<B: SimtBuilder> Clone for ResolvedExtent<B> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<B: SimtBuilder> Copy for ResolvedExtent<B> {}
+
+pub(super) trait IntoResolvedExtent<B: SimtBuilder> {
+    fn into_resolved(self, b: &B) -> ResolvedExtent<B>;
+}
+
+impl<B: SimtBuilder> IntoResolvedExtent<B> for ResolvedExtent<B> {
+    fn into_resolved(self, _b: &B) -> ResolvedExtent<B> {
+        self
+    }
+}
+
+impl<B: SimtBuilder> IntoResolvedExtent<B> for u32 {
+    fn into_resolved(self, b: &B) -> ResolvedExtent<B> {
+        ResolvedExtent {
+            runtime: b.const_u32(self),
+            static_val: Some(self),
+        }
+    }
+}
+
+fn eval_resolved_sym_extent<B: SimtBuilder>(
+    b: &B,
+    sym: &SymExpr,
+    label: &str,
+    env: &LowerEnv<'_, B>,
+) -> Result<ResolvedExtent<B>, String> {
+    if let SymExpr::Const(v) = sym {
+        let val = u32::try_from(*v)
+            .map_err(|_| format!("MMA contraction {label} extent {v} is negative or overflows u32"))?;
+        return Ok(ResolvedExtent {
+            runtime: b.const_u32(val),
+            static_val: Some(val),
+        });
+    }
+    Ok(ResolvedExtent {
+        runtime: eval_sym_expr_u32(b, sym, env)?,
+        static_val: None,
+    })
+}
+
+/// Resolve a static `K` extent when compile-time known (from `env.ctx.abi.k_extent`
+/// or `SymExpr::Const` in `tensor_extents`), returning `None` for dynamic `K`
+/// without ever fabricating a fallback constant.
+pub(super) fn resolve_static_k_extent<B: SimtBuilder>(
+    node: &ScheduledNode,
+    a_tensor: TensorId,
+    b_tensor: TensorId,
+    env: &LowerEnv<'_, B>,
+) -> Option<u32> {
+    if let Some(k) = env.ctx.abi.k_extent {
+        return Some(k);
+    }
+    for tensor in [b_tensor, a_tensor] {
+        if let Some(exts) = env.ctx.abi.tensor_extents.get(&tensor) {
+            if exts.len() == 2 {
+                if let Some(SymExpr::Const(v)) = exts.last() {
+                    if let Ok(k) = u32::try_from(*v) {
+                        return Some(k);
+                    }
+                }
+            }
+        }
+    }
+    if let ScheduledNodeKind::Contract { stmts, .. } = &node.kind {
+        for sid in stmts {
+            if let Some(Stmt::For {
+                start: SymExpr::Const(0),
+                end: SymExpr::Const(v),
+                ..
+            }) = env.ctx.index.source_stmts().get(sid)
+            {
+                if let Ok(k) = u32::try_from(*v) {
+                    return Some(k);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Uniformly resolve `(M, N, K)` for any MMA contraction pipeline.
+///
+/// Single-owner fast path (S3.2, Astra `mn79u8`): when `env.tile_pipeline()`
+/// carries a schedule-committed [`seismic_schedule::MmaContractMap`], consumes
+/// its logical `(M, N, K)` iteration map and per-operand physical views directly
+/// without re-deriving extents from source IR or `tensor_extents`.
+/// Falls back to direct-lowering resolution only when no `MmaContractMap` is
+/// attached (e.g. direct unit-test lowering without `seismic-schedule`).
+pub(super) fn resolve_mma_extents<B: SimtBuilder>(
+    b: &B,
+    node: &ScheduledNode,
+    a_tensor: TensorId,
+    b_tensor: TensorId,
+    env: &LowerEnv<'_, B>,
+) -> Result<(ResolvedExtent<B>, ResolvedExtent<B>, ResolvedExtent<B>), String> {
+    if let Some(map) = env
+        .tile_pipeline()
+        .and_then(|tp| tp.contract_map.clone())
+        .filter(|m| m.a_tensor == a_tensor && m.b_tensor == b_tensor)
+    {
+        if map.k_start.simplify() != SymExpr::Const(0) || map.k_step.simplify() != SymExpr::Const(1)
+        {
+            return Err(format!(
+                "MMA contraction MmaContractMap requires zero-based unit-step reduction axis (got start={:?}, step={:?})",
+                map.k_start, map.k_step
+            ));
+        }
+        let resolve_sym_end = |e: &SymExpr| -> SymExpr {
+            match e {
+                SymExpr::Extent { tensor, axis } => env
+                    .ctx
+                    .abi
+                    .tensor_extents
+                    .get(tensor)
+                    .and_then(|exts| exts.get(*axis))
+                    .map(|s| s.simplify())
+                    .unwrap_or_else(|| e.simplify()),
+                _ => e.simplify(),
+            }
+        };
+        let m_ext = if let Some(m) = env.ctx.abi.m_extent {
+            let resolved_m = resolve_sym_end(&map.logical_m);
+            if resolved_m != SymExpr::Const(i64::from(m)) {
+                return Err(format!(
+                    "contradictory MMA contraction m_extent override ({m}) vs committed MmaContractMap logical_m ({resolved_m:?}) for A={a_tensor:?} B={b_tensor:?}"
+                ));
+            }
+            if let Some(ref a_m) = map.a_physical_m {
+                if let SymExpr::Const(va) = resolve_sym_end(a_m) {
+                    if va < i64::from(m) {
+                        return Err(format!(
+                            "MMA contraction A M extent ({va}) is smaller than m_extent override ({m}) for A={a_tensor:?} B={b_tensor:?}"
+                        ));
+                    }
+                }
+            }
+            ResolvedExtent {
+                runtime: b.const_u32(m),
+                static_val: Some(m),
+            }
+        } else {
+            if let (SymExpr::Const(vc), Some(SymExpr::Const(va))) =
+                (&map.logical_m, &map.a_physical_m)
+            {
+                if va < vc {
+                    return Err(format!(
+                        "MMA contraction A M extent ({va}) is smaller than committed logical M ({vc}) for A={a_tensor:?} B={b_tensor:?}"
+                    ));
+                }
+            }
+            eval_resolved_sym_extent(b, &map.logical_m, "M", env)?
+        };
+        let n_ext = if let Some(n) = env.ctx.abi.n_extent {
+            let resolved_n = resolve_sym_end(&map.logical_n);
+            if resolved_n != SymExpr::Const(i64::from(n)) {
+                return Err(format!(
+                    "contradictory MMA contraction n_extent override ({n}) vs committed MmaContractMap logical_n ({resolved_n:?}) for A={a_tensor:?} B={b_tensor:?}"
+                ));
+            }
+            if let Some(ref b_n) = map.b_physical_n {
+                if let SymExpr::Const(vb) = resolve_sym_end(b_n) {
+                    if vb < i64::from(n) {
+                        return Err(format!(
+                            "MMA contraction B N extent ({vb}) is smaller than n_extent override ({n}) for A={a_tensor:?} B={b_tensor:?}"
+                        ));
+                    }
+                }
+            }
+            ResolvedExtent {
+                runtime: b.const_u32(n),
+                static_val: Some(n),
+            }
+        } else {
+            if let (SymExpr::Const(vc), Some(SymExpr::Const(vb))) =
+                (&map.logical_n, &map.b_physical_n)
+            {
+                if vb < vc {
+                    return Err(format!(
+                        "MMA contraction B N extent ({vb}) is smaller than committed logical N ({vc}) for A={a_tensor:?} B={b_tensor:?}"
+                    ));
+                }
+            }
+            eval_resolved_sym_extent(b, &map.logical_n, "N", env)?
+        };
+        let k_ext = if let Some(k) = env.ctx.abi.k_extent {
+            let resolved_k = resolve_sym_end(&map.logical_k);
+            let is_operand_k_extent = matches!(
+                resolved_k,
+                SymExpr::Extent { tensor, .. } if tensor == a_tensor || tensor == b_tensor
+            );
+            if !is_operand_k_extent && resolved_k != SymExpr::Const(i64::from(k)) {
+                return Err(format!(
+                    "MMA contraction committed logical_k {resolved_k:?} does not match k_extent {k} for A={a_tensor:?} B={b_tensor:?}"
+                ));
+            }
+            ResolvedExtent {
+                runtime: b.const_u32(k),
+                static_val: Some(k),
+            }
+        } else {
+            eval_resolved_sym_extent(b, &map.logical_k, "K", env)?
+        };
+        return Ok((m_ext, n_ext, k_ext));
+    }
+
+    let mut source_k_end: Option<SymExpr> = None;
+    if let ScheduledNodeKind::Contract { stmts, .. } = &node.kind {
+        for sid in stmts {
+            if let Some(Stmt::For {
+                start,
+                end,
+                step,
+                carries,
+                ..
+            }) = env.ctx.index.source_stmts().get(sid)
+            {
+                if start.simplify() != SymExpr::Const(0) || step.simplify() != SymExpr::Const(1) {
+                    return Err(format!(
+                        "MMA contraction {sid:?} requires zero-based unit-step reduction axis (got start={start:?}, step={step:?})"
+                    ));
+                }
+                if !carries.is_empty() && source_k_end.is_none() {
+                    source_k_end = Some(end.simplify());
+                }
+            }
+        }
+    }
+
+    let out_tensors: Vec<TensorId> = node
+        .outputs
+        .iter()
+        .filter_map(|edge| match edge.residency {
+            ValueResidency::Global(t) => Some(t),
+            _ => None,
+        })
+        .collect();
+
+    let tensor_row_ext = |t: TensorId| -> Option<&SymExpr> {
+        env.ctx
+            .abi.tensor_extents
+            .get(&t)
+            .filter(|e| e.len() >= 2)
+            .map(|e| &e[e.len() - 2])
+            .filter(|e| sym_expr_in_scope(e, env))
+    };
+    let tensor_col_ext = |t: TensorId| -> Option<&SymExpr> {
+        env.ctx
+            .abi.tensor_extents
+            .get(&t)
+            .filter(|e| e.len() >= 2)
+            .map(|e| &e[e.len() - 1])
+            .filter(|e| sym_expr_in_scope(e, env))
+    };
+    let check_consistent = |label: &str, primary: &SymExpr, secondary: Option<&SymExpr>| -> Result<(), String> {
+        if let (SymExpr::Const(v1), Some(SymExpr::Const(v2))) = (primary, secondary) {
+            if v1 != v2 {
+                return Err(format!(
+                    "ambiguous MMA contraction {label} extent for A={a_tensor:?} B={b_tensor:?}: conflicting tensor extents {v1} vs {v2}"
+                ));
+            }
+        }
+        Ok(())
+    };
+
+    // Rank-3 reshaped activation `A=[M, Q, W]` flattened into `[M, Q*W]` against `B=[N, K]`.
+    let a_is_reshaped_rank3 = env
+        .ctx
+        .abi.tensor_extents
+        .get(&a_tensor)
+        .is_some_and(|e| e.len() == 3)
+        && env
+            .ctx
+            .abi.tensor_extents
+            .get(&b_tensor)
+            .is_some_and(|e| e.len() == 2);
+
+    let resolve_sym_end = |e: &SymExpr| -> SymExpr {
+        match e {
+            SymExpr::Extent { tensor, axis } => env
+                .ctx
+                .abi
+                .tensor_extents
+                .get(tensor)
+                .and_then(|exts| exts.get(*axis))
+                .map(|s| s.simplify())
+                .unwrap_or_else(|| e.simplify()),
+            _ => e.simplify(),
+        }
+    };
+
+    // --- M (logical output row extent: C=[..., M, N] is single authority matching launch.rs) ---
+    let mut c_m: Option<&SymExpr> = None;
+    for &out_t in &out_tensors {
+        if let Some(ext) = tensor_row_ext(out_t) {
+            if let Some(prev) = c_m {
+                if prev.simplify() != ext.simplify() {
+                    return Err(format!(
+                        "ambiguous MMA contraction M extent across output tensors for A={a_tensor:?} B={b_tensor:?}: {prev:?} vs {ext:?}"
+                    ));
+                }
+            } else {
+                c_m = Some(ext);
+            }
+        }
+    }
+    let a_m = if a_is_reshaped_rank3 {
+        env.ctx
+            .abi
+            .tensor_extents
+            .get(&a_tensor)
+            .and_then(|e| e.first())
+            .filter(|e| sym_expr_in_scope(e, env))
+    } else {
+        tensor_row_ext(a_tensor)
+    };
+    let m_ext = if let Some(m) = env.ctx.abi.m_extent {
+        if let Some(c_ext) = c_m {
+            let resolved_c = resolve_sym_end(c_ext);
+            if resolved_c != SymExpr::Const(i64::from(m)) {
+                return Err(format!(
+                    "contradictory MMA contraction m_extent override ({m}) vs output C M extent ({resolved_c:?}) for A={a_tensor:?} B={b_tensor:?}"
+                ));
+            }
+        }
+        if let Some(a_ext) = a_m {
+            if let SymExpr::Const(va) = resolve_sym_end(a_ext) {
+                if va < i64::from(m) {
+                    return Err(format!(
+                        "MMA contraction A M extent ({va}) is smaller than m_extent override ({m}) for A={a_tensor:?} B={b_tensor:?}"
+                    ));
+                }
+            }
+        }
+        ResolvedExtent {
+            runtime: b.const_u32(m),
+            static_val: Some(m),
+        }
+    } else {
+        match (c_m, a_m) {
+            (Some(c_ext), a_opt) => {
+                if let (SymExpr::Const(vc), Some(SymExpr::Const(va))) = (c_ext, a_opt) {
+                    if va < vc {
+                        return Err(format!(
+                            "MMA contraction A M extent ({va}) is smaller than output C M extent ({vc}) for A={a_tensor:?} B={b_tensor:?}"
+                        ));
+                    }
+                }
+                eval_resolved_sym_extent(b, c_ext, "M", env)?
+            }
+            (None, Some(a_ext)) => eval_resolved_sym_extent(b, a_ext, "M", env)?,
+            (None, None) => {
+                return Err(format!(
+                    "cannot resolve MMA contraction M extent for A={a_tensor:?} B={b_tensor:?}: missing from m_extent and A/C tensor_extents"
+                ));
+            }
+        }
+    };
+
+    // --- N (logical output col extent: C=[..., M, N] is single authority matching launch.rs) ---
+    let mut c_n: Option<&SymExpr> = None;
+    for &out_t in &out_tensors {
+        if let Some(ext) = tensor_col_ext(out_t) {
+            if let Some(prev) = c_n {
+                if prev.simplify() != ext.simplify() {
+                    return Err(format!(
+                        "ambiguous MMA contraction N extent across output tensors for A={a_tensor:?} B={b_tensor:?}: {prev:?} vs {ext:?}"
+                    ));
+                }
+            } else {
+                c_n = Some(ext);
+            }
+        }
+    }
+    let b_n = tensor_row_ext(b_tensor);
+    let n_ext = if let Some(n) = env.ctx.abi.n_extent {
+        if let Some(c_ext) = c_n {
+            let resolved_c = resolve_sym_end(c_ext);
+            if resolved_c != SymExpr::Const(i64::from(n)) {
+                return Err(format!(
+                    "contradictory MMA contraction n_extent override ({n}) vs output C N extent ({resolved_c:?}) for A={a_tensor:?} B={b_tensor:?}"
+                ));
+            }
+        }
+        if let Some(b_ext) = b_n {
+            if let SymExpr::Const(vb) = resolve_sym_end(b_ext) {
+                if vb < i64::from(n) {
+                    return Err(format!(
+                        "MMA contraction B N extent ({vb}) is smaller than n_extent override ({n}) for A={a_tensor:?} B={b_tensor:?}"
+                    ));
+                }
+            }
+        }
+        ResolvedExtent {
+            runtime: b.const_u32(n),
+            static_val: Some(n),
+        }
+    } else {
+        match (c_n, b_n) {
+            (Some(c_ext), b_opt) => {
+                if let (SymExpr::Const(vc), Some(SymExpr::Const(vb))) = (c_ext, b_opt) {
+                    if vb < vc {
+                        return Err(format!(
+                            "MMA contraction B N extent ({vb}) is smaller than output C N extent ({vc}) for A={a_tensor:?} B={b_tensor:?}"
+                        ));
+                    }
+                }
+                eval_resolved_sym_extent(b, c_ext, "N", env)?
+            }
+            (None, Some(b_ext)) => eval_resolved_sym_extent(b, b_ext, "N", env)?,
+            (None, None) => {
+                return Err(format!(
+                    "cannot resolve MMA contraction N extent for A={a_tensor:?} B={b_tensor:?}: missing from n_extent and B/C tensor_extents"
+                ));
+            }
+        }
+    };
+
+    // --- K (contraction inner dimension of A=[..., M, K] and B=[..., N, K]) ---
+    let k_ext = if let Some(k) = env.ctx.abi.k_extent {
+        if let Some(ref k_end) = source_k_end {
+            let resolved_end = resolve_sym_end(k_end);
+            let is_operand_k_extent = matches!(
+                resolved_end,
+                SymExpr::Extent { tensor, .. } if tensor == a_tensor || tensor == b_tensor
+            );
+            if !is_operand_k_extent && resolved_end != SymExpr::Const(i64::from(k)) {
+                return Err(format!(
+                    "MMA contraction source reduction end {resolved_end:?} does not match k_extent {k} for A={a_tensor:?} B={b_tensor:?}"
+                ));
+            }
+        }
+        ResolvedExtent {
+            runtime: b.const_u32(k),
+            static_val: Some(k),
+        }
+    } else {
+        let a_k = if a_is_reshaped_rank3 {
+            None
+        } else {
+            tensor_col_ext(a_tensor)
+        };
+        let b_k = tensor_col_ext(b_tensor);
+        if let Some(ref k_end) = source_k_end {
+            let resolved_end = resolve_sym_end(k_end);
+            for (label, ext) in [("A", a_k), ("B", b_k)] {
+                if let Some(ext) = ext {
+                    let resolved_ext = resolve_sym_end(ext);
+                    if resolved_ext != resolved_end {
+                        return Err(format!(
+                            "MMA contraction source reduction end {resolved_end:?} does not match physical {label} K extent {resolved_ext:?} for A={a_tensor:?} B={b_tensor:?}"
+                        ));
+                    }
+                }
+            }
+        }
+        match (a_k, b_k) {
+            (Some(ext), other) => {
+                check_consistent("K", ext, other)?;
+                eval_resolved_sym_extent(b, ext, "K", env)?
+            }
+            (None, Some(ext)) => eval_resolved_sym_extent(b, ext, "K", env)?,
+            (None, None) => {
+                return Err(format!(
+                    "cannot resolve MMA contraction K extent for A={a_tensor:?} B={b_tensor:?}: missing from k_extent and A/B tensor_extents"
+                ));
+            }
+        }
+    };
+
+    Ok((m_ext, n_ext, k_ext))
+}
+
+/// Resolve `B`'s physical row count for quantized addressing.
+///
+/// For matrix-planar formats whose plane offsets depend on `B`'s physical row count
+/// (`AddrParam::N`), this NEVER substitutes logical output `C.N`: it resolves `B`'s
+/// own row extent from `tensor_extents` (if in scope) or its bound physical extent
+/// word `extent_params[(b_tensor, row_axis)]`, and fails closed (`Err`) otherwise.
+/// For row-interleaved formats whose within-matrix plane offsets are independent of `N`,
+/// logical `n_ext` is returned when `B`'s own row extent is not separately bound.
+fn resolve_b_physical_n_ext<B: SimtBuilder>(
+    b: &B,
+    b_tensor: TensorId,
+    b_format: &OperandFormat,
+    logical_n_ext: ResolvedExtent<B>,
+    env: &LowerEnv<'_, B>,
+) -> Result<ResolvedExtent<B>, String> {
+    if let Some(map) = env
+        .tile_pipeline()
+        .and_then(|tp| tp.contract_map.clone())
+        .filter(|m| m.b_tensor == b_tensor)
+    {
+        if let Some(ref b_n) = map.b_physical_n {
+            if sym_expr_in_scope(b_n, env) {
+                return eval_resolved_sym_extent(b, b_n, "B_physical_N", env);
+            }
+        }
+        if let Some(row_axis) = map.b_physical_n_axis {
+            if let Some(&word_idx) = env.ctx.abi.extent_params.get(&(b_tensor, row_axis)) {
+                return Ok(ResolvedExtent {
+                    runtime: b.load_param_u32(word_idx),
+                    static_val: None,
+                });
+            }
+        }
+    }
+    if let Some(exts) = env.ctx.abi.tensor_extents.get(&b_tensor) {
+        if exts.len() >= 2 {
+            let row_axis = exts.len() - 2;
+            let b_n = &exts[row_axis];
+            if sym_expr_in_scope(b_n, env) {
+                return eval_resolved_sym_extent(b, b_n, "B_physical_N", env);
+            }
+            if let Some(&word_idx) = env.ctx.abi.extent_params.get(&(b_tensor, row_axis)) {
+                return Ok(ResolvedExtent {
+                    runtime: b.load_param_u32(word_idx),
+                    static_val: None,
+                });
+            }
+        }
+    } else if let Some(&word_idx) = env.ctx.abi.extent_params.get(&(b_tensor, 0)) {
+        let has_higher_axis = env
+            .ctx
+            .abi
+            .extent_params
+            .keys()
+            .any(|&(t, axis)| t == b_tensor && axis >= 2);
+        if !has_higher_axis {
+            return Ok(ResolvedExtent {
+                runtime: b.load_param_u32(word_idx),
+                static_val: None,
+            });
+        }
+    }
+    let plan = b_format.physical_address_plan()?;
+    if plan.plane_offsets_depend_on_n() {
+        return Err(format!(
+            "cannot resolve physical row extent N for planar quantized tensor {b_tensor:?} ('{}'): \
+             B's row extent is not in scope and no physical extent word is bound; \
+             refusing to substitute logical output C.N",
+            b_format.name()
+        ));
+    }
+    Ok(logical_n_ext)
+}
+
+/// Compute a 64-bit row byte stride `extent * elem_bytes` without ever narrowing
+/// `extent * elem_bytes` through 32-bit multiplication.
+fn stride_bytes_simt64<B: SimtBuilder>(
+    b: &B,
+    ext: ResolvedExtent<B>,
+    elem_bytes: u32,
+) -> SimtVal64<B> {
+    match ext.static_val {
+        Some(v) => SimtVal64::Const(u64::from(v) * u64::from(elem_bytes)),
+        None => SimtVal64::U64(b.mul_wide_u32(ext.runtime, b.const_u32(elem_bytes))),
+    }
+}
+
+/// Compute a 64-bit physical K-row byte stride `ceil(K / elems_per_block) * bytes_per_block`
+/// without ever wrapping in 32-bit addition or multiplication.
+fn physical_k_bytes_simt64<B: SimtBuilder>(
+    b: &B,
+    k_ext: ResolvedExtent<B>,
+    elems_per_block: u32,
+    bytes_per_block: u32,
+) -> SimtVal64<B> {
+    let epb = elems_per_block.max(1);
+    let bpb = bytes_per_block.max(1);
+    if let Some(k_val) = k_ext.static_val {
+        return SimtVal64::Const(physical_k_bytes_u64(k_val, elems_per_block, bytes_per_block));
+    }
+    if epb == 1 {
+        return if bpb == 1 {
+            SimtVal64::U32(k_ext.runtime)
+        } else {
+            SimtVal64::U64(b.mul_wide_u32(k_ext.runtime, b.const_u32(bpb)))
+        };
+    }
+    // Widen `k` to u64 BEFORE adding `epb - 1` so `K = u32::MAX` never wraps in u32.
+    let k_u64 = b.cvt_u32_to_u64(k_ext.runtime);
+    let num_u64 = b.add_base_u64(k_u64, b.const_u64(u64::from(epb - 1)));
+    let blocks_u64 = b.div_u64(num_u64, b.const_u64(u64::from(epb)));
+    if bpb == 1 {
+        SimtVal64::U64(blocks_u64)
+    } else {
+        // For epb >= 2 and k <= u32::MAX, ceil(k / epb) <= 2^31 <= u32::MAX.
+        let blocks_u32 = b.cvt_u64_to_u32(blocks_u64);
+        SimtVal64::U64(b.mul_wide_u32(blocks_u32, b.const_u32(bpb)))
+    }
+}
+
+/// Compute `ceil(val / divisor)` as `B::U32` without overflowing `u32` on
+/// `val + (divisor - 1)`. For `divisor >= 2` and any `val <= u32::MAX`,
+/// `ceil(val / divisor) <= 2^31 <= u32::MAX`, so the result is always exact.
+fn ceil_div_const_u32<B: SimtBuilder>(b: &B, val: ResolvedExtent<B>, divisor: u32) -> B::U32 {
+    let div = divisor.max(1);
+    if let Some(v) = val.static_val {
+        return b.const_u32(v.div_ceil(div));
+    }
+    if div == 1 {
+        return val.runtime;
+    }
+    let num64 = b.add_base_u64(b.cvt_u32_to_u64(val.runtime), b.const_u64(u64::from(div - 1)));
+    b.cvt_u64_to_u32(b.div_u64(num64, b.const_u64(u64::from(div))))
+}
+
+/// Stage one 2D tile `(tile_rows x row_tile_bytes)` from a strided global matrix
+/// Physical copy instruction mode for `emit_tile_stage_copy`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum TileStageCopyMode {
+    /// 16-byte `cp.async.cg.shared.global` (CUDA SM80+, 16-byte aligned).
+    CpAsync16,
+    /// 16-byte coalesced `ld_global_v4_u32` + 4× `st_shared_u32` (16-byte aligned).
+    Vector16,
+    /// 4-byte `ld_global_u32` + `st_shared_u32` fallback (4-byte aligned).
+    Scalar4,
+}
+
+impl TileStageCopyMode {
+    fn select(use_cp_async: bool, aligned_16b: bool) -> Self {
+        if use_cp_async && aligned_16b {
+            Self::CpAsync16
+        } else if aligned_16b {
+            Self::Vector16
+        } else {
+            Self::Scalar4
+        }
+    }
+
+    fn copy_width(self) -> u32 {
+        match self {
+            Self::CpAsync16 | Self::Vector16 => 16,
+            Self::Scalar4 => 4,
+        }
+    }
+
+    fn uses_cp_async(self) -> bool {
+        matches!(self, Self::CpAsync16)
+    }
+}
+
+/// Alignment guarantee for global rows in `emit_tile_stage_copy`.
+#[derive(Debug)]
+pub(super) enum RowAlign4<B: SimtBuilder> {
+    /// Every row base and K-tile byte offset is statically 4-byte aligned.
+    Aligned,
+    /// Rows may be 2-byte aligned (e.g. static odd-K dense F16 where odd rows start at 2 mod 4).
+    Unaligned2B,
+    /// Runtime predicate: `true` iff every row base is 4-byte aligned.
+    Dynamic(B::Pred),
+}
+
+impl<B: SimtBuilder> Clone for RowAlign4<B> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<B: SimtBuilder> Copy for RowAlign4<B> {}
+
+/// Emit a cooperative CTA tile copy from global memory
+/// (`global_rows x global_row_stride_bytes`) into shared memory using live per-row
+/// bounds (`cta_row_origin + row_in_tile < global_rows`), per-row byte bounds
+/// (`byte_in_row + copy_width <= row_tile_bytes`), optional per-tile live K-byte
+/// bounds (`live_k_bytes`), and 2-byte-aligned fallback when rows may start at `2 mod 4`.
+///
+/// Uses `cp.async.cg.shared.global` (16-byte) for `CpAsync16`, 128-bit coalesced
+/// `ld_global_v4_u32` + 4× `st_shared_u32` for `Vector16` (16-byte aligned on
+/// Metal / Vulkan / non-cp.async backends), and falls back to 4-byte-aligned
+/// `ld_global_u32` / 2-byte-aligned `ld_global_u16` + SMEM store (with zero-fill
+/// for OOB tail rows and partial K-tail bytes) for 4-byte/2-byte-aligned formats.
+///
+/// When `smem_k_substeps > 1`, global rows are still read contiguously along K
+/// (100% coalesced), while SMEM writes are laid out K-substep-major as
+/// `[ks in 0..smem_k_substeps][row in 0..smem_rows][sub_row_bytes]` so each
+/// substep is a contiguous `[smem_rows, mma_k]` tile for `ldmatrix_x4` /
+/// `OpCooperativeMatrixLoadKHR` / Metal NAX & `simdgroup_load`.
+/// Register-buffered 16-byte tile chunk loaded from global memory before MMA
+/// and stored into shared memory after MMA on non-`cp.async` GPUs.
+struct RegBufferedChunk<B: SimtBuilder> {
+    in_smem: Option<B::Pred>,
+    smem_rel_off: B::U32,
+    regs: [B::U32; 4],
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn emit_tile_stage_copy<B: SimtBuilder>(
+    b: &B,
+    tid: B::U32,
+    block_threads: u32,
+    cta_base: B::U64,
+    cta_row_origin: B::U32,
+    global_rows: B::U32,
+    global_rows_exact_mult: bool,
+    tile_rows: u32,
+    smem_rows: u32,
+    row_tile_bytes: u32,
+    smem_k_substeps: u32,
+    global_row_stride_bytes64: SimtVal64<B>,
+    smem_stage_base: B::U32,
+    k_tile_byte_off64: SimtVal64<B>,
+    live_k_bytes: Option<B::U32>,
+    row_aligned_4b: RowAlign4<B>,
+    extra_pred: Option<B::Pred>,
+    copy_mode: TileStageCopyMode,
+) -> Result<(), String> {
+    let sub_row_bytes = row_tile_bytes / smem_k_substeps.max(1);
+    emit_tile_stage_copy_padded(
+        b,
+        tid,
+        block_threads,
+        cta_base,
+        cta_row_origin,
+        global_rows,
+        global_rows_exact_mult,
+        tile_rows,
+        smem_rows,
+        row_tile_bytes,
+        smem_k_substeps,
+        sub_row_bytes,
+        global_row_stride_bytes64,
+        smem_stage_base,
+        k_tile_byte_off64,
+        live_k_bytes,
+        row_aligned_4b,
+        extra_pred,
+        copy_mode,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_tile_stage_copy_padded<B: SimtBuilder>(
+    b: &B,
+    tid: B::U32,
+    block_threads: u32,
+    cta_base: B::U64,
+    cta_row_origin: B::U32,
+    global_rows: B::U32,
+    global_rows_exact_mult: bool,
+    tile_rows: u32,
+    smem_rows: u32,
+    row_tile_bytes: u32,
+    smem_k_substeps: u32,
+    smem_sub_row_bytes: u32,
+    global_row_stride_bytes64: SimtVal64<B>,
+    smem_stage_base: B::U32,
+    k_tile_byte_off64: SimtVal64<B>,
+    live_k_bytes: Option<B::U32>,
+    row_aligned_4b: RowAlign4<B>,
+    extra_pred: Option<B::Pred>,
+    copy_mode: TileStageCopyMode,
+) -> Result<(), String> {
+    let copy_width: u32 = copy_mode.copy_width();
+    let smem_k_substeps = smem_k_substeps.max(1);
+    let sub_row_bytes = row_tile_bytes / smem_k_substeps;
+    if smem_k_substeps > 1 && (row_tile_bytes % smem_k_substeps != 0 || sub_row_bytes % copy_width != 0)
+    {
+        return Err(format!(
+            "emit_tile_stage_copy: row_tile_bytes ({row_tile_bytes}) / smem_k_substeps ({smem_k_substeps}) must be divisible by copy_width ({copy_width})"
+        ));
+    }
+    let chunks_per_row = row_tile_bytes.div_ceil(copy_width).max(1);
+    let chunks_pow2 = chunks_per_row.next_power_of_two();
+    let chunk_shift = chunks_pow2.trailing_zeros();
+    let chunk_mask = chunks_pow2 - 1;
+    let total_slots = tile_rows * chunks_pow2;
+    let passes = total_slots.div_ceil(block_threads.max(1));
+    let exact_row_bytes = chunks_per_row == chunks_pow2 && row_tile_bytes % copy_width == 0;
+    let sub_stage_bytes = smem_rows * smem_sub_row_bytes;
+    let chunks_per_sub = (sub_row_bytes / copy_width).max(1);
+    let p_true = b.const_pred(true);
+    let zero_u = b.const_u32(0);
+    let c2 = b.const_u32(2);
+    let c4 = b.const_u32(4);
+    let c8 = b.const_u32(8);
+    let c12 = b.const_u32(12);
+    let c16 = b.const_u32(16);
+
+    for pass in 0..passes {
+        let slot = if pass == 0 {
+            tid
+        } else {
+            b.add_u32(tid, b.const_u32(pass * block_threads))
+        };
+        let row_in_tile = if chunk_shift == 0 {
+            slot
+        } else {
+            b.shr_u32(slot, b.const_u32(chunk_shift))
+        };
+        let chunk_in_row = if chunk_mask == 0 {
+            zero_u
+        } else {
+            b.and_u32(slot, b.const_u32(chunk_mask))
+        };
+        let byte_in_row = b.mul_u32(chunk_in_row, b.const_u32(copy_width));
+        let full_pass = (pass + 1) * block_threads <= total_slots;
+        let in_smem: Option<B::Pred> = {
+            let p_rows = if full_pass {
+                None
+            } else {
+                Some(b.cmp_u32(SimtCmp::Lt, row_in_tile, b.const_u32(tile_rows)))
+            };
+            let p_bytes = if exact_row_bytes {
+                None
+            } else {
+                let byte_end = b.add_u32(byte_in_row, b.const_u32(copy_width));
+                Some(b.cmp_u32(SimtCmp::Le, byte_end, b.const_u32(row_tile_bytes)))
+            };
+            let mut acc = extra_pred;
+            for p in [p_rows, p_bytes].into_iter().flatten() {
+                acc = Some(match acc {
+                    Some(prev) => b.and_pred(prev, p),
+                    None => p,
+                });
+            }
+            acc
+        };
+        let row_live: Option<B::Pred> = if global_rows_exact_mult {
+            None
+        } else {
+            let global_row = b.add_u32(cta_row_origin, row_in_tile);
+            Some(b.cmp_u32(SimtCmp::Lt, global_row, global_rows))
+        };
+        let smem_off = if smem_k_substeps == 1 {
+            b.add_u32(
+                smem_stage_base,
+                b.add_u32(
+                    b.mul_u32(row_in_tile, b.const_u32(smem_sub_row_bytes)),
+                    byte_in_row,
+                ),
+            )
+        } else {
+            let (ks, byte_in_sub) = if chunks_per_sub == 1 {
+                (chunk_in_row, zero_u)
+            } else if chunks_per_sub.is_power_of_two() {
+                let sh = chunks_per_sub.trailing_zeros();
+                let ks = b.shr_u32(chunk_in_row, b.const_u32(sh));
+                let c_in_sub = b.and_u32(chunk_in_row, b.const_u32(chunks_per_sub - 1));
+                (ks, b.mul_u32(c_in_sub, b.const_u32(copy_width)))
+            } else {
+                let cps_u = b.const_u32(chunks_per_sub);
+                let ks = b.cvt_u64_to_u32(b.div_u64(
+                    b.cvt_u32_to_u64(chunk_in_row),
+                    b.const_u64(u64::from(chunks_per_sub)),
+                ));
+                let c_in_sub = b.rem_u32(chunk_in_row, cps_u);
+                (ks, b.mul_u32(c_in_sub, b.const_u32(copy_width)))
+            };
+            let ks_off = b.mul_u32(ks, b.const_u32(sub_stage_bytes));
+            let row_off = b.mul_u32(row_in_tile, b.const_u32(smem_sub_row_bytes));
+            let inner = if chunks_per_sub == 1 {
+                row_off
+            } else {
+                b.add_u32(row_off, byte_in_sub)
+            };
+            b.add_u32(smem_stage_base, b.add_u32(ks_off, inner))
+        };
+        let row_delta64 = mul_simt64(b, SimtVal64::U32(row_in_tile), global_row_stride_bytes64)?;
+        let row_and_k_delta64 = add_simt64(b, row_delta64, k_tile_byte_off64)?;
+        let g_row_base = b.add_base_u64(cta_base, row_and_k_delta64.into_u64(b));
+        match copy_mode {
+            TileStageCopyMode::CpAsync16 => {
+                // `in_smem` gates the SMEM destination so OOB slots never issue a
+                // `cp.async` write (even zero-filled); `row_live && k_live` gates
+                // the global source transfer so OOB rows and K-tail chunks zero-fill
+                // via `cp.async(..., src_size = pred ? 16 : 0)`.
+                let emit_cp_async = |b: &B| -> Result<(), String> {
+                    let k_live = live_k_bytes
+                        .map(|lb| b.cmp_u32(SimtCmp::Le, b.add_u32(byte_in_row, c16), lb));
+                    let src_live = match (row_live, k_live) {
+                        (Some(r), Some(k)) => b.and_pred(r, k),
+                        (Some(r), None) => r,
+                        (None, Some(k)) => k,
+                        (None, None) => p_true,
+                    };
+                    b.cp_async_g2s_16b(
+                        smem_off,
+                        crate::Window16B::verified(g_row_base, byte_in_row, "tile_stage_cp_async"),
+                        src_live,
+                    )
+                };
+                match in_smem {
+                    Some(p) => b.if_else(p, emit_cp_async, |_| Ok(()))?,
+                    None => emit_cp_async(b)?,
+                }
+            }
+            TileStageCopyMode::Vector16 => {
+                let emit_16b = |b: &B| -> Result<(), String> {
+                    let chunk_live: Option<B::Pred> = {
+                        let p_bytes = live_k_bytes.map(|lb| {
+                            b.cmp_u32(SimtCmp::Le, b.add_u32(byte_in_row, c16), lb)
+                        });
+                        match (row_live, p_bytes) {
+                            (Some(a), Some(c)) => Some(b.and_pred(a, c)),
+                            (Some(a), None) => Some(a),
+                            (None, Some(c)) => Some(c),
+                            (None, None) => None,
+                        }
+                    };
+                    match chunk_live {
+                        Some(cl) => b.if_else(
+                            cl,
+                            |b| {
+                                let v = b.ld_global_v4_u32_with_mode(
+                                    crate::Window16B::verified(
+                                        g_row_base,
+                                        byte_in_row,
+                                        "tile_stage_vec16_pred",
+                                    ),
+                                    seismic_schedule::AccessMode::RetainHint,
+                                );
+                                b.st_shared_u32(smem_off, v[0]);
+                                b.st_shared_u32(b.add_u32(smem_off, c4), v[1]);
+                                b.st_shared_u32(b.add_u32(smem_off, c8), v[2]);
+                                b.st_shared_u32(b.add_u32(smem_off, c12), v[3]);
+                                Ok(())
+                            },
+                            |b| {
+                                b.st_shared_u32(smem_off, zero_u);
+                                b.st_shared_u32(b.add_u32(smem_off, c4), zero_u);
+                                b.st_shared_u32(b.add_u32(smem_off, c8), zero_u);
+                                b.st_shared_u32(b.add_u32(smem_off, c12), zero_u);
+                                Ok(())
+                            },
+                        ),
+                        None => {
+                            let v = b.ld_global_v4_u32_with_mode(
+                                crate::Window16B::verified(
+                                    g_row_base,
+                                    byte_in_row,
+                                    "tile_stage_vec16_unpred",
+                                ),
+                                seismic_schedule::AccessMode::RetainHint,
+                            );
+                            b.st_shared_u32(smem_off, v[0]);
+                            b.st_shared_u32(b.add_u32(smem_off, c4), v[1]);
+                            b.st_shared_u32(b.add_u32(smem_off, c8), v[2]);
+                            b.st_shared_u32(b.add_u32(smem_off, c12), v[3]);
+                            Ok(())
+                        }
+                    }
+                };
+                match in_smem {
+                    Some(p) => b.if_else(p, emit_16b, |_| Ok(()))?,
+                    None => emit_16b(b)?,
+                }
+            }
+            TileStageCopyMode::Scalar4 => {
+                let emit_aligned_u32 = |b: &B| -> Result<(), String> {
+                    let word = b.ld_global_u32(g_row_base, byte_in_row, false);
+                    b.st_shared_u32(smem_off, word);
+                    Ok(())
+                };
+                let emit_u16_pair = |b: &B| -> Result<(), String> {
+                    let h0 = b.ld_global_u16(g_row_base, byte_in_row);
+                    let h1 = b.ld_global_u16(g_row_base, b.add_u32(byte_in_row, c2));
+                    b.st_shared_u16(smem_off, h0)?;
+                    b.st_shared_u16(b.add_u32(smem_off, c2), h1)?;
+                    Ok(())
+                };
+                let emit_u16_single_zero_hi = |b: &B| -> Result<(), String> {
+                    b.st_shared_u32(smem_off, zero_u);
+                    let h0 = b.ld_global_u16(g_row_base, byte_in_row);
+                    b.st_shared_u16(smem_off, h0)?;
+                    Ok(())
+                };
+                let emit_full_word = |b: &B| -> Result<(), String> {
+                    match row_aligned_4b {
+                        RowAlign4::Aligned => emit_aligned_u32(b),
+                        RowAlign4::Unaligned2B => emit_u16_pair(b),
+                        RowAlign4::Dynamic(is_aligned) => {
+                            b.if_else(is_aligned, emit_aligned_u32, emit_u16_pair)
+                        }
+                    }
+                };
+                let emit_live_row_word = |b: &B| -> Result<(), String> {
+                    match live_k_bytes {
+                        None => emit_full_word(b),
+                        Some(live_b) => {
+                            let full_word =
+                                b.cmp_u32(SimtCmp::Le, b.add_u32(byte_in_row, c4), live_b);
+                            b.if_else(full_word, emit_full_word, |b| {
+                                if matches!(row_aligned_4b, RowAlign4::Aligned) {
+                                    b.st_shared_u32(smem_off, zero_u);
+                                    Ok(())
+                                } else {
+                                    let half_word = b.cmp_u32(
+                                        SimtCmp::Le,
+                                        b.add_u32(byte_in_row, c2),
+                                        live_b,
+                                    );
+                                    b.if_else(half_word, emit_u16_single_zero_hi, |b| {
+                                        b.st_shared_u32(smem_off, zero_u);
+                                        Ok(())
+                                    })
+                                }
+                            })
+                        }
+                    }
+                };
+                let emit_4b = |b: &B| -> Result<(), String> {
+                    match row_live {
+                        Some(rl) => b.if_else(rl, emit_live_row_word, |b| {
+                            b.st_shared_u32(smem_off, zero_u);
+                            Ok(())
+                        }),
+                        None => emit_live_row_word(b),
+                    }
+                };
+                match in_smem {
+                    Some(p) => b.if_else(p, emit_4b, |_| Ok(()))?,
+                    None => emit_4b(b)?,
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// First half of register-buffered tile staging on non-`cp.async` GPUs:
+/// issue global 16-byte loads into thread-local registers before MMA so global
+/// load latency overlaps with MMA compute instead of stalling on `vmcnt(0)`.
+#[allow(clippy::too_many_arguments)]
+fn emit_tile_stage_load_regs<B: SimtBuilder>(
+    b: &B,
+    tid: B::U32,
+    block_threads: u32,
+    cta_base: B::U64,
+    cta_row_origin: B::U32,
+    global_rows: B::U32,
+    global_rows_exact_mult: bool,
+    tile_rows: u32,
+    smem_rows: u32,
+    row_tile_bytes: u32,
+    smem_k_substeps: u32,
+    smem_sub_row_bytes: u32,
+    global_row_stride_bytes64: SimtVal64<B>,
+    k_tile_byte_off64: SimtVal64<B>,
+    live_k_bytes: Option<B::U32>,
+    extra_pred: Option<B::Pred>,
+) -> Result<Vec<RegBufferedChunk<B>>, String> {
+    let copy_width = 16u32;
+    let smem_k_substeps = smem_k_substeps.max(1);
+    let sub_row_bytes = row_tile_bytes / smem_k_substeps;
+    let chunks_per_row = row_tile_bytes.div_ceil(copy_width).max(1);
+    let chunks_pow2 = chunks_per_row.next_power_of_two();
+    let chunk_shift = chunks_pow2.trailing_zeros();
+    let chunk_mask = chunks_pow2 - 1;
+    let total_slots = tile_rows * chunks_pow2;
+    let passes = total_slots.div_ceil(block_threads.max(1));
+    let exact_row_bytes = chunks_per_row == chunks_pow2 && row_tile_bytes % copy_width == 0;
+    let sub_stage_bytes = smem_rows * smem_sub_row_bytes;
+    let chunks_per_sub = (sub_row_bytes / copy_width).max(1);
+    let zero_u = b.const_u32(0);
+    let c16 = b.const_u32(16);
+
+    let mut chunks = Vec::with_capacity(passes as usize);
+    for pass in 0..passes {
+        let slot = if pass == 0 {
+            tid
+        } else {
+            b.add_u32(tid, b.const_u32(pass * block_threads))
+        };
+        let row_in_tile = if chunk_shift == 0 {
+            slot
+        } else {
+            b.shr_u32(slot, b.const_u32(chunk_shift))
+        };
+        let chunk_in_row = if chunk_mask == 0 {
+            zero_u
+        } else {
+            b.and_u32(slot, b.const_u32(chunk_mask))
+        };
+        let byte_in_row = b.mul_u32(chunk_in_row, c16);
+        let full_pass = (pass + 1) * block_threads <= total_slots;
+        let in_smem: Option<B::Pred> = {
+            let p_rows = if full_pass {
+                None
+            } else {
+                Some(b.cmp_u32(SimtCmp::Lt, row_in_tile, b.const_u32(tile_rows)))
+            };
+            let p_bytes = if exact_row_bytes {
+                None
+            } else {
+                let byte_end = b.add_u32(byte_in_row, c16);
+                Some(b.cmp_u32(SimtCmp::Le, byte_end, b.const_u32(row_tile_bytes)))
+            };
+            let mut acc = extra_pred;
+            for p in [p_rows, p_bytes].into_iter().flatten() {
+                acc = Some(match acc {
+                    Some(prev) => b.and_pred(prev, p),
+                    None => p,
+                });
+            }
+            acc
+        };
+        let row_live: Option<B::Pred> = if global_rows_exact_mult {
+            None
+        } else {
+            let global_row = b.add_u32(cta_row_origin, row_in_tile);
+            Some(b.cmp_u32(SimtCmp::Lt, global_row, global_rows))
+        };
+        let smem_rel_off = if smem_k_substeps == 1 {
+            b.add_u32(
+                b.mul_u32(row_in_tile, b.const_u32(smem_sub_row_bytes)),
+                byte_in_row,
+            )
+        } else {
+            let (ks, byte_in_sub) = if chunks_per_sub == 1 {
+                (chunk_in_row, zero_u)
+            } else if chunks_per_sub.is_power_of_two() {
+                let sh = chunks_per_sub.trailing_zeros();
+                let ks = b.shr_u32(chunk_in_row, b.const_u32(sh));
+                let c_in_sub = b.and_u32(chunk_in_row, b.const_u32(chunks_per_sub - 1));
+                (ks, b.mul_u32(c_in_sub, c16))
+            } else {
+                let cps_u = b.const_u32(chunks_per_sub);
+                let ks = b.cvt_u64_to_u32(b.div_u64(
+                    b.cvt_u32_to_u64(chunk_in_row),
+                    b.const_u64(u64::from(chunks_per_sub)),
+                ));
+                let c_in_sub = b.rem_u32(chunk_in_row, cps_u);
+                (ks, b.mul_u32(c_in_sub, c16))
+            };
+            let ks_off = b.mul_u32(ks, b.const_u32(sub_stage_bytes));
+            let row_off = b.mul_u32(row_in_tile, b.const_u32(smem_sub_row_bytes));
+            let inner = if chunks_per_sub == 1 {
+                row_off
+            } else {
+                b.add_u32(row_off, byte_in_sub)
+            };
+            b.add_u32(ks_off, inner)
+        };
+        let row_delta64 = mul_simt64(b, SimtVal64::U32(row_in_tile), global_row_stride_bytes64)?;
+        let row_and_k_delta64 = add_simt64(b, row_delta64, k_tile_byte_off64)?;
+        let g_row_base = b.add_base_u64(cta_base, row_and_k_delta64.into_u64(b));
+        let p_k_live = live_k_bytes.map(|lb| b.cmp_u32(SimtCmp::Le, b.add_u32(byte_in_row, c16), lb));
+        let mut load_pred: Option<B::Pred> = in_smem;
+        for p in [row_live, p_k_live].into_iter().flatten() {
+            load_pred = Some(match load_pred {
+                Some(prev) => b.and_pred(prev, p),
+                None => p,
+            });
+        }
+        let regs = match load_pred {
+            None => b.ld_global_v4_u32_with_mode(
+                crate::Window16B::verified(g_row_base, byte_in_row, "tile_stage_reg_unpred"),
+                seismic_schedule::AccessMode::RetainHint,
+            ),
+            Some(lp) => {
+                let r0 = b.alloc_u32(zero_u);
+                let r1 = b.alloc_u32(zero_u);
+                let r2 = b.alloc_u32(zero_u);
+                let r3 = b.alloc_u32(zero_u);
+                b.if_else(
+                    lp,
+                    |b| {
+                        let v = b.ld_global_v4_u32_with_mode(
+                            crate::Window16B::verified(
+                                g_row_base,
+                                byte_in_row,
+                                "tile_stage_reg_pred",
+                            ),
+                            seismic_schedule::AccessMode::RetainHint,
+                        );
+                        b.assign_u32(r0, v[0]);
+                        b.assign_u32(r1, v[1]);
+                        b.assign_u32(r2, v[2]);
+                        b.assign_u32(r3, v[3]);
+                        Ok(())
+                    },
+                    |_| Ok(()),
+                )?;
+                [r0, r1, r2, r3]
+            }
+        };
+        chunks.push(RegBufferedChunk {
+            in_smem,
+            smem_rel_off,
+            regs,
+        });
+    }
+    Ok(chunks)
+}
+
+/// Second half of register-buffered tile staging: commit previously loaded
+/// registers into `smem_stage_base` after MMA finishes consuming `read_stage`.
+fn emit_tile_stage_store_regs<B: SimtBuilder>(
+    b: &B,
+    smem_stage_base: B::U32,
+    chunks: &[RegBufferedChunk<B>],
+) -> Result<(), String> {
+    let c4 = b.const_u32(4);
+    let c8 = b.const_u32(8);
+    let c12 = b.const_u32(12);
+    for chunk in chunks {
+        let smem_off = b.add_u32(smem_stage_base, chunk.smem_rel_off);
+        let emit_store = |b: &B| -> Result<(), String> {
+            b.st_shared_u32(smem_off, chunk.regs[0]);
+            b.st_shared_u32(b.add_u32(smem_off, c4), chunk.regs[1]);
+            b.st_shared_u32(b.add_u32(smem_off, c8), chunk.regs[2]);
+            b.st_shared_u32(b.add_u32(smem_off, c12), chunk.regs[3]);
+            Ok(())
+        };
+        match chunk.in_smem {
+            Some(p) => b.if_else(p, emit_store, |_| Ok(()))?,
+            None => emit_store(b)?,
+        }
+    }
+    Ok(())
+}
+
+/// Physical staging layout for one prefill MMA operand (A or B), derived from
+/// `OperandFormat::resident_row_geometry` when resident `PackedRows`, or from
+/// interleaved block/dense geometry otherwise.
+pub(super) enum PrefillOperandKind<B: SimtBuilder> {
+    Interleaved {
+        smem: B::U32,
+        stage_bytes: u32,
+        k_tile_bytes: u32,
+        smem_sub_row_bytes: u32,
+        eff_tile_k: u32,
+        k_limit_ext: ResolvedExtent<B>,
+        k_row_bytes_exact_mult: bool,
+        row_aligned_4b: RowAlign4<B>,
+        smem_rows: u32,
+        smem_k_substeps: u32,
+        row_stride_bytes64: SimtVal64<B>,
+        cta_base: B::U64,
+        copy_mode: TileStageCopyMode,
+        code_off: u32,
+        scale_off: u32,
+        split_halves: bool,
+        elems_per_block: u32,
+        bytes_per_block: u32,
+    },
+    ResidentRows16 {
+        smem_code: B::U32,
+        code_stage_bytes: u32,
+        code_tile_bytes: u32,
+        cta_code_base: B::U64,
+        smem_scale: B::U32,
+        scale_stage_bytes: u32,
+        scale_tile_bytes: u32,
+        cta_scale_base: B::U64,
+        row_stride_bytes: u64,
+        code_copy_mode: TileStageCopyMode,
+        scale_copy_mode: TileStageCopyMode,
+    },
+    ResidentMma16 {
+        smem_code: B::U32,
+        code_stage_bytes: u32,
+        code_tile_bytes: u32,
+        cta_code_base: B::U64,
+        smem_scale: B::U32,
+        scale_stage_bytes: u32,
+        scale_tile_bytes: u32,
+        cta_scale_base: B::U64,
+        tile_stride_bytes: u64,
+        cta_tiles16: u32,
+        cta_tile_origin: B::U32,
+        global_tiles16: B::U32,
+        global_tiles16_exact: bool,
+        packets_per_sb: u32,
+        row_groups: u32,
+        code_copy_mode: TileStageCopyMode,
+        scale_use_cp_async: bool,
+    },
+}
+
+pub(super) struct PrefillOperandStage<B: SimtBuilder> {
+    tile_rows: u32,
+    global_rows: B::U32,
+    global_rows_exact: bool,
+    cta_row_origin: B::U32,
+    k_substeps: u32,
+    pub(super) kind: PrefillOperandKind<B>,
+}
+
+/// Return `true` only when `expr` is statically proven to be a non-negative
+/// multiple of `divisor`.
+pub(super) fn sym_expr_divisible_by(expr: &SymExpr, divisor: i64) -> bool {
+    if divisor <= 1 {
+        return true;
+    }
+    match expr {
+        SymExpr::Const(c) => *c >= 0 && (*c % divisor == 0),
+        SymExpr::Add(a, b) | SymExpr::Sub(a, b) | SymExpr::Max(a, b) | SymExpr::Min(a, b) => {
+            sym_expr_divisible_by(a, divisor) && sym_expr_divisible_by(b, divisor)
+        }
+        SymExpr::Mul(a, b) => {
+            sym_expr_divisible_by(a, divisor) || sym_expr_divisible_by(b, divisor)
+        }
+        SymExpr::Param(_)
+        | SymExpr::Axis(_)
+        | SymExpr::Extent { .. }
+        | SymExpr::FloorDiv(_, _)
+        | SymExpr::CeilDiv(_, _) => false,
+    }
+}
+
+/// Pure check: return `true` only when the bound view base address of `tensor`
+/// is statically proven 16-byte aligned (does NOT record `used_origin_aligned_16b`).
+pub(super) fn tensor_base_aligned_16b_proven<B: SimtBuilder>(
+    env: &LowerEnv<'_, B>,
+    tensor: TensorId,
+) -> bool {
+    let ctx = env.ctx;
+    if !ctx.abi.tensor_origin_aligned_16b.contains(&tensor) {
+        return false;
+    }
+    if let Some(layout) = env.launch_scratch {
+        if let Some(alloc) = layout.placement_for_tensor(tensor) {
+            if let Some(gslot) = &alloc.external_slot {
+                let slot_ok = sym_expr_divisible_by(&gslot.byte_offset, 16);
+                let arena_ok = sym_expr_divisible_by(&layout.global_arena_base, 16);
+                let priv_ok = match &gslot.privatization {
+                    ScratchPrivatizationMode::PerCta { .. }
+                    | ScratchPrivatizationMode::PerAxis { .. } => {
+                        sym_expr_divisible_by(&gslot.slice_bytes, 16)
+                    }
+                    ScratchPrivatizationMode::None if alloc.scope == ValueReplicationScope::Cta => {
+                        layout
+                            .cta_privatization
+                            .as_ref()
+                            .is_some_and(|(_, stride)| sym_expr_divisible_by(stride, 16))
+                    }
+                    ScratchPrivatizationMode::None => true,
+                };
+                Some(slot_ok && arena_ok && priv_ok)
+            } else {
+                None
+            }
+        } else if let Some(gslot) = layout.intra_stage_slot_for_tensor(tensor) {
+            let slot_ok = sym_expr_divisible_by(&gslot.byte_offset, 16);
+            let priv_ok = match &gslot.privatization {
+                ScratchPrivatizationMode::None => true,
+                ScratchPrivatizationMode::PerCta { .. }
+                | ScratchPrivatizationMode::PerAxis { .. } => {
+                    sym_expr_divisible_by(&gslot.slice_bytes, 16)
+                }
+            };
+            Some(slot_ok && priv_ok)
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+    .unwrap_or_else(|| match ctx.abi.tensor_byte_offsets.get(&tensor) {
+        None => true,
+        Some(off) => sym_expr_divisible_by(off, 16),
+    })
+}
+
+/// Return `true` only when the bound view base address of `tensor` is
+/// statically proven 16-byte aligned (required for 128-bit `Vector16` and
+/// `CpAsync16` tile-stage copies), recording `used_origin_aligned_16b` when true.
+pub(super) fn tensor_base_aligned_16b<B: SimtBuilder>(
+    env: &LowerEnv<'_, B>,
+    tensor: TensorId,
+) -> bool {
+    let aligned = tensor_base_aligned_16b_proven(env, tensor);
+    if aligned {
+        env.record_used_origin_aligned_16b(tensor);
+    }
+    aligned
+}
+
+/// Return the true proven byte alignment for a global load from `tensor` whose
+/// offset relative to `tensor`'s origin is proven divisible by `relative_align`.
+///
+/// Requires BOTH base alignment (`tensor_base_aligned_16b_proven`) AND offset
+/// alignment before returning `>= 4` for wide (`u32`/`v2.u32`/`v4.u32`) loads,
+/// recording `used_origin_aligned_16b(tensor)` whenever a wide load is admitted.
+pub(super) fn proven_tensor_load_align<B: SimtBuilder>(
+    env: &LowerEnv<'_, B>,
+    tensor: TensorId,
+    relative_align: u32,
+) -> u32 {
+    if relative_align < 4 || !tensor_base_aligned_16b_proven(env, tensor) {
+        return 1;
+    }
+    let mut a = 16u32;
+    let mut c = relative_align;
+    while c != 0 {
+        let t = a % c;
+        a = c;
+        c = t;
+    }
+    if a >= 4 {
+        env.record_used_origin_aligned_16b(tensor);
+        a
+    } else {
+        1
+    }
+}
+
+impl<B: SimtBuilder> PrefillOperandStage<B> {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn new(
+        b: &B,
+        label: &str,
+        base: B::U64,
+        base_aligned_16b: bool,
+        cta_row_origin: B::U32,
+        global_rows_ext: impl IntoResolvedExtent<B>,
+        tile_rows: u32,
+        smem_rows: u32,
+        eff_tile_k: u32,
+        k_limit_ext: impl IntoResolvedExtent<B>,
+        k_substeps: u32,
+        split_k_substeps_in_smem: bool,
+        stage_count: u32,
+        use_cp_async: bool,
+        min_interleaved_bytes: u32,
+        elems_per_block: u32,
+        bytes_per_block: u32,
+        planes: Option<&BlockPlaneLayout>,
+        resident: Option<ResidentRowGeometry>,
+    ) -> Result<Self, String> {
+        let global_rows_ext = global_rows_ext.into_resolved(b);
+        let k_limit_ext = k_limit_ext.into_resolved(b);
+        let global_rows = global_rows_ext.runtime;
+        let global_rows_exact = global_rows_ext
+            .static_val
+            .is_some_and(|v| v % tile_rows == 0);
+        let phys_layout = seismic_schedule::compute_operand_stage_smem_layout(
+            seismic_schedule::PhysicalOperandSmemQuery {
+                tile_rows,
+                smem_rows,
+                eff_tile_k,
+                k_substeps,
+                split_k_substeps_in_smem,
+                use_cp_async,
+                base_aligned_16b,
+                min_interleaved_bytes,
+                elems_per_block,
+                bytes_per_block,
+                resident,
+            },
+        )?;
+        if let Some(geom) = resident {
+            match (geom.code_order, geom.scale_order) {
+                (
+                    ResidentCodeOrder::RowMajorSequential,
+                    ResidentScaleOrder::RowMajorContiguous,
+                ) => {
+                    let row_stride_bytes = geom.row_stride_bytes;
+                    let code_plane_off = geom.code_plane_offset_in_row;
+                    let scale_plane_off = geom.scale_plane_offset_in_row;
+                    let code_tile_bytes = phys_layout.code_tile_bytes;
+                    let scale_tile_bytes = phys_layout.scale_tile_bytes;
+                    let code_stage_bytes = phys_layout.code_stage_bytes;
+                    let scale_stage_bytes = phys_layout.scale_stage_bytes;
+                    let smem_code = b.shared_alloc(
+                        &format!("{label}_code"),
+                        16,
+                        code_stage_bytes * stage_count,
+                    );
+                    let smem_scale = b.shared_alloc(
+                        &format!("{label}_scale"),
+                        16,
+                        scale_stage_bytes * stage_count,
+                    );
+                    let cta_row_delta = mul_simt64(
+                        b,
+                        SimtVal64::U32(cta_row_origin),
+                        SimtVal64::Const(row_stride_bytes),
+                    )?;
+                    let cta_row_base = b.add_base_u64(base, cta_row_delta.into_u64(b));
+                    let cta_code_base = if code_plane_off == 0 {
+                        cta_row_base
+                    } else {
+                        b.add_base_u64(cta_row_base, b.const_u64(code_plane_off))
+                    };
+                    let cta_scale_base =
+                        b.add_base_u64(cta_row_base, b.const_u64(scale_plane_off));
+                    let code_copy_mode = TileStageCopyMode::select(
+                        use_cp_async,
+                        base_aligned_16b
+                            && code_tile_bytes % 16 == 0
+                            && row_stride_bytes % 16 == 0
+                            && code_plane_off % 16 == 0,
+                    );
+                    let scale_copy_mode = TileStageCopyMode::select(
+                        use_cp_async,
+                        base_aligned_16b
+                            && scale_tile_bytes % 16 == 0
+                            && row_stride_bytes % 16 == 0
+                            && scale_plane_off % 16 == 0,
+                    );
+                    return Ok(Self {
+                        tile_rows,
+                        global_rows,
+                        global_rows_exact,
+                        cta_row_origin,
+                        k_substeps,
+                        kind: PrefillOperandKind::ResidentRows16 {
+                            smem_code,
+                            code_stage_bytes,
+                            code_tile_bytes,
+                            cta_code_base,
+                            smem_scale,
+                            scale_stage_bytes,
+                            scale_tile_bytes,
+                            cta_scale_base,
+                            row_stride_bytes,
+                            code_copy_mode,
+                            scale_copy_mode,
+                        },
+                    });
+                }
+                (
+                    ResidentCodeOrder::Mma16Fp4BFragment,
+                    ResidentScaleOrder::Mma16TileFactors { packets_per_sb },
+                ) => {
+                    if tile_rows % 16 != 0 {
+                        return Err(format!(
+                            "ResidentMma16 prefill operand '{label}' requires tile_rows % 16 == 0, got {tile_rows}"
+                        ));
+                    }
+                    let tile_stride_bytes = geom.tile_stride_bytes;
+                    let code_plane_off = geom.code_plane_offset_in_tile;
+                    let scale_plane_off = geom.scale_plane_offset_in_tile;
+                    let row_groups = u32::try_from(geom.row_groups)
+                        .map_err(|_| "resident row_groups exceeds u32".to_string())?;
+                    let cta_tiles16 = tile_rows / 16;
+                    let code_tile_bytes = phys_layout.code_tile_bytes;
+                    let code_copy_mode = TileStageCopyMode::select(
+                        use_cp_async,
+                        base_aligned_16b
+                            && code_tile_bytes % 16 == 0
+                            && tile_stride_bytes % 16 == 0
+                            && code_plane_off % 16 == 0,
+                    );
+                    // Single-owner physical SMEM sizing (`Astra md6q9t #5`): consume
+                    // `scale_use_cp_async`, `scale_tile_bytes`, `code_stage_bytes`, and
+                    // `scale_stage_bytes` verbatim from `compute_operand_stage_smem_layout`.
+                    let scale_use_cp_async = phys_layout.scale_use_cp_async;
+                    let scale_tile_bytes = phys_layout.scale_tile_bytes;
+                    let code_stage_bytes = phys_layout.code_stage_bytes;
+                    let scale_stage_bytes = phys_layout.scale_stage_bytes;
+                    let smem_code = b.shared_alloc(
+                        &format!("{label}_code"),
+                        16,
+                        code_stage_bytes * stage_count,
+                    );
+                    let smem_scale = b.shared_alloc(
+                        &format!("{label}_scale"),
+                        16,
+                        scale_stage_bytes * stage_count,
+                    );
+                    let cta_tile_origin = b.shr_u32(cta_row_origin, b.const_u32(4));
+                    let cta_tile_delta = mul_simt64(
+                        b,
+                        SimtVal64::U32(cta_tile_origin),
+                        SimtVal64::Const(tile_stride_bytes),
+                    )?;
+                    let cta_tile_base = b.add_base_u64(base, cta_tile_delta.into_u64(b));
+                    let cta_code_base = if code_plane_off == 0 {
+                        cta_tile_base
+                    } else {
+                        b.add_base_u64(cta_tile_base, b.const_u64(code_plane_off))
+                    };
+                    let cta_scale_base =
+                        b.add_base_u64(cta_tile_base, b.const_u64(scale_plane_off));
+                    let global_tiles16 = ceil_div_const_u32(b, global_rows_ext, 16);
+                    let global_tiles16_exact = global_rows_ext
+                        .static_val
+                        .is_some_and(|v| v.div_ceil(16) % cta_tiles16 == 0);
+                    return Ok(Self {
+                        tile_rows,
+                        global_rows,
+                        global_rows_exact,
+                        cta_row_origin,
+                        k_substeps,
+                        kind: PrefillOperandKind::ResidentMma16 {
+                            smem_code,
+                            code_stage_bytes,
+                            code_tile_bytes,
+                            cta_code_base,
+                            smem_scale,
+                            scale_stage_bytes,
+                            scale_tile_bytes,
+                            cta_scale_base,
+                            tile_stride_bytes,
+                            cta_tiles16,
+                            cta_tile_origin,
+                            global_tiles16,
+                            global_tiles16_exact,
+                            packets_per_sb,
+                            row_groups,
+                            code_copy_mode,
+                            scale_use_cp_async,
+                        },
+                    });
+                }
+                _ => {}
+            }
+        }
+
+        let k_tile_bytes_u64 = physical_k_bytes_u64(eff_tile_k, elems_per_block, bytes_per_block);
+        let k_tile_bytes = u32::try_from(k_tile_bytes_u64).map_err(|_| {
+            format!("prefill operand '{label}' k_tile_bytes ({k_tile_bytes_u64}) exceeds u32")
+        })?;
+        let row_stride_bytes64 =
+            physical_k_bytes_simt64(b, k_limit_ext, elems_per_block, bytes_per_block);
+        let static_k_row_bytes64 = k_limit_ext
+            .static_val
+            .map(|k_val| physical_k_bytes_u64(k_val, elems_per_block, bytes_per_block));
+        let k_row_bytes_exact_mult =
+            static_k_row_bytes64.is_some_and(|row_b| row_b % u64::from(k_tile_bytes) == 0);
+        let row_stride_aligned_16b = match static_k_row_bytes64 {
+            Some(row_b) => row_b % 16 == 0,
+            None => bytes_per_block % 16 == 0,
+        };
+        let stride_aligned_4b = if k_tile_bytes % 4 != 0 {
+            RowAlign4::Unaligned2B
+        } else {
+            match static_k_row_bytes64 {
+                Some(row_b) => {
+                    if row_b % 4 == 0 {
+                        RowAlign4::Aligned
+                    } else {
+                        RowAlign4::Unaligned2B
+                    }
+                }
+                None => {
+                    if bytes_per_block % 4 == 0 {
+                        RowAlign4::Aligned
+                    } else if elems_per_block == 1 && bytes_per_block == 2 {
+                        let is_even = b.cmp_u32(
+                            SimtCmp::Eq,
+                            b.and_u32(k_limit_ext.runtime, b.const_u32(1)),
+                            b.const_u32(0),
+                        );
+                        RowAlign4::Dynamic(is_even)
+                    } else {
+                        let rem4 = b.rem_u64_u32(row_stride_bytes64.into_u64(b), 4);
+                        let is_aligned = b.cmp_u32(SimtCmp::Eq, rem4, b.const_u32(0));
+                        RowAlign4::Dynamic(is_aligned)
+                    }
+                }
+            }
+        };
+        // A view origin not statically proven 16B-aligned (e.g. `base + 2`) may be
+        // `2 mod 4` even when `row_stride_bytes % 4 == 0`. Gate 4-byte loads on the
+        // actual runtime `(base & 3) == 0` alongside stride 4-byte alignment.
+        let row_aligned_4b = if base_aligned_16b {
+            stride_aligned_4b
+        } else {
+            match stride_aligned_4b {
+                RowAlign4::Unaligned2B => RowAlign4::Unaligned2B,
+                RowAlign4::Aligned => {
+                    let base_aligned_4b = b.cmp_u32(
+                        SimtCmp::Eq,
+                        b.and_u32(b.cvt_u64_to_u32(base), b.const_u32(3)),
+                        b.const_u32(0),
+                    );
+                    RowAlign4::Dynamic(base_aligned_4b)
+                }
+                RowAlign4::Dynamic(stride_ok) => {
+                    let base_aligned_4b = b.cmp_u32(
+                        SimtCmp::Eq,
+                        b.and_u32(b.cvt_u64_to_u32(base), b.const_u32(3)),
+                        b.const_u32(0),
+                    );
+                    RowAlign4::Dynamic(b.and_pred(base_aligned_4b, stride_ok))
+                }
+            }
+        };
+        let smem_k_substeps = phys_layout.smem_k_substeps;
+        let sub_row_bytes = k_tile_bytes / smem_k_substeps;
+        let smem_sub_row_bytes = phys_layout.smem_sub_row_bytes;
+        let stage_bytes = phys_layout.code_stage_bytes;
+        let smem = b.shared_alloc(label, 16, stage_bytes * stage_count);
+        let cta_byte_delta = mul_simt64(b, SimtVal64::U32(cta_row_origin), row_stride_bytes64)?;
+        let cta_base = b.add_base_u64(base, cta_byte_delta.into_u64(b));
+        let copy_mode = TileStageCopyMode::select(
+            use_cp_async && k_row_bytes_exact_mult,
+            base_aligned_16b && sub_row_bytes % 16 == 0 && row_stride_aligned_16b,
+        );
+        let scale_off = planes
+            .and_then(|p| p.scale_offset)
+            .map_or(0u32, u32::from);
+        let code_off = planes.map_or(0u32, |p| u32::from(p.low_bits_offset));
+        let split_halves = matches!(
+            planes.map(|p| p.nibble_order),
+            Some(NibbleOrder::SplitHalves { half_elems: 8 })
+        );
+        Ok(Self {
+            tile_rows,
+            global_rows,
+            global_rows_exact,
+            cta_row_origin,
+            k_substeps,
+            kind: PrefillOperandKind::Interleaved {
+                smem,
+                stage_bytes,
+                k_tile_bytes,
+                smem_sub_row_bytes,
+                eff_tile_k,
+                k_limit_ext,
+                k_row_bytes_exact_mult,
+                row_aligned_4b,
+                smem_rows,
+                smem_k_substeps,
+                row_stride_bytes64,
+                cta_base,
+                copy_mode,
+                code_off,
+                scale_off,
+                split_halves,
+                elems_per_block,
+                bytes_per_block,
+            },
+        })
+    }
+
+    fn uses_cp_async(&self) -> bool {
+        match &self.kind {
+            PrefillOperandKind::Interleaved { copy_mode, .. } => copy_mode.uses_cp_async(),
+            PrefillOperandKind::ResidentRows16 {
+                code_copy_mode,
+                scale_copy_mode,
+                ..
+            } => code_copy_mode.uses_cp_async() || scale_copy_mode.uses_cp_async(),
+            PrefillOperandKind::ResidentMma16 {
+                code_copy_mode,
+                scale_use_cp_async,
+                ..
+            } => code_copy_mode.uses_cp_async() || *scale_use_cp_async,
+        }
+    }
+
+    fn is_resident_mma16(&self) -> bool {
+        matches!(self.kind, PrefillOperandKind::ResidentMma16 { .. })
+    }
+
+    fn supports_reg_buffered_copy(&self) -> bool {
+        matches!(
+            self.kind,
+            PrefillOperandKind::Interleaved {
+                copy_mode: TileStageCopyMode::Vector16,
+                ..
+            }
+        )
+    }
+
+    fn compute_interleaved_live_k_bytes(
+        b: &B,
+        k_tile_bytes: u32,
+        eff_tile_k: u32,
+        k_limit_ext: ResolvedExtent<B>,
+        k_start: ResolvedExtent<B>,
+        k_row_bytes_exact_mult: bool,
+        elems_per_block: u32,
+        bytes_per_block: u32,
+    ) -> Option<B::U32> {
+        if k_row_bytes_exact_mult {
+            None
+        } else if let (Some(k_val), Some(k_start_val)) =
+            (k_limit_ext.static_val, k_start.static_val)
+        {
+            let rem_k = k_val.saturating_sub(k_start_val).min(eff_tile_k);
+            let live_b = physical_k_bytes_u64(rem_k, elems_per_block, bytes_per_block);
+            if live_b >= u64::from(k_tile_bytes) {
+                None
+            } else {
+                Some(b.const_u32(live_b as u32))
+            }
+        } else {
+            let rem_k = b.sub_u32(k_limit_ext.runtime, k_start.runtime);
+            let clamped_k = b.min_u32(rem_k, b.const_u32(eff_tile_k));
+            let epb = elems_per_block.max(1);
+            let bpb = bytes_per_block.max(1);
+            let live_b = if epb == 1 {
+                if bpb == 1 {
+                    clamped_k
+                } else {
+                    b.mul_u32(clamped_k, b.const_u32(bpb))
+                }
+            } else {
+                let blocks = if epb.is_power_of_two() {
+                    b.shr_u32(
+                        b.add_u32(clamped_k, b.const_u32(epb - 1)),
+                        b.const_u32(epb.trailing_zeros()),
+                    )
+                } else {
+                    b.cvt_u64_to_u32(b.div_u64(
+                        b.cvt_u32_to_u64(b.add_u32(clamped_k, b.const_u32(epb - 1))),
+                        b.const_u64(u64::from(epb)),
+                    ))
+                };
+                if bpb == 1 {
+                    blocks
+                } else {
+                    b.mul_u32(blocks, b.const_u32(bpb))
+                }
+            };
+            Some(live_b)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_stage_load_regs(
+        &self,
+        b: &B,
+        tid: B::U32,
+        block_threads: u32,
+        k_start: ResolvedExtent<B>,
+        interleaved_k_byte_off: SimtVal64<B>,
+        extra_pred: Option<B::Pred>,
+    ) -> Result<Vec<RegBufferedChunk<B>>, String> {
+        let PrefillOperandKind::Interleaved {
+            k_tile_bytes,
+            smem_sub_row_bytes,
+            eff_tile_k,
+            k_limit_ext,
+            k_row_bytes_exact_mult,
+            smem_rows,
+            smem_k_substeps,
+            row_stride_bytes64,
+            cta_base,
+            elems_per_block,
+            bytes_per_block,
+            ..
+        } = &self.kind
+        else {
+            return Err("emit_stage_load_regs requires Interleaved Vector16 stage".to_string());
+        };
+        let live_k_bytes = Self::compute_interleaved_live_k_bytes(
+            b,
+            *k_tile_bytes,
+            *eff_tile_k,
+            *k_limit_ext,
+            k_start,
+            *k_row_bytes_exact_mult,
+            *elems_per_block,
+            *bytes_per_block,
+        );
+        emit_tile_stage_load_regs(
+            b,
+            tid,
+            block_threads,
+            *cta_base,
+            self.cta_row_origin,
+            self.global_rows,
+            self.global_rows_exact,
+            self.tile_rows,
+            *smem_rows,
+            *k_tile_bytes,
+            *smem_k_substeps,
+            *smem_sub_row_bytes,
+            *row_stride_bytes64,
+            interleaved_k_byte_off,
+            live_k_bytes,
+            extra_pred,
+        )
+    }
+
+    fn emit_stage_store_regs(
+        &self,
+        b: &B,
+        stage_idx: Option<B::U32>,
+        chunks: &[RegBufferedChunk<B>],
+    ) -> Result<(), String> {
+        let PrefillOperandKind::Interleaved {
+            smem, stage_bytes, ..
+        } = &self.kind
+        else {
+            return Err("emit_stage_store_regs requires Interleaved Vector16 stage".to_string());
+        };
+        let smem_stage_base = match stage_idx {
+            Some(st) => b.add_u32(*smem, b.mul_u32(st, b.const_u32(*stage_bytes))),
+            None => *smem,
+        };
+        emit_tile_stage_store_regs(b, smem_stage_base, chunks)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_stage_copy(
+        &self,
+        b: &B,
+        tid: B::U32,
+        block_threads: u32,
+        stage_idx: Option<B::U32>,
+        kb_start: B::U32,
+        k_start: ResolvedExtent<B>,
+        interleaved_k_byte_off: SimtVal64<B>,
+        extra_pred: Option<B::Pred>,
+    ) -> Result<(), String> {
+        let stage_off = |base: B::U32, stride: u32| -> B::U32 {
+            match stage_idx {
+                Some(st) => b.add_u32(base, b.mul_u32(st, b.const_u32(stride))),
+                None => base,
+            }
+        };
+        match &self.kind {
+            PrefillOperandKind::Interleaved {
+                smem,
+                stage_bytes,
+                k_tile_bytes,
+                smem_sub_row_bytes,
+                eff_tile_k,
+                k_limit_ext,
+                k_row_bytes_exact_mult,
+                row_aligned_4b,
+                smem_rows,
+                smem_k_substeps,
+                row_stride_bytes64,
+                cta_base,
+                copy_mode,
+                elems_per_block,
+                bytes_per_block,
+                ..
+            } => {
+                let live_k_bytes = Self::compute_interleaved_live_k_bytes(
+                    b,
+                    *k_tile_bytes,
+                    *eff_tile_k,
+                    *k_limit_ext,
+                    k_start,
+                    *k_row_bytes_exact_mult,
+                    *elems_per_block,
+                    *bytes_per_block,
+                );
+                emit_tile_stage_copy_padded(
+                    b,
+                    tid,
+                    block_threads,
+                    *cta_base,
+                    self.cta_row_origin,
+                    self.global_rows,
+                    self.global_rows_exact,
+                    self.tile_rows,
+                    *smem_rows,
+                    *k_tile_bytes,
+                    *smem_k_substeps,
+                    *smem_sub_row_bytes,
+                    *row_stride_bytes64,
+                    stage_off(*smem, *stage_bytes),
+                    interleaved_k_byte_off,
+                    live_k_bytes,
+                    *row_aligned_4b,
+                    extra_pred,
+                    *copy_mode,
+                )
+            }
+            PrefillOperandKind::ResidentRows16 {
+                smem_code,
+                code_stage_bytes,
+                code_tile_bytes,
+                cta_code_base,
+                smem_scale,
+                scale_stage_bytes,
+                scale_tile_bytes,
+                cta_scale_base,
+                row_stride_bytes,
+                code_copy_mode,
+                scale_copy_mode,
+            } => {
+                let k_code_off64 = mul_simt64(b, SimtVal64::U32(kb_start), SimtVal64::Const(32))?;
+                emit_tile_stage_copy(
+                    b,
+                    tid,
+                    block_threads,
+                    *cta_code_base,
+                    self.cta_row_origin,
+                    self.global_rows,
+                    self.global_rows_exact,
+                    self.tile_rows,
+                    self.tile_rows,
+                    *code_tile_bytes,
+                    1,
+                    SimtVal64::Const(*row_stride_bytes),
+                    stage_off(*smem_code, *code_stage_bytes),
+                    k_code_off64,
+                    None,
+                    RowAlign4::Aligned,
+                    extra_pred,
+                    *code_copy_mode,
+                )?;
+                let k_scale_off64 = mul_simt64(b, SimtVal64::U32(kb_start), SimtVal64::Const(4))?;
+                emit_tile_stage_copy(
+                    b,
+                    tid,
+                    block_threads,
+                    *cta_scale_base,
+                    self.cta_row_origin,
+                    self.global_rows,
+                    self.global_rows_exact,
+                    self.tile_rows,
+                    self.tile_rows,
+                    *scale_tile_bytes,
+                    1,
+                    SimtVal64::Const(*row_stride_bytes),
+                    stage_off(*smem_scale, *scale_stage_bytes),
+                    k_scale_off64,
+                    None,
+                    RowAlign4::Aligned,
+                    extra_pred,
+                    *scale_copy_mode,
+                )
+            }
+            PrefillOperandKind::ResidentMma16 {
+                smem_code,
+                code_stage_bytes,
+                code_tile_bytes,
+                cta_code_base,
+                smem_scale,
+                scale_stage_bytes,
+                scale_tile_bytes,
+                cta_scale_base,
+                tile_stride_bytes,
+                cta_tiles16,
+                cta_tile_origin,
+                global_tiles16,
+                global_tiles16_exact,
+                packets_per_sb,
+                row_groups,
+                code_copy_mode,
+                scale_use_cp_async,
+            } => {
+                let k_code_off64 = mul_simt64(b, SimtVal64::U32(kb_start), SimtVal64::Const(512))?;
+                emit_tile_stage_copy(
+                    b,
+                    tid,
+                    block_threads,
+                    *cta_code_base,
+                    *cta_tile_origin,
+                    *global_tiles16,
+                    *global_tiles16_exact,
+                    *cta_tiles16,
+                    *cta_tiles16,
+                    *code_tile_bytes,
+                    1,
+                    SimtVal64::Const(*tile_stride_bytes),
+                    stage_off(*smem_code, *code_stage_bytes),
+                    k_code_off64,
+                    None,
+                    RowAlign4::Aligned,
+                    extra_pred,
+                    *code_copy_mode,
+                )?;
+                let smem_scale_stage = stage_off(*smem_scale, *scale_stage_bytes);
+                if *scale_use_cp_async {
+                    // `k_substeps == packets_per_sb` and `row_groups % packets_per_sb == 0`:
+                    // each superblock is a contiguous `16 * packets_per_sb * 4` byte block per tile16.
+                    let sb = b.shr_u32(kb_start, b.const_u32(packets_per_sb.trailing_zeros()));
+                    let k_scale_off64 = mul_simt64(
+                        b,
+                        SimtVal64::U32(sb),
+                        SimtVal64::Const(u64::from(*scale_tile_bytes)),
+                    )?;
+                    emit_tile_stage_copy(
+                        b,
+                        tid,
+                        block_threads,
+                        *cta_scale_base,
+                        *cta_tile_origin,
+                        *global_tiles16,
+                        *global_tiles16_exact,
+                        *cta_tiles16,
+                        *cta_tiles16,
+                        *scale_tile_bytes,
+                        1,
+                        SimtVal64::Const(*tile_stride_bytes),
+                        smem_scale_stage,
+                        k_scale_off64,
+                        None,
+                        RowAlign4::Aligned,
+                        extra_pred,
+                        TileStageCopyMode::CpAsync16,
+                    )
+                } else {
+                    // Cooperative 4B scale staging for Mma16TileFactors into
+                    // SMEM layout `[t_in_cta][factor_row 0..16][ks 0..k_substeps]`.
+                    let total_words = *cta_tiles16 * 16 * self.k_substeps;
+                    let passes = total_words.div_ceil(block_threads.max(1));
+                    let ppsb = *packets_per_sb;
+                    let ppsb_shift = ppsb.trailing_zeros();
+                    let ppsb_mask = ppsb - 1;
+                    let sb_stride_bytes = ppsb * 64;
+                    let exact_sb = *row_groups % ppsb == 0;
+                    let zero_u = b.const_u32(0);
+
+                    for pass in 0..passes {
+                        let slot = if pass == 0 {
+                            tid
+                        } else {
+                            b.add_u32(tid, b.const_u32(pass * block_threads))
+                        };
+                        let full_pass = (pass + 1) * block_threads <= total_words;
+                        let in_smem = if full_pass {
+                            extra_pred
+                        } else {
+                            let p = b.cmp_u32(SimtCmp::Lt, slot, b.const_u32(total_words));
+                            Some(match extra_pred {
+                                Some(ep) => b.and_pred(ep, p),
+                                None => p,
+                            })
+                        };
+                        let emit_word = |b: &B| -> Result<(), String> {
+                            let (tf, ks) = if self.k_substeps == 1 {
+                                (slot, zero_u)
+                            } else if self.k_substeps.is_power_of_two() {
+                                let sh = self.k_substeps.trailing_zeros();
+                                (
+                                    b.shr_u32(slot, b.const_u32(sh)),
+                                    b.and_u32(slot, b.const_u32(self.k_substeps - 1)),
+                                )
+                            } else {
+                                let ksu = b.const_u32(self.k_substeps);
+                                let ks_v = b.rem_u32(slot, ksu);
+                                let tf_v = b.cvt_u64_to_u32(b.div_u64(
+                                    b.cvt_u32_to_u64(slot),
+                                    b.const_u64(u64::from(self.k_substeps)),
+                                ));
+                                (tf_v, ks_v)
+                            };
+                            let fr = b.and_u32(tf, b.const_u32(15));
+                            let t_in_cta = b.shr_u32(tf, b.const_u32(4));
+                            let kb = b.add_u32(kb_start, ks);
+                            let sb = b.shr_u32(kb, b.const_u32(ppsb_shift));
+                            let within_sb = b.and_u32(kb, b.const_u32(ppsb_mask));
+                            let sb_row_bytes = if exact_sb {
+                                b.const_u32(ppsb * 4)
+                            } else {
+                                let rem = b.sub_u32(
+                                    b.const_u32(*row_groups),
+                                    b.shl_u32(sb, b.const_u32(ppsb_shift)),
+                                );
+                                let ppsb_u = b.const_u32(ppsb);
+                                let use_ppsb = b.cmp_u32(SimtCmp::Lt, ppsb_u, rem);
+                                let sb_pkts = b.selp_u32(ppsb_u, rem, use_ppsb);
+                                b.shl_u32(sb_pkts, b.const_u32(2))
+                            };
+                            let tile_delta64 = mul_simt64(
+                                b,
+                                SimtVal64::U32(t_in_cta),
+                                SimtVal64::Const(*tile_stride_bytes),
+                            )?;
+                            let sb_delta64 = mul_simt64(
+                                b,
+                                SimtVal64::U32(sb),
+                                SimtVal64::Const(u64::from(sb_stride_bytes)),
+                            )?;
+                            let scale_delta64 = add_simt64(b, tile_delta64, sb_delta64)?;
+                            let scale_base =
+                                b.add_base_u64(*cta_scale_base, scale_delta64.into_u64(b));
+                            let intra_off = b.add_u32(
+                                b.mul_u32(fr, sb_row_bytes),
+                                b.shl_u32(within_sb, b.const_u32(2)),
+                            );
+                            let s_off =
+                                b.add_u32(smem_scale_stage, b.shl_u32(slot, b.const_u32(2)));
+                            if *global_tiles16_exact {
+                                let w = b.ld_global_u32(scale_base, intra_off, false);
+                                b.st_shared_u32(s_off, w);
+                                Ok(())
+                            } else {
+                                let g_tile = b.add_u32(*cta_tile_origin, t_in_cta);
+                                let live = b.cmp_u32(SimtCmp::Lt, g_tile, *global_tiles16);
+                                b.if_else(
+                                    live,
+                                    |b| {
+                                        let w = b.ld_global_u32(scale_base, intra_off, false);
+                                        b.st_shared_u32(s_off, w);
+                                        Ok(())
+                                    },
+                                    |b| {
+                                        b.st_shared_u32(s_off, zero_u);
+                                        Ok(())
+                                    },
+                                )
+                            }
+                        };
+                        match in_smem {
+                            Some(p) => b.if_else(p, emit_word, |_| Ok(()))?,
+                            None => emit_word(b)?,
+                        }
+                    }
+                    Ok(())
+                }
+            }
+        }
+    }
+
+    /// Load one 16-row x 64-K NVFP4 A-fragment (`[a0, a1, a2, a3]` + `sfa`) from `read_stage`.
+    #[allow(clippy::too_many_arguments)]
+    fn load_a_frag_nvfp4(
+        &self,
+        b: &B,
+        read_stage: B::U32,
+        kb_idx: B::U32,
+        m_slice: B::U32,
+        m_slice_is_zero: bool,
+        ks: u32,
+        lane: B::U32,
+        lane_row0: B::U32,
+        lane_row1: B::U32,
+        lane_t: B::U32,
+        is_t1: B::Pred,
+        a_needs_e2m1_quant: bool,
+        g_rows: Option<(B::F32, B::F32)>,
+    ) -> ([B::U32; 4], B::U32) {
+        let row0 = if m_slice_is_zero {
+            lane_row0
+        } else {
+            b.add_u32(b.shl_u32(m_slice, b.const_u32(4)), lane_row0)
+        };
+        let row1 = if m_slice_is_zero {
+            lane_row1
+        } else {
+            b.add_u32(b.shl_u32(m_slice, b.const_u32(4)), lane_row1)
+        };
+        match &self.kind {
+            PrefillOperandKind::Interleaved {
+                smem,
+                stage_bytes,
+                smem_sub_row_bytes,
+                code_off,
+                scale_off,
+                split_halves,
+                bytes_per_block,
+                ..
+            } => {
+                let stage_base = b.add_u32(*smem, b.mul_u32(read_stage, b.const_u32(*stage_bytes)));
+                if a_needs_e2m1_quant {
+                    let ks_bytes = ks * 128;
+                    let a_row0_smem = b.add_u32(
+                        stage_base,
+                        b.add_u32(
+                            b.mul_u32(row0, b.const_u32(*smem_sub_row_bytes)),
+                            b.const_u32(ks_bytes),
+                        ),
+                    );
+                    let a_row1_smem = b.add_u32(
+                        stage_base,
+                        b.add_u32(
+                            b.mul_u32(row1, b.const_u32(*smem_sub_row_bytes)),
+                            b.const_u32(ks_bytes),
+                        ),
+                    );
+                    let t_byte = b.shl_u32(lane_t, b.const_u32(4));
+                    let load_f16x8 = |base_off: B::U32| -> [B::U32; 4] {
+                        [
+                            b.ld_shared_u32(base_off),
+                            b.ld_shared_u32(b.add_u32(base_off, b.const_u32(4))),
+                            b.ld_shared_u32(b.add_u32(base_off, b.const_u32(8))),
+                            b.ld_shared_u32(b.add_u32(base_off, b.const_u32(12))),
+                        ]
+                    };
+                    let g0 = load_f16x8(b.add_u32(a_row0_smem, t_byte));
+                    let g1 = load_f16x8(b.add_u32(a_row1_smem, t_byte));
+                    let g2 = load_f16x8(b.add_u32(
+                        b.add_u32(a_row0_smem, b.const_u32(64)),
+                        t_byte,
+                    ));
+                    let g3 = load_f16x8(b.add_u32(
+                        b.add_u32(a_row1_smem, b.const_u32(64)),
+                        t_byte,
+                    ));
+                    let (g_row0, g_row1) =
+                        g_rows.expect("row_global_scales initialized when a_needs_e2m1_quant");
+                    quantize_f16_frags_to_e2m1_with_global_scale(
+                        b,
+                        &[g0, g1, g2, g3],
+                        g_row0,
+                        g_row1,
+                        lane_t,
+                    )
+                } else {
+                    let ks_bytes = ks * *bytes_per_block;
+                    let a_row0_smem = b.add_u32(
+                        stage_base,
+                        b.add_u32(
+                            b.mul_u32(row0, b.const_u32(*smem_sub_row_bytes)),
+                            b.const_u32(ks_bytes),
+                        ),
+                    );
+                    let a_row1_smem = b.add_u32(
+                        stage_base,
+                        b.add_u32(
+                            b.mul_u32(row1, b.const_u32(*smem_sub_row_bytes)),
+                            b.const_u32(ks_bytes),
+                        ),
+                    );
+                    let [a0, a2] = load_nvfp4_row_pair_from_smem(
+                        b,
+                        a_row0_smem,
+                        *code_off,
+                        *split_halves,
+                        lane_t,
+                    );
+                    let [a1, a3] = load_nvfp4_row_pair_from_smem(
+                        b,
+                        a_row1_smem,
+                        *code_off,
+                        *split_halves,
+                        lane_t,
+                    );
+                    let sfa_r0 = b.ld_shared_u32(b.add_u32(a_row0_smem, b.const_u32(*scale_off)));
+                    let sfa_r1 = b.ld_shared_u32(b.add_u32(a_row1_smem, b.const_u32(*scale_off)));
+                    let sfa = b.selp_u32(sfa_r1, sfa_r0, is_t1);
+                    ([a0, a1, a2, a3], sfa)
+                }
+            }
+            PrefillOperandKind::ResidentRows16 {
+                smem_code,
+                code_stage_bytes,
+                code_tile_bytes,
+                smem_scale,
+                scale_stage_bytes,
+                scale_tile_bytes,
+                ..
+            } => {
+                let code_base =
+                    b.add_u32(*smem_code, b.mul_u32(read_stage, b.const_u32(*code_stage_bytes)));
+                let scale_base = b.add_u32(
+                    *smem_scale,
+                    b.mul_u32(read_stage, b.const_u32(*scale_stage_bytes)),
+                );
+                let t4 = b.shl_u32(lane_t, b.const_u32(2));
+                let ks_c = b.add_u32(b.const_u32(ks * 32), t4);
+                let c0 = b.add_u32(
+                    code_base,
+                    b.add_u32(b.mul_u32(row0, b.const_u32(*code_tile_bytes)), ks_c),
+                );
+                let c1 = b.add_u32(
+                    code_base,
+                    b.add_u32(b.mul_u32(row1, b.const_u32(*code_tile_bytes)), ks_c),
+                );
+                let a0 = b.ld_shared_u32(c0);
+                let a2 = b.ld_shared_u32(b.add_u32(c0, b.const_u32(16)));
+                let a1 = b.ld_shared_u32(c1);
+                let a3 = b.ld_shared_u32(b.add_u32(c1, b.const_u32(16)));
+                let ks_s = b.const_u32(ks * 4);
+                let s0 = b.add_u32(
+                    scale_base,
+                    b.add_u32(b.mul_u32(row0, b.const_u32(*scale_tile_bytes)), ks_s),
+                );
+                let s1 = b.add_u32(
+                    scale_base,
+                    b.add_u32(b.mul_u32(row1, b.const_u32(*scale_tile_bytes)), ks_s),
+                );
+                let sfa_r0 = b.ld_shared_u32(s0);
+                let sfa_r1 = b.ld_shared_u32(s1);
+                let sfa = b.selp_u32(sfa_r1, sfa_r0, is_t1);
+                ([a0, a1, a2, a3], sfa)
+            }
+            PrefillOperandKind::ResidentMma16 {
+                smem_code,
+                code_stage_bytes,
+                code_tile_bytes,
+                smem_scale,
+                scale_stage_bytes,
+                scale_tile_bytes,
+                packets_per_sb,
+                scale_use_cp_async,
+                ..
+            } => {
+                let code_base =
+                    b.add_u32(*smem_code, b.mul_u32(read_stage, b.const_u32(*code_stage_bytes)));
+                let scale_base = b.add_u32(
+                    *smem_scale,
+                    b.mul_u32(read_stage, b.const_u32(*scale_stage_bytes)),
+                );
+                let tile_c_base = if m_slice_is_zero {
+                    code_base
+                } else {
+                    b.add_u32(code_base, b.mul_u32(m_slice, b.const_u32(*code_tile_bytes)))
+                };
+                let code_substep_bytes = *code_tile_bytes / self.k_substeps.max(1);
+                let lane_off = b.add_u32(
+                    b.const_u32(ks * code_substep_bytes),
+                    b.shl_u32(lane, b.const_u32(4)),
+                );
+                let c_off = b.add_u32(tile_c_base, lane_off);
+                let [a0, a1, a2, a3] = b.ld_shared_u32x4(c_off);
+                let tile_s_base = if m_slice_is_zero {
+                    scale_base
+                } else {
+                    b.add_u32(
+                        scale_base,
+                        b.mul_u32(m_slice, b.const_u32(*scale_tile_bytes)),
+                    )
+                };
+                // `mma.sync.aligned.m16n8k64.scale_vec::4X` with `{bidA=0, tidA=0}`
+                // reads `sfa` from `lane_t == 0` (row0) and `lane_t == 1` (row1).
+                let fr = b.or_u32(
+                    b.shl_u32(lane_row0, b.const_u32(1)),
+                    b.and_u32(lane_t, b.const_u32(1)),
+                );
+                let (fr_stride_val, ks_byte_off) =
+                    if *scale_use_cp_async && self.k_substeps < *packets_per_sb {
+                        let within_base = b.and_u32(kb_idx, b.const_u32(*packets_per_sb - 1));
+                        let within = if ks == 0 {
+                            within_base
+                        } else {
+                            b.add_u32(within_base, b.const_u32(ks))
+                        };
+                        (*packets_per_sb * 4, b.shl_u32(within, b.const_u32(2)))
+                    } else {
+                        (self.k_substeps * 4, b.const_u32(ks * 4))
+                    };
+                let s_off = b.add_u32(
+                    tile_s_base,
+                    b.add_u32(b.mul_u32(fr, b.const_u32(fr_stride_val)), ks_byte_off),
+                );
+                let sfa = b.ld_shared_u32(s_off);
+                ([a0, a1, a2, a3], sfa)
+            }
+        }
+    }
+
+    /// Load one 8-row x 64-K NVFP4 B-fragment (`[b0, b1]` + `sfb`) from `read_stage`.
+    #[allow(clippy::too_many_arguments)]
+    fn load_b_frag_nvfp4(
+        &self,
+        b: &B,
+        read_stage: B::U32,
+        kb_idx: B::U32,
+        n_slice: B::U32,
+        n_slice_is_zero: bool,
+        ks: u32,
+        lane: B::U32,
+        lane_row0: B::U32,
+        lane_t: B::U32,
+    ) -> ([B::U32; 2], B::U32) {
+        let b_row = if n_slice_is_zero {
+            lane_row0
+        } else {
+            b.add_u32(b.shl_u32(n_slice, b.const_u32(3)), lane_row0)
+        };
+        match &self.kind {
+            PrefillOperandKind::Interleaved {
+                smem,
+                stage_bytes,
+                smem_sub_row_bytes,
+                code_off,
+                scale_off,
+                split_halves,
+                bytes_per_block,
+                ..
+            } => {
+                let stage_base = b.add_u32(*smem, b.mul_u32(read_stage, b.const_u32(*stage_bytes)));
+                let b_row_smem = b.add_u32(
+                    stage_base,
+                    b.add_u32(
+                        b.mul_u32(b_row, b.const_u32(*smem_sub_row_bytes)),
+                        b.const_u32(ks * *bytes_per_block),
+                    ),
+                );
+                let sfb = b.ld_shared_u32(b.add_u32(b_row_smem, b.const_u32(*scale_off)));
+                let pair = load_nvfp4_row_pair_from_smem(
+                    b,
+                    b_row_smem,
+                    *code_off,
+                    *split_halves,
+                    lane_t,
+                );
+                (pair, sfb)
+            }
+            PrefillOperandKind::ResidentRows16 {
+                smem_code,
+                code_stage_bytes,
+                code_tile_bytes,
+                smem_scale,
+                scale_stage_bytes,
+                scale_tile_bytes,
+                ..
+            } => {
+                let code_base =
+                    b.add_u32(*smem_code, b.mul_u32(read_stage, b.const_u32(*code_stage_bytes)));
+                let scale_base = b.add_u32(
+                    *smem_scale,
+                    b.mul_u32(read_stage, b.const_u32(*scale_stage_bytes)),
+                );
+                let t4 = b.shl_u32(lane_t, b.const_u32(2));
+                let c_off = b.add_u32(
+                    code_base,
+                    b.add_u32(
+                        b.mul_u32(b_row, b.const_u32(*code_tile_bytes)),
+                        b.add_u32(b.const_u32(ks * 32), t4),
+                    ),
+                );
+                let b0 = b.ld_shared_u32(c_off);
+                let b1 = b.ld_shared_u32(b.add_u32(c_off, b.const_u32(16)));
+                let s_off = b.add_u32(
+                    scale_base,
+                    b.add_u32(
+                        b.mul_u32(b_row, b.const_u32(*scale_tile_bytes)),
+                        b.const_u32(ks * 4),
+                    ),
+                );
+                let sfb = b.ld_shared_u32(s_off);
+                ([b0, b1], sfb)
+            }
+            PrefillOperandKind::ResidentMma16 {
+                smem_code,
+                code_stage_bytes,
+                code_tile_bytes,
+                smem_scale,
+                scale_stage_bytes,
+                scale_tile_bytes,
+                packets_per_sb,
+                scale_use_cp_async,
+                ..
+            } => {
+                let code_base =
+                    b.add_u32(*smem_code, b.mul_u32(read_stage, b.const_u32(*code_stage_bytes)));
+                let scale_base = b.add_u32(
+                    *smem_scale,
+                    b.mul_u32(read_stage, b.const_u32(*scale_stage_bytes)),
+                );
+                let t_in_cta = b.shr_u32(n_slice, b.const_u32(1));
+                let half_row = b.and_u32(n_slice, b.const_u32(1));
+                let tile_c_base =
+                    b.add_u32(code_base, b.mul_u32(t_in_cta, b.const_u32(*code_tile_bytes)));
+                let code_substep_bytes = *code_tile_bytes / self.k_substeps.max(1);
+                let lane_off = b.add_u32(
+                    b.const_u32(ks * code_substep_bytes),
+                    b.add_u32(
+                        b.shl_u32(lane, b.const_u32(4)),
+                        b.shl_u32(half_row, b.const_u32(2)),
+                    ),
+                );
+                let c_off = b.add_u32(tile_c_base, lane_off);
+                let b0 = b.ld_shared_u32(c_off);
+                let b1 = b.ld_shared_u32(b.add_u32(c_off, b.const_u32(8)));
+                let tile_s_base = b.add_u32(
+                    scale_base,
+                    b.mul_u32(t_in_cta, b.const_u32(*scale_tile_bytes)),
+                );
+                let fr = b.or_u32(b.shl_u32(lane_row0, b.const_u32(1)), half_row);
+                let (fr_stride_val, ks_byte_off) =
+                    if *scale_use_cp_async && self.k_substeps < *packets_per_sb {
+                        let within_base = b.and_u32(kb_idx, b.const_u32(*packets_per_sb - 1));
+                        let within = if ks == 0 {
+                            within_base
+                        } else {
+                            b.add_u32(within_base, b.const_u32(ks))
+                        };
+                        (*packets_per_sb * 4, b.shl_u32(within, b.const_u32(2)))
+                    } else {
+                        (self.k_substeps * 4, b.const_u32(ks * 4))
+                    };
+                let s_off = b.add_u32(
+                    tile_s_base,
+                    b.add_u32(b.mul_u32(fr, b.const_u32(fr_stride_val)), ks_byte_off),
+                );
+                let sfb = b.ld_shared_u32(s_off);
+                ([b0, b1], sfb)
+            }
+        }
+    }
+
+    /// Load a paired 16-row x 64-K `ResidentMma16` B-tile (both even and odd 8-row
+    /// `n_slice`s) in a single conflict-free `ld.shared.v4.u32` (`LDS.128`) plus two
+    /// broadcast scale loads.
+    #[allow(clippy::too_many_arguments)]
+    fn load_b_pair_mma16(
+        &self,
+        b: &B,
+        read_stage: B::U32,
+        kb_idx: B::U32,
+        t_in_cta: B::U32,
+        ks: u32,
+        lane: B::U32,
+        lane_row0: B::U32,
+    ) -> (([B::U32; 2], B::U32), ([B::U32; 2], B::U32)) {
+        let PrefillOperandKind::ResidentMma16 {
+            smem_code,
+            code_stage_bytes,
+            code_tile_bytes,
+            smem_scale,
+            scale_stage_bytes,
+            scale_tile_bytes,
+            packets_per_sb,
+            scale_use_cp_async,
+            ..
+        } = &self.kind
+        else {
+            unreachable!("load_b_pair_mma16 requires ResidentMma16");
+        };
+        let code_base =
+            b.add_u32(*smem_code, b.mul_u32(read_stage, b.const_u32(*code_stage_bytes)));
+        let scale_base = b.add_u32(
+            *smem_scale,
+            b.mul_u32(read_stage, b.const_u32(*scale_stage_bytes)),
+        );
+        let tile_c_base = b.add_u32(code_base, b.mul_u32(t_in_cta, b.const_u32(*code_tile_bytes)));
+        let code_substep_bytes = *code_tile_bytes / self.k_substeps.max(1);
+        let lane_off = b.add_u32(
+            b.const_u32(ks * code_substep_bytes),
+            b.shl_u32(lane, b.const_u32(4)),
+        );
+        let [w0, w1, w2, w3] = b.ld_shared_u32x4(b.add_u32(tile_c_base, lane_off));
+
+        let tile_s_base = b.add_u32(
+            scale_base,
+            b.mul_u32(t_in_cta, b.const_u32(*scale_tile_bytes)),
+        );
+        let fr0 = b.shl_u32(lane_row0, b.const_u32(1));
+        let (fr_stride_val, ks_byte_off) =
+            if *scale_use_cp_async && self.k_substeps < *packets_per_sb {
+                let within_base = b.and_u32(kb_idx, b.const_u32(*packets_per_sb - 1));
+                let within = if ks == 0 {
+                    within_base
+                } else {
+                    b.add_u32(within_base, b.const_u32(ks))
+                };
+                (*packets_per_sb * 4, b.shl_u32(within, b.const_u32(2)))
+            } else {
+                (self.k_substeps * 4, b.const_u32(ks * 4))
+            };
+        let fr_stride = b.const_u32(fr_stride_val);
+        let s0_off = b.add_u32(
+            tile_s_base,
+            b.add_u32(b.mul_u32(fr0, fr_stride), ks_byte_off),
+        );
+        let s1_off = b.add_u32(s0_off, fr_stride);
+        let sfb0 = b.ld_shared_u32(s0_off);
+        let sfb1 = b.ld_shared_u32(s1_off);
+        (([w0, w2], sfb0), ([w1, w3], sfb1))
+    }
+}
+
+/// Compute the 64-bit physical byte span of `k_elems` elements for an operand format
+/// with `(elems_per_block, bytes_per_block)` (dense formats have `epb = 1` and
+/// `bpb = elem_bytes`; block-packed formats like `gguf_nvfp4` have `epb = 64, bpb = 36`).
+#[inline]
+pub(super) fn physical_k_bytes_u64(
+    k_elems: u32,
+    elems_per_block: u32,
+    bytes_per_block: u32,
+) -> u64 {
+    let epb = u64::from(elems_per_block.max(1));
+    let bpb = u64::from(bytes_per_block.max(1));
+    u64::from(k_elems).div_ceil(epb) * bpb
+}
+
+/// Double-buffered shared-memory tile stage for `OperandView::DirectNative`
+/// (`M > 8` prefill MMA: `cp_async_g2s_16b` + `ldmatrix_x4` / resident NVFP4 +
+/// 2D warp-tiled `mma_step` + `mma_store_shared` or `mma_store_global_masked`).
+pub struct DoubleBufferedTileStage {
+    pub spec: MmaSpec,
+    pub a_tensor: TensorId,
+    pub b_tensor: TensorId,
+    pub tile_m: u32,
+    pub tile_n: u32,
+    pub tile_k: u32,
+    pub stages: u8,
+    pub use_cp_async: bool,
+    /// When `true`, `A` is staged as F16 and explicitly quantized to E2M1 + UE4M3
+    /// scale before `mma.sync.aligned.m16n8k64.kind::mxf4nvf4.block_scale`.
+    pub a_needs_e2m1_quant: bool,
+    pub a_planes: Option<BlockPlaneLayout>,
+    pub a_bytes_per_block: u32,
+    pub a_elems_per_block: u32,
+    pub a_resident: Option<ResidentRowGeometry>,
+    pub b_planes: Option<BlockPlaneLayout>,
+    pub b_bytes_per_block: u32,
+    pub b_elems_per_block: u32,
+    pub b_resident: Option<ResidentRowGeometry>,
+}
+
+impl DoubleBufferedTileStage {
+    pub fn emit<B: SimtBuilder>(
+        &self,
+        b: &B,
+        node: &ScheduledNode,
+        env: &LowerEnv<'_, B>,
+    ) -> Result<(), String> {
+        let tid = b.tid_x();
+        let a_base = env.buf_base(b, self.a_tensor)?;
+        let b_base = env.buf_base(b, self.b_tensor)?;
+
+        let stage_count = u32::from(
+            env.tile_pipeline()
+                .map(|tp| tp.stage_count)
+                .unwrap_or(self.stages)
+                .max(2),
+        );
+        let register_buffered_copy = env
+            .tile_pipeline()
+            .is_some_and(|tp| tp.register_buffered_copy);
+        let mma_m = self.spec.m.max(1);
+        let mma_n = self.spec.n.max(1);
+        let mma_k = self.spec.k.max(1);
+        let (eff_tile_m, eff_tile_n, eff_tile_k) = verified_pipeline_tiles(
+            self,
+            env.tile_pipeline().as_ref(),
+            self.spec,
+            "DoubleBufferedTileStage::emit",
+        )?;
+        let k_substeps = (eff_tile_k / mma_k).max(1);
+        let m_slices = eff_tile_m.div_ceil(mma_m);
+        let n_slices = eff_tile_n.div_ceil(mma_n);
+        let a_smem_rows = m_slices * mma_m;
+        let b_smem_rows = n_slices * mma_n;
+
+        let k_step = eff_tile_k;
+        let (m_ext, n_ext, k_ext) =
+            resolve_mma_extents(b, node, self.a_tensor, self.b_tensor, env)?;
+        let (raw_cta_m, raw_cta_n) = decode_mma_cta_mn(b, n_ext, eff_tile_n, env);
+        let k_limit = k_ext.runtime;
+        let global_m = m_ext.runtime;
+        let global_n = n_ext.runtime;
+
+        // `TilePipelineSpec.cta_swizzle` is the sole authority for CTA swizzling:
+        // never invent `group_m in {8, 4}` in codegen when unswizzled.
+        let (grid_m_opt, grid_n_opt) = (
+            m_ext.static_val.map(|v| v.div_ceil(eff_tile_m)),
+            n_ext.static_val.map(|v| v.div_ceil(eff_tile_n)),
+        );
+        let cta_swizzle = env
+            .tile_pipeline()
+            .map(|tp| tp.cta_swizzle)
+            .unwrap_or(CtaSwizzlePolicy::None);
+        let group_m: u32 = match (cta_swizzle, grid_m_opt, grid_n_opt) {
+            (
+                CtaSwizzlePolicy::SerpentineM { group_m, .. },
+                Some(grid_m),
+                Some(grid_n),
+            ) if group_m > 1
+                && group_m.is_power_of_two()
+                && grid_m >= group_m
+                && grid_m % group_m == 0
+                && grid_n >= 4 =>
+            {
+                group_m
+            }
+            _ => 1,
+        };
+        let (cta_m, cta_n) = if group_m > 1 {
+            let grid_n_u = ceil_div_const_u32(b, n_ext, eff_tile_n);
+            let g_shift = b.const_u32(group_m.trailing_zeros());
+            let g_mask = b.const_u32(group_m - 1);
+            let group_id = b.shr_u32(raw_cta_m, g_shift);
+            let m_in_group = b.and_u32(raw_cta_m, g_mask);
+            let pid_in_group = b.add_u32(b.mul_u32(m_in_group, grid_n_u), raw_cta_n);
+            let swz_m = b.or_u32(
+                b.shl_u32(group_id, g_shift),
+                b.and_u32(pid_in_group, g_mask),
+            );
+            let swz_n = b.shr_u32(pid_in_group, g_shift);
+            (swz_m, swz_n)
+        } else {
+            (raw_cta_m, raw_cta_n)
+        };
+
+        let tile_m_u = b.const_u32(eff_tile_m);
+        let tile_n_u = b.const_u32(eff_tile_n);
+        let tile_m_origin = b.mul_u32(cta_m, tile_m_u);
+        let tile_n_origin = b.mul_u32(cta_n, tile_n_u);
+
+        let sg = SubgroupGeom::from_builder(b);
+        let block_threads = env.state.borrow().block_dim_x.unwrap_or(128).max(sg.size());
+        let warps = sg.subgroups_per_cta(block_threads)?;
+        let (warps_m, warps_n) = match env.tile_pipeline().map(|tp| tp.warp_split) {
+            Some(WarpRoleSplit::Uniform { warps_m, warps_n })
+            | Some(WarpRoleSplit::ProducerConsumer {
+                warps_m, warps_n, ..
+            }) => (warps_m.max(1), warps_n.max(1)),
+            None => {
+                // Legacy non-TMA fixture fallback when no `TilePipelineSpec` is attached.
+                let mut best = (1u32, warps.max(1));
+                let mut best_key = (u32::MAX, u32::MAX);
+                for wm in 1..=warps.min(m_slices.max(1)) {
+                    if warps % wm != 0 {
+                        continue;
+                    }
+                    let wn = warps / wm;
+                    let mp = m_slices.div_ceil(wm);
+                    let np = n_slices.div_ceil(wn);
+                    let key = (5 * mp + 3 * np, mp * np);
+                    if key < best_key {
+                        best_key = key;
+                        best = (wm, wn);
+                    }
+                }
+                best
+            }
+        };
+        let m_passes = m_slices.div_ceil(warps_m);
+        let n_passes = n_slices.div_ceil(warps_n);
+
+        let mut accs = Vec::with_capacity((m_passes * n_passes) as usize);
+        for _ in 0..(m_passes * n_passes) {
+            accs.push(b.mma_zero(self.spec)?);
+        }
+
+        let b_format_opt: Option<&OperandFormat> = match &node.kind {
+            ScheduledNodeKind::Contract { recipes, .. } => recipes
+                .iter()
+                .find(|(t, _)| *t == self.b_tensor)
+                .map(|(_, r)| r.format()),
+            _ => None,
+        }
+        .or_else(|| env.ctx.abi.tensor_formats.get(&self.b_tensor));
+        let b_is_inreg_mma16 = !self.spec.block_scaled
+            && eff_tile_k == 64
+            && k_substeps == 4
+            && matches!(self.spec.b, MmaElem::F16 | MmaElem::BF16)
+            && b_format_opt.is_some_and(|fmt| {
+                matches!(
+                    fmt.kind(),
+                    RepresentationKind::PackedRows(rl)
+                        if rl.layout == Layout::Mma16 && !rl.fp4_mma
+                )
+            });
+
+        let split_k_substeps_in_smem = !self.spec.block_scaled && k_substeps > 1;
+        let a_base_aligned_16b = tensor_base_aligned_16b(env, self.a_tensor);
+        let b_base_aligned_16b = tensor_base_aligned_16b(env, self.b_tensor);
+        let a_stage = PrefillOperandStage::new(
+            b,
+            "tile_a",
+            a_base,
+            a_base_aligned_16b,
+            tile_m_origin,
+            m_ext,
+            eff_tile_m,
+            a_smem_rows,
+            eff_tile_k,
+            k_ext,
+            k_substeps,
+            split_k_substeps_in_smem,
+            stage_count,
+            self.use_cp_async,
+            if self.a_needs_e2m1_quant { 2048 } else { 256 },
+            self.a_elems_per_block,
+            self.a_bytes_per_block,
+            self.a_planes.as_ref(),
+            if self.a_needs_e2m1_quant {
+                None
+            } else {
+                self.a_resident
+            },
+        )?;
+        let b_stage_opt = if b_is_inreg_mma16 {
+            None
+        } else {
+            Some(PrefillOperandStage::new(
+                b,
+                "tile_b",
+                b_base,
+                b_base_aligned_16b,
+                tile_n_origin,
+                n_ext,
+                eff_tile_n,
+                b_smem_rows,
+                eff_tile_k,
+                k_ext,
+                k_substeps,
+                split_k_substeps_in_smem,
+                stage_count,
+                self.use_cp_async,
+                256,
+                self.b_elems_per_block,
+                self.b_bytes_per_block,
+                self.b_planes.as_ref(),
+                self.b_resident,
+            )?)
+        };
+        let any_cp_async = a_stage.uses_cp_async()
+            || b_stage_opt.as_ref().is_some_and(|s| s.uses_cp_async());
+
+        let zero_u = b.const_u32(0);
+        let one_u = b.const_u32(1);
+        let lane = sg.lane_id(b, tid);
+        let warp_id = sg.subgroup_id(b, tid);
+        let lane_row0 = b.shr_u32(lane, b.const_u32(2));
+        let lane_row1 = b.add_u32(lane_row0, b.const_u32(8));
+        let lane_t = b.and_u32(lane, b.const_u32(3));
+        let is_t1 = b.cmp_u32(SimtCmp::Eq, lane_t, one_u);
+
+        let (warp_m, warp_n) = if warps_m == 1 {
+            (zero_u, warp_id)
+        } else if warps_n == 1 {
+            (warp_id, zero_u)
+        } else if warps_n.is_power_of_two() {
+            (
+                b.shr_u32(warp_id, b.const_u32(warps_n.trailing_zeros())),
+                b.and_u32(warp_id, b.const_u32(warps_n - 1)),
+            )
+        } else {
+            let wn_u = b.const_u32(warps_n);
+            (
+                b.cvt_u64_to_u32(b.div_u64(b.cvt_u32_to_u64(warp_id), b.const_u64(u64::from(warps_n)))),
+                b.rem_u32(warp_id, wn_u),
+            )
+        };
+
+        let contiguous_n = n_slices % warps_n == 0;
+        let warp_n_contig_base = if contiguous_n && warps_n > 1 {
+            b.mul_u32(warp_n, b.const_u32(n_passes))
+        } else {
+            zero_u
+        };
+        let warp_m_slice = |b: &B, mp: u32| -> B::U32 {
+            let base = mp * warps_m;
+            if warps_m == 1 {
+                b.const_u32(base)
+            } else if base == 0 {
+                warp_m
+            } else {
+                b.add_u32(warp_m, b.const_u32(base))
+            }
+        };
+        let warp_n_slice = |b: &B, np: u32| -> B::U32 {
+            if warps_n == 1 {
+                b.const_u32(np)
+            } else if contiguous_n {
+                if np == 0 {
+                    warp_n_contig_base
+                } else {
+                    b.add_u32(warp_n_contig_base, b.const_u32(np))
+                }
+            } else {
+                let base = np * warps_n;
+                if base == 0 {
+                    warp_n
+                } else {
+                    b.add_u32(warp_n, b.const_u32(base))
+                }
+            }
+        };
+
+        // Hoist per-warp `Layout::Mma16` quantized B-fragment loaders outside the K-loop
+        // (zero B SMEM, zero warp shuffles, direct coalesced global -> B-frag registers).
+        let b_inreg_mma16_loaders: Option<Vec<Mma16BFragLoader<B>>> = if b_is_inreg_mma16 {
+            if n_passes % 2 != 0 || eff_tile_n % 16 != 0 || !contiguous_n {
+                return Err(format!(
+                    "in-register Mma16 quantized MMA requires even n_passes (got {n_passes}), \
+                     tile_n % 16 == 0 (got {eff_tile_n}), and contiguous N warp assignment"
+                ));
+            }
+            let b_format = b_format_opt.expect("b_is_inreg_mma16 guarantees b_format");
+            if self.spec.b == MmaElem::F16 && !b_format.decoded_range_fits_f16() {
+                return Err(format!(
+                    "F16 MMA B-fragment narrowing forbidden for format '{}' whose finite decoded range can exceed [-65504, 65504] (use BF16 MMA or F32 streaming)",
+                    b_format.name()
+                ));
+            }
+            let n_pairs = n_passes / 2;
+            let k_val64 = match k_ext.static_val {
+                Some(k_val) => SimtVal64::Const(u64::from(k_val)),
+                None => SimtVal64::U32(k_ext.runtime),
+            };
+            let access_mode = env
+                .tile_pipeline()
+                .map(|tp| match tp.b_load {
+                    TileAsyncLoadKind::DirectDeviceTensor { access_mode } => access_mode,
+                    _ => seismic_schedule::AccessMode::Default,
+                })
+                .unwrap_or(seismic_schedule::AccessMode::Default);
+            let exact_n = n_ext.static_val.is_some_and(|n| n % eff_tile_n == 0);
+            let cta_n_tile_base = b.shr_u32(tile_n_origin, b.const_u32(4));
+            let mut loaders = Vec::with_capacity(n_pairs as usize);
+            for p in 0..n_pairs {
+                let ns_even = warp_n_slice(b, 2 * p);
+                let tile_in_cta = b.shr_u32(ns_even, one_u);
+                let n_tile_idx = b.add_u32(cta_n_tile_base, tile_in_cta);
+                let addr_tile_idx = if exact_n {
+                    n_tile_idx
+                } else {
+                    let row_base = b.shl_u32(n_tile_idx, b.const_u32(4));
+                    let in_n = b.cmp_u32(SimtCmp::Lt, row_base, global_n);
+                    b.selp_u32(n_tile_idx, zero_u, in_n)
+                };
+                loaders.push(Mma16BFragLoader::new(
+                    b,
+                    self.b_tensor,
+                    b_base,
+                    b_base_aligned_16b,
+                    b_format,
+                    k_val64,
+                    k_ext.static_val,
+                    addr_tile_idx,
+                    lane,
+                    lane_row0,
+                    access_mode,
+                )?);
+            }
+            Some(loaders)
+        } else {
+            None
+        };
+
+        // When quantizing F16 activations to NVFP4 on-the-fly, compute per-row
+        // power-of-two global scale `g[r] >= 1.0` across the full K extent of each
+        // CTA row `r in 0..eff_tile_m` (matching `operand_rows.seismic:35-46`).
+        let row_global_scales: Option<Vec<(B::F32, B::F32)>> =
+            if self.spec.block_scaled && self.a_needs_e2m1_quant {
+                if self.a_elems_per_block != 1 || self.a_bytes_per_block != 2 {
+                    return Err(format!(
+                        "online E2M1 activation quantization requires dense F16 A (elems_per_block=1, bytes_per_block=2), got ({}, {})",
+                        self.a_elems_per_block, self.a_bytes_per_block
+                    ));
+                }
+                let node_a_dtype = match &node.kind {
+                    ScheduledNodeKind::Contract { recipes, .. } => recipes
+                        .iter()
+                        .find(|(t, _)| *t == self.a_tensor)
+                        .and_then(|(_, r)| match r.format().kind() {
+                            RepresentationKind::Dense(dt) => Some(*dt),
+                            _ => None,
+                        }),
+                    _ => None,
+                };
+                let ctx_a_dtype = env.ctx.abi.tensor_dtypes.get(&self.a_tensor).copied().or_else(|| {
+                    env.ctx.abi.tensor_formats.get(&self.a_tensor).and_then(|f| {
+                        match f.kind() {
+                            RepresentationKind::Dense(dt) => Some(*dt),
+                            _ => None,
+                        }
+                    })
+                });
+                let a_dtype = node_a_dtype.or(ctx_a_dtype);
+                if a_dtype != Some(DType::F16)
+                    || (node_a_dtype.is_some()
+                        && ctx_a_dtype.is_some()
+                        && node_a_dtype != ctx_a_dtype)
+                {
+                    return Err(format!(
+                        "online E2M1 activation quantization requires dense F16 A, got node={node_a_dtype:?} ctx={ctx_a_dtype:?}"
+                    ));
+                }
+                let a_row_bytes64 = physical_k_bytes_simt64(
+                    b,
+                    k_ext,
+                    self.a_elems_per_block,
+                    self.a_bytes_per_block,
+                );
+                // For even K, every row starts at 0 mod 4 so scan 32-bit F16 pairs over
+                // `0..(K / 2)` with 64-bit byte offsets. For odd K (static or dynamic),
+                // odd rows start at 2 mod 4, so scan 2-byte-aligned `ld_global_u16` over
+                // `0..K` with 64-bit byte offsets — zero misalignment and zero OOB reads.
+                let a_cta_delta =
+                    mul_simt64(b, SimtVal64::U32(tile_m_origin), a_row_bytes64)?;
+                let a_cta_base = b.add_base_u64(a_base, a_cta_delta.into_u64(b));
+                let smem_row_g = b.shared_alloc("row_g", 16, eff_tile_m * 4);
+                let row_passes = eff_tile_m.div_ceil(block_threads);
+                for rp in 0..row_passes {
+                    let row_local = if rp == 0 {
+                        tid
+                    } else {
+                        b.add_u32(tid, b.const_u32(rp * block_threads))
+                    };
+                    let is_row_leader = b.cmp_u32(SimtCmp::Lt, row_local, tile_m_u);
+                    b.if_else(
+                        is_row_leader,
+                        |b| {
+                            let row_global = b.add_u32(tile_m_origin, row_local);
+                            let row_valid = b.cmp_u32(SimtCmp::Lt, row_global, global_m);
+                            let smem_g_off =
+                                b.add_u32(smem_row_g, b.mul_u32(row_local, b.const_u32(4)));
+                            b.if_else(
+                                row_valid,
+                                |b| {
+                                    let row_amax_bits = b.alloc_u32(zero_u);
+                                    let row_delta =
+                                        mul_simt64(b, SimtVal64::U32(row_local), a_row_bytes64)?;
+                                    let row_base =
+                                        b.add_base_u64(a_cta_base, row_delta.into_u64(b));
+                                    let c0x7fff_ffff = b.const_u32(0x7FFF_FFFF);
+                                    let emit_u32_pair_scan = |b: &B| -> Result<(), String> {
+                                        let k_words = match k_ext.static_val {
+                                            Some(kv) => b.const_u32(kv / 2),
+                                            None => b.shr_u32(k_ext.runtime, one_u),
+                                        };
+                                        let mask_lo16 = b.const_u32(0xFFFF);
+                                        let hi16_mask = b.const_u32(0xFFFF_0000);
+                                        let c4 = b.const_u32(4);
+                                        b.for_loop_u32(
+                                            zero_u,
+                                            k_words,
+                                            one_u,
+                                            None,
+                                            |b, word_idx| {
+                                                let word_addr = b.add_base_u64(
+                                                    row_base,
+                                                    b.mul_wide_u32(word_idx, c4),
+                                                );
+                                                let w = b.ld_global_u32(word_addr, zero_u, false);
+                                                let f_lo = b.f16x2_sum_to_f32(
+                                                    b.bitcast_u32_to_f16x2(b.and_u32(w, mask_lo16)),
+                                                );
+                                                let f_hi = b.f16x2_sum_to_f32(
+                                                    b.bitcast_u32_to_f16x2(b.and_u32(w, hi16_mask)),
+                                                );
+                                                let a_lo_bits = b.and_u32(
+                                                    b.bitcast_f32_to_u32(f_lo),
+                                                    c0x7fff_ffff,
+                                                );
+                                                let a_hi_bits = b.and_u32(
+                                                    b.bitcast_f32_to_u32(f_hi),
+                                                    c0x7fff_ffff,
+                                                );
+                                                b.assign_u32(
+                                                    row_amax_bits,
+                                                    b.max_u32(
+                                                        row_amax_bits,
+                                                        b.max_u32(a_lo_bits, a_hi_bits),
+                                                    ),
+                                                );
+                                                Ok(())
+                                            },
+                                        )
+                                    };
+                                    let emit_u16_scan = |b: &B| -> Result<(), String> {
+                                        let c2 = b.const_u32(2);
+                                        b.for_loop_u32(
+                                            zero_u,
+                                            k_ext.runtime,
+                                            one_u,
+                                            None,
+                                            |b, elem_idx| {
+                                                let elem_addr = b.add_base_u64(
+                                                    row_base,
+                                                    b.mul_wide_u32(elem_idx, c2),
+                                                );
+                                                let h = b.ld_global_u16(elem_addr, zero_u);
+                                                let f = b.cvt_f16_to_f32(h);
+                                                let a_bits = b.and_u32(
+                                                    b.bitcast_f32_to_u32(f),
+                                                    c0x7fff_ffff,
+                                                );
+                                                b.assign_u32(
+                                                    row_amax_bits,
+                                                    b.max_u32(row_amax_bits, a_bits),
+                                                );
+                                                Ok(())
+                                            },
+                                        )
+                                    };
+                                    match k_ext.static_val {
+                                        Some(kv) if kv % 2 == 0 => {
+                                            if a_base_aligned_16b {
+                                                emit_u32_pair_scan(b)?;
+                                            } else {
+                                                let row_aligned_4b = b.cmp_u32(
+                                                    SimtCmp::Eq,
+                                                    b.and_u32(
+                                                        b.cvt_u64_to_u32(row_base),
+                                                        b.const_u32(3),
+                                                    ),
+                                                    zero_u,
+                                                );
+                                                b.if_else(
+                                                    row_aligned_4b,
+                                                    emit_u32_pair_scan,
+                                                    emit_u16_scan,
+                                                )?;
+                                            }
+                                        }
+                                        Some(_) => emit_u16_scan(b)?,
+                                        None => {
+                                            let even_k = b.cmp_u32(
+                                                SimtCmp::Eq,
+                                                b.and_u32(k_ext.runtime, one_u),
+                                                zero_u,
+                                            );
+                                            let can_u32_pair = if a_base_aligned_16b {
+                                                even_k
+                                            } else {
+                                                let row_aligned_4b = b.cmp_u32(
+                                                    SimtCmp::Eq,
+                                                    b.and_u32(
+                                                        b.cvt_u64_to_u32(row_base),
+                                                        b.const_u32(3),
+                                                    ),
+                                                    zero_u,
+                                                );
+                                                b.and_pred(row_aligned_4b, even_k)
+                                            };
+                                            b.if_else(
+                                                can_u32_pair,
+                                                emit_u32_pair_scan,
+                                                emit_u16_scan,
+                                            )?;
+                                        }
+                                    }
+                                    let g = compute_nvfp4_row_global_scale(
+                                        b,
+                                        b.bitcast_u32_to_f32(row_amax_bits),
+                                    );
+                                    b.st_shared_f32(smem_g_off, g);
+                                    Ok(())
+                                },
+                                |b| {
+                                    b.st_shared_f32(smem_g_off, b.const_f32(1.0));
+                                    Ok(())
+                                },
+                            )
+                        },
+                        |_| Ok(()),
+                    )?;
+                }
+                b.barrier();
+                let mut per_mp = Vec::with_capacity(m_passes as usize);
+                for mp in 0..m_passes {
+                    let ms = warp_m_slice(b, mp);
+                    let r0 = if m_slices == 1 {
+                        lane_row0
+                    } else {
+                        b.add_u32(b.shl_u32(ms, b.const_u32(4)), lane_row0)
+                    };
+                    let r1 = if m_slices == 1 {
+                        lane_row1
+                    } else {
+                        b.add_u32(b.shl_u32(ms, b.const_u32(4)), lane_row1)
+                    };
+                    let g_row0 =
+                        b.ld_shared_f32(b.add_u32(smem_row_g, b.mul_u32(r0, b.const_u32(4))));
+                    let g_row1 =
+                        b.ld_shared_f32(b.add_u32(smem_row_g, b.mul_u32(r1, b.const_u32(4))));
+                    per_mp.push((g_row0, g_row1));
+                }
+                Some(per_mp)
+            } else {
+                None
+            };
+
+        let step_u = b.const_u32(k_step);
+        let k_substeps_u = b.const_u32(k_substeps);
+        let a_k_tile_stride_u64 =
+            physical_k_bytes_u64(eff_tile_k, self.a_elems_per_block, self.a_bytes_per_block);
+        let a_k_tile_stride_val = u32::try_from(a_k_tile_stride_u64).map_err(|_| {
+            format!("prefill MMA A k-tile stride ({a_k_tile_stride_u64}) exceeds u32")
+        })?;
+        let b_k_tile_stride_val = if b_stage_opt.is_some() {
+            let b_k_tile_stride_u64 =
+                physical_k_bytes_u64(eff_tile_k, self.b_elems_per_block, self.b_bytes_per_block);
+            u32::try_from(b_k_tile_stride_u64).map_err(|_| {
+                format!("prefill MMA B k-tile stride ({b_k_tile_stride_u64}) exceeds u32")
+            })?
+        } else {
+            0u32
+        };
+        let a_k_tile_stride64 = b.const_u64(u64::from(a_k_tile_stride_val));
+        let b_k_tile_stride64 = b.const_u64(u64::from(b_k_tile_stride_val));
+
+        // Prologue: fill stages `0..(stage_count - 1)` so `stage_count - 1`
+        // async groups are in-flight before entering the main K-loop.
+        let prologue_stages = stage_count - 1;
+        for st in 0..prologue_stages {
+            let k_off = st * k_step;
+            let emit_prologue = match k_ext.static_val {
+                Some(k_val) => (k_off < k_val).then_some(None),
+                None => Some(Some(b.cmp_u32(SimtCmp::Lt, b.const_u32(k_off), k_limit))),
+            };
+            if let Some(prologue_pred) = emit_prologue {
+                let st_opt = if st == 0 { None } else { Some(b.const_u32(st)) };
+                let kb_st = b.const_u32(st * k_substeps);
+                let k_start_st = ResolvedExtent {
+                    runtime: b.const_u32(k_off),
+                    static_val: Some(k_off),
+                };
+                let a_off_st =
+                    SimtVal64::Const(u64::from(st) * u64::from(a_k_tile_stride_val));
+                let b_off_st =
+                    SimtVal64::Const(u64::from(st) * u64::from(b_k_tile_stride_val));
+                a_stage.emit_stage_copy(
+                    b,
+                    tid,
+                    block_threads,
+                    st_opt,
+                    kb_st,
+                    k_start_st,
+                    a_off_st,
+                    prologue_pred,
+                )?;
+                if let Some(ref b_stage) = b_stage_opt {
+                    b_stage.emit_stage_copy(
+                        b,
+                        tid,
+                        block_threads,
+                        st_opt,
+                        kb_st,
+                        k_start_st,
+                        b_off_st,
+                        prologue_pred,
+                    )?;
+                }
+            }
+            if any_cp_async {
+                b.cp_async_commit()?;
+            }
+        }
+        if any_cp_async {
+            b.cp_async_wait_group(stage_count - 2)?;
+        }
+        b.barrier_shared();
+
+        let read_stage_var = b.alloc_u32(zero_u);
+        let write_stage_var = b.alloc_u32(b.const_u32(prologue_stages));
+        let kb_idx = b.alloc_u32(zero_u);
+        let prefetch_kb = b.alloc_u32(b.const_u32(prologue_stages * k_substeps));
+        let prefetch_a_k_bytes = b.alloc_u64(b.const_u64(
+            u64::from(prologue_stages) * u64::from(a_k_tile_stride_val),
+        ));
+        let prefetch_b_k_bytes = b.alloc_u64(b.const_u64(
+            u64::from(prologue_stages) * u64::from(b_k_tile_stride_val),
+        ));
+        let prefetch_k_delta64 = b.const_u64(u64::from(prologue_stages) * u64::from(k_step));
+        let k_limit64 = b.cvt_u32_to_u64(k_limit);
+        let stage_count_u = b.const_u32(stage_count);
+        let stage_mask_u = b.const_u32(stage_count - 1);
+
+        let k_tiles = ceil_div_const_u32(b, k_ext, k_step);
+        b.for_loop_u32(zero_u, k_tiles, one_u, None, |b, tile_idx| {
+            let k_idx = b.mul_u32(tile_idx, step_u);
+            let read_stage = read_stage_var;
+            let write_stage = write_stage_var;
+            let cur_kb = kb_idx;
+            let cur_prefetch_kb = prefetch_kb;
+            let cur_prefetch_a = SimtVal64::U64(prefetch_a_k_bytes);
+            let cur_prefetch_b = SimtVal64::U64(prefetch_b_k_bytes);
+            let prefetch_k64 = b.add_base_u64(b.cvt_u32_to_u64(k_idx), prefetch_k_delta64);
+            let in_k = b.cmp_u64(SimtCmp::Lt, prefetch_k64, k_limit64);
+            let prefetch_k_start = ResolvedExtent {
+                runtime: b.cvt_u64_to_u32(prefetch_k64),
+                static_val: None,
+            };
+            let use_reg_buf_a =
+                !any_cp_async && register_buffered_copy && a_stage.supports_reg_buffered_copy();
+            let use_reg_buf_b = !any_cp_async
+                && register_buffered_copy
+                && b_stage_opt
+                    .as_ref()
+                    .is_some_and(PrefillOperandStage::supports_reg_buffered_copy);
+            let a_reg_chunks = if use_reg_buf_a {
+                Some(a_stage.emit_stage_load_regs(
+                    b,
+                    tid,
+                    block_threads,
+                    prefetch_k_start,
+                    cur_prefetch_a,
+                    Some(in_k),
+                )?)
+            } else {
+                a_stage.emit_stage_copy(
+                    b,
+                    tid,
+                    block_threads,
+                    Some(write_stage),
+                    cur_prefetch_kb,
+                    prefetch_k_start,
+                    cur_prefetch_a,
+                    Some(in_k),
+                )?;
+                None
+            };
+            let b_reg_chunks = if let Some(ref b_stage) = b_stage_opt {
+                if use_reg_buf_b {
+                    Some(b_stage.emit_stage_load_regs(
+                        b,
+                        tid,
+                        block_threads,
+                        prefetch_k_start,
+                        cur_prefetch_b,
+                        Some(in_k),
+                    )?)
+                } else {
+                    b_stage.emit_stage_copy(
+                        b,
+                        tid,
+                        block_threads,
+                        Some(write_stage),
+                        cur_prefetch_kb,
+                        prefetch_k_start,
+                        cur_prefetch_b,
+                        Some(in_k),
+                    )?;
+                    None
+                }
+            } else {
+                None
+            };
+            if any_cp_async {
+                b.cp_async_commit()?;
+            }
+
+            let emit_warp_mma_passes = |b: &B| -> Result<(), String> {
+                if self.spec.block_scaled {
+                    let b_stage = b_stage_opt
+                        .as_ref()
+                        .ok_or_else(|| "block-scaled MMA requires SMEM-staged B".to_string())?;
+                    // Register-blocked 2D outer product across `m_passes x n_passes`
+                    // for each `ks in 0..k_substeps`: every A-fragment and B-fragment
+                    // is loaded from SMEM (or quantized) exactly once per K-substep.
+                    let preload_a = 5 * m_passes <= 3 * n_passes && !self.a_needs_e2m1_quant;
+                    let use_paired_prefetch = contiguous_n
+                        && n_passes % 2 == 0
+                        && m_slices % warps_m == 0
+                        && b_stage.is_resident_mma16()
+                        && !self.a_needs_e2m1_quant;
+                    if use_paired_prefetch {
+                        // Zero-bank-conflict `LDS.128` paired B-tile loading with
+                        // double-buffered register-fragment prefetching across
+                        // `(np_pair, mp, ks)` so SMEM load latency (~28 cyc) is hidden
+                        // behind independent `m16n8k64` MMAs.
+                        let n_pairs = n_passes / 2;
+                        let warp_t_base = if warps_n == 1 {
+                            zero_u
+                        } else {
+                            b.mul_u32(warp_n, b.const_u32(n_pairs))
+                        };
+                        let pair_t_in_cta = |b: &B, p: u32| -> B::U32 {
+                            if warps_n == 1 {
+                                b.const_u32(p)
+                            } else if p == 0 {
+                                warp_t_base
+                            } else {
+                                b.add_u32(warp_t_base, b.const_u32(p))
+                            }
+                        };
+                        let load_a_mp = |b: &B, mp: u32, ks: u32| -> ([B::U32; 4], B::U32) {
+                            let ms = warp_m_slice(b, mp);
+                            a_stage.load_a_frag_nvfp4(
+                                b,
+                                read_stage,
+                                cur_kb,
+                                ms,
+                                m_slices == 1,
+                                ks,
+                                lane,
+                                lane_row0,
+                                lane_row1,
+                                lane_t,
+                                is_t1,
+                                false,
+                                None,
+                            )
+                        };
+                        if preload_a {
+                            let load_all_a = |b: &B, ks: u32| -> Vec<([B::U32; 4], B::U32)> {
+                                (0..m_passes).map(|mp| load_a_mp(b, mp, ks)).collect()
+                            };
+                            let mut a_cur = load_all_a(b, 0);
+                            let mut b_cur = b_stage.load_b_pair_mma16(
+                                b,
+                                read_stage,
+                                cur_kb,
+                                pair_t_in_cta(b, 0),
+                                0,
+                                lane,
+                                lane_row0,
+                            );
+                            for ks in 0..k_substeps {
+                                for p in 0..n_pairs {
+                                    let mut a_next = None;
+                                    let mut b_next = None;
+                                    if p + 1 < n_pairs {
+                                        b_next = Some(b_stage.load_b_pair_mma16(
+                                            b,
+                                            read_stage,
+                                            cur_kb,
+                                            pair_t_in_cta(b, p + 1),
+                                            ks,
+                                            lane,
+                                            lane_row0,
+                                        ));
+                                    } else if ks + 1 < k_substeps {
+                                        a_next = Some(load_all_a(b, ks + 1));
+                                        b_next = Some(b_stage.load_b_pair_mma16(
+                                            b,
+                                            read_stage,
+                                            cur_kb,
+                                            pair_t_in_cta(b, 0),
+                                            ks + 1,
+                                            lane,
+                                            lane_row0,
+                                        ));
+                                    }
+                                    let ((ref b_even, sfb_even), (ref b_odd, sfb_odd)) = b_cur;
+                                    let b_even_op = MmaOperand::OpaqueFragment(
+                                        b.mma_pack_fragment(MmaFragRole::B, self.spec.b, b_even)?,
+                                    );
+                                    let b_odd_op = MmaOperand::OpaqueFragment(
+                                        b.mma_pack_fragment(MmaFragRole::B, self.spec.b, b_odd)?,
+                                    );
+                                    let np_even = 2 * p;
+                                    let np_odd = 2 * p + 1;
+                                    for mp in 0..m_passes {
+                                        let (ref a_frags, sfa) = a_cur[mp as usize];
+                                        let a_op = MmaOperand::OpaqueFragment(
+                                            b.mma_pack_fragment(
+                                                MmaFragRole::A,
+                                                self.spec.a,
+                                                a_frags,
+                                            )?,
+                                        );
+                                        let idx_even = (mp * n_passes + np_even) as usize;
+                                        let _ = b.mma_step(
+                                            self.spec,
+                                            &a_op,
+                                            &b_even_op,
+                                            accs[idx_even].clone(),
+                                            Some(MmaScaleOperand::nvfp4(sfa, sfb_even)),
+                                        )?;
+                                    }
+                                    for mp in 0..m_passes {
+                                        let (ref a_frags, sfa) = a_cur[mp as usize];
+                                        let a_op = MmaOperand::OpaqueFragment(
+                                            b.mma_pack_fragment(
+                                                MmaFragRole::A,
+                                                self.spec.a,
+                                                a_frags,
+                                            )?,
+                                        );
+                                        let idx_odd = (mp * n_passes + np_odd) as usize;
+                                        let _ = b.mma_step(
+                                            self.spec,
+                                            &a_op,
+                                            &b_odd_op,
+                                            accs[idx_odd].clone(),
+                                            Some(MmaScaleOperand::nvfp4(sfa, sfb_odd)),
+                                        )?;
+                                    }
+                                    if let Some(bn) = b_next {
+                                        b_cur = bn;
+                                    }
+                                    if let Some(an) = a_next {
+                                        a_cur = an;
+                                    }
+                                }
+                            }
+                        } else {
+                            // Preload all `n_pairs` B pairs (`LDS.128` each) and
+                            // double-buffer A across `mp in 0..m_passes` (e.g. 4x4
+                            // warp tile for 128x128x128 with 8 warps: 2 B LDS.128 +
+                            // 4 A LDS.128, each hidden behind 4 independent MMAs).
+                            let load_all_b = |b: &B, ks: u32| {
+                                (0..n_pairs)
+                                    .map(|p| {
+                                        b_stage.load_b_pair_mma16(
+                                            b,
+                                            read_stage,
+                                            cur_kb,
+                                            pair_t_in_cta(b, p),
+                                            ks,
+                                            lane,
+                                            lane_row0,
+                                        )
+                                    })
+                                    .collect::<Vec<_>>()
+                            };
+                            let mut b_cur = load_all_b(b, 0);
+                            let mut a_cur = load_a_mp(b, 0, 0);
+                            for ks in 0..k_substeps {
+                                for mp in 0..m_passes {
+                                    let mut a_next = None;
+                                    let mut b_next = None;
+                                    if mp + 1 < m_passes {
+                                        a_next = Some(load_a_mp(b, mp + 1, ks));
+                                    } else if ks + 1 < k_substeps {
+                                        b_next = Some(load_all_b(b, ks + 1));
+                                        a_next = Some(load_a_mp(b, 0, ks + 1));
+                                    }
+                                    let (ref a_frags, sfa) = a_cur;
+                                    let a_op = MmaOperand::OpaqueFragment(b.mma_pack_fragment(
+                                        MmaFragRole::A,
+                                        self.spec.a,
+                                        a_frags,
+                                    )?);
+                                    for p in 0..n_pairs {
+                                        let ((ref b_even, sfb_even), (ref b_odd, sfb_odd)) =
+                                            b_cur[p as usize];
+                                        let b_even_op = MmaOperand::OpaqueFragment(
+                                            b.mma_pack_fragment(
+                                                MmaFragRole::B,
+                                                self.spec.b,
+                                                b_even,
+                                            )?,
+                                        );
+                                        let b_odd_op = MmaOperand::OpaqueFragment(
+                                            b.mma_pack_fragment(
+                                                MmaFragRole::B,
+                                                self.spec.b,
+                                                b_odd,
+                                            )?,
+                                        );
+                                        let idx_even = (mp * n_passes + 2 * p) as usize;
+                                        let idx_odd = (mp * n_passes + 2 * p + 1) as usize;
+                                        let _ = b.mma_step(
+                                            self.spec,
+                                            &a_op,
+                                            &b_even_op,
+                                            accs[idx_even].clone(),
+                                            Some(MmaScaleOperand::nvfp4(sfa, sfb_even)),
+                                        )?;
+                                        let _ = b.mma_step(
+                                            self.spec,
+                                            &a_op,
+                                            &b_odd_op,
+                                            accs[idx_odd].clone(),
+                                            Some(MmaScaleOperand::nvfp4(sfa, sfb_odd)),
+                                        )?;
+                                    }
+                                    if let Some(an) = a_next {
+                                        a_cur = an;
+                                    }
+                                    if let Some(bn) = b_next {
+                                        b_cur = bn;
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        for ks in 0..k_substeps {
+                            if preload_a {
+                                let mut a_loaded: Vec<([B::U32; 4], B::U32)> =
+                                    Vec::with_capacity(m_passes as usize);
+                                for mp in 0..m_passes {
+                                    let ms_base = mp * warps_m;
+                                    let ms_raw = warp_m_slice(b, mp);
+                                    let ms = if mp > 0 && ms_base + warps_m > m_slices {
+                                        let p =
+                                            b.cmp_u32(SimtCmp::Lt, ms_raw, b.const_u32(m_slices));
+                                        b.selp_u32(ms_raw, zero_u, p)
+                                    } else {
+                                        ms_raw
+                                    };
+                                    let g_rows =
+                                        row_global_scales.as_ref().map(|v| v[mp as usize]);
+                                    a_loaded.push(a_stage.load_a_frag_nvfp4(
+                                        b,
+                                        read_stage,
+                                        cur_kb,
+                                        ms,
+                                        m_slices == 1,
+                                        ks,
+                                        lane,
+                                        lane_row0,
+                                        lane_row1,
+                                        lane_t,
+                                        is_t1,
+                                        self.a_needs_e2m1_quant,
+                                        g_rows,
+                                    ));
+                                }
+                                for np in 0..n_passes {
+                                    let ns_base = np * warps_n;
+                                    let ns = warp_n_slice(b, np);
+                                    let emit_n_col = |b: &B| -> Result<(), String> {
+                                        let (b_pair, sfb) = b_stage.load_b_frag_nvfp4(
+                                            b,
+                                            read_stage,
+                                            cur_kb,
+                                            ns,
+                                            n_slices == 1,
+                                            ks,
+                                            lane,
+                                            lane_row0,
+                                            lane_t,
+                                        );
+                                        let b_op = MmaOperand::OpaqueFragment(
+                                            b.mma_pack_fragment(
+                                                MmaFragRole::B,
+                                                self.spec.b,
+                                                &b_pair,
+                                            )?,
+                                        );
+                                        for mp in 0..m_passes {
+                                            let ms_base = mp * warps_m;
+                                            let ms = warp_m_slice(b, mp);
+                                            let (ref a_frags, sfa) = a_loaded[mp as usize];
+                                            let a_op = MmaOperand::OpaqueFragment(
+                                                b.mma_pack_fragment(
+                                                    MmaFragRole::A,
+                                                    self.spec.a,
+                                                    a_frags,
+                                                )?,
+                                            );
+                                            let acc_idx = (mp * n_passes + np) as usize;
+                                            if mp > 0 && ms_base + warps_m > m_slices {
+                                                let p = b.cmp_u32(
+                                                    SimtCmp::Lt,
+                                                    ms,
+                                                    b.const_u32(m_slices),
+                                                );
+                                                b.if_else(
+                                                    p,
+                                                    |b| {
+                                                        let _ = b.mma_step(
+                                                            self.spec,
+                                                            &a_op,
+                                                            &b_op,
+                                                            accs[acc_idx].clone(),
+                                                            Some(MmaScaleOperand::nvfp4(sfa, sfb)),
+                                                        )?;
+                                                        Ok(())
+                                                    },
+                                                    |_| Ok(()),
+                                                )?;
+                                            } else {
+                                                let _ = b.mma_step(
+                                                    self.spec,
+                                                    &a_op,
+                                                    &b_op,
+                                                    accs[acc_idx].clone(),
+                                                    Some(MmaScaleOperand::nvfp4(sfa, sfb)),
+                                                )?;
+                                            }
+                                        }
+                                        Ok(())
+                                    };
+                                    if np > 0 && ns_base + warps_n > n_slices {
+                                        let p =
+                                            b.cmp_u32(SimtCmp::Lt, ns, b.const_u32(n_slices));
+                                        b.if_else(p, emit_n_col, |_| Ok(()))?;
+                                    } else {
+                                        emit_n_col(b)?;
+                                    }
+                                }
+                            } else {
+                                let mut b_loaded: Vec<([B::U32; 2], B::U32)> =
+                                    Vec::with_capacity(n_passes as usize);
+                                for np in 0..n_passes {
+                                    let ns_base = np * warps_n;
+                                    let ns_raw = warp_n_slice(b, np);
+                                    let ns = if np > 0 && ns_base + warps_n > n_slices {
+                                        let p =
+                                            b.cmp_u32(SimtCmp::Lt, ns_raw, b.const_u32(n_slices));
+                                        b.selp_u32(ns_raw, zero_u, p)
+                                    } else {
+                                        ns_raw
+                                    };
+                                    b_loaded.push(b_stage.load_b_frag_nvfp4(
+                                        b,
+                                        read_stage,
+                                        cur_kb,
+                                        ns,
+                                        n_slices == 1,
+                                        ks,
+                                        lane,
+                                        lane_row0,
+                                        lane_t,
+                                    ));
+                                }
+                                for mp in 0..m_passes {
+                                    let ms_base = mp * warps_m;
+                                    let ms = warp_m_slice(b, mp);
+                                    let emit_m_row = |b: &B| -> Result<(), String> {
+                                        let g_rows =
+                                            row_global_scales.as_ref().map(|v| v[mp as usize]);
+                                        let (a_frags, sfa) = a_stage.load_a_frag_nvfp4(
+                                            b,
+                                            read_stage,
+                                            cur_kb,
+                                            ms,
+                                            m_slices == 1,
+                                            ks,
+                                            lane,
+                                            lane_row0,
+                                            lane_row1,
+                                            lane_t,
+                                            is_t1,
+                                            self.a_needs_e2m1_quant,
+                                            g_rows,
+                                        );
+                                        let a_op = MmaOperand::OpaqueFragment(
+                                            b.mma_pack_fragment(
+                                                MmaFragRole::A,
+                                                self.spec.a,
+                                                &a_frags,
+                                            )?,
+                                        );
+                                        for np in 0..n_passes {
+                                            let ns_base = np * warps_n;
+                                            let ns = warp_n_slice(b, np);
+                                            let (ref b_pair, sfb) = b_loaded[np as usize];
+                                            let b_op = MmaOperand::OpaqueFragment(
+                                                b.mma_pack_fragment(
+                                                    MmaFragRole::B,
+                                                    self.spec.b,
+                                                    b_pair,
+                                                )?,
+                                            );
+                                            let acc_idx = (mp * n_passes + np) as usize;
+                                            if np > 0 && ns_base + warps_n > n_slices {
+                                                let p = b.cmp_u32(
+                                                    SimtCmp::Lt,
+                                                    ns,
+                                                    b.const_u32(n_slices),
+                                                );
+                                                b.if_else(
+                                                    p,
+                                                    |b| {
+                                                        let _ = b.mma_step(
+                                                            self.spec,
+                                                            &a_op,
+                                                            &b_op,
+                                                            accs[acc_idx].clone(),
+                                                            Some(MmaScaleOperand::nvfp4(sfa, sfb)),
+                                                        )?;
+                                                        Ok(())
+                                                    },
+                                                    |_| Ok(()),
+                                                )?;
+                                            } else {
+                                                let _ = b.mma_step(
+                                                    self.spec,
+                                                    &a_op,
+                                                    &b_op,
+                                                    accs[acc_idx].clone(),
+                                                    Some(MmaScaleOperand::nvfp4(sfa, sfb)),
+                                                )?;
+                                            }
+                                        }
+                                        Ok(())
+                                    };
+                                    if mp > 0 && ms_base + warps_m > m_slices {
+                                        let p =
+                                            b.cmp_u32(SimtCmp::Lt, ms, b.const_u32(m_slices));
+                                        b.if_else(p, emit_m_row, |_| Ok(()))?;
+                                    } else {
+                                        emit_m_row(b)?;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else if let Some(ref loaders) = b_inreg_mma16_loaders {
+                    let PrefillOperandKind::Interleaved {
+                        smem: smem_a,
+                        stage_bytes: a_stage_bytes,
+                        k_tile_bytes: a_k_tile_bytes,
+                        smem_sub_row_bytes: a_smem_sub_row_bytes,
+                        smem_k_substeps: a_smem_k_substeps,
+                        ..
+                    } = &a_stage.kind
+                    else {
+                        return Err(
+                            "in-register Mma16 quantized MMA requires interleaved dense A in SMEM"
+                                .to_string(),
+                        );
+                    };
+                    let read_a_base =
+                        b.add_u32(*smem_a, b.mul_u32(read_stage, b.const_u32(*a_stage_bytes)));
+                    let a_sub_row_bytes = *a_smem_sub_row_bytes;
+                    let a_sub_stage_bytes = a_smem_rows * a_sub_row_bytes;
+                    let a_ks_col_bytes = *a_k_tile_bytes / k_substeps.max(1);
+                    for (p, loader) in loaders.iter().enumerate() {
+                        let p_u32 = p as u32;
+                        loader.emit_kblock_mma_substeps(
+                            b,
+                            tile_idx,
+                            self.spec.b,
+                            env,
+                            |b, ks, b_even, b_odd| {
+                                let ks_a_base = if ks == 0 {
+                                    read_a_base
+                                } else if *a_smem_k_substeps > 1 {
+                                    b.add_u32(read_a_base, b.const_u32(ks * a_sub_stage_bytes))
+                                } else {
+                                    b.add_u32(read_a_base, b.const_u32(ks * a_ks_col_bytes))
+                                };
+                                let b_even_op = MmaOperand::OpaqueFragment(b.mma_pack_fragment(
+                                    MmaFragRole::B,
+                                    self.spec.b,
+                                    &b_even,
+                                )?);
+                                let b_odd_op = MmaOperand::OpaqueFragment(b.mma_pack_fragment(
+                                    MmaFragRole::B,
+                                    self.spec.b,
+                                    &b_odd,
+                                )?);
+                                let np_even = 2 * p_u32;
+                                let np_odd = 2 * p_u32 + 1;
+                                let a_f16_to_bf16 = self.spec.a == MmaElem::BF16
+                                    && env.ctx.abi.tensor_dtypes.get(&self.a_tensor).copied()
+                                        == Some(DType::F16);
+                                for mp in 0..m_passes {
+                                    let ms_base = mp * warps_m;
+                                    let ms = warp_m_slice(b, mp);
+                                    let emit_m_pair = |b: &B| -> Result<(), String> {
+                                        let a_origin = if m_slices == 1 {
+                                            ks_a_base
+                                        } else {
+                                            b.add_u32(
+                                                ks_a_base,
+                                                b.mul_u32(
+                                                    b.mul_u32(ms, b.const_u32(mma_m)),
+                                                    b.const_u32(a_sub_row_bytes),
+                                                ),
+                                            )
+                                        };
+                                        let a_tile = if a_f16_to_bf16 {
+                                            let ldm_row = b.and_u32(lane, b.const_u32(15));
+                                            let ldm_col = b.and_u32(lane, b.const_u32(16));
+                                            let ldm_addr = b.add_u32(
+                                                a_origin,
+                                                b.add_u32(
+                                                    b.mul_u32(ldm_row, b.const_u32(a_sub_row_bytes)),
+                                                    ldm_col,
+                                                ),
+                                            );
+                                            let raw_f16x2 = b.ldmatrix_x4(ldm_addr, false)?;
+                                            let mask_lo16 = b.const_u32(0x0000_FFFF);
+                                            let mask_hi16 = b.const_u32(0xFFFF_0000);
+                                            let mut bf16_words = Vec::with_capacity(4);
+                                            for w in raw_f16x2 {
+                                                let f_lo = b.f16x2_sum_to_f32(
+                                                    b.bitcast_u32_to_f16x2(b.and_u32(w, mask_lo16)),
+                                                );
+                                                let f_hi = b.f16x2_sum_to_f32(
+                                                    b.bitcast_u32_to_f16x2(b.and_u32(w, mask_hi16)),
+                                                );
+                                                bf16_words.push(
+                                                    b.pack_f32x2_to_bf16x2_u32(f_lo, f_hi)?,
+                                                );
+                                            }
+                                            MmaOperand::OpaqueFragment(b.mma_pack_fragment(
+                                                MmaFragRole::A,
+                                                MmaElem::BF16,
+                                                &bf16_words,
+                                            )?)
+                                        } else {
+                                            MmaOperand::SmemTile {
+                                                offset: a_origin,
+                                                row_stride_bytes: a_sub_row_bytes,
+                                                transpose: false,
+                                                elem_dtype: self.spec.a,
+                                            }
+                                        };
+                                        let _ = b.mma_step(
+                                            self.spec,
+                                            &a_tile,
+                                            &b_even_op,
+                                            accs[(mp * n_passes + np_even) as usize].clone(),
+                                            None,
+                                        )?;
+                                        let _ = b.mma_step(
+                                            self.spec,
+                                            &a_tile,
+                                            &b_odd_op,
+                                            accs[(mp * n_passes + np_odd) as usize].clone(),
+                                            None,
+                                        )?;
+                                        Ok(())
+                                    };
+                                    if mp > 0 && ms_base + warps_m > m_slices {
+                                        let p_m =
+                                            b.cmp_u32(SimtCmp::Lt, ms, b.const_u32(m_slices));
+                                        b.if_else(p_m, emit_m_pair, |_| Ok(()))?;
+                                    } else {
+                                        emit_m_pair(b)?;
+                                    }
+                                }
+                                Ok(())
+                            },
+                        )?;
+                    }
+                } else {
+                    let b_stage = b_stage_opt
+                        .as_ref()
+                        .ok_or_else(|| "dense MMA requires SMEM-staged B".to_string())?;
+                    let (PrefillOperandKind::Interleaved {
+                        smem: smem_a,
+                        stage_bytes: a_stage_bytes,
+                        k_tile_bytes: a_k_tile_bytes,
+                        smem_sub_row_bytes: a_smem_sub_row_bytes,
+                        smem_k_substeps: a_smem_k_substeps,
+                        ..
+                    }, PrefillOperandKind::Interleaved {
+                        smem: smem_b,
+                        stage_bytes: b_stage_bytes,
+                        k_tile_bytes: b_k_tile_bytes,
+                        smem_sub_row_bytes: b_smem_sub_row_bytes,
+                        smem_k_substeps: b_smem_k_substeps,
+                        ..
+                    }) = (&a_stage.kind, &b_stage.kind)
+                    else {
+                        return Err(
+                            "non-block-scaled MMA requires interleaved dense operands".to_string()
+                        );
+                    };
+                    let read_a_base =
+                        b.add_u32(*smem_a, b.mul_u32(read_stage, b.const_u32(*a_stage_bytes)));
+                    let read_b_base =
+                        b.add_u32(*smem_b, b.mul_u32(read_stage, b.const_u32(*b_stage_bytes)));
+                    let a_sub_row_bytes = *a_smem_sub_row_bytes;
+                    let b_sub_row_bytes = *b_smem_sub_row_bytes;
+                    let a_sub_stage_bytes = a_smem_rows * a_sub_row_bytes;
+                    let b_sub_stage_bytes = b_smem_rows * b_sub_row_bytes;
+                    let a_ks_col_bytes = *a_k_tile_bytes / k_substeps.max(1);
+                    let b_ks_col_bytes = *b_k_tile_bytes / k_substeps.max(1);
+                    for ks in 0..k_substeps {
+                        let ks_a_base = if ks == 0 {
+                            read_a_base
+                        } else if *a_smem_k_substeps > 1 {
+                            b.add_u32(read_a_base, b.const_u32(ks * a_sub_stage_bytes))
+                        } else {
+                            b.add_u32(read_a_base, b.const_u32(ks * a_ks_col_bytes))
+                        };
+                        let ks_b_base = if ks == 0 {
+                            read_b_base
+                        } else if *b_smem_k_substeps > 1 {
+                            b.add_u32(read_b_base, b.const_u32(ks * b_sub_stage_bytes))
+                        } else {
+                            b.add_u32(read_b_base, b.const_u32(ks * b_ks_col_bytes))
+                        };
+                        let mut b_tiles: Vec<MmaOperand<B>> = Vec::with_capacity(n_passes as usize);
+                        for np in 0..n_passes {
+                            let ns_base = np * warps_n;
+                            let ns_raw = warp_n_slice(b, np);
+                            let ns = if np > 0 && ns_base + warps_n > n_slices {
+                                let p = b.cmp_u32(SimtCmp::Lt, ns_raw, b.const_u32(n_slices));
+                                b.selp_u32(ns_raw, zero_u, p)
+                            } else {
+                                ns_raw
+                            };
+                            let b_origin = if n_slices == 1 {
+                                ks_b_base
+                            } else {
+                                b.add_u32(
+                                    ks_b_base,
+                                    b.mul_u32(
+                                        b.mul_u32(ns, b.const_u32(mma_n)),
+                                        b.const_u32(b_sub_row_bytes),
+                                    ),
+                                )
+                            };
+                            b_tiles.push(MmaOperand::SmemTile {
+                                offset: b_origin,
+                                row_stride_bytes: b_sub_row_bytes,
+                                transpose: true,
+                                elem_dtype: self.spec.b,
+                            });
+                        }
+                        for mp in 0..m_passes {
+                            let ms = warp_m_slice(b, mp);
+                            let a_origin = if m_slices == 1 {
+                                ks_a_base
+                            } else {
+                                b.add_u32(
+                                    ks_a_base,
+                                    b.mul_u32(
+                                        b.mul_u32(ms, b.const_u32(mma_m)),
+                                        b.const_u32(a_sub_row_bytes),
+                                    ),
+                                )
+                            };
+                            let a_tile = MmaOperand::SmemTile {
+                                offset: a_origin,
+                                row_stride_bytes: a_sub_row_bytes,
+                                transpose: false,
+                                elem_dtype: self.spec.a,
+                            };
+                            for np in 0..n_passes {
+                                let ns_base = np * warps_n;
+                                let ns = warp_n_slice(b, np);
+                                let b_tile = &b_tiles[np as usize];
+                                let emit_single = |b: &B| -> Result<(), String> {
+                                    let _ = b.mma_step(
+                                        self.spec,
+                                        &a_tile,
+                                        b_tile,
+                                        accs[(mp * n_passes + np) as usize].clone(),
+                                        None,
+                                    )?;
+                                    Ok(())
+                                };
+                                if np > 0 && ns_base + warps_n > n_slices {
+                                    let p = b.cmp_u32(SimtCmp::Lt, ns, b.const_u32(n_slices));
+                                    b.if_else(p, emit_single, |_| Ok(()))?;
+                                } else {
+                                    emit_single(b)?;
+                                }
+                            }
+                        }
+                    }
+                }
+                Ok(())
+            };
+
+            let warp_active: Option<B::Pred> = {
+                let pm = if m_slices < warps_m {
+                    Some(b.cmp_u32(SimtCmp::Lt, warp_m, b.const_u32(m_slices)))
+                } else {
+                    None
+                };
+                let pn = if n_slices < warps_n {
+                    Some(b.cmp_u32(SimtCmp::Lt, warp_n, b.const_u32(n_slices)))
+                } else {
+                    None
+                };
+                match (pm, pn) {
+                    (Some(a), Some(c)) => Some(b.and_pred(a, c)),
+                    (Some(a), None) => Some(a),
+                    (None, Some(c)) => Some(c),
+                    (None, None) => None,
+                }
+            };
+            match warp_active {
+                Some(p) => b.if_else(p, emit_warp_mma_passes, |_| Ok(()))?,
+                None => emit_warp_mma_passes(b)?,
+            }
+
+            if let Some(ref chunks) = a_reg_chunks {
+                a_stage.emit_stage_store_regs(b, Some(write_stage), chunks)?;
+            }
+            if let (Some(ref b_stage), Some(ref chunks)) = (&b_stage_opt, &b_reg_chunks) {
+                b_stage.emit_stage_store_regs(b, Some(write_stage), chunks)?;
+            }
+
+            if any_cp_async {
+                b.cp_async_wait_group(stage_count - 2)?;
+            }
+            b.barrier_shared();
+            let advance_stage = |b: &B, st: B::U32| -> B::U32 {
+                if stage_count == 2 {
+                    b.xor_u32(st, one_u)
+                } else if stage_count.is_power_of_two() {
+                    b.and_u32(b.add_u32(st, one_u), stage_mask_u)
+                } else {
+                    let next = b.add_u32(st, one_u);
+                    let wrap = b.cmp_u32(SimtCmp::Eq, next, stage_count_u);
+                    b.selp_u32(zero_u, next, wrap)
+                }
+            };
+            b.assign_u32(read_stage_var, advance_stage(b, read_stage));
+            b.assign_u32(write_stage_var, advance_stage(b, write_stage));
+            b.assign_u32(kb_idx, b.add_u32(kb_idx, k_substeps_u));
+            b.assign_u32(prefetch_kb, b.add_u32(prefetch_kb, k_substeps_u));
+            b.assign_u64(
+                prefetch_a_k_bytes,
+                b.add_base_u64(prefetch_a_k_bytes, a_k_tile_stride64),
+            );
+            b.assign_u64(
+                prefetch_b_k_bytes,
+                b.add_base_u64(prefetch_b_k_bytes, b_k_tile_stride64),
+            );
+            Ok(())
+        })?;
+        if any_cp_async && stage_count > 2 {
+            b.cp_async_wait_group(0)?;
+        }
+
+        // Reapply per-row global scales `(g_row0, g_row1)` to each warp MMA accumulator
+        // before storing to shared or global memory.
+        if let Some(per_mp) = row_global_scales {
+            for mp in 0..m_passes {
+                let (g_row0, g_row1) = per_mp[mp as usize];
+                for np in 0..n_passes {
+                    let idx = (mp * n_passes + np) as usize;
+                    accs[idx] = b.mma_scale_rows(self.spec, accs[idx].clone(), g_row0, g_row1)?;
+                }
+            }
+        }
+
+        // Epilogue driven strictly by output edge residency with real global CTA tile addressing.
+
+        // Compute remaining valid M/N elements for this CTA tile (clamped to [0, tile_m/n]).
+        let cta_valid_m = b.alloc_u32(zero_u);
+        let in_m = b.cmp_u32(SimtCmp::Lt, tile_m_origin, global_m);
+        b.if_else(
+            in_m,
+            |b| {
+                let rem = b.sub_u32(global_m, tile_m_origin);
+                let is_tail = b.cmp_u32(SimtCmp::Lt, rem, tile_m_u);
+                b.if_else(
+                    is_tail,
+                    |b| {
+                        b.assign_u32(cta_valid_m, rem);
+                        Ok(())
+                    },
+                    |b| {
+                        b.assign_u32(cta_valid_m, tile_m_u);
+                        Ok(())
+                    },
+                )
+            },
+            |_| Ok(()),
+        )?;
+
+        let cta_valid_n = b.alloc_u32(zero_u);
+        let in_n = b.cmp_u32(SimtCmp::Lt, tile_n_origin, global_n);
+        b.if_else(
+            in_n,
+            |b| {
+                let rem = b.sub_u32(global_n, tile_n_origin);
+                let is_tail = b.cmp_u32(SimtCmp::Lt, rem, tile_n_u);
+                b.if_else(
+                    is_tail,
+                    |b| {
+                        b.assign_u32(cta_valid_n, rem);
+                        Ok(())
+                    },
+                    |b| {
+                        b.assign_u32(cta_valid_n, tile_n_u);
+                        Ok(())
+                    },
+                )
+            },
+            |_| Ok(()),
+        )?;
+
+        for edge in &node.outputs {
+            match &edge.residency {
+                ValueResidency::Shared { smem_offset, .. } => {
+                    let ownership = MmaFragmentOwnership::from_dims(
+                        eff_tile_m,
+                        eff_tile_n,
+                        mma_m,
+                        mma_n,
+                        warps_m,
+                        warps_n,
+                    );
+                    emit_mma_store_shared_epilogue(
+                        b,
+                        env,
+                        self.spec,
+                        ownership,
+                        eff_tile_m,
+                        eff_tile_n,
+                        *smem_offset,
+                        &accs,
+                        &warp_m_slice,
+                        &warp_n_slice,
+                        false,
+                    )?;
+                }
+                ValueResidency::Global(out_tensor) => {
+                    let out_base = env.buf_base(b, *out_tensor)?;
+                    let elem_bytes = env.ctx.elem_bytes(*out_tensor)?;
+                    let elem_bytes_u = b.const_u32(elem_bytes);
+                    // Honor bound output row stride when `tensor_strides` carries an
+                    // in-scope rank-2+ row stride (with unit column stride), falling
+                    // back to contiguous `n_ext` when strides are absent.
+                    let out_row_stride_ext = env
+                        .ctx
+                        .abi.tensor_strides
+                        .get(out_tensor)
+                        .and_then(|s| {
+                            (s.len() >= 2
+                                && matches!(s.last().map(SymExpr::simplify), Some(SymExpr::Const(1))))
+                            .then(|| &s[s.len() - 2])
+                        })
+                        .filter(|e| sym_expr_in_scope(e, env))
+                        .map(|e| -> Result<ResolvedExtent<B>, String> {
+                            let norm = e.simplify();
+                            if let SymExpr::Const(v) = norm {
+                                let v_u32 = u32::try_from(v).map_err(|_| {
+                                    format!("MMA output row stride {v} overflows u32")
+                                })?;
+                                Ok(ResolvedExtent {
+                                    runtime: b.const_u32(v_u32),
+                                    static_val: Some(v_u32),
+                                })
+                            } else {
+                                Ok(ResolvedExtent {
+                                    runtime: eval_sym_expr_u32(b, &norm, env)?,
+                                    static_val: None,
+                                })
+                            }
+                        })
+                        .transpose()?
+                        .unwrap_or(n_ext);
+                    let global_row_stride_bytes64 =
+                        stride_bytes_simt64(b, out_row_stride_ext, elem_bytes);
+                    let global_row_stride_bytes = global_row_stride_bytes64.into_u64(b);
+                    for mp in 0..m_passes {
+                        let ms_base = mp * warps_m;
+                        let ms = warp_m_slice(b, mp);
+                        let emit_m = |b: &B| -> Result<(), String> {
+                            let (warp_m_origin, warp_valid_m) = if m_slices == 1 {
+                                (tile_m_origin, cta_valid_m)
+                            } else {
+                                let warp_m_off = b.mul_u32(ms, b.const_u32(mma_m));
+                                let w_valid_m = b.alloc_u32(zero_u);
+                                let warp_in_m = b.cmp_u32(SimtCmp::Lt, warp_m_off, cta_valid_m);
+                                b.if_else(
+                                    warp_in_m,
+                                    |b| {
+                                        b.assign_u32(w_valid_m, b.sub_u32(cta_valid_m, warp_m_off));
+                                        Ok(())
+                                    },
+                                    |_| Ok(()),
+                                )?;
+                                (b.add_u32(tile_m_origin, warp_m_off), w_valid_m)
+                            };
+                            let row_byte_delta = mul_simt64(
+                                b,
+                                SimtVal64::U32(warp_m_origin),
+                                global_row_stride_bytes64,
+                            )?;
+                            let c_row_base = b.add_base_u64(out_base, row_byte_delta.into_u64(b));
+                            for np in 0..n_passes {
+                                let ns_base = np * warps_n;
+                                let ns = warp_n_slice(b, np);
+                                let emit_store_global = |b: &B| -> Result<(), String> {
+                                    let (warp_n_origin, warp_valid_n) = if n_slices == 1 {
+                                        (tile_n_origin, cta_valid_n)
+                                    } else {
+                                        let warp_n_off = b.mul_u32(ns, b.const_u32(mma_n));
+                                        let w_valid_n = b.alloc_u32(zero_u);
+                                        let warp_in_n =
+                                            b.cmp_u32(SimtCmp::Lt, warp_n_off, cta_valid_n);
+                                        b.if_else(
+                                            warp_in_n,
+                                            |b| {
+                                                b.assign_u32(
+                                                    w_valid_n,
+                                                    b.sub_u32(cta_valid_n, warp_n_off),
+                                                );
+                                                Ok(())
+                                            },
+                                            |_| Ok(()),
+                                        )?;
+                                        (b.add_u32(tile_n_origin, warp_n_off), w_valid_n)
+                                    };
+                                    let c_warp_base = b.add_base_u64(
+                                        c_row_base,
+                                        b.mul_wide_u32(warp_n_origin, elem_bytes_u),
+                                    );
+                                    b.mma_store_global_masked(
+                                        self.spec,
+                                        &accs[(mp * n_passes + np) as usize],
+                                        c_warp_base,
+                                        zero_u,
+                                        global_row_stride_bytes,
+                                        warp_valid_m,
+                                        warp_valid_n,
+                                    )
+                                };
+                                if ns_base + warps_n > n_slices {
+                                    let active =
+                                        b.cmp_u32(SimtCmp::Lt, ns, b.const_u32(n_slices));
+                                    b.if_else(active, emit_store_global, |_| Ok(()))?;
+                                } else {
+                                    emit_store_global(b)?;
+                                }
+                            }
+                            Ok(())
+                        };
+                        if ms_base + warps_m > m_slices {
+                            let active = b.cmp_u32(SimtCmp::Lt, ms, b.const_u32(m_slices));
+                            b.if_else(active, emit_m, |_| Ok(()))?;
+                        } else {
+                            emit_m(b)?;
+                        }
+                    }
+                }
+                ValueResidency::Register => {}
+            }
+        }
+        Ok(())
+    }
+
+}
+
+/// Unified single-owner tiled contraction pipeline lowering driven by
+/// [`TilePipelineSpec`] across all 4 backends:
+/// - **DirectDeviceTensor** (Metal 4.0 NAX zero-TG-SRAM `metal::tensor<device>`,
+///   Vulkan BDA `OpCooperativeMatrixLoadKHR`, etc.)
+/// - **TmaBulk2D + ProducerConsumer** (SM120 1-CTA TMA warp-specialized NVFP4)
+/// - **CpAsync16 / Vector16Copy** (SM86/89 `cp.async`, Metal 3.2, Vulkan LDS)
+/// Returns `true` if `tensor` (or any storage alias in `env.ctx.abi`) requires
+/// system-coherent (`HostVisible` or `Awaited`) loads and therefore cannot be
+/// read directly through non-coherent hardware `DeviceTensorTile` descriptors.
+fn is_tensor_system_coherent<B: SimtBuilder>(env: &LowerEnv<'_, B>, tensor: TensorId) -> bool {
+    if env.ctx.abi.record_port_tensors.contains(&tensor)
+        || env.ctx.abi.awaited_tensors.contains(&tensor)
+        || env
+            .ctx
+            .abi
+            .tensor_coherence
+            .get(&tensor)
+            .is_some_and(|c| c.is_system_coherent())
+    {
+        return true;
+    }
+    if let Some(&sid) = env.ctx.index.tensor_storages().get(&tensor) {
+        if env.ctx.abi.tensor_coherence.iter().any(|(tid, c)| {
+            c.is_system_coherent() && env.ctx.index.tensor_storages().get(tid) == Some(&sid)
+        }) {
+            return true;
+        }
+        if env
+            .ctx
+            .abi
+            .record_port_tensors
+            .iter()
+            .chain(env.ctx.abi.awaited_tensors.iter())
+            .any(|tid| env.ctx.index.tensor_storages().get(tid) == Some(&sid))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Resolve the 64-bit row stride in bytes for a rank-2 tensor whose inner
+/// dimension (`axis = 1`) is contiguous (`stride[1] == 1`, no inner dynamic
+/// `stride_params`), allowing either unpitched (`stride[0] == cols`) or
+/// row-pitched (`stride[0] = dynamic_pitch` / static pitch) layouts.
+///
+/// Returns `(row_stride_bytes64, is_pitched, proven_align_bytes)`. Rejects
+/// rank != 2 (unless `allow_reshaped_rank3` holds for a contiguous rank-3 view)
+/// or non-unit inner strides so callers never silently assume `pitch == cols`.
+struct Rank2RowStride<B: SimtBuilder> {
+    elems_u32: B::U32,
+    bytes64: SimtVal64<B>,
+    is_pitched: bool,
+    align_bytes: u32,
+}
+
+fn resolve_rank2_row_stride<B: SimtBuilder>(
+    b: &B,
+    tid: TensorId,
+    default_cols: ResolvedExtent<B>,
+    elem_bytes: u32,
+    allow_reshaped_rank3: bool,
+    env: &LowerEnv<'_, B>,
+    pipeline_name: &str,
+) -> Result<Rank2RowStride<B>, String> {
+    let gcd_u32 = |mut a: u32, mut c: u32| -> u32 {
+        while c != 0 {
+            let t = a % c;
+            a = c;
+            c = t;
+        }
+        a
+    };
+    let extents = env.ctx.abi.tensor_extents.get(&tid);
+    let is_rank3 = extents.is_some_and(|e| e.len() == 3);
+    if let Some(ext) = extents {
+        let ok_rank = ext.len() == 2 || (allow_reshaped_rank3 && ext.len() == 3);
+        if !ok_rank {
+            return Err(format!(
+                "{pipeline_name} requires rank-2 unbatched tensor for {tid:?}, got rank {}",
+                ext.len()
+            ));
+        }
+    }
+    // Note: `compile_bridge` populates `abi.stride_params` for every axis of
+    // every external tensor parameter/result (with inner stride = 1 at runtime
+    // under `BindRequirement::Contiguous`). Validate static `tensor_strides`
+    // and load the runtime 64-bit row pitch from `(tid, 0)` when present.
+    if let Some(strides) = env.ctx.abi.tensor_strides.get(&tid) {
+        if strides.len() == 2 {
+            if strides[1].simplify() != SymExpr::Const(1) {
+                return Err(format!(
+                    "{pipeline_name} requires unit inner stride for {tid:?}, got {strides:?}"
+                ));
+            }
+        } else if allow_reshaped_rank3 && strides.len() == 3 {
+            let ok = strides[2].simplify() == SymExpr::Const(1)
+                && extents.is_some_and(|e| {
+                    if e.len() != 3 {
+                        return false;
+                    }
+                    let s0 = strides[0].simplify();
+                    let prod_a =
+                        SymExpr::Mul(Box::new(e[1].clone()), Box::new(e[2].clone())).simplify();
+                    let prod_b =
+                        SymExpr::Mul(Box::new(e[2].clone()), Box::new(e[1].clone())).simplify();
+                    strides[1].simplify() == e[2].simplify() && (s0 == prod_a || s0 == prod_b)
+                });
+            if !ok {
+                return Err(format!(
+                    "{pipeline_name} requires contiguous rank-3 strides for {tid:?}, got {strides:?}"
+                ));
+            }
+        } else {
+            return Err(format!(
+                "{pipeline_name} requires rank-2 strides for {tid:?}, got {strides:?}"
+            ));
+        }
+    }
+    let proven_sym_stride_align = |s0: &SymExpr, unpitched: bool| -> u32 {
+        let elem_div = if sym_expr_divisible_by(s0, 16) {
+            16
+        } else if sym_expr_divisible_by(s0, 8) {
+            8
+        } else if sym_expr_divisible_by(s0, 4) {
+            4
+        } else if sym_expr_divisible_by(s0, 2) {
+            2
+        } else if unpitched {
+            default_cols
+                .static_val
+                .filter(|&k| k > 0)
+                .map_or(1, |k| gcd_u32(k, 16))
+        } else {
+            1
+        };
+        gcd_u32(elem_div.saturating_mul(elem_bytes), 16)
+    };
+    if !is_rank3 {
+        if let Some(&pitch_word) = env.ctx.abi.stride_params.get(&(tid, 0)) {
+            let pitch_u64 = b.load_param_u64(pitch_word);
+            let pitch_elems = SimtVal64::U64(pitch_u64);
+            let pitch_bytes =
+                mul_simt64(b, pitch_elems, SimtVal64::U32(b.const_u32(elem_bytes)))?;
+            let elems_u32 = b.cvt_u64_to_u32(pitch_u64);
+            if let Some(s) = env.ctx.abi.tensor_strides.get(&tid).filter(|s| s.len() == 2) {
+                let s0 = s[0].simplify();
+                let is_unpitched = s0 == SymExpr::Extent { tensor: tid, axis: 1 }
+                    || extents.is_some_and(|e| e.len() == 2 && s0 == e[1].simplify());
+                let statically_pitched = !is_unpitched && extents.is_some_and(|e| e.len() == 2);
+                let align = proven_sym_stride_align(&s0, is_unpitched);
+                return Ok(Rank2RowStride {
+                    elems_u32,
+                    bytes64: pitch_bytes,
+                    is_pitched: statically_pitched,
+                    align_bytes: align,
+                });
+            }
+            return Ok(Rank2RowStride {
+                elems_u32,
+                bytes64: pitch_bytes,
+                is_pitched: false,
+                align_bytes: gcd_u32(elem_bytes, 16),
+            });
+        }
+        if let Some(strides) = env.ctx.abi.tensor_strides.get(&tid) {
+            if strides.len() == 2
+                && extents.is_some_and(|e| e.len() == 2 && strides[0].simplify() != e[1].simplify())
+            {
+                let s0_expr = strides[0].simplify();
+                let s0 = eval_sym_expr_u64(b, &strides[0], env)?;
+                let pitch_bytes =
+                    mul_simt64(b, SimtVal64::U64(s0), SimtVal64::U32(b.const_u32(elem_bytes)))?;
+                let align = proven_sym_stride_align(&s0_expr, false);
+                return Ok(Rank2RowStride {
+                    elems_u32: b.cvt_u64_to_u32(s0),
+                    bytes64: pitch_bytes,
+                    is_pitched: true,
+                    align_bytes: align,
+                });
+            }
+        }
+    }
+    let bytes64 = stride_bytes_simt64(b, default_cols, elem_bytes);
+    let align = match bytes64 {
+        SimtVal64::Const(s) if s > 0 => gcd_u32((s & 0xFFFF_FFFF) as u32, 16),
+        _ => gcd_u32(elem_bytes, 16),
+    };
+    Ok(Rank2RowStride {
+        elems_u32: default_cols.runtime,
+        bytes64,
+        is_pitched: false,
+        align_bytes: align,
+    })
+}
+
+fn resolve_rank2_row_stride_bytes64<B: SimtBuilder>(
+    b: &B,
+    tid: TensorId,
+    default_cols: ResolvedExtent<B>,
+    elem_bytes: u32,
+    allow_reshaped_rank3: bool,
+    env: &LowerEnv<'_, B>,
+    pipeline_name: &str,
+) -> Result<(SimtVal64<B>, bool, u32), String> {
+    let s = resolve_rank2_row_stride(
+        b,
+        tid,
+        default_cols,
+        elem_bytes,
+        allow_reshaped_rank3,
+        env,
+        pipeline_name,
+    )?;
+    Ok((s.bytes64, s.is_pitched, s.align_bytes))
+}
+
+/// Single-owner CTA `(cta_m, cta_n)` coordinate decoder across all 5 MMA
+/// pipelines: uses `(ctaid_y, ctaid_x)` for standard 2D grids and
+/// `(ctaid_x / grid_n, ctaid_x % grid_n)` when `M` is linearized onto `grid.x`
+/// (e.g. open-ended long-prefill `row_range = 129..` or `M > 65535 * tile_m` on
+/// CUDA/Vulkan where `grid.y` is capped at `65535`).
+fn decode_mma_cta_mn<B: SimtBuilder>(
+    b: &B,
+    n_ext: ResolvedExtent<B>,
+    eff_tile_n: u32,
+    env: &LowerEnv<'_, B>,
+) -> (B::U32, B::U32) {
+    if !env.state.borrow().mma_linearized_x {
+        return (b.ctaid_y(), b.ctaid_x());
+    }
+    if let Some(pid_u64) = env.cta_grid_strided_ordinal(seismic_schedule::GpuAxisDim::X) {
+        let grid_n_u = ceil_div_const_u32(b, n_ext, eff_tile_n);
+        let grid_n_64 = b.cvt_u32_to_u64(grid_n_u);
+        let cta_m = b.cvt_u64_to_u32(b.div_u64(pid_u64, grid_n_64));
+        let cta_n = b.cvt_u64_to_u32(b.rem_u64(pid_u64, grid_n_64));
+        return (cta_m, cta_n);
+    }
+    let pid = b.ctaid_x();
+    if let Some(n_static) = n_ext.static_val {
+        let grid_n = n_static.div_ceil(eff_tile_n).max(1);
+        if grid_n == 1 {
+            return (pid, b.const_u32(0));
+        }
+        if grid_n.is_power_of_two() {
+            let shift = b.const_u32(grid_n.trailing_zeros());
+            let mask = b.const_u32(grid_n - 1);
+            return (b.shr_u32(pid, shift), b.and_u32(pid, mask));
+        }
+    }
+    let grid_n_u = ceil_div_const_u32(b, n_ext, eff_tile_n);
+    let cta_m = b.cvt_u64_to_u32(b.div_u64(
+        b.cvt_u32_to_u64(pid),
+        b.cvt_u32_to_u64(grid_n_u),
+    ));
+    let cta_n = b.rem_u32(pid, grid_n_u);
+    (cta_m, cta_n)
+}
+
+/// Single-authority tile-geometry check shared across all 5 MMA pipelines in
+/// `contract_pipeline.rs`: refuses silent `.max(mma.*)` clamping and verifies
+/// that `TilePipelineSpec.tile_{m,n,k}` agrees with `Contract.tile_{m,n,k}` and
+/// satisfies `tile_{m,n,k} >= mma.{m,n,k}` and `mma.k | tile_k`.
+fn verified_pipeline_tiles(
+    stage: &DoubleBufferedTileStage,
+    pipeline: Option<&TilePipelineSpec>,
+    spec: MmaSpec,
+    pipeline_name: &str,
+) -> Result<(u32, u32, u32), String> {
+    let mma_m = spec.m.max(1);
+    let mma_n = spec.n.max(1);
+    let mma_k = spec.k.max(1);
+    let (tile_m, tile_n, tile_k) = if let Some(tp) = pipeline {
+        if tp.tile_m != stage.tile_m || tp.tile_n != stage.tile_n || tp.tile_k != stage.tile_k {
+            return Err(format!(
+                "{pipeline_name}: TilePipelineSpec tiles ({}x{}x{}) disagree with Contract tiles ({}x{}x{})",
+                tp.tile_m, tp.tile_n, tp.tile_k, stage.tile_m, stage.tile_n, stage.tile_k
+            ));
+        }
+        (tp.tile_m, tp.tile_n, tp.tile_k)
+    } else {
+        (stage.tile_m, stage.tile_n, stage.tile_k)
+    };
+    if tile_m < mma_m || tile_n < mma_n || tile_k < mma_k || !tile_k.is_multiple_of(mma_k) {
+        return Err(format!(
+            "{pipeline_name}: tile geometry ({tile_m}x{tile_n}x{tile_k}) violates MMA shape ({mma_m}x{mma_n}x{mma_k})"
+        ));
+    }
+    Ok((tile_m, tile_n, tile_k))
+}
+
+pub(super) fn lower_contract_tiled_pipeline<B: SimtBuilder>(
+    b: &B,
+    node: &ScheduledNode,
+    stage: &DoubleBufferedTileStage,
+    env: &LowerEnv<'_, B>,
+) -> Result<(), String> {
+    let tp = env.tile_pipeline().ok_or_else(|| {
+        "committed MMA Contract node requires a priced TilePipelineSpec; refusing unpriced uniform SMEM staging fallback".to_string()
+    })?;
+
+    // 1. SM120+ TMA warp-specialized producer/consumer pipeline.
+    let use_tma = env.ctx.policy.use_tma_warp_spec
+        || tp.uses_tma()
+        || matches!(tp.warp_split, WarpRoleSplit::ProducerConsumer { .. });
+    if use_tma {
+        return emit_tma_producer_consumer_pipeline(b, node, stage, &tp, env);
+    }
+
+    // 2. Zero-SMEM DirectDeviceTensor pipeline (Metal 4.0 NAX dense FP16/BF16,
+    //    Vulkan BDA CoopMat streaming, etc.).
+    if tp.is_direct_device_tensor() && !stage.spec.block_scaled && !stage.a_needs_e2m1_quant {
+        let k_exact = resolve_static_k_extent(node, stage.a_tensor, stage.b_tensor, env)
+            .is_some_and(|k| k % tp.mma.k.max(1) == 0);
+        let a_base = env.buf_base(b, stage.a_tensor)?;
+        let b_base = env.buf_base(b, stage.b_tensor)?;
+        let coherent_block = is_tensor_system_coherent(env, stage.a_tensor)
+            || is_tensor_system_coherent(env, stage.b_tensor)
+            || b.is_base_system_coherent(a_base)
+            || b.is_base_system_coherent(b_base);
+        if k_exact && !coherent_block {
+            return emit_direct_device_tensor_pipeline(b, node, stage, &tp, env);
+        }
+        return Err(format!(
+            "DirectDeviceTensor TilePipelineSpec cannot be lowered (k_exact={k_exact}, coherent_block={coherent_block}); refusing silent fallthrough to SMEM-staged pipeline on a DirectDeviceTensor SMEM budget"
+        ));
+    }
+    // 2b. Composable `DequantToSmem` (`SwarToSmem`) pipeline:
+    //     - Metal 4.0 NAX quantized prefill (`A = DirectDevice`, `B = DequantToSmem`)
+    //     - Vulkan `coopmat` / Metal 3.2 quantized prefill (`A = SyncSmem`, `B = DequantToSmem`)
+    if tp.uses_dequant_to_smem() && !stage.spec.block_scaled {
+        return emit_dequant_to_smem_pipeline(b, node, stage, &tp, env);
+    }
+    // 2c. Universal exact integer group-fold INT8 matrix-unit pipeline
+    //     (CUDA `16x8x32` with zero-SMEM register `mma_fold_s32_to_f32`,
+    //      Metal 4 NAX `32x32x32`, Vulkan `16x16x16` / `16x16x32`).
+    if tp.uses_quantized_int8_group_fold() && !stage.spec.block_scaled {
+        return emit_quantized_int8_group_fold_pipeline(b, node, stage, &tp, env);
+    }
+
+    // 3. Uniform SMEM-staged pipeline (CpAsync16, Vector16Copy, in-register SWAR),
+    //    now strictly backed by a verified, priced `TilePipelineSpec`.
+    stage.emit(b, node, env)
+}
+
+/// Pure pointwise 2D MMA tile epilogue absorbed into `Contract.stmts` by the
+/// schedule driver (`scale_rows`, `bias_add`, `post_norm_residual`, `silu_mul`).
+#[derive(Clone, Copy, Debug)]
+enum MmaAbsorbedEpilogue {
+    /// `dst[row, col] = acc * scale[row]`
+    ScaleRows { scale_tensor: TensorId },
+    /// `dst[row, col] = acc + bias[col]`
+    BiasAdd { bias_tensor: TensorId },
+    /// `dst[row, col] = acc + residual[row, col]`
+    ResidualAdd { residual_tensor: TensorId },
+    /// `dst[row, col] = silu(acc) * other[row, col]`
+    SiluMul { other_tensor: TensorId },
+}
+
+fn detect_mma_absorbed_epilogue<B: SimtBuilder>(
+    node: &ScheduledNode,
+    acc_val: seismic_loop_ir::ValId,
+    env: &LowerEnv<'_, B>,
+) -> Option<MmaAbsorbedEpilogue> {
+    use seismic_lang::syntax::ast::UnaryOp;
+    use seismic_loop_ir::{PureBinaryOp, PureExpr, PureMathOp, Stmt};
+
+    let ScheduledNodeKind::Contract { stmts, .. } = &node.kind else {
+        return None;
+    };
+    if stmts.len() <= 1 {
+        return None;
+    }
+    let src = env.ctx.index.source_stmts();
+    let mut loads: std::collections::HashMap<seismic_loop_ir::ValId, (TensorId, &[PureExpr])> =
+        std::collections::HashMap::new();
+    let mut silu_vals: std::collections::HashSet<seismic_loop_ir::ValId> =
+        std::collections::HashSet::new();
+    let mut exp_neg_acc_vals: std::collections::HashSet<seismic_loop_ir::ValId> =
+        std::collections::HashSet::new();
+    let mut one_plus_exp_vals: std::collections::HashSet<seismic_loop_ir::ValId> =
+        std::collections::HashSet::new();
+    let mut sig_vals: std::collections::HashSet<seismic_loop_ir::ValId> =
+        std::collections::HashSet::new();
+    let mut let_exprs: std::collections::HashMap<seismic_loop_ir::ValId, &PureExpr> =
+        std::collections::HashMap::new();
+
+    let is_one = |e: &PureExpr| {
+        matches!(e, PureExpr::Const(seismic_lang::reference_math::ReferenceScalar::F32(bits)) if f32::from_bits(*bits) == 1.0)
+    };
+    fn unwrap(e: &PureExpr) -> &PureExpr {
+        match e {
+            PureExpr::Cast { arg, .. } => arg.as_ref(),
+            other => other,
+        }
+    }
+
+    for sid in stmts.iter().skip(1) {
+        match src.get(sid) {
+            Some(Stmt::Load {
+                dst,
+                tensor,
+                indices,
+                ..
+            }) => {
+                loads.insert(*dst, (*tensor, indices.as_slice()));
+            }
+            Some(Stmt::Let { dst, expr, .. }) => {
+                let e = unwrap(expr);
+                let_exprs.insert(*dst, e);
+                if matches!(
+                    e,
+                    PureExpr::Math { op: PureMathOp::Exp, args, .. }
+                        if args.len() == 1
+                            && matches!(
+                                unwrap(&args[0]),
+                                PureExpr::Unary { op: UnaryOp::Neg, arg, .. }
+                                    if matches!(unwrap(arg), PureExpr::Val(v) if *v == acc_val)
+                            )
+                ) {
+                    exp_neg_acc_vals.insert(*dst);
+                }
+                if let PureExpr::Binary {
+                    op: PureBinaryOp::Add,
+                    lhs,
+                    rhs,
+                    ..
+                } = e
+                {
+                    let (l, r) = (unwrap(lhs), unwrap(rhs));
+                    let is_exp = |x: &PureExpr| {
+                        matches!(x, PureExpr::Val(v) if exp_neg_acc_vals.contains(v))
+                            || matches!(
+                                x,
+                                PureExpr::Math { op: PureMathOp::Exp, args, .. }
+                                    if args.len() == 1
+                                        && matches!(
+                                            unwrap(&args[0]),
+                                            PureExpr::Unary { op: UnaryOp::Neg, arg, .. }
+                                                if matches!(unwrap(arg), PureExpr::Val(v) if *v == acc_val)
+                                        )
+                            )
+                    };
+                    if (is_one(l) && is_exp(r)) || (is_one(r) && is_exp(l)) {
+                        one_plus_exp_vals.insert(*dst);
+                    }
+                }
+                if let PureExpr::Binary {
+                    op: PureBinaryOp::Mul,
+                    lhs,
+                    rhs,
+                    ..
+                } = e
+                {
+                    let (l, r) = (unwrap(lhs), unwrap(rhs));
+                    let is_acc = |x: &PureExpr| matches!(x, PureExpr::Val(v) if *v == acc_val);
+                    let is_sig = |x: &PureExpr| matches!(x, PureExpr::Val(v) if sig_vals.contains(v));
+                    if (is_acc(l) && is_sig(r)) || (is_acc(r) && is_sig(l)) {
+                        silu_vals.insert(*dst);
+                    }
+                }
+            }
+            Some(Stmt::DivRem {
+                dst,
+                lhs,
+                rhs,
+                is_rem: false,
+                ..
+            }) => {
+                let (l, r) = (unwrap(lhs), unwrap(rhs));
+                if matches!(r, PureExpr::Val(v) if one_plus_exp_vals.contains(v)) {
+                    if matches!(l, PureExpr::Val(v) if *v == acc_val) {
+                        silu_vals.insert(*dst);
+                    } else if is_one(l) {
+                        sig_vals.insert(*dst);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let (dst_indices, raw_value) = stmts.iter().rev().find_map(|sid| match src.get(sid) {
+        Some(Stmt::Store { indices, value, .. }) if indices.len() == 2 => Some((indices, value)),
+        _ => None,
+    })?;
+    let row_idx = &dst_indices[0];
+    let col_idx = &dst_indices[1];
+    let value = {
+        let u = unwrap(raw_value);
+        if let PureExpr::Val(v) = u {
+            let_exprs.get(v).copied().unwrap_or(u)
+        } else {
+            u
+        }
+    };
+    let load_for = |x: &PureExpr| -> Option<(TensorId, &[PureExpr])> {
+        if let PureExpr::Val(v) = unwrap(x) {
+            loads.get(v).copied()
+        } else {
+            None
+        }
+    };
+    let is_acc = |e: &PureExpr| matches!(e, PureExpr::Val(v) if *v == acc_val);
+    match value {
+        PureExpr::Binary {
+            op: PureBinaryOp::Mul,
+            lhs,
+            rhs,
+            ..
+        } => {
+            let (l, r) = (unwrap(lhs), unwrap(rhs));
+            let check_scale_rows = |a: &PureExpr, b: &PureExpr| {
+                if !is_acc(a) {
+                    return None;
+                }
+                let (tensor, indices) = load_for(b)?;
+                if indices.len() == 1 && &indices[0] == row_idx {
+                    return Some(MmaAbsorbedEpilogue::ScaleRows {
+                        scale_tensor: tensor,
+                    });
+                }
+                None
+            };
+            if let Some(ep) = check_scale_rows(l, r).or_else(|| check_scale_rows(r, l)) {
+                return Some(ep);
+            }
+            let check_silu_mul = |a: &PureExpr, b: &PureExpr| {
+                if !matches!(a, PureExpr::Val(v) if silu_vals.contains(v)) {
+                    return None;
+                }
+                let (tensor, indices) = load_for(b)?;
+                if indices.len() == 2 && &indices[0] == row_idx && &indices[1] == col_idx {
+                    return Some(MmaAbsorbedEpilogue::SiluMul {
+                        other_tensor: tensor,
+                    });
+                }
+                None
+            };
+            check_silu_mul(l, r).or_else(|| check_silu_mul(r, l))
+        }
+        PureExpr::Binary {
+            op: PureBinaryOp::Add,
+            lhs,
+            rhs,
+            ..
+        } => {
+            let (l, r) = (unwrap(lhs), unwrap(rhs));
+            let check_add = |a: &PureExpr, b: &PureExpr| {
+                if !is_acc(a) {
+                    return None;
+                }
+                let (tensor, indices) = load_for(b)?;
+                if indices.len() == 1 && &indices[0] == col_idx {
+                    return Some(MmaAbsorbedEpilogue::BiasAdd {
+                        bias_tensor: tensor,
+                    });
+                }
+                if indices.len() == 2 && &indices[0] == row_idx && &indices[1] == col_idx {
+                    return Some(MmaAbsorbedEpilogue::ResidualAdd {
+                        residual_tensor: tensor,
+                    });
+                }
+                None
+            };
+            check_add(l, r).or_else(|| check_add(r, l))
+        }
+        _ => None,
+    }
+}
+
+/// Fused MMA tile epilogue store: stages MMA accumulators into SMEM via
+/// [`emit_mma_store_shared_epilogue`], then has all CTA threads cooperatively
+/// apply the absorbed pointwise epilogue (`scale_rows`, `bias_add`,
+/// `post_norm_residual`, `silu_mul`) and store directly to `tid_out`.
+#[allow(clippy::too_many_arguments)]
+fn emit_mma_absorbed_epilogue_store<B: SimtBuilder>(
+    b: &B,
+    env: &LowerEnv<'_, B>,
+    spec: MmaSpec,
+    ownership: MmaFragmentOwnership,
+    eff_tile_m: u32,
+    eff_tile_n: u32,
+    epilogue_smem_offset: u32,
+    accs: &[B::MmaAcc],
+    warp_m_slice: &dyn Fn(&B, u32) -> B::U32,
+    warp_n_slice: &dyn Fn(&B, u32) -> B::U32,
+    tile_m_origin: B::U32,
+    tile_n_origin: B::U32,
+    global_m: B::U32,
+    global_n: B::U32,
+    n_ext: ResolvedExtent<B>,
+    tid_out: TensorId,
+    epilogue: MmaAbsorbedEpilogue,
+    block_threads: u32,
+) -> Result<(), String> {
+    emit_mma_store_shared_epilogue(
+        b,
+        env,
+        spec,
+        ownership,
+        eff_tile_m,
+        eff_tile_n,
+        epilogue_smem_offset,
+        accs,
+        warp_m_slice,
+        warp_n_slice,
+        false,
+    )?;
+    let out_smem = env.get_or_alloc_shared(epilogue_smem_offset, || {
+        b.shared_alloc("mma_out", 16, eff_tile_m * eff_tile_n * 4)
+    });
+    let out_base = env.buf_base(b, tid_out)?;
+    let out_dtype = env.ctx.abi.tensor_dtypes.get(&tid_out).copied().unwrap_or(DType::F32);
+    let out_elem_bytes = env.ctx.elem_bytes(tid_out)?;
+    let (out_row_stride_bytes64, _, _) = resolve_rank2_row_stride_bytes64(
+        b,
+        tid_out,
+        n_ext,
+        out_elem_bytes,
+        false,
+        env,
+        "emit_mma_absorbed_epilogue_store",
+    )?;
+    let load_f32_at = |b: &B, ptr: B::U64, dtype: DType| -> Result<B::F32, String> {
+        let zero_u = b.const_u32(0);
+        match dtype {
+            DType::F32 => Ok(b.ld_global_f32(ptr, zero_u)),
+            DType::F16 => Ok(b.cvt_f16_to_f32(b.ld_global_u16(ptr, zero_u))),
+            DType::BF16 => Ok(b.cvt_bf16_to_f32(b.ld_global_u16(ptr, zero_u))),
+            other => Err(format!(
+                "emit_mma_absorbed_epilogue_store unsupported auxiliary dtype {other:?}"
+            )),
+        }
+    };
+    let store_f32_at = |b: &B, ptr: B::U64, dtype: DType, val: B::F32| -> Result<(), String> {
+        let zero_u = b.const_u32(0);
+        match dtype {
+            DType::F32 => {
+                b.st_global_f32(ptr, zero_u, val);
+                Ok(())
+            }
+            DType::F16 => {
+                let bits = b.cvt_f32_to_f16(val);
+                b.st_global_u16(ptr, zero_u, bits);
+                Ok(())
+            }
+            DType::BF16 => {
+                let bits = b.cvt_f32_to_bf16(val);
+                b.st_global_u16(ptr, zero_u, bits);
+                Ok(())
+            }
+            other => Err(format!(
+                "emit_mma_absorbed_epilogue_store unsupported output dtype {other:?}"
+            )),
+        }
+    };
+
+    let total_elems = eff_tile_m.saturating_mul(eff_tile_n);
+    let tid = b.tid_x();
+    let stride_u = b.const_u32(block_threads.max(1));
+    let total_u = b.const_u32(total_elems);
+    let tn_u = b.const_u32(eff_tile_n.max(1));
+    let out_eb_u = b.const_u32(out_elem_bytes);
+
+    let aux_info = match epilogue {
+        MmaAbsorbedEpilogue::ScaleRows { scale_tensor } => {
+            let base = env.buf_base(b, scale_tensor)?;
+            let dt = env.ctx.abi.tensor_dtypes.get(&scale_tensor).copied().unwrap_or(DType::F32);
+            let eb = env.ctx.elem_bytes(scale_tensor)?;
+            (base, dt, eb, None)
+        }
+        MmaAbsorbedEpilogue::BiasAdd { bias_tensor } => {
+            let base = env.buf_base(b, bias_tensor)?;
+            let dt = env.ctx.abi.tensor_dtypes.get(&bias_tensor).copied().unwrap_or(DType::F32);
+            let eb = env.ctx.elem_bytes(bias_tensor)?;
+            (base, dt, eb, None)
+        }
+        MmaAbsorbedEpilogue::ResidualAdd { residual_tensor }
+        | MmaAbsorbedEpilogue::SiluMul {
+            other_tensor: residual_tensor,
+        } => {
+            let base = env.buf_base(b, residual_tensor)?;
+            let dt = env
+                .ctx
+                .abi
+                .tensor_dtypes
+                .get(&residual_tensor)
+                .copied()
+                .unwrap_or(DType::F32);
+            let eb = env.ctx.elem_bytes(residual_tensor)?;
+            let (rs, _, _) = resolve_rank2_row_stride_bytes64(
+                b,
+                residual_tensor,
+                n_ext,
+                eb,
+                false,
+                env,
+                "emit_mma_absorbed_epilogue_store_aux",
+            )?;
+            (base, dt, eb, Some(rs))
+        }
+    };
+
+    b.for_loop_u32(tid, total_u, stride_u, None, |b, idx| {
+        let local_r = b.div_u32(idx, tn_u);
+        let local_c = b.rem_u32(idx, tn_u);
+        let global_r = b.add_u32(tile_m_origin, local_r);
+        let global_c = b.add_u32(tile_n_origin, local_c);
+        let in_m = b.cmp_u32(SimtCmp::Lt, global_r, global_m);
+        let in_n = b.cmp_u32(SimtCmp::Lt, global_c, global_n);
+        let in_mn = b.and_pred(in_m, in_n);
+        b.if_else(
+            in_mn,
+            |b| {
+                let smem_addr = b.add_u32(out_smem, b.shl_u32(idx, b.const_u32(2)));
+                let acc = b.ld_shared_f32(smem_addr);
+                let (aux_base, aux_dt, aux_eb, aux_rs) = aux_info;
+                let aux_eb_u = b.const_u32(aux_eb);
+                let fused = match epilogue {
+                    MmaAbsorbedEpilogue::ScaleRows { .. } => {
+                        let ptr = b.add_base_u64(aux_base, b.mul_wide_u32(global_r, aux_eb_u));
+                        let s = load_f32_at(b, ptr, aux_dt)?;
+                        b.mul_f32(acc, s)
+                    }
+                    MmaAbsorbedEpilogue::BiasAdd { .. } => {
+                        let ptr = b.add_base_u64(aux_base, b.mul_wide_u32(global_c, aux_eb_u));
+                        let bias = load_f32_at(b, ptr, aux_dt)?;
+                        b.add_f32(acc, bias)
+                    }
+                    MmaAbsorbedEpilogue::ResidualAdd { .. } => {
+                        let row_delta = mul_simt64(
+                            b,
+                            SimtVal64::U32(global_r),
+                            aux_rs.expect("rank2 aux stride"),
+                        )?;
+                        let ptr = b.add_base_u64(
+                            b.add_base_u64(aux_base, row_delta.into_u64(b)),
+                            b.mul_wide_u32(global_c, aux_eb_u),
+                        );
+                        let res = load_f32_at(b, ptr, aux_dt)?;
+                        b.add_f32(acc, res)
+                    }
+                    MmaAbsorbedEpilogue::SiluMul { .. } => {
+                        let row_delta = mul_simt64(
+                            b,
+                            SimtVal64::U32(global_r),
+                            aux_rs.expect("rank2 aux stride"),
+                        )?;
+                        let ptr = b.add_base_u64(
+                            b.add_base_u64(aux_base, row_delta.into_u64(b)),
+                            b.mul_wide_u32(global_c, aux_eb_u),
+                        );
+                        let other = load_f32_at(b, ptr, aux_dt)?;
+                        let neg_acc = b.mul_f32(acc, b.const_f32(-1.0));
+                        let exp_neg = b.exp_f32(neg_acc);
+                        let denom = b.add_f32(b.const_f32(1.0), exp_neg);
+                        let silu = b.div_f32(acc, denom);
+                        b.mul_f32(silu, other)
+                    }
+                };
+                let out_row_delta = mul_simt64(b, SimtVal64::U32(global_r), out_row_stride_bytes64)?;
+                let out_ptr = b.add_base_u64(
+                    b.add_base_u64(out_base, out_row_delta.into_u64(b)),
+                    b.mul_wide_u32(global_c, out_eb_u),
+                );
+                store_f32_at(b, out_ptr, out_dtype, fused)
+            },
+            |_| Ok(()),
+        )
+    })
+}
+
+/// Single-owner shared-memory MMA epilogue emitter.
+///
+/// Guards every `mma_store_shared` by explicit subgroup fragment ownership
+/// (`ms < m_slices && ns < n_slices`) so idle participant subgroups never write
+/// out of bounds or overwrite active fragments, while keeping the CTA barrier
+/// strictly collective (outside every subgroup guard).
+#[allow(clippy::too_many_arguments)]
+fn emit_mma_store_shared_epilogue<B: SimtBuilder>(
+    b: &B,
+    env: &LowerEnv<'_, B>,
+    spec: MmaSpec,
+    ownership: MmaFragmentOwnership,
+    eff_tile_m: u32,
+    eff_tile_n: u32,
+    smem_offset: u32,
+    accs: &[B::MmaAcc],
+    warp_m_slice: &dyn Fn(&B, u32) -> B::U32,
+    warp_n_slice: &dyn Fn(&B, u32) -> B::U32,
+    shared_only_barrier: bool,
+) -> Result<(), String> {
+    let mma_m = spec.m.max(1);
+    let mma_n = spec.n.max(1);
+    let zero_u = b.const_u32(0);
+    let out_smem = env.get_or_alloc_shared(smem_offset, || {
+        b.shared_alloc("mma_out", 16, eff_tile_m * eff_tile_n * 4)
+    });
+    let out_stride = b.const_u32(eff_tile_n * 4);
+    for mp in 0..ownership.m_passes {
+        let ms = warp_m_slice(b, mp);
+        let emit_m = |b: &B| -> Result<(), String> {
+            let row_off = if ownership.m_slices == 1 {
+                zero_u
+            } else {
+                b.mul_u32(b.mul_u32(ms, b.const_u32(mma_m)), out_stride)
+            };
+            for np in 0..ownership.n_passes {
+                let ns = warp_n_slice(b, np);
+                let emit_store_shared = |b: &B| -> Result<(), String> {
+                    let col_off = if ownership.n_slices == 1 {
+                        zero_u
+                    } else {
+                        b.mul_u32(ns, b.const_u32(mma_n * 4))
+                    };
+                    let dst = b.add_u32(out_smem, b.add_u32(row_off, col_off));
+                    b.mma_store_shared(
+                        spec,
+                        &accs[(mp * ownership.n_passes + np) as usize],
+                        dst,
+                        out_stride,
+                    )
+                };
+                if ownership.pass_needs_n_guard(np) {
+                    let active = b.cmp_u32(SimtCmp::Lt, ns, b.const_u32(ownership.n_slices));
+                    b.if_else(active, emit_store_shared, |_| Ok(()))?;
+                } else {
+                    emit_store_shared(b)?;
+                }
+            }
+            Ok(())
+        };
+        if ownership.pass_needs_m_guard(mp) {
+            let active = b.cmp_u32(SimtCmp::Lt, ms, b.const_u32(ownership.m_slices));
+            b.if_else(active, emit_m, |_| Ok(()))?;
+        } else {
+            emit_m(b)?;
+        }
+    }
+    // CTA barrier MUST stay strictly outside any subgroup guard.
+    if shared_only_barrier {
+        b.barrier_shared();
+    } else {
+        b.barrier();
+    }
+    Ok(())
+}
+
+/// Load a dense element `(row, col)` from `base` with `row_stride_elems` and convert to `F32`.
+fn load_dense_elem_f32<B: SimtBuilder>(
+    b: &B,
+    base: B::U64,
+    row: B::U32,
+    col: B::U32,
+    row_stride_bytes64: SimtVal64<B>,
+    dtype: DType,
+) -> Result<B::F32, String> {
+    let elem_bytes = match dtype {
+        DType::F16 | DType::BF16 => 2u32,
+        DType::F32 => 4u32,
+        other => {
+            return Err(format!(
+                "unsupported dense activation dtype {other:?} in tiled MMA staging"
+            ))
+        }
+    };
+    let row_off = mul_simt64(b, SimtVal64::U32(row), row_stride_bytes64)?;
+    let col_off = b.mul_wide_u32(col, b.const_u32(elem_bytes));
+    let elem_ptr = b.add_base_u64(b.add_base_u64(base, row_off.into_u64(b)), col_off);
+    let zero_u = b.const_u32(0);
+    Ok(match dtype {
+        DType::F16 => b.cvt_f16_to_f32(b.ld_global_u16(elem_ptr, zero_u)),
+        DType::BF16 => b.cvt_bf16_to_f32(b.ld_global_u16(elem_ptr, zero_u)),
+        DType::F32 => b.ld_global_f32(elem_ptr, zero_u),
+        _ => unreachable!(),
+    })
+}
+
+/// Cooperatively stage dense activation tile `A[tile_m_origin..+eff_tile_m, k_origin..+eff_tile_k]`
+/// into `smem_a` as packed `F16` or `BF16` `u32` words (`st_shared_u32`), zero-clamping OOB.
+#[allow(clippy::too_many_arguments)]
+fn stage_dense_a_tile_to_smem_fp<B: SimtBuilder>(
+    b: &B,
+    a_base: B::U64,
+    a_dtype: DType,
+    a_row_stride_bytes64: SimtVal64<B>,
+    smem_a: B::U32,
+    tile_m_origin: B::U32,
+    k_origin: B::U32,
+    eff_tile_m: u32,
+    eff_tile_k: u32,
+    global_m: B::U32,
+    global_k: B::U32,
+    target_elem: MmaElem,
+    a_row_stride_bytes: u32,
+    block_threads: u32,
+    tid: B::U32,
+) -> Result<(), String> {
+    let pairs_per_row = eff_tile_k / 2;
+    let total_pairs = eff_tile_m * pairs_per_row;
+    let zero_u = b.const_u32(0);
+    let one_u = b.const_u32(1);
+    let zero_f = b.const_f32(0.0);
+    let stride_u = b.const_u32(a_row_stride_bytes);
+    let ppr_u = b.const_u32(pairs_per_row);
+
+    let mut pair_idx_base = 0u32;
+    while pair_idx_base < total_pairs {
+        let p_idx = if pair_idx_base == 0 {
+            tid
+        } else {
+            b.add_u32(tid, b.const_u32(pair_idx_base))
+        };
+        let emit_pair = |b: &B| -> Result<(), String> {
+            let (local_r, local_p) = if pairs_per_row.is_power_of_two() {
+                (
+                    b.shr_u32(p_idx, b.const_u32(pairs_per_row.trailing_zeros())),
+                    b.and_u32(p_idx, b.const_u32(pairs_per_row - 1)),
+                )
+            } else {
+                (
+                    b.cvt_u64_to_u32(b.div_u64(
+                        b.cvt_u32_to_u64(p_idx),
+                        b.const_u64(u64::from(pairs_per_row)),
+                    )),
+                    b.rem_u32(p_idx, ppr_u),
+                )
+            };
+            let global_r = b.add_u32(tile_m_origin, local_r);
+            let local_k0 = b.shl_u32(local_p, one_u);
+            let global_k0 = b.add_u32(k_origin, local_k0);
+            let global_k1 = b.add_u32(global_k0, one_u);
+
+            let in_r = b.cmp_u32(SimtCmp::Lt, global_r, global_m);
+            let in_k0 = b.cmp_u32(SimtCmp::Lt, global_k0, global_k);
+            let in_k1 = b.cmp_u32(SimtCmp::Lt, global_k1, global_k);
+            let in_any = b.and_pred(in_r, in_k0);
+
+            let packed_cell = b.alloc_u32(zero_u);
+            b.if_else(
+                in_any,
+                |b| {
+                    let v0 =
+                        load_dense_elem_f32(b, a_base, global_r, global_k0, a_row_stride_bytes64, a_dtype)?;
+                    let v1_cell = b.alloc_f32(zero_f);
+                    b.if_else(
+                        in_k1,
+                        |b| {
+                            let v1 = load_dense_elem_f32(
+                                b,
+                                a_base,
+                                global_r,
+                                global_k1,
+                                a_row_stride_bytes64,
+                                a_dtype,
+                            )?;
+                            b.assign_f32(v1_cell, v1);
+                            Ok(())
+                        },
+                        |_| Ok(()),
+                    )?;
+                    let packed = match target_elem {
+                        MmaElem::F16 => b.pack_f32x2_to_f16x2_u32(v0, v1_cell)?,
+                        MmaElem::BF16 => b.pack_f32x2_to_bf16x2_u32(v0, v1_cell)?,
+                        other => {
+                            return Err(format!(
+                                "stage_dense_a_tile_to_smem_fp unsupported target {other:?}"
+                            ))
+                        }
+                    };
+                    b.assign_u32(packed_cell, packed);
+                    Ok(())
+                },
+                |_| Ok(()),
+            )?;
+
+            let smem_off = b.add_u32(
+                smem_a,
+                b.add_u32(
+                    b.mul_u32(local_r, stride_u),
+                    b.shl_u32(local_p, b.const_u32(2)),
+                ),
+            );
+            b.st_shared_u32(smem_off, packed_cell);
+            Ok(())
+        };
+
+        if pair_idx_base + block_threads > total_pairs {
+            let active = b.cmp_u32(SimtCmp::Lt, p_idx, b.const_u32(total_pairs));
+            b.if_else(active, emit_pair, |_| Ok(()))?;
+        } else {
+            emit_pair(b)?;
+        }
+        pair_idx_base += block_threads;
+    }
+    Ok(())
+}
+
+/// Composable `DequantToSmem` (`SwarToSmem`) tiled MMA lowering driven strictly
+/// by [`TilePipelineSpec`]:
+/// - When `a_load == DirectDeviceTensor` (Metal 4.0 NAX): zero SMEM for `A`,
+///   cooperative `QuantizedRowReader::decode_tile_to_smem_fp` for `B` into
+///   threadgroup SMEM, and `mma_step(DeviceTensorTile(A), SmemTile(B))`.
+/// - When `a_load == Vector16Copy | CpAsync16` (Vulkan `coopmat`, Metal 3.2):
+///   cooperative load for `A` + `QuantizedRowReader` decode for `B` into SMEM,
+///   and `mma_step(SmemTile(A), SmemTile(B))`.
+pub(super) fn emit_dequant_to_smem_pipeline<B: SimtBuilder>(
+    b: &B,
+    node: &ScheduledNode,
+    stage: &DoubleBufferedTileStage,
+    pipeline: &TilePipelineSpec,
+    env: &LowerEnv<'_, B>,
+) -> Result<(), String> {
+    let spec = pipeline.mma;
+    let mma_m = spec.m.max(1);
+    let mma_n = spec.n.max(1);
+    let mma_k = spec.k.max(1);
+    let (eff_tile_m, eff_tile_n, eff_tile_k) = verified_pipeline_tiles(
+        stage,
+        Some(pipeline),
+        spec,
+        "emit_dequant_to_smem_pipeline",
+    )?;
+    let k_substeps = pipeline.k_substeps.max(1);
+    let m_slices = eff_tile_m.div_ceil(mma_m);
+    let n_slices = eff_tile_n.div_ceil(mma_n);
+
+    let (target_b_elem, b_row_stride_bytes) = match pipeline.b_dequant {
+        seismic_schedule::InlineDequantStage::SwarToSmem {
+            target_mma_elem,
+            padded_row_stride_bytes,
+            ..
+        } => (target_mma_elem, padded_row_stride_bytes),
+        other => {
+            return Err(format!(
+                "emit_dequant_to_smem_pipeline expected b_dequant=SwarToSmem, got {other:?}"
+            ))
+        }
+    };
+    let a_direct = matches!(pipeline.a_load, TileAsyncLoadKind::DirectDeviceTensor { .. });
+    let a_access_mode = match pipeline.a_load {
+        TileAsyncLoadKind::DirectDeviceTensor { access_mode } => access_mode,
+        _ => seismic_schedule::AccessMode::Default,
+    };
+    let a_elem_bytes = match spec.a {
+        MmaElem::F16 | MmaElem::BF16 => 2u32,
+        MmaElem::S8 | MmaElem::MxFp8 => 1u32,
+        _ => 4u32,
+    };
+    let b_elem_bytes = match target_b_elem {
+        MmaElem::F16 | MmaElem::BF16 => 2u32,
+        MmaElem::S8 | MmaElem::MxFp8 => 1u32,
+        _ => 4u32,
+    };
+    let a_row_stride_bytes = match pipeline.a_load {
+        TileAsyncLoadKind::Vector16Copy {
+            padded_row_stride_bytes,
+            ..
+        } => padded_row_stride_bytes,
+        _ => eff_tile_k * a_elem_bytes,
+    };
+
+    let ScheduledNodeKind::Contract { recipes, .. } = &node.kind else {
+        return Err("emit_dequant_to_smem_pipeline requires ScheduledNodeKind::Contract".to_string());
+    };
+    let b_format = recipes
+        .iter()
+        .find(|(tid, _)| *tid == stage.b_tensor)
+        .or_else(|| recipes.last())
+        .map(|(_, r)| r.format())
+        .ok_or_else(|| "emit_dequant_to_smem_pipeline missing B operand recipe".to_string())?;
+    let a_dtype = secondary_dense_dtype(recipes, stage.a_tensor, env.ctx);
+    let a_src_elem_bytes = match a_dtype {
+        DType::F16 | DType::BF16 => 2u32,
+        DType::F32 => 4u32,
+        other => {
+            return Err(format!(
+                "emit_dequant_to_smem_pipeline unsupported dense A dtype {other:?}"
+            ))
+        }
+    };
+
+    // `b_tensor` (quantized weights) must be rank-2 unpitched; `a_tensor` and
+    // global outputs may be 2D row-pitched (`stride[1] == 1`) with arbitrary
+    // dynamic or static row strides.
+    let a_is_reshaped_rank3 = env
+        .ctx
+        .abi
+        .tensor_extents
+        .get(&stage.a_tensor)
+        .is_some_and(|e| e.len() == 3)
+        && env
+            .ctx
+            .abi
+            .tensor_extents
+            .get(&stage.b_tensor)
+            .is_some_and(|e| e.len() == 2);
+    let (m_ext, n_ext, k_ext) =
+        resolve_mma_extents(b, node, stage.a_tensor, stage.b_tensor, env)?;
+    let a_stride = resolve_rank2_row_stride(
+        b,
+        stage.a_tensor,
+        k_ext,
+        a_src_elem_bytes,
+        a_is_reshaped_rank3,
+        env,
+        "emit_dequant_to_smem_pipeline",
+    )?;
+    let a_row_stride_bytes64 = a_stride.bytes64;
+    let a_row_stride_elems = a_stride.elems_u32;
+    let a_is_pitched = a_stride.is_pitched;
+    let global_m = m_ext.runtime;
+    let global_n = n_ext.runtime;
+    let global_k = k_ext.runtime;
+    let exact_m = m_ext.static_val.is_some_and(|v| v % eff_tile_m == 0);
+    let exact_n = n_ext.static_val.is_some_and(|v| v % eff_tile_n == 0);
+    let exact_k = k_ext.static_val.is_some_and(|v| v % eff_tile_k == 0);
+    let exact_mma_k = k_ext.static_val.is_some_and(|v| v % mma_k == 0);
+
+    let a_base = env.buf_base(b, stage.a_tensor)?;
+    let a_system_coherent =
+        b.is_base_system_coherent(a_base) || is_tensor_system_coherent(env, stage.a_tensor);
+    // Single-owner soundness check (`mfk85w #2`):
+    // `schedule/driver/pipeline.rs` is the single owner of `DirectDevice` vs SMEM
+    // staging for `A`. Only stream `A` directly via `DeviceTensorTile` when
+    // `K % mma_k == 0` is statically proven (with explicit `k_cur < global_k`
+    // substep guard whenever `K % eff_tile_k != 0`), `A` is unpitched
+    // (`stride[0] == K`), and `A` lives in `DeviceLocal` storage. Lowering NEVER
+    // allocates unbudgeted SMEM beyond what `SmemPipelineLayout` reserved.
+    let a_direct_legal = a_direct && exact_mma_k && !a_is_pitched && !a_system_coherent;
+    let a_smem_req_bytes = eff_tile_m * a_row_stride_bytes;
+    let b_smem_req_bytes = eff_tile_n * b_row_stride_bytes;
+    if !a_direct_legal && pipeline.smem_layout.a_code_stage_bytes < a_smem_req_bytes {
+        return Err(format!(
+            "emit_dequant_to_smem_pipeline: SMEM-staged A requires {a_smem_req_bytes} B, \
+             but TilePipelineSpec budgeted only {} B (a_direct_scheduled={a_direct}, \
+             exact_mma_k={exact_mma_k}, a_is_pitched={a_is_pitched}, a_system_coherent={a_system_coherent})",
+            pipeline.smem_layout.a_code_stage_bytes
+        ));
+    }
+    if pipeline.smem_layout.b_code_stage_bytes < b_smem_req_bytes {
+        return Err(format!(
+            "emit_dequant_to_smem_pipeline: SMEM-staged B requires {b_smem_req_bytes} B, \
+             but TilePipelineSpec budgeted only {} B",
+            pipeline.smem_layout.b_code_stage_bytes
+        ));
+    }
+    let a_direct = a_direct_legal;
+    let b_physical_n_ext = resolve_b_physical_n_ext(b, stage.b_tensor, b_format, n_ext, env)?;
+    let b_reader = QuantizedRowReader::new(b, stage.b_tensor, b_format, b_physical_n_ext, k_ext, env)?;
+
+    let tid = b.tid_x();
+    let zero_u = b.const_u32(0);
+    let (cta_m, cta_n) = decode_mma_cta_mn(b, n_ext, eff_tile_n, env);
+    let tile_m_origin = b.mul_u32(cta_m, b.const_u32(eff_tile_m));
+    let tile_n_origin = b.mul_u32(cta_n, b.const_u32(eff_tile_n));
+
+    let (warps_m, warps_n) = match pipeline.warp_split {
+        WarpRoleSplit::Uniform { warps_m, warps_n } => (warps_m.max(1), warps_n.max(1)),
+        WarpRoleSplit::ProducerConsumer {
+            warps_m, warps_n, ..
+        } => (warps_m.max(1), warps_n.max(1)),
+    };
+    let sg = SubgroupGeom::from_builder(b);
+    let block_threads = b.block_threads().unwrap_or(sg.size()).max(sg.size());
+    let warp_id = sg.subgroup_id(b, tid);
+    let (warp_m, warp_n) = if warps_m == 1 {
+        (zero_u, warp_id)
+    } else if warps_n == 1 {
+        (warp_id, zero_u)
+    } else if warps_n.is_power_of_two() {
+        (
+            b.shr_u32(warp_id, b.const_u32(warps_n.trailing_zeros())),
+            b.and_u32(warp_id, b.const_u32(warps_n - 1)),
+        )
+    } else {
+        let wn_u = b.const_u32(warps_n);
+        (
+            b.cvt_u64_to_u32(b.div_u64(
+                b.cvt_u32_to_u64(warp_id),
+                b.const_u64(u64::from(warps_n)),
+            )),
+            b.rem_u32(warp_id, wn_u),
+        )
+    };
+
+    let m_passes = m_slices.div_ceil(warps_m).max(1);
+    let n_passes = n_slices.div_ceil(warps_n).max(1);
+    let warp_m_slice = |b: &B, mp: u32| -> B::U32 {
+        let base = mp * warps_m;
+        if warps_m == 1 {
+            b.const_u32(base)
+        } else if base == 0 {
+            warp_m
+        } else {
+            b.add_u32(warp_m, b.const_u32(base))
+        }
+    };
+    let warp_n_slice = |b: &B, np: u32| -> B::U32 {
+        let base = np * warps_n;
+        if warps_n == 1 {
+            b.const_u32(base)
+        } else if base == 0 {
+            warp_n
+        } else {
+            b.add_u32(warp_n, b.const_u32(base))
+        }
+    };
+
+    // Obey the schedule's single-authority `stage_count` and `SmemPipelineLayout`
+    // budget (including any fused epilogue SMEM): codegen never invents extra
+    // stages out of epilogue bytes.
+    let a_stage_bytes = eff_tile_m * a_row_stride_bytes;
+    let b_stage_bytes = eff_tile_n * b_row_stride_bytes;
+    let smem_stages = match pipeline.stage_count {
+        1 => 1u32,
+        2 => 2u32,
+        other => {
+            return Err(format!(
+                "emit_dequant_to_smem_pipeline requires schedule stage_count in 1..=2, got {other}"
+            ));
+        }
+    };
+    let required_stage_bytes = if a_direct {
+        b_stage_bytes.saturating_mul(smem_stages)
+    } else {
+        a_stage_bytes
+            .saturating_add(b_stage_bytes)
+            .saturating_mul(smem_stages)
+    };
+    let epilogue_bytes = pipeline.smem_layout.epilogue_stage_bytes;
+    let required_total_bytes = required_stage_bytes.saturating_add(epilogue_bytes);
+    if required_total_bytes > pipeline.smem_layout.total_bytes {
+        return Err(format!(
+            "emit_dequant_to_smem_pipeline SMEM budget mismatch: {smem_stages} stage(s) ({required_stage_bytes} B) + epilogue ({epilogue_bytes} B) = {required_total_bytes} B exceeds schedule smem_layout.total_bytes ({} B)",
+            pipeline.smem_layout.total_bytes
+        ));
+    }
+    if epilogue_bytes > 0 {
+        let epilogue_off = pipeline.smem_layout.epilogue_stage_offset.ok_or_else(|| {
+            "emit_dequant_to_smem_pipeline missing smem_layout.epilogue_stage_offset for non-zero epilogue_stage_bytes".to_string()
+        })?;
+        if epilogue_off < required_stage_bytes {
+            return Err(format!(
+                "emit_dequant_to_smem_pipeline SMEM overlap: epilogue_stage_offset ({epilogue_off}) < stage bytes ({required_stage_bytes})"
+            ));
+        }
+    }
+    let double_buf = smem_stages == 2;
+    let smem_a_opt = if a_direct {
+        None
+    } else {
+        Some(b.shared_alloc("dequant_stage_a", 16, a_stage_bytes * smem_stages))
+    };
+    let smem_b = b.shared_alloc("dequant_stage_b", 16, b_stage_bytes * smem_stages);
+
+    let mut accs = Vec::with_capacity((m_passes * n_passes) as usize);
+    for _ in 0..(m_passes * n_passes) {
+        accs.push(b.mma_zero(spec)?);
+    }
+
+    let mut a_row_bases = Vec::with_capacity(m_passes as usize);
+    let mut a_rem_ms = Vec::with_capacity(m_passes as usize);
+    let mut a_in_bounds = Vec::with_capacity(m_passes as usize);
+    let mut a_smem_row_offs = Vec::with_capacity(m_passes as usize);
+    for mp in 0..m_passes {
+        let ms = warp_m_slice(b, mp);
+        let row_start = b.add_u32(tile_m_origin, b.mul_u32(ms, b.const_u32(mma_m)));
+        let in_m_slice = if (mp + 1) * warps_m <= m_slices {
+            None
+        } else {
+            Some(b.cmp_u32(SimtCmp::Lt, ms, b.const_u32(m_slices)))
+        };
+        let in_m_global = if exact_m && in_m_slice.is_none() {
+            None
+        } else {
+            Some(b.cmp_u32(SimtCmp::Lt, row_start, global_m))
+        };
+        let in_m = match (in_m_slice, in_m_global) {
+            (Some(ps), Some(pg)) => Some(b.and_pred(ps, pg)),
+            (Some(ps), None) => Some(ps),
+            (None, Some(pg)) => Some(pg),
+            (None, None) => None,
+        };
+        let safe_row = match in_m {
+            Some(p) => b.selp_u32(row_start, zero_u, p),
+            None => row_start,
+        };
+        let rem_m = match in_m {
+            Some(p) => {
+                let diff = b.sub_u32(global_m, safe_row);
+                b.selp_u32(diff, zero_u, p)
+            }
+            None => b.const_u32(mma_m),
+        };
+        let row_delta = mul_simt64(b, SimtVal64::U32(safe_row), a_row_stride_bytes64)?;
+        let row_base = b.add_base_u64(a_base, row_delta.into_u64(b));
+        a_row_bases.push(row_base);
+        a_rem_ms.push(rem_m);
+        a_in_bounds.push(in_m);
+        a_smem_row_offs.push(b.mul_u32(ms, b.const_u32(mma_m * a_row_stride_bytes)));
+    }
+
+    let mut b_rem_ns = Vec::with_capacity(n_passes as usize);
+    let mut b_in_bounds = Vec::with_capacity(n_passes as usize);
+    let mut b_smem_row_offs = Vec::with_capacity(n_passes as usize);
+    for np in 0..n_passes {
+        let ns = warp_n_slice(b, np);
+        let col_start = b.add_u32(tile_n_origin, b.mul_u32(ns, b.const_u32(mma_n)));
+        let in_n_slice = if (np + 1) * warps_n <= n_slices {
+            None
+        } else {
+            Some(b.cmp_u32(SimtCmp::Lt, ns, b.const_u32(n_slices)))
+        };
+        let in_n_global = if exact_n && in_n_slice.is_none() {
+            None
+        } else {
+            Some(b.cmp_u32(SimtCmp::Lt, col_start, global_n))
+        };
+        let in_n = match (in_n_slice, in_n_global) {
+            (Some(ps), Some(pg)) => Some(b.and_pred(ps, pg)),
+            (Some(ps), None) => Some(ps),
+            (None, Some(pg)) => Some(pg),
+            (None, None) => None,
+        };
+        let safe_col = match in_n {
+            Some(p) => b.selp_u32(col_start, zero_u, p),
+            None => col_start,
+        };
+        let rem_n = match in_n {
+            Some(p) => {
+                let diff = b.sub_u32(global_n, safe_col);
+                b.selp_u32(diff, zero_u, p)
+            }
+            None => b.const_u32(mma_n),
+        };
+        b_rem_ns.push(rem_n);
+        b_in_bounds.push(in_n);
+        b_smem_row_offs.push(b.mul_u32(ns, b.const_u32(mma_n * b_row_stride_bytes)));
+    }
+
+    // Hoist `(mp, np)` bounds predicate out of `k_tiles x ks`.
+    let mut mn_guards = Vec::with_capacity((m_passes * n_passes) as usize);
+    for mp in 0..m_passes {
+        for np in 0..n_passes {
+            mn_guards.push(match (a_in_bounds[mp as usize], b_in_bounds[np as usize]) {
+                (Some(pm), Some(pn)) => Some(b.and_pred(pm, pn)),
+                (Some(pm), None) => Some(pm),
+                (None, Some(pn)) => Some(pn),
+                (None, None) => None,
+            });
+        }
+    }
+
+    let k_tiles = ceil_div_const_u32(b, k_ext, eff_tile_k);
+    let step_u = b.const_u32(eff_tile_k);
+    let mma_k_u = b.const_u32(mma_k);
+
+    let emit_stage_tile =
+        |b: &B, cur_smem_a: Option<B::U32>, cur_smem_b: B::U32, k_off: B::U32| -> Result<(), String> {
+            if let Some(sa) = cur_smem_a {
+                stage_dense_a_tile_to_smem_fp(
+                    b,
+                    a_base,
+                    a_dtype,
+                    a_row_stride_bytes64,
+                    sa,
+                    tile_m_origin,
+                    k_off,
+                    eff_tile_m,
+                    eff_tile_k,
+                    global_m,
+                    global_k,
+                    spec.a,
+                    a_row_stride_bytes,
+                    block_threads,
+                    tid,
+                )?;
+            }
+            b_reader.decode_tile_to_smem_fp(
+                b,
+                cur_smem_b,
+                tile_n_origin,
+                k_off,
+                eff_tile_n,
+                eff_tile_k,
+                global_n,
+                global_k,
+                target_b_elem,
+                b_row_stride_bytes,
+                block_threads,
+                tid,
+            )
+        };
+
+    let emit_mma_tile = |b: &B,
+                         cur_smem_a: Option<B::U32>,
+                         cur_smem_b: B::U32,
+                         k_off: B::U32|
+     -> Result<(), String> {
+        for ks in 0..k_substeps {
+            let k_sub_elems = ks * mma_k;
+            let k_cur = if ks == 0 {
+                k_off
+            } else {
+                b.add_u32(k_off, b.const_u32(k_sub_elems))
+            };
+            let k_sub_in_bounds = if a_direct && !exact_k && ks > 0 {
+                Some(b.cmp_u32(SimtCmp::Lt, k_cur, global_k))
+            } else {
+                None
+            };
+            let a_k_bytes = b.mul_wide_u32(k_cur, b.const_u32(a_elem_bytes));
+            let a_sub_off = k_sub_elems * a_elem_bytes;
+            let b_sub_off = k_sub_elems * b_elem_bytes;
+            for mp in 0..m_passes {
+                let a_op = if let Some(sa) = cur_smem_a {
+                    let row_base = b.add_u32(sa, a_smem_row_offs[mp as usize]);
+                    let a_off = if a_sub_off == 0 {
+                        row_base
+                    } else {
+                        b.add_u32(row_base, b.const_u32(a_sub_off))
+                    };
+                    MmaOperand::SmemTile {
+                        offset: a_off,
+                        row_stride_bytes: a_row_stride_bytes,
+                        transpose: false,
+                        elem_dtype: spec.a,
+                    }
+                } else {
+                    MmaOperand::DeviceTensorTile {
+                        base: a_row_bases[mp as usize],
+                        byte_offset: a_k_bytes,
+                        rows: a_rem_ms[mp as usize],
+                        cols: mma_k_u,
+                        row_stride_elems: a_row_stride_elems,
+                        transpose: false,
+                        elem_dtype: spec.a,
+                        access_mode: a_access_mode,
+                    }
+                };
+                for np in 0..n_passes {
+                    let b_row_base = b.add_u32(cur_smem_b, b_smem_row_offs[np as usize]);
+                    let b_off = if b_sub_off == 0 {
+                        b_row_base
+                    } else {
+                        b.add_u32(b_row_base, b.const_u32(b_sub_off))
+                    };
+                    let b_op = MmaOperand::SmemTile {
+                        offset: b_off,
+                        row_stride_bytes: b_row_stride_bytes,
+                        transpose: true,
+                        elem_dtype: target_b_elem,
+                    };
+                    let idx = (mp * n_passes + np) as usize;
+                    let emit_one = |b: &B| -> Result<(), String> {
+                        let _ = b.mma_step(spec, &a_op, &b_op, accs[idx].clone(), None)?;
+                        Ok(())
+                    };
+                    let guard = match (mn_guards[idx], k_sub_in_bounds) {
+                        (Some(g), Some(pk)) => Some(b.and_pred(g, pk)),
+                        (Some(g), None) => Some(g),
+                        (None, Some(pk)) => Some(pk),
+                        (None, None) => None,
+                    };
+                    if let Some(pred) = guard {
+                        b.if_else(pred, emit_one, |_| Ok(()))?;
+                    } else {
+                        emit_one(b)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    };
+
+    if double_buf {
+        let smem_a_1 = smem_a_opt.map(|sa| b.add_u32(sa, b.const_u32(a_stage_bytes)));
+        let smem_b_1 = b.add_u32(smem_b, b.const_u32(b_stage_bytes));
+        let has_tiles = b.cmp_u32(SimtCmp::Gt, k_tiles, zero_u);
+        b.if_else(
+            has_tiles,
+            |b| {
+                // Prologue: stage K-tile 0 into slot 0.
+                emit_stage_tile(b, smem_a_opt, smem_b, zero_u)?;
+                b.barrier_shared();
+
+                // Main loop: 1 barrier per K-tile; overlap staging `tile_idx + 1` into the
+                // idle slot with MMA on `tile_idx`.
+                b.for_loop_u32(zero_u, k_tiles, b.const_u32(1), None, |b, tile_idx| {
+                    let is_odd = b.cmp_u32(
+                        SimtCmp::Ne,
+                        b.and_u32(tile_idx, b.const_u32(1)),
+                        zero_u,
+                    );
+                    let read_a = smem_a_opt.map(|sa0| b.selp_u32(smem_a_1.unwrap(), sa0, is_odd));
+                    let read_b = b.selp_u32(smem_b_1, smem_b, is_odd);
+                    let write_a = smem_a_opt.map(|sa0| b.selp_u32(sa0, smem_a_1.unwrap(), is_odd));
+                    let write_b = b.selp_u32(smem_b, smem_b_1, is_odd);
+
+                    let next_idx = b.add_u32(tile_idx, b.const_u32(1));
+                    let has_next = b.cmp_u32(SimtCmp::Lt, next_idx, k_tiles);
+                    b.if_else(
+                        has_next,
+                        |b| {
+                            let next_k_off = b.mul_u32(next_idx, step_u);
+                            emit_stage_tile(b, write_a, write_b, next_k_off)
+                        },
+                        |_| Ok(()),
+                    )?;
+
+                    let k_off = b.mul_u32(tile_idx, step_u);
+                    emit_mma_tile(b, read_a, read_b, k_off)?;
+                    b.barrier_shared();
+                    Ok(())
+                })
+            },
+            |_| Ok(()),
+        )?;
+    } else {
+        b.for_loop_u32(zero_u, k_tiles, b.const_u32(1), None, |b, tile_idx| {
+            let k_off = b.mul_u32(tile_idx, step_u);
+            emit_stage_tile(b, smem_a_opt, smem_b, k_off)?;
+            b.barrier_shared();
+            emit_mma_tile(b, smem_a_opt, smem_b, k_off)?;
+            b.barrier_shared();
+            Ok(())
+        })?;
+    }
+
+    // Epilogue: predicated masked global store (or shared store for fused consumers).
+    let ownership = pipeline.fragment_ownership();
+    for out in &node.outputs {
+        match out.residency {
+            ValueResidency::Shared { smem_offset, .. } => {
+                emit_mma_store_shared_epilogue(
+                    b,
+                    env,
+                    spec,
+                    ownership,
+                    eff_tile_m,
+                    eff_tile_n,
+                    smem_offset,
+                    &accs,
+                    &warp_m_slice,
+                    &warp_n_slice,
+                    true,
+                )?;
+            }
+            ValueResidency::Global(tid_out) => {
+                if let Some(absorbed) = detect_mma_absorbed_epilogue(node, out.val, env) {
+                    let ep_off = pipeline.smem_layout.epilogue_stage_offset.unwrap_or(0);
+                    emit_mma_absorbed_epilogue_store(
+                        b,
+                        env,
+                        spec,
+                        ownership,
+                        eff_tile_m,
+                        eff_tile_n,
+                        ep_off,
+                        &accs,
+                        &warp_m_slice,
+                        &warp_n_slice,
+                        tile_m_origin,
+                        tile_n_origin,
+                        global_m,
+                        global_n,
+                        n_ext,
+                        tid_out,
+                        absorbed,
+                        warps_m.saturating_mul(warps_n).saturating_mul(sg.size()).max(1),
+                    )?;
+                    continue;
+                }
+                let out_base = env.buf_base(b, tid_out)?;
+                let out_elem_bytes = env.ctx.elem_bytes(tid_out)?;
+                let elem_bytes_u = b.const_u32(out_elem_bytes);
+                let (global_row_stride_bytes64, _, _) = resolve_rank2_row_stride_bytes64(
+                    b,
+                    tid_out,
+                    n_ext,
+                    out_elem_bytes,
+                    false,
+                    env,
+                    "emit_direct_device_tensor_pipeline",
+                )?;
+                let global_row_stride_bytes = global_row_stride_bytes64.into_u64(b);
+                for mp in 0..m_passes {
+                    let ms = warp_m_slice(b, mp);
+                    let warp_m_origin =
+                        b.add_u32(tile_m_origin, b.mul_u32(ms, b.const_u32(mma_m)));
+                    let warp_valid_m = a_rem_ms[mp as usize];
+                    let safe_m = match a_in_bounds[mp as usize] {
+                        Some(p) => b.selp_u32(warp_m_origin, zero_u, p),
+                        None => warp_m_origin,
+                    };
+                    let row_byte_delta =
+                        mul_simt64(b, SimtVal64::U32(safe_m), global_row_stride_bytes64)?;
+                    let c_row_base = b.add_base_u64(out_base, row_byte_delta.into_u64(b));
+                    for np in 0..n_passes {
+                        let ns = warp_n_slice(b, np);
+                        let warp_n_origin =
+                            b.add_u32(tile_n_origin, b.mul_u32(ns, b.const_u32(mma_n)));
+                        let warp_valid_n = b_rem_ns[np as usize];
+                        let idx = (mp * n_passes + np) as usize;
+                        let emit_store = |b: &B| -> Result<(), String> {
+                            let c_warp_base = b.add_base_u64(
+                                c_row_base,
+                                b.mul_wide_u32(warp_n_origin, elem_bytes_u),
+                            );
+                            b.mma_store_global_masked(
+                                spec,
+                                &accs[idx],
+                                c_warp_base,
+                                zero_u,
+                                global_row_stride_bytes,
+                                warp_valid_m,
+                                warp_valid_n,
+                            )
+                        };
+                        let guard = match (a_in_bounds[mp as usize], b_in_bounds[np as usize]) {
+                            (Some(pm), Some(pn)) => Some(b.and_pred(pm, pn)),
+                            (Some(pm), None) => Some(pm),
+                            (None, Some(pn)) => Some(pn),
+                            (None, None) => None,
+                        };
+                        if let Some(pred) = guard {
+                            b.if_else(pred, emit_store, |_| Ok(()))?;
+                        } else {
+                            emit_store(b)?;
+                        }
+                    }
+                }
+            }
+            ValueResidency::Register => {}
+        }
+    }
+    Ok(())
+}
+
+/// Cooperatively decode one K-group (`group_elems` elements, `16` or `32`) of any
+/// exact-signed-i8 quantized weight format (`Q8_0`, `Q4_K`, `Q5_K`, `Q6_K`, `Q4_0`,
+/// `NVFP4`, `MXFP4` — both `External`/`Packed` and `PackedRows` such as `q8g32s@rows16`)
+/// into `[eff_tile_n, eff_tile_k]` signed `i8` SMEM + per-row `eff_scale_b`
+/// (`scale_b / code_multiplier`) + optional asymmetric `bias_b` (`has_min_bias`).
+///
+/// When `eff_tile_k > group_elems` (e.g. `group_elems = 16` on `K = 32` MMA), bytes
+/// `[group_elems..eff_tile_k)` are zero-padded in SMEM so the K=32 MMA computes the
+/// exact `group_elems`-element dot product.
+#[allow(clippy::too_many_arguments)]
+fn decode_quantized_tile_to_smem_s8<B: SimtBuilder>(
+    b: &B,
+    b_tensor: TensorId,
+    b_format: &OperandFormat,
+    n_ext: ResolvedExtent<B>,
+    k_ext: ResolvedExtent<B>,
+    env: &LowerEnv<'_, B>,
+    smem_b_base: B::U32,
+    smem_b_scale_base: B::U32,
+    tile_n_origin: B::U32,
+    k_origin: B::U32,
+    eff_tile_n: u32,
+    eff_tile_k: u32,
+    group_elems: u32,
+    code_multiplier: u8,
+    has_min_bias: bool,
+    global_n: B::U32,
+    global_k: B::U32,
+    padded_row_stride_bytes: u32,
+    block_threads: u32,
+    tid: B::U32,
+) -> Result<(), String> {
+    let planes = b_format.planes().ok_or_else(|| {
+        format!(
+            "QuantizedInt8GroupFold requires BlockPlaneLayout for '{}'",
+            b_format.name()
+        )
+    })?;
+    if !group_elems.is_multiple_of(4) || eff_tile_k < group_elems || !eff_tile_k.is_multiple_of(4) {
+        return Err(format!(
+            "QuantizedInt8GroupFold invalid (group_elems={group_elems}, eff_tile_k={eff_tile_k}) for '{}'",
+            b_format.name()
+        ));
+    }
+    let b_physical_n_ext = resolve_b_physical_n_ext(b, b_tensor, b_format, n_ext, env)?;
+    let reader = QuantizedRowReader::new(b, b_tensor, b_format, b_physical_n_ext, k_ext, env)?;
+    let base = env.buf_base(b, b_tensor)?;
+    let plan = b_format.physical_address_plan()?;
+    let view = BoundPhysicalView::new(plan, BoundViewOrigin::Contiguous { byte_offset: 0 })?;
+    let n_val64 = match b_physical_n_ext.static_val {
+        Some(v) => SimtVal64::Const(u64::from(v)),
+        None => SimtVal64::U32(b_physical_n_ext.runtime),
+    };
+    let k_val64 = match k_ext.static_val {
+        Some(v) => SimtVal64::Const(u64::from(v)),
+        None => SimtVal64::U32(k_ext.runtime),
+    };
+    let exact_k_group = matches!(k_val64, SimtVal64::Const(k) if k % u64::from(group_elems) == 0);
+
+    let elems_per_block = b_format.elems_per_block().max(1);
+    let num_sub = (elems_per_block / group_elems).max(1);
+    let elems_shift = elems_per_block.trailing_zeros();
+    let group_shift = group_elems.trailing_zeros();
+    let zero_u = b.const_u32(0);
+    let zero_f = b.const_f32(0.0);
+    let inv_mult_f = if code_multiplier <= 1 {
+        None
+    } else {
+        Some(b.const_f32(1.0 / f32::from(code_multiplier)))
+    };
+    let stride_u = b.const_u32(padded_row_stride_bytes);
+    let blk = b.shr_u32(k_origin, b.const_u32(elems_shift));
+    let sub = if num_sub == 1 {
+        zero_u
+    } else {
+        b.and_u32(
+            b.shr_u32(k_origin, b.const_u32(group_shift)),
+            b.const_u32(num_sub - 1),
+        )
+    };
+    let num_active_words = (group_elems / 4) as usize;
+    let num_total_words = (eff_tile_k / 4) as usize;
+
+    let mut r_base = 0u32;
+    while r_base < eff_tile_n {
+        let local_r = if r_base == 0 {
+            tid
+        } else {
+            b.add_u32(tid, b.const_u32(r_base))
+        };
+        let emit_row = |b: &B| -> Result<(), String> {
+            let global_r = b.add_u32(tile_n_origin, local_r);
+            let in_r = b.cmp_u32(SimtCmp::Lt, global_r, global_n);
+            let in_k = b.cmp_u32(SimtCmp::Lt, k_origin, global_k);
+            let row_active = b.and_pred(in_r, in_k);
+            let row_smem = b.add_u32(smem_b_base, b.mul_u32(local_r, stride_u));
+            let scale_off = b.add_u32(smem_b_scale_base, b.shl_u32(local_r, b.const_u32(2)));
+            let bias_off_opt = if has_min_bias {
+                Some(b.add_u32(
+                    smem_b_scale_base,
+                    b.shl_u32(b.add_u32(b.const_u32(eff_tile_n), local_r), b.const_u32(2)),
+                ))
+            } else {
+                None
+            };
+
+            b.if_else(
+                row_active,
+                |b| {
+                    let addr_env = SimtAddrEnv::new()
+                        .with_k(k_val64)
+                        .with_n(n_val64)
+                        .with_batch(SimtVal64::Const(0))
+                        .with_row(SimtVal64::U32(global_r))
+                        .with_k_group(SimtVal64::U32(blk))
+                        .with_col_k(SimtVal64::U32(k_origin));
+
+                    let (parts, blk_base_opt) = match b_format.kind() {
+                        RepresentationKind::PackedRows(row_layout) => {
+                            let parts =
+                                decode_scale_parts(b, planes.scale_layout, sub, |pkt_off| {
+                                    let (rp_idx, in_share) =
+                                        resolve_packed_rows_packet_offset(row_layout, pkt_off)?;
+                                    let addr = view.resolve_tile_and_lane(
+                                        AddrExpr64::Const(0),
+                                        AddrExpr64::param(AddrParam::Row),
+                                        AddrExpr64::param(AddrParam::KGroup),
+                                        rp_idx,
+                                    )?;
+                                    let off_expr = addr
+                                        .byte_offset
+                                        .add(AddrExpr64::Const(u64::from(in_share)))
+                                        .simplify();
+                                    let off64 = eval_addr_expr64(b, &off_expr, &addr_env)?;
+                                    Ok(rebase_global_u64(b, base, off64))
+                                })?;
+                            (parts, None)
+                        }
+                        RepresentationKind::External(_) | RepresentationKind::Packed(_) => {
+                            let blk_addr = view.resolve_tile_and_lane(
+                                AddrExpr64::Const(0),
+                                AddrExpr64::param(AddrParam::Row),
+                                AddrExpr64::param(AddrParam::KGroup),
+                                0,
+                            )?;
+                            let blk_off64 =
+                                eval_addr_expr64(b, &blk_addr.byte_offset, &addr_env)?;
+                            let blk_base = b.add_base_u64(base, blk_off64.into_u64(b));
+                            let parts =
+                                decode_scale_parts(b, planes.scale_layout, sub, |pkt_off| {
+                                    Ok((blk_base, b.const_u32(u32::from(pkt_off))))
+                                })?;
+                            (parts, Some(blk_base))
+                        }
+                        RepresentationKind::Dense(_) => unreachable!(),
+                    };
+
+                    let eff_scale = match inv_mult_f {
+                        Some(inv_m) => b.mul_f32(inv_m, parts.scale),
+                        None => parts.scale,
+                    };
+                    b.st_shared_f32(scale_off, eff_scale);
+                    if let Some(bias_off) = bias_off_opt {
+                        b.st_shared_f32(bias_off, parts.bias.unwrap_or(zero_f));
+                    }
+
+                    // Fast path: identity contiguous `SignedI8` 8-bit codes (`Q8_0`, `q8g32s@rows16`)
+                    // — direct `u32` word loads with zero dequant math!
+                    let direct_i8_words: Option<Vec<B::U32>> = if planes.code_semantics
+                        == CodeSemantics::SignedI8
+                        && planes.low_bits_width == 8
+                        && planes.high_bits_width == 0
+                        && exact_k_group
+                    {
+                        match b_format.kind() {
+                            RepresentationKind::External(_) | RepresentationKind::Packed(_)
+                                if planes.nibble_order == NibbleOrder::Sequential =>
+                            {
+                                let blk_base = blk_base_opt.unwrap();
+                                let elem_in_blk =
+                                    b.and_u32(k_origin, b.const_u32(elems_per_block - 1));
+                                let start_off = if planes.low_bits_offset == 0 {
+                                    elem_in_blk
+                                } else {
+                                    b.add_u32(
+                                        b.const_u32(u32::from(planes.low_bits_offset)),
+                                        elem_in_blk,
+                                    )
+                                };
+                                let rel_align = gcd_u32(
+                                    gcd_u32(
+                                        b_format.bytes_per_block(),
+                                        u32::from(planes.low_bits_offset),
+                                    ),
+                                    group_elems,
+                                );
+                                let align = proven_tensor_load_align(env, b_tensor, rel_align);
+                                Some(load_code_words_u32(
+                                    b,
+                                    blk_base,
+                                    start_off,
+                                    num_active_words,
+                                    align,
+                                ))
+                            }
+                            RepresentationKind::PackedRows(row_layout)
+                                if row_layout.layout != Layout::Mma16 =>
+                            {
+                                row_layout
+                                    .planes
+                                    .iter()
+                                    .enumerate()
+                                    .find(|(_, p)| {
+                                        matches!(
+                                            p.content,
+                                            RowPlaneContent::Codes { bits: 8, shift: 0 }
+                                        )
+                                    })
+                                    .map(|(cp_idx, _)| -> Result<Vec<B::U32>, String> {
+                                        let (addr, _) = view.resolve_code_element(
+                                            AddrExpr64::Const(0),
+                                            AddrExpr64::param(AddrParam::Row),
+                                            AddrExpr64::param(AddrParam::ColK),
+                                            cp_idx,
+                                        )?;
+                                        let off64 =
+                                            eval_addr_expr64(b, &addr.byte_offset, &addr_env)?;
+                                        let (c_base, c_off) = rebase_global_u64(b, base, off64);
+                                        let align = proven_tensor_load_align(env, b_tensor, 4);
+                                        Ok(load_code_words_u32(
+                                            b,
+                                            c_base,
+                                            c_off,
+                                            num_active_words,
+                                            align,
+                                        ))
+                                    })
+                                    .transpose()?
+                            }
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    };
+
+                    if let Some(words) = direct_i8_words {
+                        for (w, word) in words.into_iter().enumerate() {
+                            let off = if w == 0 {
+                                row_smem
+                            } else {
+                                b.add_u32(row_smem, b.const_u32((w as u32) * 4))
+                            };
+                            b.st_shared_u32(off, word);
+                        }
+                    } else {
+                        // Vectorized `QuantizedRowReader::load_chunk_raw_codes`-driven exact `i8`
+                        // unpack covering `Q4_K`, `Q5_K`, `Q6_K`, `Q4_0`, `Q4_1`, `Q8_0` (odd K),
+                        // `NVFP4`, `MXFP4`, and every `PackedRows` layout (`q4k@mma16`,
+                        // `q6k@mma16`, `q8g32s@mma16`, `q4k@rows16`, etc.).
+                        // Uses coalesced `v4.u32` / `v2.u32` / `u32` word loads (single owner in
+                        // `operand_stream.rs`) and immediately packs + stores each `u32` (4x i8)
+                        // word to SMEM so live register pressure stays compact.
+                        let c_ff = b.const_u32(0xFF);
+                        let decode_and_pack_elem = |b: &B,
+                                                    k_delta: u32,
+                                                    raw: B::U32|
+                         -> Result<B::U32, String> {
+                            let decoded = match planes.code_semantics {
+                                // `load_chunk_raw_codes` already masks each code to `<= 8` bits.
+                                CodeSemantics::SignedI8 | CodeSemantics::Unsigned => raw,
+                                CodeSemantics::Offset(bias) => b.and_u32(
+                                    b.sub_u32(raw, b.const_u32((bias as i32) as u32)),
+                                    c_ff,
+                                ),
+                                CodeSemantics::FloatE2M1 => {
+                                    decode_e2m1_nibble_to_exact_i8_x2(b, raw)
+                                }
+                                other => {
+                                    return Err(format!(
+                                        "QuantizedInt8GroupFold unsupported CodeSemantics {other:?} for '{}'",
+                                        b_format.name()
+                                    ))
+                                }
+                            };
+                            Ok(if exact_k_group || k_delta == 0 {
+                                decoded
+                            } else {
+                                let g_k = b.add_u32(k_origin, b.const_u32(k_delta));
+                                let in_elem_k = b.cmp_u32(SimtCmp::Lt, g_k, global_k);
+                                b.selp_u32(decoded, zero_u, in_elem_k)
+                            })
+                        };
+                        // `Layout::Mma16` (non-fp4) packs 32-element chunks into 4x `v2.u32` /
+                        // `v4.u32` loads; other layouts already reach `v4.u32` / `v2.u32` at 16
+                        // elements while bounding simultaneous live code registers to <= 16.
+                        let preferred_chunk = if matches!(
+                            b_format.kind(),
+                            RepresentationKind::PackedRows(rl)
+                                if rl.layout == Layout::Mma16 && !rl.fp4_mma
+                        ) && group_elems == 32
+                        {
+                            32u32
+                        } else {
+                            group_elems.min(16)
+                        };
+                        let chunk_elems = if group_elems.is_multiple_of(preferred_chunk) {
+                            preferred_chunk
+                        } else {
+                            group_elems
+                        };
+                        let c_8 = b.const_u32(8);
+                        let c_16 = b.const_u32(16);
+                        let c_24 = b.const_u32(24);
+                        let mut chunk_off = 0u32;
+                        while chunk_off < group_elems {
+                            let chunk_k0 = if chunk_off == 0 {
+                                k_origin
+                            } else {
+                                b.add_u32(k_origin, b.const_u32(chunk_off))
+                            };
+                            let raw_codes = reader.load_chunk_raw_codes(
+                                b,
+                                planes,
+                                global_r,
+                                blk,
+                                chunk_k0,
+                                chunk_elems,
+                                blk_base_opt,
+                            )?;
+                            let chunk_words = (chunk_elems / 4) as usize;
+                            for cw in 0..chunk_words {
+                                let base_e = cw * 4;
+                                let b0 = decode_and_pack_elem(
+                                    b,
+                                    chunk_off + base_e as u32,
+                                    raw_codes[base_e],
+                                )?;
+                                let b1 = decode_and_pack_elem(
+                                    b,
+                                    chunk_off + (base_e + 1) as u32,
+                                    raw_codes[base_e + 1],
+                                )?;
+                                let b2 = decode_and_pack_elem(
+                                    b,
+                                    chunk_off + (base_e + 2) as u32,
+                                    raw_codes[base_e + 2],
+                                )?;
+                                let b3 = decode_and_pack_elem(
+                                    b,
+                                    chunk_off + (base_e + 3) as u32,
+                                    raw_codes[base_e + 3],
+                                )?;
+                                let lo16 = b.or_u32(b0, b.shl_u32(b1, c_8));
+                                let hi16 = b.or_u32(
+                                    b.shl_u32(b2, c_16),
+                                    b.shl_u32(b3, c_24),
+                                );
+                                let packed = b.or_u32(lo16, hi16);
+                                let word_idx = (chunk_off / 4) + cw as u32;
+                                let smem_off = if word_idx == 0 {
+                                    row_smem
+                                } else {
+                                    b.add_u32(row_smem, b.const_u32(word_idx * 4))
+                                };
+                                b.st_shared_u32(smem_off, packed);
+                            }
+                            chunk_off += chunk_elems;
+                        }
+                    }
+                    if num_active_words < num_total_words {
+                        b.for_loop_u32(
+                            b.const_u32(num_active_words as u32),
+                            b.const_u32(num_total_words as u32),
+                            b.const_u32(1),
+                            None,
+                            |b, w| {
+                                let smem_off = b.add_u32(row_smem, b.shl_u32(w, b.const_u32(2)));
+                                b.st_shared_u32(smem_off, zero_u);
+                                Ok(())
+                            },
+                        )?;
+                    }
+                    Ok(())
+                },
+                |b| {
+                    b.st_shared_f32(scale_off, zero_f);
+                    if let Some(bias_off) = bias_off_opt {
+                        b.st_shared_f32(bias_off, zero_f);
+                    }
+                    b.for_loop_u32(
+                        zero_u,
+                        b.const_u32(num_total_words as u32),
+                        b.const_u32(1),
+                        None,
+                        |b, w| {
+                            let smem_off = b.add_u32(row_smem, b.shl_u32(w, b.const_u32(2)));
+                            b.st_shared_u32(smem_off, zero_u);
+                            Ok(())
+                        },
+                    )
+                },
+            )?;
+            Ok(())
+        };
+        if r_base + block_threads > eff_tile_n {
+            let active = b.cmp_u32(SimtCmp::Lt, local_r, b.const_u32(eff_tile_n));
+            b.if_else(active, emit_row, |_| Ok(()))?;
+        } else {
+            emit_row(b)?;
+        }
+        r_base += block_threads;
+    }
+    Ok(())
+}
+
+/// Universal exact-integer group-fold `S8 × S8 -> S32` MMA pipeline (DD 123):
+/// - Dynamically quantizes each `group_elems` (`16` or `32`) activation row slice
+///   `A[r, k..k+group_elems]` into signed `i8` + `scale_a` (+ exact `sum_a` when
+///   `has_min_bias`) in SMEM.
+/// - Decodes quantized weight `B[c, k..k+group_elems]` directly to signed `i8`
+///   (identity for `Q8_0`/`q8g32s@rows16`, bit-unpack for `Q4_K`/`Q5_K`/`Q6_K`/`Q4_0`,
+///   exact `2×E2M1` for `NVFP4`/`MXFP4`) + `scale_b / code_multiplier` (+ `bias_b`).
+/// - Executes hardware `S8 × S8 -> S32` MMA across all 3 GPU backends:
+///   - CUDA PTX (`16×8×32`) & Metal 4 NAX (`32×32×32`): in-register
+///     `SimtBuilder::mma_fold_s32_to_f32` (`MmaFoldScales::PerRowColShared`) with
+///     ZERO `s32_stage` SMEM and ZERO fold barriers!
+///   - Vulkan SPIR-V (`16×16×16` / `16×16×32`): coordinate-safe
+///     per-`(row, col)` `S32 -> F32` fold into `smem_f32_acc`.
+pub(super) fn emit_quantized_int8_group_fold_pipeline<B: SimtBuilder>(
+    b: &B,
+    node: &ScheduledNode,
+    stage: &DoubleBufferedTileStage,
+    pipeline: &TilePipelineSpec,
+    env: &LowerEnv<'_, B>,
+) -> Result<(), String> {
+    let spec = pipeline.mma;
+    if spec.a != MmaElem::S8 || spec.b != MmaElem::S8 || spec.acc != MmaElem::S32 {
+        return Err(format!(
+            "emit_quantized_int8_group_fold_pipeline requires S8xS8->S32 MmaSpec, got {spec:?}"
+        ));
+    }
+    // Finding #1 guard: quantizing dense float activations A to signed `i8` is lossy
+    // and MUST require explicit `QuantAccumulationAdmission::QuantizedActI8` under a
+    // non-`Exact` `AdmitContract` (never silently quantize under `WideF32` or `Exact`).
+    if !env
+        .ctx
+        .effective_quant_accum_admission()
+        .admits_i8_activation_quant(env.ctx.policy.admit)
+    {
+        return Err(format!(
+            "emit_quantized_int8_group_fold_pipeline requires explicit QuantAccumulationAdmission::QuantizedActI8 under non-Exact AdmitContract (got admission={:?}, admit={:?})",
+            env.ctx.effective_quant_accum_admission(),
+            env.ctx.policy.admit,
+        ));
+    }
+    // Row-stride and rank-2 unit-inner-stride checks for `a_tensor` and global
+    // `node.outputs` are enforced by `resolve_rank2_row_stride_bytes64` below
+    // (supporting dynamic pitched `stride_params` just like `emit_dequant_to_smem_pipeline`),
+    // while quantized `b_tensor` is guarded fail-closed in `decode_quantized_tile_to_smem_s8`
+    // (paired with `BindRequirement::ContiguousLayout` from `seismic-schedule`).
+    let (group_elems, code_multiplier, has_min_bias, s32_fold_in_registers, b_row_stride_bytes) =
+        match pipeline.b_dequant {
+            seismic_schedule::InlineDequantStage::QuantizedInt8GroupFold {
+                group_elems,
+                code_multiplier,
+                has_min_bias,
+                s32_fold_in_registers,
+                padded_row_stride_bytes,
+            } => (
+                group_elems.max(4),
+                code_multiplier.max(1),
+                has_min_bias,
+                s32_fold_in_registers,
+                padded_row_stride_bytes.max(16),
+            ),
+            other => {
+                return Err(format!(
+                    "emit_quantized_int8_group_fold_pipeline requires QuantizedInt8GroupFold, got {other:?}"
+                ))
+            }
+        };
+    let max_s32_mag = u64::from(group_elems).saturating_mul(128 * 128);
+    if max_s32_mag >= i32::MAX as u64 {
+        return Err(format!(
+            "emit_quantized_int8_group_fold_pipeline group_elems={group_elems} exceeds S32 non-saturation bound (max_mag={max_s32_mag})"
+        ));
+    }
+    if !s32_fold_in_registers && max_s32_mag >= (1u64 << 22) {
+        return Err(format!(
+            "emit_quantized_int8_group_fold_pipeline group_elems={group_elems} exceeds exact i23->f32 decode bound (max_mag={max_s32_mag})"
+        ));
+    }
+
+    let mma_m = spec.m.max(1);
+    let mma_n = spec.n.max(1);
+    let mma_k = spec.k.max(1);
+    let (eff_tile_m, eff_tile_n, eff_tile_k) = verified_pipeline_tiles(
+        stage,
+        Some(pipeline),
+        spec,
+        "emit_quantized_int8_group_fold_pipeline",
+    )?;
+    let expected_tile_k = group_elems.max(mma_k).next_multiple_of(mma_k);
+    if eff_tile_k != expected_tile_k {
+        return Err(format!(
+            "emit_quantized_int8_group_fold_pipeline requires tile_k == {expected_tile_k} (group_elems={group_elems}, mma.k={mma_k}), got {eff_tile_k}"
+        ));
+    }
+    let k_substeps = (eff_tile_k / mma_k).max(1);
+    let m_slices = eff_tile_m.div_ceil(mma_m);
+    let n_slices = eff_tile_n.div_ceil(mma_n);
+    let a_row_stride_bytes = seismic_schedule::bank_conflict_padded_stride(eff_tile_k);
+
+    let ScheduledNodeKind::Contract { recipes, .. } = &node.kind else {
+        return Err(
+            "emit_quantized_int8_group_fold_pipeline requires ScheduledNodeKind::Contract"
+                .to_string(),
+        );
+    };
+    let b_format = recipes
+        .iter()
+        .find(|(tid, _)| *tid == stage.b_tensor)
+        .or_else(|| recipes.last())
+        .map(|(_, r)| r.format())
+        .ok_or_else(|| "emit_quantized_int8_group_fold_pipeline missing B recipe".to_string())?;
+    let a_dtype = secondary_dense_dtype(recipes, stage.a_tensor, env.ctx);
+    let a_src_elem_bytes = match a_dtype {
+        DType::F16 | DType::BF16 => 2u32,
+        DType::F32 => 4u32,
+        other => {
+            return Err(format!(
+                "emit_quantized_int8_group_fold_pipeline unsupported dense A dtype {other:?}"
+            ))
+        }
+    };
+
+    let (m_ext, n_ext, k_ext) =
+        resolve_mma_extents(b, node, stage.a_tensor, stage.b_tensor, env)?;
+    let global_m = m_ext.runtime;
+    let global_n = n_ext.runtime;
+    let global_k = k_ext.runtime;
+    let exact_k_group = k_ext.static_val.is_some_and(|k| k.is_multiple_of(group_elems));
+
+    let a_base = env.buf_base(b, stage.a_tensor)?;
+    let (a_row_stride_bytes64, _, a_row_stride_align_bytes) = resolve_rank2_row_stride_bytes64(
+        b,
+        stage.a_tensor,
+        k_ext,
+        a_src_elem_bytes,
+        true,
+        env,
+        "emit_quantized_int8_group_fold_pipeline",
+    )?;
+
+    let tid = b.tid_x();
+    let zero_u = b.const_u32(0);
+    let zero_f = b.const_f32(0.0);
+    let (cta_m, cta_n) = decode_mma_cta_mn(b, n_ext, eff_tile_n, env);
+    let tile_m_origin = b.mul_u32(cta_m, b.const_u32(eff_tile_m));
+    let tile_n_origin = b.mul_u32(cta_n, b.const_u32(eff_tile_n));
+
+    let (warps_m, warps_n) = match pipeline.warp_split {
+        WarpRoleSplit::Uniform { warps_m, warps_n } => (warps_m.max(1), warps_n.max(1)),
+        WarpRoleSplit::ProducerConsumer {
+            warps_m, warps_n, ..
+        } => (warps_m.max(1), warps_n.max(1)),
+    };
+    let sg = SubgroupGeom::from_builder(b);
+    let block_threads = b.block_threads().unwrap_or(sg.size()).max(sg.size());
+    let warp_id = sg.subgroup_id(b, tid);
+    let lane = sg.lane_id(b, tid);
+    let (warp_m, warp_n) = if warps_m == 1 {
+        (zero_u, warp_id)
+    } else if warps_n == 1 {
+        (warp_id, zero_u)
+    } else if warps_n.is_power_of_two() {
+        (
+            b.shr_u32(warp_id, b.const_u32(warps_n.trailing_zeros())),
+            b.and_u32(warp_id, b.const_u32(warps_n - 1)),
+        )
+    } else {
+        let wn_u = b.const_u32(warps_n);
+        (
+            b.cvt_u64_to_u32(b.div_u64(
+                b.cvt_u32_to_u64(warp_id),
+                b.const_u64(u64::from(warps_n)),
+            )),
+            b.rem_u32(warp_id, wn_u),
+        )
+    };
+    let m_passes = m_slices.div_ceil(warps_m).max(1);
+    let n_passes = n_slices.div_ceil(warps_n).max(1);
+    let warp_m_slice = |b: &B, mp: u32| -> B::U32 {
+        let base = mp * warps_m;
+        if warps_m == 1 {
+            b.const_u32(base)
+        } else if base == 0 {
+            warp_m
+        } else {
+            b.add_u32(warp_m, b.const_u32(base))
+        }
+    };
+    let warp_n_slice = |b: &B, np: u32| -> B::U32 {
+        let base = np * warps_n;
+        if warps_n == 1 {
+            b.const_u32(base)
+        } else if base == 0 {
+            warp_n
+        } else {
+            b.add_u32(warp_n, b.const_u32(base))
+        }
+    };
+
+    // Consume the schedule-computed `SmemPipelineLayout` directly (single shared arena).
+    let layout = &pipeline.smem_layout;
+    let stage_count = u32::from(pipeline.stage_count.max(1));
+    let double_buf = stage_count >= 2;
+    let scale_row_bytes = if has_min_bias { 8u32 } else { 4u32 };
+    let req_a_bytes = eff_tile_m * a_row_stride_bytes;
+    let req_b_bytes = eff_tile_n * b_row_stride_bytes;
+    let req_a_scale_bytes = eff_tile_m * scale_row_bytes;
+    let req_b_scale_bytes = eff_tile_n * scale_row_bytes;
+    let per_warp_s32_bytes = mma_m * mma_n * 4;
+    let active_wm = warps_m.min(m_slices).max(1);
+    let active_wn = warps_n.min(n_slices).max(1);
+    let active_s32_warps = active_wm * active_wn;
+    let req_s32_bytes = if s32_fold_in_registers {
+        0
+    } else {
+        active_s32_warps * per_warp_s32_bytes
+    };
+    let req_f32_acc_bytes = if s32_fold_in_registers {
+        0
+    } else {
+        eff_tile_m * eff_tile_n * 4
+    };
+    let a_scale_off = layout.a_scale_offset.ok_or_else(|| {
+        "emit_quantized_int8_group_fold_pipeline missing schedule smem_layout.a_scale_offset"
+            .to_string()
+    })?;
+    let b_scale_off = layout.b_scale_offset.ok_or_else(|| {
+        "emit_quantized_int8_group_fold_pipeline missing schedule smem_layout.b_scale_offset"
+            .to_string()
+    })?;
+    if layout.a_code_stage_bytes < req_a_bytes
+        || layout.b_code_stage_bytes < req_b_bytes
+        || layout.a_scale_stage_bytes < req_a_scale_bytes
+        || layout.b_scale_stage_bytes < req_b_scale_bytes
+        || layout.s32_stage_bytes < req_s32_bytes
+        || layout.epilogue_stage_bytes < req_f32_acc_bytes
+        || layout
+            .a_code_offset
+            .saturating_add(layout.a_code_stage_bytes.saturating_mul(stage_count))
+            > layout.total_bytes
+        || layout
+            .b_code_offset
+            .saturating_add(layout.b_code_stage_bytes.saturating_mul(stage_count))
+            > layout.total_bytes
+        || a_scale_off.saturating_add(layout.a_scale_stage_bytes.saturating_mul(stage_count))
+            > layout.total_bytes
+        || b_scale_off.saturating_add(layout.b_scale_stage_bytes.saturating_mul(stage_count))
+            > layout.total_bytes
+    {
+        return Err(format!(
+            "emit_quantized_int8_group_fold_pipeline smem_layout under-allocated: total={} stages={} (need a={} b={} as={} bs={} s32={} f32={})",
+            layout.total_bytes,
+            stage_count,
+            req_a_bytes,
+            req_b_bytes,
+            req_a_scale_bytes,
+            req_b_scale_bytes,
+            req_s32_bytes,
+            req_f32_acc_bytes,
+        ));
+    }
+    let smem_arena = b.shared_alloc("quant_i8_arena", 16, layout.total_bytes);
+    let smem_slice = |off: u32| -> B::U32 {
+        if off == 0 {
+            smem_arena
+        } else {
+            b.add_u32(smem_arena, b.const_u32(off))
+        }
+    };
+    let smem_a_0 = smem_slice(layout.a_code_offset);
+    let smem_b_0 = smem_slice(layout.b_code_offset);
+    let smem_a_scale_0 = smem_slice(a_scale_off);
+    let smem_b_scale_0 = smem_slice(b_scale_off);
+
+    let f32_spec = MmaSpec {
+        m: spec.m,
+        n: spec.n,
+        k: if spec.m == 16 && spec.n == 8 { 16 } else { spec.k },
+        a: MmaElem::F16,
+        b: MmaElem::F16,
+        acc: MmaElem::F32,
+        block_scaled: false,
+    };
+
+    // Allocate either register-resident F32 MMA accumulators (CUDA PTX `Fragment2x2`,
+    // zero `s32_stage` / `smem_f32_acc` SMEM) or SMEM F32 accumulator + per-warp S32 stage
+    // (Metal 4 NAX / Vulkan SPIR-V).
+    let mut reg_f32_accs: Vec<B::MmaAcc> = Vec::new();
+    let mut smem_s32_opt: Option<B::U32> = None;
+    let mut smem_f32_opt: Option<B::U32> = None;
+    let acc_elems = eff_tile_m * eff_tile_n;
+    if s32_fold_in_registers {
+        let total_frags = (m_passes * n_passes) as usize;
+        reg_f32_accs.reserve(total_frags);
+        for _ in 0..total_frags {
+            reg_f32_accs.push(b.mma_zero(f32_spec)?);
+        }
+    } else {
+        let s32_stage_off = layout.s32_stage_offset.ok_or_else(|| {
+            "emit_quantized_int8_group_fold_pipeline missing smem_layout.s32_stage_offset"
+                .to_string()
+        })?;
+        let epilogue_acc_off = layout.epilogue_stage_offset.ok_or_else(|| {
+            "emit_quantized_int8_group_fold_pipeline missing smem_layout.epilogue_stage_offset"
+                .to_string()
+        })?;
+        let smem_s32_stage = smem_slice(s32_stage_off);
+        let smem_f32_acc = smem_slice(epilogue_acc_off);
+        smem_s32_opt = Some(smem_s32_stage);
+        smem_f32_opt = Some(smem_f32_acc);
+
+        // Zero-initialize CTA F32 accumulator tile.
+        let mut z_base = 0u32;
+        while z_base < acc_elems {
+            let idx = if z_base == 0 {
+                tid
+            } else {
+                b.add_u32(tid, b.const_u32(z_base))
+            };
+            let emit_z = |b: &B| -> Result<(), String> {
+                let off = b.add_u32(smem_f32_acc, b.shl_u32(idx, b.const_u32(2)));
+                b.st_shared_f32(off, zero_f);
+                Ok(())
+            };
+            if z_base + block_threads > acc_elems {
+                let active = b.cmp_u32(SimtCmp::Lt, idx, b.const_u32(acc_elems));
+                b.if_else(active, emit_z, |_| Ok(()))?;
+            } else {
+                emit_z(b)?;
+            }
+            z_base += block_threads;
+        }
+        b.barrier_shared();
+    }
+
+    let warp_s32_stage_opt = smem_s32_opt.map(|smem_s32_stage| {
+        if active_s32_warps == 1 {
+            smem_s32_stage
+        } else {
+            let active_slot = if active_wm == 1 {
+                warp_n
+            } else if active_wn == 1 {
+                warp_m
+            } else {
+                b.add_u32(b.mul_u32(warp_m, b.const_u32(active_wn)), warp_n)
+            };
+            b.add_u32(
+                smem_s32_stage,
+                b.mul_u32(active_slot, b.const_u32(per_warp_s32_bytes)),
+            )
+        }
+    });
+    let s32_stride_bytes = b.const_u32(mma_n * 4);
+    let num_a_words = (eff_tile_k / 4) as usize;
+
+    // Hoist A-quantization constants once outside `emit_stage_group` (invoked for
+    // prologue + main loop under double-buffering) to keep PTX virtual reg counts compact.
+    let q_elem_bytes_u = b.const_u32(a_src_elem_bytes);
+    let q_abs_mask = b.const_u32(0x7FFF_FFFF);
+    let q_inf_bits = b.const_u32(0x7F80_0000);
+    let q_bf16_hi_mask = b.const_u32(0xFFFF_0000);
+    let q_ff = b.const_u32(0xFF);
+    let q_c2 = b.const_u32(2);
+    let q_c8 = b.const_u32(8);
+    let q_c16 = b.const_u32(16);
+    let q_c24 = b.const_u32(24);
+    let q_one_f = b.const_f32(1.0);
+    let q_neg_one_f = b.const_f32(-1.0);
+    let q_127_f = b.const_f32(127.0);
+    let q_neg127_f = b.const_f32(-127.0);
+    let q_inv_127_f = b.const_f32(1.0 / 127.0);
+    let q_tiny_thresh_bits = b.const_u32(1e-30f32.to_bits());
+    let q_prescale_hi_f = b.const_f32(18_446_744_073_709_551_616.0);
+    let q_rint_magic_f = b.const_f32(12_582_912.0);
+    let q_neg_rint_magic_f = b.const_f32(-12_582_912.0);
+
+    let prequant_a = env.prequant_act_for(stage.a_tensor, group_elems);
+    let prequant_a_base = match &prequant_a {
+        Some(pq) => Some((
+            env.buf_base(b, pq.dst_scratch_tensor)?,
+            eval_sym_expr_u64(b, &pq.packet_row_stride_groups(), env)?,
+            pq.packet_bytes,
+        )),
+        None => None,
+    };
+
+    let emit_stage_group = |b: &B,
+                            dst_a: B::U32,
+                            dst_b: B::U32,
+                            dst_a_scale: B::U32,
+                            dst_b_scale: B::U32,
+                            k_off: B::U32|
+     -> Result<(), String> {
+        // 1. Load pre-quantized `Q_X` directly into SMEM when hoisted `PreQuantizeActI8`
+        //    is attached, otherwise cooperatively quantize A[eff_tile_m, group_elems] in-loop.
+        let threads_per_row = group_elems / 4;
+        let use_subwarp_a_quant = threads_per_row >= 2
+            && threads_per_row.is_power_of_two()
+            && sg.size() >= threads_per_row
+            && block_threads >= threads_per_row
+            && block_threads.is_multiple_of(threads_per_row);
+        if let Some((qx_base, qx_row_stride_groups64, qx_pkt_bytes)) = prequant_a_base {
+            let group_idx = b.div_u32(k_off, b.const_u32(group_elems.max(1)));
+            let num_active_a_words = group_elems / 4;
+            let qx_pkt_bytes64 = b.const_u64(u64::from(qx_pkt_bytes));
+            let group_byte_off64 = b.mul_u64(b.cvt_u32_to_u64(group_idx), qx_pkt_bytes64);
+            let total_rows_u = b.const_u32(eff_tile_m);
+            let bt_u = b.const_u32(block_threads.max(1));
+            b.for_loop_u32(tid, total_rows_u, bt_u, None, |b, local_r| {
+                let global_r = b.add_u32(tile_m_origin, local_r);
+                let in_m = b.cmp_u32(SimtCmp::Lt, global_r, global_m);
+                let row_a_smem =
+                    b.add_u32(dst_a, b.mul_u32(local_r, b.const_u32(a_row_stride_bytes)));
+                let scale_smem = b.add_u32(dst_a_scale, b.shl_u32(local_r, b.const_u32(2)));
+                let sum_smem_opt = has_min_bias.then(|| {
+                    b.add_u32(
+                        dst_a_scale,
+                        b.shl_u32(b.add_u32(b.const_u32(eff_tile_m), local_r), b.const_u32(2)),
+                    )
+                });
+                b.if_else(
+                    in_m,
+                    |b| {
+                        let row_groups64 =
+                            b.mul_u64(b.cvt_u32_to_u64(global_r), qx_row_stride_groups64);
+                        let pkt_ptr = b.add_base_u64(
+                            b.add_base_u64(qx_base, b.mul_u64(row_groups64, qx_pkt_bytes64)),
+                            group_byte_off64,
+                        );
+                        for w in 0..num_active_a_words {
+                            let qw = b.ld_global_u32(pkt_ptr, b.const_u32(w * 4), false);
+                            b.st_shared_u32(b.add_u32(row_a_smem, b.const_u32(w * 4)), qw);
+                        }
+                        for w in num_active_a_words..(eff_tile_k / 4) {
+                            b.st_shared_u32(b.add_u32(row_a_smem, b.const_u32(w * 4)), zero_u);
+                        }
+                        let x_scale = b.ld_global_f32(pkt_ptr, b.const_u32(group_elems));
+                        b.st_shared_f32(scale_smem, x_scale);
+                        if let Some(sum_smem) = sum_smem_opt {
+                            let x_sum = b.ld_global_f32(pkt_ptr, b.const_u32(group_elems + 4));
+                            b.st_shared_f32(sum_smem, x_sum);
+                        }
+                        Ok(())
+                    },
+                    |b| {
+                        for w in 0..(eff_tile_k / 4) {
+                            b.st_shared_u32(b.add_u32(row_a_smem, b.const_u32(w * 4)), zero_u);
+                        }
+                        b.st_shared_f32(scale_smem, zero_f);
+                        if let Some(sum_smem) = sum_smem_opt {
+                            b.st_shared_f32(sum_smem, zero_f);
+                        }
+                        Ok(())
+                    },
+                )
+            })?;
+        } else if use_subwarp_a_quant {
+            let rows_per_iter = block_threads / threads_per_row;
+            let tpr_shift = threads_per_row.trailing_zeros();
+            let row_in_iter = b.shr_u32(tid, b.const_u32(tpr_shift));
+            let lane_in_row = b.and_u32(tid, b.const_u32(threads_per_row - 1));
+            let lane_k_off = b.shl_u32(lane_in_row, b.const_u32(2));
+            let is_row_leader = b.cmp_u32(SimtCmp::Eq, lane_in_row, zero_u);
+            let num_active_a_words = group_elems / 4;
+            let a_vec_bytes = 4 * a_src_elem_bytes;
+            let a_load_align = if exact_k_group && a_row_stride_align_bytes >= 4 {
+                let rel = gcd_u32(a_row_stride_align_bytes, a_vec_bytes);
+                proven_tensor_load_align(env, stage.a_tensor, rel)
+            } else {
+                1
+            };
+
+            let elem_bytes_u = q_elem_bytes_u;
+            let c_abs_mask = q_abs_mask;
+            let c_inf_bits = q_inf_bits;
+            let c_bf16_hi_mask = q_bf16_hi_mask;
+            let c_ff = q_ff;
+            let c_one_f = q_one_f;
+            let c_127_f = q_127_f;
+            let c_neg127_f = q_neg127_f;
+            let c_inv_127_f = q_inv_127_f;
+            let c_tiny_thresh_bits = q_tiny_thresh_bits;
+            let c_prescale_hi_f = q_prescale_hi_f;
+            let c_rint_magic_f = q_rint_magic_f;
+            let c_neg_rint_magic_f = q_neg_rint_magic_f;
+            let k_col_base = b.add_u32(k_off, lane_k_off);
+            let col_byte_off64 = b.mul_wide_u32(k_col_base, elem_bytes_u);
+
+            let needs_in_tile_guard = !eff_tile_m.is_multiple_of(rows_per_iter);
+            let emit_a_row_batch = |b: &B, r_base_val: Option<B::U32>| -> Result<(), String> {
+                let local_r = match r_base_val {
+                    Some(rb) => b.add_u32(row_in_iter, rb),
+                    None => row_in_iter,
+                };
+                let global_r = b.add_u32(tile_m_origin, local_r);
+                let in_tile_opt = if needs_in_tile_guard {
+                    Some(b.cmp_u32(SimtCmp::Lt, local_r, b.const_u32(eff_tile_m)))
+                } else {
+                    None
+                };
+                let in_m = b.cmp_u32(SimtCmp::Lt, global_r, global_m);
+                let in_r = match in_tile_opt {
+                    Some(in_tile) => b.and_pred(in_tile, in_m),
+                    None => in_m,
+                };
+
+                // Single-pass coalesced load of 4 contiguous A elements into 4 F32 registers.
+                let v_cells = [
+                    b.alloc_f32(zero_f),
+                    b.alloc_f32(zero_f),
+                    b.alloc_f32(zero_f),
+                    b.alloc_f32(zero_f),
+                ];
+                b.if_else(
+                    in_r,
+                    |b| {
+                        let row_off = mul_simt64(b, SimtVal64::U32(global_r), a_row_stride_bytes64)?;
+                        let a_row_base = b.add_base_u64(a_base, row_off.into_u64(b));
+                        let ptr = b.add_base_u64(a_row_base, col_byte_off64);
+                        if exact_k_group {
+                            let vals: [B::F32; 4] = match a_dtype {
+                                DType::F16 => {
+                                    if a_load_align >= 8 {
+                                        let [w0, w1] = b.ld_global_v2_u32(ptr, zero_u, false);
+                                        let [f0, f1] = b.unpack_f16x2_to_f32(w0);
+                                        let [f2, f3] = b.unpack_f16x2_to_f32(w1);
+                                        [f0, f1, f2, f3]
+                                    } else if a_load_align >= 4 {
+                                        let w0 = b.ld_global_u32(ptr, zero_u, false);
+                                        let w1 = b.ld_global_u32(ptr, b.const_u32(4), false);
+                                        let [f0, f1] = b.unpack_f16x2_to_f32(w0);
+                                        let [f2, f3] = b.unpack_f16x2_to_f32(w1);
+                                        [f0, f1, f2, f3]
+                                    } else {
+                                        [
+                                            b.cvt_f16_to_f32(b.ld_global_u16(ptr, zero_u)),
+                                            b.cvt_f16_to_f32(b.ld_global_u16(ptr, b.const_u32(2))),
+                                            b.cvt_f16_to_f32(b.ld_global_u16(ptr, b.const_u32(4))),
+                                            b.cvt_f16_to_f32(b.ld_global_u16(ptr, b.const_u32(6))),
+                                        ]
+                                    }
+                                }
+                                DType::BF16 => {
+                                    let unpack_bf16x2 = |w: B::U32| -> [B::F32; 2] {
+                                        let lo = b.bitcast_u32_to_f32(
+                                            b.shl_u32(w, b.const_u32(16)),
+                                        );
+                                        let hi = b.bitcast_u32_to_f32(
+                                            b.and_u32(w, c_bf16_hi_mask),
+                                        );
+                                        [lo, hi]
+                                    };
+                                    if a_load_align >= 8 {
+                                        let [w0, w1] = b.ld_global_v2_u32(ptr, zero_u, false);
+                                        let [f0, f1] = unpack_bf16x2(w0);
+                                        let [f2, f3] = unpack_bf16x2(w1);
+                                        [f0, f1, f2, f3]
+                                    } else if a_load_align >= 4 {
+                                        let w0 = b.ld_global_u32(ptr, zero_u, false);
+                                        let w1 = b.ld_global_u32(ptr, b.const_u32(4), false);
+                                        let [f0, f1] = unpack_bf16x2(w0);
+                                        let [f2, f3] = unpack_bf16x2(w1);
+                                        [f0, f1, f2, f3]
+                                    } else {
+                                        [
+                                            b.cvt_bf16_to_f32(b.ld_global_u16(ptr, zero_u)),
+                                            b.cvt_bf16_to_f32(b.ld_global_u16(ptr, b.const_u32(2))),
+                                            b.cvt_bf16_to_f32(b.ld_global_u16(ptr, b.const_u32(4))),
+                                            b.cvt_bf16_to_f32(b.ld_global_u16(ptr, b.const_u32(6))),
+                                        ]
+                                    }
+                                }
+                                DType::F32 => {
+                                    if a_load_align >= 16 {
+                                        let win = crate::Window16B::from_proven_alignment(
+                                            ptr,
+                                            zero_u,
+                                            a_load_align,
+                                            16,
+                                        )
+                                        .expect("a_load_align >= 16");
+                                        let [w0, w1, w2, w3] = b.ld_global_v4_u32(win, false);
+                                        [
+                                            b.bitcast_u32_to_f32(w0),
+                                            b.bitcast_u32_to_f32(w1),
+                                            b.bitcast_u32_to_f32(w2),
+                                            b.bitcast_u32_to_f32(w3),
+                                        ]
+                                    } else if a_load_align >= 8 {
+                                        let [w0, w1] = b.ld_global_v2_u32(ptr, zero_u, false);
+                                        let [w2, w3] =
+                                            b.ld_global_v2_u32(ptr, b.const_u32(8), false);
+                                        [
+                                            b.bitcast_u32_to_f32(w0),
+                                            b.bitcast_u32_to_f32(w1),
+                                            b.bitcast_u32_to_f32(w2),
+                                            b.bitcast_u32_to_f32(w3),
+                                        ]
+                                    } else {
+                                        [
+                                            b.ld_global_f32(ptr, zero_u),
+                                            b.ld_global_f32(ptr, b.const_u32(4)),
+                                            b.ld_global_f32(ptr, b.const_u32(8)),
+                                            b.ld_global_f32(ptr, b.const_u32(12)),
+                                        ]
+                                    }
+                                }
+                                _ => unreachable!(),
+                            };
+                            for i in 0..4 {
+                                b.assign_f32(v_cells[i], vals[i]);
+                            }
+                        } else {
+                            for i in 0..4u32 {
+                                let g_k = if i == 0 {
+                                    k_col_base
+                                } else {
+                                    b.add_u32(k_col_base, b.const_u32(i))
+                                };
+                                let in_k = b.cmp_u32(SimtCmp::Lt, g_k, global_k);
+                                let byte_off = b.const_u32(i * a_src_elem_bytes);
+                                b.if_else(
+                                    in_k,
+                                    |b| {
+                                        let lv = match a_dtype {
+                                            DType::F16 => {
+                                                b.cvt_f16_to_f32(b.ld_global_u16(ptr, byte_off))
+                                            }
+                                            DType::BF16 => {
+                                                b.cvt_bf16_to_f32(b.ld_global_u16(ptr, byte_off))
+                                            }
+                                            DType::F32 => b.ld_global_f32(ptr, byte_off),
+                                            _ => unreachable!(),
+                                        };
+                                        b.assign_f32(v_cells[i as usize], lv);
+                                        Ok(())
+                                    },
+                                    |_| Ok(()),
+                                )?;
+                            }
+                        }
+                        Ok(())
+                    },
+                    |_| Ok(()),
+                )?;
+
+                // Local NaN-safe amax + optional row_sum (unconditional across all warp lanes
+                // so `shfl_bfly_f32` is 100% warp-convergent even on partial tail tiles).
+                let mut local_amax_bits = zero_u;
+                let mut clean_vals = [zero_f; 4];
+                for i in 0..4 {
+                    let v = v_cells[i];
+                    let ax_bits = b.and_u32(b.bitcast_f32_to_u32(v), c_abs_mask);
+                    let is_nan = b.cmp_u32(SimtCmp::Gt, ax_bits, c_inf_bits);
+                    let safe_ax_bits = b.selp_u32(zero_u, ax_bits, is_nan);
+                    clean_vals[i] = b.selp_f32(zero_f, v, is_nan);
+                    local_amax_bits = if i == 0 {
+                        safe_ax_bits
+                    } else {
+                        b.max_u32(local_amax_bits, safe_ax_bits)
+                    };
+                }
+                let mut amax = b.bitcast_u32_to_f32(local_amax_bits);
+                let mut row_sum_opt = if has_min_bias {
+                    let s01 = b.add_f32(v_cells[0], v_cells[1]);
+                    let s23 = b.add_f32(v_cells[2], v_cells[3]);
+                    Some(b.add_f32(s01, s23))
+                } else {
+                    None
+                };
+
+                // Sub-warp butterfly reduction across `threads_per_row` lanes.
+                let mut shfl_off = 1u32;
+                while shfl_off < threads_per_row {
+                    let peer_amax = b.shfl_bfly_f32(amax, shfl_off);
+                    amax = b.max_f32(amax, peer_amax);
+                    if let Some(ref mut rs) = row_sum_opt {
+                        let peer_rs = b.shfl_bfly_f32(*rs, shfl_off);
+                        *rs = b.add_f32(*rs, peer_rs);
+                    }
+                    shfl_off <<= 1;
+                }
+
+                let amax_bits = b.bitcast_f32_to_u32(amax);
+                let has_nz = b.cmp_u32(SimtCmp::Gt, amax_bits, zero_u);
+                let is_tiny = b.cmp_u32(SimtCmp::Lt, amax_bits, c_tiny_thresh_bits);
+                let pre_scale = b.selp_f32(c_prescale_hi_f, c_one_f, is_tiny);
+                let eff_amax = b.mul_f32(amax, pre_scale);
+                let safe_amax = b.selp_f32(eff_amax, c_one_f, has_nz);
+                let inv_scale = b.selp_f32(b.div_f32(c_127_f, safe_amax), zero_f, has_nz);
+                let x_scale = b.mul_f32(amax, c_inv_127_f);
+
+                // In-register quantize & pack 4 clean F32 values -> 1 `i8x4` `u32` word.
+                let quant_byte = |clean_v: B::F32| -> B::U32 {
+                    let s = b.mul_f32(b.mul_f32(clean_v, pre_scale), inv_scale);
+                    let hi_clamped = if let Some(lt_hi) = b.cmp_f32_ieee(SimtCmp::Lt, s, c_127_f) {
+                        b.selp_f32(s, c_127_f, lt_hi)
+                    } else {
+                        b.mul_f32(
+                            b.max_f32(b.mul_f32(s, q_neg_one_f), c_neg127_f),
+                            q_neg_one_f,
+                        )
+                    };
+                    let clamped = b.max_f32(hi_clamped, c_neg127_f);
+                    let rounded =
+                        b.add_f32(b.add_f32(clamped, c_rint_magic_f), c_neg_rint_magic_f);
+                    b.and_u32(b.bitcast_s32_to_u32(b.cvt_f32_to_s32_rz(rounded)), c_ff)
+                };
+                let q0 = quant_byte(clean_vals[0]);
+                let q1 = quant_byte(clean_vals[1]);
+                let q2 = quant_byte(clean_vals[2]);
+                let q3 = quant_byte(clean_vals[3]);
+                let lo16 = b.or_u32(q0, b.shl_u32(q1, q_c8));
+                let hi16 = b.or_u32(b.shl_u32(q2, q_c16), b.shl_u32(q3, q_c24));
+                let packed = b.or_u32(lo16, hi16);
+
+                let emit_smem_stores = |b: &B| -> Result<(), String> {
+                    let row_smem =
+                        b.add_u32(dst_a, b.mul_u32(local_r, b.const_u32(a_row_stride_bytes)));
+                    let word_off = b.add_u32(row_smem, b.shl_u32(lane_in_row, q_c2));
+                    b.st_shared_u32(word_off, packed);
+                    // Zero-pad `[group_elems..eff_tile_k)` when `group_elems < eff_tile_k`
+                    // (e.g. `group_elems = 16` on `K = 32` MMA).
+                    let mut pad_w = num_active_a_words;
+                    while pad_w < num_a_words as u32 {
+                        let w_idx = b.add_u32(lane_in_row, b.const_u32(pad_w));
+                        let pad_off = b.add_u32(row_smem, b.shl_u32(w_idx, b.const_u32(2)));
+                        if pad_w + threads_per_row > num_a_words as u32 {
+                            let in_pad =
+                                b.cmp_u32(SimtCmp::Lt, w_idx, b.const_u32(num_a_words as u32));
+                            b.if_else(
+                                in_pad,
+                                |b| {
+                                    b.st_shared_u32(pad_off, zero_u);
+                                    Ok(())
+                                },
+                                |_| Ok(()),
+                            )?;
+                        } else {
+                            b.st_shared_u32(pad_off, zero_u);
+                        }
+                        pad_w += threads_per_row;
+                    }
+                    b.if_else(
+                        is_row_leader,
+                        |b| {
+                            let scale_off =
+                                b.add_u32(dst_a_scale, b.shl_u32(local_r, b.const_u32(2)));
+                            b.st_shared_f32(scale_off, x_scale);
+                            if let Some(rs) = row_sum_opt {
+                                let sum_off = b.add_u32(
+                                    dst_a_scale,
+                                    b.shl_u32(
+                                        b.add_u32(b.const_u32(eff_tile_m), local_r),
+                                        b.const_u32(2),
+                                    ),
+                                );
+                                b.st_shared_f32(sum_off, rs);
+                            }
+                            Ok(())
+                        },
+                        |_| Ok(()),
+                    )?;
+                    Ok(())
+                };
+                if let Some(in_tile) = in_tile_opt {
+                    b.if_else(in_tile, emit_smem_stores, |_| Ok(()))?;
+                } else {
+                    emit_smem_stores(b)?;
+                }
+                Ok(())
+            };
+            if eff_tile_m <= rows_per_iter {
+                emit_a_row_batch(b, None)?;
+            } else {
+                b.for_loop_u32(
+                    zero_u,
+                    b.const_u32(eff_tile_m),
+                    b.const_u32(rows_per_iter),
+                    None,
+                    |b, r_base| emit_a_row_batch(b, Some(r_base)),
+                )?;
+            }
+        } else {
+            let mut r_base = 0u32;
+            while r_base < eff_tile_m {
+                let local_r = if r_base == 0 {
+                    tid
+                } else {
+                    b.add_u32(tid, b.const_u32(r_base))
+                };
+                let emit_a_row = |b: &B| -> Result<(), String> {
+                    let global_r = b.add_u32(tile_m_origin, local_r);
+                    let in_r = b.cmp_u32(SimtCmp::Lt, global_r, global_m);
+                    let row_smem =
+                        b.add_u32(dst_a, b.mul_u32(local_r, b.const_u32(a_row_stride_bytes)));
+                    let scale_off = b.add_u32(dst_a_scale, b.shl_u32(local_r, b.const_u32(2)));
+                    let sum_off_opt = if has_min_bias {
+                        Some(b.add_u32(
+                            dst_a_scale,
+                            b.shl_u32(b.add_u32(b.const_u32(eff_tile_m), local_r), b.const_u32(2)),
+                        ))
+                    } else {
+                        None
+                    };
+                    let num_active_a_words = (group_elems / 4) as usize;
+
+                    b.if_else(
+                        in_r,
+                        |b| {
+                            let row_off = mul_simt64(b, SimtVal64::U32(global_r), a_row_stride_bytes64)?;
+                            let a_row_base = b.add_base_u64(a_base, row_off.into_u64(b));
+                            let elem_bytes_u = b.const_u32(a_src_elem_bytes);
+                            let load_a_elem = |b: &B, g_k: B::U32| -> Result<B::F32, String> {
+                                let load_at = |b: &B| -> B::F32 {
+                                    let col_off = b.mul_wide_u32(g_k, elem_bytes_u);
+                                    let ptr = b.add_base_u64(a_row_base, col_off);
+                                    match a_dtype {
+                                        DType::F16 => b.cvt_f16_to_f32(b.ld_global_u16(ptr, zero_u)),
+                                        DType::BF16 => b.cvt_bf16_to_f32(b.ld_global_u16(ptr, zero_u)),
+                                        DType::F32 => b.ld_global_f32(ptr, zero_u),
+                                        _ => unreachable!(),
+                                    }
+                                };
+                                if exact_k_group {
+                                    Ok(load_at(b))
+                                } else {
+                                    let in_k = b.cmp_u32(SimtCmp::Lt, g_k, global_k);
+                                    let v_cell = b.alloc_f32(zero_f);
+                                    b.if_else(
+                                        in_k,
+                                        |b| {
+                                            let lv = load_at(b);
+                                            b.assign_f32(v_cell, lv);
+                                            Ok(())
+                                        },
+                                        |_| Ok(()),
+                                    )?;
+                                    Ok(v_cell)
+                                }
+                            };
+
+                            let c_abs_mask = b.const_u32(0x7FFF_FFFF);
+                            let c_inf_bits = b.const_u32(0x7F80_0000);
+                            let c_ff = b.const_u32(0xFF);
+                            let c_one_f = b.const_f32(1.0);
+                            let c_neg_one_f = b.const_f32(-1.0);
+                            let c_127_f = b.const_f32(127.0);
+                            let c_neg127_f = b.const_f32(-127.0);
+                            let c_inv_127_f = b.const_f32(1.0 / 127.0);
+                            let c_tiny_thresh_bits = b.const_u32(1e-30f32.to_bits());
+                            let c_prescale_hi_f = b.const_f32(18_446_744_073_709_551_616.0);
+                            let c_rint_magic_f = b.const_f32(12_582_912.0);
+                            let c_neg_rint_magic_f = b.const_f32(-12_582_912.0);
+
+                            // Pass 1: NaN-safe amax (+ optional row_sum) over `0..group_elems`.
+                            let amax_bits_cell = b.alloc_u32(zero_u);
+                            let row_sum_cell = if has_min_bias {
+                                Some(b.alloc_f32(zero_f))
+                            } else {
+                                None
+                            };
+                            b.for_loop_u32(
+                                zero_u,
+                                b.const_u32(group_elems),
+                                b.const_u32(1),
+                                None,
+                                |b, k_i| {
+                                    let g_k = b.add_u32(k_off, k_i);
+                                    let v = load_a_elem(b, g_k)?;
+                                    if let Some(sc) = row_sum_cell {
+                                        b.assign_f32(sc, b.add_f32(sc, v));
+                                    }
+                                    let ax_bits = b.and_u32(b.bitcast_f32_to_u32(v), c_abs_mask);
+                                    let is_nan = b.cmp_u32(SimtCmp::Gt, ax_bits, c_inf_bits);
+                                    let safe_ax_bits = b.selp_u32(zero_u, ax_bits, is_nan);
+                                    b.assign_u32(
+                                        amax_bits_cell,
+                                        b.max_u32(amax_bits_cell, safe_ax_bits),
+                                    );
+                                    Ok(())
+                                },
+                            )?;
+
+                            let amax = b.bitcast_u32_to_f32(amax_bits_cell);
+                            let has_nz = b.cmp_u32(SimtCmp::Gt, amax_bits_cell, zero_u);
+                            let is_tiny = b.cmp_u32(SimtCmp::Lt, amax_bits_cell, c_tiny_thresh_bits);
+                            let pre_scale = b.selp_f32(c_prescale_hi_f, c_one_f, is_tiny);
+                            let eff_amax = b.mul_f32(amax, pre_scale);
+                            let safe_amax = b.selp_f32(eff_amax, c_one_f, has_nz);
+                            let inv_scale =
+                                b.selp_f32(b.div_f32(c_127_f, safe_amax), zero_f, has_nz);
+                            let x_scale = b.mul_f32(amax, c_inv_127_f);
+
+                            b.st_shared_f32(scale_off, x_scale);
+                            if let (Some(sum_off), Some(sc)) = (sum_off_opt, row_sum_cell) {
+                                b.st_shared_f32(sum_off, sc);
+                            }
+
+                            // Pass 2: quantize & pack 4 elements/word (L1-resident) directly to SMEM.
+                            b.for_loop_u32(
+                                zero_u,
+                                b.const_u32(num_active_a_words as u32),
+                                b.const_u32(1),
+                                None,
+                                |b, w| {
+                                    let packed_cell = b.alloc_u32(zero_u);
+                                    let w_base = b.shl_u32(w, b.const_u32(2));
+                                    b.for_loop_u32(
+                                        zero_u,
+                                        b.const_u32(4),
+                                        b.const_u32(1),
+                                        None,
+                                        |b, lane_i| {
+                                            let k_i = b.or_u32(w_base, lane_i);
+                                            let g_k = b.add_u32(k_off, k_i);
+                                            let v = load_a_elem(b, g_k)?;
+                                            let ax_bits =
+                                                b.and_u32(b.bitcast_f32_to_u32(v), c_abs_mask);
+                                            let is_nan = b.cmp_u32(SimtCmp::Gt, ax_bits, c_inf_bits);
+                                            let clean_v = b.selp_f32(zero_f, v, is_nan);
+                                            let s =
+                                                b.mul_f32(b.mul_f32(clean_v, pre_scale), inv_scale);
+                                            let hi_clamped = b.mul_f32(
+                                                b.max_f32(b.mul_f32(s, c_neg_one_f), c_neg127_f),
+                                                c_neg_one_f,
+                                            );
+                                            let clamped = b.max_f32(hi_clamped, c_neg127_f);
+                                            let rounded = b.add_f32(
+                                                b.add_f32(clamped, c_rint_magic_f),
+                                                c_neg_rint_magic_f,
+                                            );
+                                            let q_byte = b.and_u32(
+                                                b.bitcast_s32_to_u32(b.cvt_f32_to_s32_rz(rounded)),
+                                                c_ff,
+                                            );
+                                            let lane_shift = b.shl_u32(lane_i, b.const_u32(3));
+                                            let next_packed = b.or_u32(
+                                                packed_cell,
+                                                b.shl_u32(q_byte, lane_shift),
+                                            );
+                                            b.assign_u32(packed_cell, next_packed);
+                                            Ok(())
+                                        },
+                                    )?;
+                                    let smem_off = b.add_u32(row_smem, b.shl_u32(w, b.const_u32(2)));
+                                    b.st_shared_u32(smem_off, packed_cell);
+                                    Ok(())
+                                },
+                            )?;
+                            if num_active_a_words < num_a_words {
+                                b.for_loop_u32(
+                                    b.const_u32(num_active_a_words as u32),
+                                    b.const_u32(num_a_words as u32),
+                                    b.const_u32(1),
+                                    None,
+                                    |b, w| {
+                                        let smem_off =
+                                            b.add_u32(row_smem, b.shl_u32(w, b.const_u32(2)));
+                                        b.st_shared_u32(smem_off, zero_u);
+                                        Ok(())
+                                    },
+                                )?;
+                            }
+                            Ok(())
+                        },
+                        |b| {
+                            b.st_shared_f32(scale_off, zero_f);
+                            if let Some(sum_off) = sum_off_opt {
+                                b.st_shared_f32(sum_off, zero_f);
+                            }
+                            b.for_loop_u32(
+                                zero_u,
+                                b.const_u32(num_a_words as u32),
+                                b.const_u32(1),
+                                None,
+                                |b, w| {
+                                    let smem_off = b.add_u32(row_smem, b.shl_u32(w, b.const_u32(2)));
+                                    b.st_shared_u32(smem_off, zero_u);
+                                    Ok(())
+                                },
+                            )
+                        },
+                    )?;
+                    Ok(())
+                };
+                if r_base + block_threads > eff_tile_m {
+                    let active = b.cmp_u32(SimtCmp::Lt, local_r, b.const_u32(eff_tile_m));
+                    b.if_else(active, emit_a_row, |_| Ok(()))?;
+                } else {
+                    emit_a_row(b)?;
+                }
+                r_base += block_threads;
+            }
+        }
+
+        // 2. Cooperatively decode quantized B[eff_tile_n, group_elems] -> exact i8 + eff_scale_b (+ bias_b).
+        decode_quantized_tile_to_smem_s8(
+            b,
+            stage.b_tensor,
+            b_format,
+            n_ext,
+            k_ext,
+            env,
+            dst_b,
+            dst_b_scale,
+            tile_n_origin,
+            k_off,
+            eff_tile_n,
+            eff_tile_k,
+            group_elems,
+            code_multiplier,
+            has_min_bias,
+            global_n,
+            global_k,
+            b_row_stride_bytes,
+            block_threads,
+            tid,
+        )
+    };
+
+    let mma_elems = mma_m * mma_n;
+
+    let mut emit_mma_and_fold = |b: &B,
+                                 src_a: B::U32,
+                                 src_b: B::U32,
+                                 src_a_scale: B::U32,
+                                 src_b_scale: B::U32|
+     -> Result<(), String> {
+        for mp in 0..m_passes {
+            let ms = warp_m_slice(b, mp);
+            let in_m_slice = if (mp + 1) * warps_m <= m_slices {
+                None
+            } else {
+                Some(b.cmp_u32(SimtCmp::Lt, ms, b.const_u32(m_slices)))
+            };
+            let warp_m_off = b.mul_u32(ms, b.const_u32(mma_m));
+            let a_row_base = b.add_u32(
+                src_a,
+                b.mul_u32(warp_m_off, b.const_u32(a_row_stride_bytes)),
+            );
+            for np in 0..n_passes {
+                let ns = warp_n_slice(b, np);
+                let in_n_slice = if (np + 1) * warps_n <= n_slices {
+                    None
+                } else {
+                    Some(b.cmp_u32(SimtCmp::Lt, ns, b.const_u32(n_slices)))
+                };
+                let owns_frag = match (in_m_slice, in_n_slice) {
+                    (Some(pm), Some(pn)) => Some(b.and_pred(pm, pn)),
+                    (Some(pm), None) => Some(pm),
+                    (None, Some(pn)) => Some(pn),
+                    (None, None) => None,
+                };
+                let frag_idx = (mp * n_passes + np) as usize;
+                let warp_n_off = b.mul_u32(ns, b.const_u32(mma_n));
+                let b_row_base = b.add_u32(
+                    src_b,
+                    b.mul_u32(warp_n_off, b.const_u32(b_row_stride_bytes)),
+                );
+
+                if s32_fold_in_registers {
+                    let f32_acc = &mut reg_f32_accs[frag_idx];
+                    let mut emit_reg_work = |b: &B| -> Result<(), String> {
+                        let mut s32_acc = b.mma_zero(spec)?;
+                        for ks in 0..k_substeps {
+                            let k_byte_off = ks * mma_k;
+                            let a_off = if k_byte_off == 0 {
+                                a_row_base
+                            } else {
+                                b.add_u32(a_row_base, b.const_u32(k_byte_off))
+                            };
+                            let b_off = if k_byte_off == 0 {
+                                b_row_base
+                            } else {
+                                b.add_u32(b_row_base, b.const_u32(k_byte_off))
+                            };
+                            let a_op = MmaOperand::SmemTile {
+                                offset: a_off,
+                                row_stride_bytes: a_row_stride_bytes,
+                                transpose: false,
+                                elem_dtype: MmaElem::S8,
+                            };
+                            let b_op = MmaOperand::SmemTile {
+                                offset: b_off,
+                                row_stride_bytes: b_row_stride_bytes,
+                                transpose: true,
+                                elem_dtype: MmaElem::S8,
+                            };
+                            s32_acc = b.mma_step(spec, &a_op, &b_op, s32_acc, None)?;
+                        }
+                        let sa_warp_off = b.add_u32(
+                            src_a_scale,
+                            b.shl_u32(warp_m_off, b.const_u32(2)),
+                        );
+                        let sb_warp_off = b.add_u32(
+                            src_b_scale,
+                            b.shl_u32(warp_n_off, b.const_u32(2)),
+                        );
+                        let min_bias = if has_min_bias {
+                            let sum_a_off = b.add_u32(
+                                src_a_scale,
+                                b.shl_u32(
+                                    b.add_u32(b.const_u32(eff_tile_m), warp_m_off),
+                                    b.const_u32(2),
+                                ),
+                            );
+                            let bias_b_off = b.add_u32(
+                                src_b_scale,
+                                b.shl_u32(
+                                    b.add_u32(b.const_u32(eff_tile_n), warp_n_off),
+                                    b.const_u32(2),
+                                ),
+                            );
+                            Some((sum_a_off, bias_b_off))
+                        } else {
+                            None
+                        };
+                        b.mma_fold_s32_to_f32(
+                            spec,
+                            f32_spec,
+                            &mut s32_acc,
+                            f32_acc,
+                            crate::MmaFoldScales::PerRowColShared {
+                                scale_a_smem_off: sa_warp_off,
+                                scale_b_smem_off: sb_warp_off,
+                                min_bias,
+                            },
+                        )?;
+                        Ok(())
+                    };
+                    if let Some(pred) = owns_frag {
+                        b.if_else(pred, |b| emit_reg_work(b), |_| Ok(()))?;
+                    } else {
+                        emit_reg_work(b)?;
+                    }
+                } else {
+                    let warp_s32_stage = warp_s32_stage_opt.unwrap();
+                    let smem_f32_acc = smem_f32_opt.unwrap();
+                    let emit_smem_work = |b: &B| -> Result<(), String> {
+                        let mut s32_acc = b.mma_zero(spec)?;
+                        for ks in 0..k_substeps {
+                            let k_byte_off = ks * mma_k;
+                            let a_off = if k_byte_off == 0 {
+                                a_row_base
+                            } else {
+                                b.add_u32(a_row_base, b.const_u32(k_byte_off))
+                            };
+                            let b_off = if k_byte_off == 0 {
+                                b_row_base
+                            } else {
+                                b.add_u32(b_row_base, b.const_u32(k_byte_off))
+                            };
+                            let a_op = MmaOperand::SmemTile {
+                                offset: a_off,
+                                row_stride_bytes: a_row_stride_bytes,
+                                transpose: false,
+                                elem_dtype: MmaElem::S8,
+                            };
+                            let b_op = MmaOperand::SmemTile {
+                                offset: b_off,
+                                row_stride_bytes: b_row_stride_bytes,
+                                transpose: true,
+                                elem_dtype: MmaElem::S8,
+                            };
+                            s32_acc = b.mma_step(spec, &a_op, &b_op, s32_acc, None)?;
+                        }
+                        b.mma_store_shared(spec, &s32_acc, warp_s32_stage, s32_stride_bytes)?;
+                        b.subgroup_barrier();
+
+                        let mut e_base = 0u32;
+                        while e_base < mma_elems {
+                            let e_idx = if e_base == 0 {
+                                lane
+                            } else {
+                                b.add_u32(lane, b.const_u32(e_base))
+                            };
+                            let emit_fold = |b: &B| -> Result<(), String> {
+                                let lr = b.shr_u32(e_idx, b.const_u32(mma_n.trailing_zeros()));
+                                let lc = b.and_u32(e_idx, b.const_u32(mma_n - 1));
+                                let tr = b.add_u32(warp_m_off, lr);
+                                let tc = b.add_u32(warp_n_off, lc);
+                                let raw_s32 = b.ld_shared_u32(b.add_u32(
+                                    warp_s32_stage,
+                                    b.shl_u32(e_idx, b.const_u32(2)),
+                                ));
+                                let dot_f32 = decode_signed_i23_u32_to_f32(b, raw_s32);
+                                let sx = b.ld_shared_f32(b.add_u32(
+                                    src_a_scale,
+                                    b.shl_u32(tr, b.const_u32(2)),
+                                ));
+                                let eff_sb = b.ld_shared_f32(b.add_u32(
+                                    src_b_scale,
+                                    b.shl_u32(tc, b.const_u32(2)),
+                                ));
+                                let acc_idx = b.add_u32(b.mul_u32(tr, b.const_u32(eff_tile_n)), tc);
+                                let acc_off =
+                                    b.add_u32(smem_f32_acc, b.shl_u32(acc_idx, b.const_u32(2)));
+                                let old = b.ld_shared_f32(acc_off);
+                                let mut updated = b.fma_f32(dot_f32, b.mul_f32(sx, eff_sb), old);
+                                if has_min_bias {
+                                    let sa = b.ld_shared_f32(b.add_u32(
+                                        src_a_scale,
+                                        b.shl_u32(
+                                            b.add_u32(b.const_u32(eff_tile_m), tr),
+                                            b.const_u32(2),
+                                        ),
+                                    ));
+                                    let mb = b.ld_shared_f32(b.add_u32(
+                                        src_b_scale,
+                                        b.shl_u32(
+                                            b.add_u32(b.const_u32(eff_tile_n), tc),
+                                            b.const_u32(2),
+                                        ),
+                                    ));
+                                    updated = b.fma_f32(mb, sa, updated);
+                                }
+                                b.st_shared_f32(acc_off, updated);
+                                Ok(())
+                            };
+                            if e_base + sg.size() > mma_elems {
+                                let active = b.cmp_u32(SimtCmp::Lt, e_idx, b.const_u32(mma_elems));
+                                b.if_else(active, emit_fold, |_| Ok(()))?;
+                            } else {
+                                emit_fold(b)?;
+                            }
+                            e_base += sg.size();
+                        }
+                        b.subgroup_barrier();
+                        Ok(())
+                    };
+                    if let Some(pred) = owns_frag {
+                        b.if_else(pred, emit_smem_work, |_| Ok(()))?;
+                    } else {
+                        emit_smem_work(b)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    };
+
+    let k_tiles = ceil_div_const_u32(b, k_ext, group_elems);
+    let step_u = b.const_u32(group_elems);
+    if double_buf {
+        let smem_a_1 = b.add_u32(smem_a_0, b.const_u32(layout.a_code_stage_bytes));
+        let smem_b_1 = b.add_u32(smem_b_0, b.const_u32(layout.b_code_stage_bytes));
+        let smem_a_scale_1 = b.add_u32(smem_a_scale_0, b.const_u32(layout.a_scale_stage_bytes));
+        let smem_b_scale_1 = b.add_u32(smem_b_scale_0, b.const_u32(layout.b_scale_stage_bytes));
+        let has_tiles = b.cmp_u32(SimtCmp::Gt, k_tiles, zero_u);
+        b.if_else(
+            has_tiles,
+            |b| {
+                emit_stage_group(b, smem_a_0, smem_b_0, smem_a_scale_0, smem_b_scale_0, zero_u)?;
+                b.barrier_shared();
+
+                b.for_loop_u32(zero_u, k_tiles, b.const_u32(1), None, |b, tile_idx| {
+                    let is_odd = b.cmp_u32(
+                        SimtCmp::Ne,
+                        b.and_u32(tile_idx, b.const_u32(1)),
+                        zero_u,
+                    );
+                    let read_a = b.selp_u32(smem_a_1, smem_a_0, is_odd);
+                    let read_b = b.selp_u32(smem_b_1, smem_b_0, is_odd);
+                    let read_as = b.selp_u32(smem_a_scale_1, smem_a_scale_0, is_odd);
+                    let read_bs = b.selp_u32(smem_b_scale_1, smem_b_scale_0, is_odd);
+                    let write_a = b.selp_u32(smem_a_0, smem_a_1, is_odd);
+                    let write_b = b.selp_u32(smem_b_0, smem_b_1, is_odd);
+                    let write_as = b.selp_u32(smem_a_scale_0, smem_a_scale_1, is_odd);
+                    let write_bs = b.selp_u32(smem_b_scale_0, smem_b_scale_1, is_odd);
+
+                    let next_idx = b.add_u32(tile_idx, b.const_u32(1));
+                    let has_next = b.cmp_u32(SimtCmp::Lt, next_idx, k_tiles);
+                    b.if_else(
+                        has_next,
+                        |b| {
+                            let next_k_off = b.mul_u32(next_idx, step_u);
+                            emit_stage_group(b, write_a, write_b, write_as, write_bs, next_k_off)
+                        },
+                        |_| Ok(()),
+                    )?;
+
+                    emit_mma_and_fold(b, read_a, read_b, read_as, read_bs)?;
+                    b.barrier_shared();
+                    Ok(())
+                })
+            },
+            |_| Ok(()),
+        )?;
+    } else {
+        b.for_loop_u32(zero_u, k_tiles, b.const_u32(1), None, |b, tile_idx| {
+            let k_off = b.mul_u32(tile_idx, step_u);
+            emit_stage_group(b, smem_a_0, smem_b_0, smem_a_scale_0, smem_b_scale_0, k_off)?;
+            b.barrier_shared();
+            emit_mma_and_fold(b, smem_a_0, smem_b_0, smem_a_scale_0, smem_b_scale_0)?;
+            b.barrier_shared();
+            Ok(())
+        })?;
+    }
+
+    // Epilogue: either direct register-resident `mma_store_global_masked` / `emit_mma_store_shared_epilogue`
+    // (CUDA PTX `s32_fold_in_registers == true`) or cooperative store from `smem_f32_acc`.
+    if s32_fold_in_registers {
+        let ownership = pipeline.fragment_ownership();
+        for out in &node.outputs {
+            match out.residency {
+                ValueResidency::Shared { smem_offset, .. } => {
+                    if let Some(epilogue_off) = layout.epilogue_stage_offset {
+                        env.get_or_alloc_shared(smem_offset, || smem_slice(epilogue_off));
+                    }
+                    emit_mma_store_shared_epilogue(
+                        b,
+                        env,
+                        f32_spec,
+                        ownership,
+                        eff_tile_m,
+                        eff_tile_n,
+                        smem_offset,
+                        &reg_f32_accs,
+                        &warp_m_slice,
+                        &warp_n_slice,
+                        true,
+                    )?;
+                }
+                ValueResidency::Global(tid_out) => {
+                    if let Some(absorbed) = detect_mma_absorbed_epilogue(node, out.val, env) {
+                        let ep_off = layout.epilogue_stage_offset.unwrap_or(0);
+                        emit_mma_absorbed_epilogue_store(
+                            b,
+                            env,
+                            f32_spec,
+                            ownership,
+                            eff_tile_m,
+                            eff_tile_n,
+                            ep_off,
+                            &reg_f32_accs,
+                            &warp_m_slice,
+                            &warp_n_slice,
+                            tile_m_origin,
+                            tile_n_origin,
+                            global_m,
+                            global_n,
+                            n_ext,
+                            tid_out,
+                            absorbed,
+                            block_threads,
+                        )?;
+                        continue;
+                    }
+                    let out_dtype = env
+                        .ctx
+                        .abi
+                        .tensor_dtypes
+                        .get(&tid_out)
+                        .copied()
+                        .unwrap_or(DType::F32);
+                    let out_base = env.buf_base(b, tid_out)?;
+                    let out_elem_bytes = env.ctx.elem_bytes(tid_out)?;
+                    let elem_bytes_u = b.const_u32(out_elem_bytes);
+                    let (global_row_stride_bytes64, _, _) = resolve_rank2_row_stride_bytes64(
+                        b,
+                        tid_out,
+                        n_ext,
+                        out_elem_bytes,
+                        false,
+                        env,
+                        "emit_quantized_int8_group_fold_pipeline",
+                    )?;
+                    if out_dtype == DType::F32 {
+                        let global_row_stride_bytes = global_row_stride_bytes64.into_u64(b);
+                        for mp in 0..m_passes {
+                            let ms = warp_m_slice(b, mp);
+                            let warp_m_origin =
+                                b.add_u32(tile_m_origin, b.mul_u32(ms, b.const_u32(mma_m)));
+                            let in_m = b.cmp_u32(SimtCmp::Lt, warp_m_origin, global_m);
+                            let rem_m = b.sub_u32(global_m, warp_m_origin);
+                            let warp_valid_m = b.selp_u32(rem_m, zero_u, in_m);
+                            let safe_m = b.selp_u32(warp_m_origin, zero_u, in_m);
+                            let row_byte_delta =
+                                mul_simt64(b, SimtVal64::U32(safe_m), global_row_stride_bytes64)?;
+                            let c_row_base = b.add_base_u64(out_base, row_byte_delta.into_u64(b));
+                            for np in 0..n_passes {
+                                let ns = warp_n_slice(b, np);
+                                let warp_n_origin =
+                                    b.add_u32(tile_n_origin, b.mul_u32(ns, b.const_u32(mma_n)));
+                                let in_n = b.cmp_u32(SimtCmp::Lt, warp_n_origin, global_n);
+                                let rem_n = b.sub_u32(global_n, warp_n_origin);
+                                let warp_valid_n = b.selp_u32(rem_n, zero_u, in_n);
+                                let idx = (mp * n_passes + np) as usize;
+                                let emit_store = |b: &B| -> Result<(), String> {
+                                    let c_warp_base = b.add_base_u64(
+                                        c_row_base,
+                                        b.mul_wide_u32(warp_n_origin, elem_bytes_u),
+                                    );
+                                    b.mma_store_global_masked(
+                                        f32_spec,
+                                        &reg_f32_accs[idx],
+                                        c_warp_base,
+                                        zero_u,
+                                        global_row_stride_bytes,
+                                        warp_valid_m,
+                                        warp_valid_n,
+                                    )
+                                };
+                                let in_mn = b.and_pred(in_m, in_n);
+                                let guard = match (
+                                    if (mp + 1) * warps_m <= m_slices {
+                                        None
+                                    } else {
+                                        Some(b.cmp_u32(SimtCmp::Lt, ms, b.const_u32(m_slices)))
+                                    },
+                                    if (np + 1) * warps_n <= n_slices {
+                                        None
+                                    } else {
+                                        Some(b.cmp_u32(SimtCmp::Lt, ns, b.const_u32(n_slices)))
+                                    },
+                                ) {
+                                    (Some(pm), Some(pn)) => b.and_pred(in_mn, b.and_pred(pm, pn)),
+                                    (Some(pm), None) => b.and_pred(in_mn, pm),
+                                    (None, Some(pn)) => b.and_pred(in_mn, pn),
+                                    (None, None) => in_mn,
+                                };
+                                b.if_else(guard, emit_store, |_| Ok(()))?;
+                            }
+                        }
+                    } else if matches!(out_dtype, DType::F16 | DType::BF16) {
+                        // Reuse the now-dead K-loop `smem_arena` to convert F32 fragments
+                        // to F16/BF16 with zero extra SMEM allocation.
+                        if layout.total_bytes < per_warp_s32_bytes {
+                            return Err(format!(
+                                "emit_quantized_int8_group_fold_pipeline {out_dtype:?} global store requires smem_arena >= {per_warp_s32_bytes} B, got {} B",
+                                layout.total_bytes
+                            ));
+                        }
+                        let parallel_warps =
+                            active_s32_warps.saturating_mul(per_warp_s32_bytes) <= layout.total_bytes;
+                        let warp_stage_base = if parallel_warps && active_s32_warps > 1 {
+                            let active_slot = if active_wm == 1 {
+                                warp_n
+                            } else if active_wn == 1 {
+                                warp_m
+                            } else {
+                                b.add_u32(b.mul_u32(warp_m, b.const_u32(active_wn)), warp_n)
+                            };
+                            b.add_u32(
+                                smem_arena,
+                                b.mul_u32(active_slot, b.const_u32(per_warp_s32_bytes)),
+                            )
+                        } else {
+                            smem_arena
+                        };
+                        let total_warps = (block_threads / sg.size()).max(1);
+                        let emit_frag_convert = |b: &B,
+                                                 frag: &B::MmaAcc,
+                                                 stage_ptr: B::U32,
+                                                 warp_m_origin: B::U32,
+                                                 warp_n_origin: B::U32|
+                         -> Result<(), String> {
+                            b.mma_store_shared(f32_spec, frag, stage_ptr, s32_stride_bytes)?;
+                            b.subgroup_barrier();
+                            let mut e_base = 0u32;
+                            while e_base < mma_elems {
+                                let e_idx = if e_base == 0 {
+                                    lane
+                                } else {
+                                    b.add_u32(lane, b.const_u32(e_base))
+                                };
+                                let emit_elem = |b: &B| -> Result<(), String> {
+                                    let lr = b.shr_u32(e_idx, b.const_u32(mma_n.trailing_zeros()));
+                                    let lc = b.and_u32(e_idx, b.const_u32(mma_n - 1));
+                                    let gr = b.add_u32(warp_m_origin, lr);
+                                    let gc = b.add_u32(warp_n_origin, lc);
+                                    let in_b = b.and_pred(
+                                        b.cmp_u32(SimtCmp::Lt, gr, global_m),
+                                        b.cmp_u32(SimtCmp::Lt, gc, global_n),
+                                    );
+                                    b.if_else(
+                                        in_b,
+                                        |b| {
+                                            let val = b.ld_shared_f32(b.add_u32(
+                                                stage_ptr,
+                                                b.shl_u32(e_idx, b.const_u32(2)),
+                                            ));
+                                            let row_off = mul_simt64(
+                                                b,
+                                                SimtVal64::U32(gr),
+                                                global_row_stride_bytes64,
+                                            )?;
+                                            let col_off = b.mul_wide_u32(gc, elem_bytes_u);
+                                            let dst_ptr = b.add_base_u64(
+                                                b.add_base_u64(out_base, row_off.into_u64(b)),
+                                                col_off,
+                                            );
+                                            let packed = match out_dtype {
+                                                DType::F16 => b.cvt_f32_to_f16(val),
+                                                DType::BF16 => b.cvt_f32_to_bf16(val),
+                                                _ => unreachable!(),
+                                            };
+                                            b.st_global_u16(dst_ptr, zero_u, packed);
+                                            Ok(())
+                                        },
+                                        |_| Ok(()),
+                                    )
+                                };
+                                if e_base + sg.size() > mma_elems {
+                                    let active = b.cmp_u32(SimtCmp::Lt, e_idx, b.const_u32(mma_elems));
+                                    b.if_else(active, emit_elem, |_| Ok(()))?;
+                                } else {
+                                    emit_elem(b)?;
+                                }
+                                e_base += sg.size();
+                            }
+                            b.subgroup_barrier();
+                            Ok(())
+                        };
+                        b.barrier_shared();
+                        for mp in 0..m_passes {
+                            let ms = warp_m_slice(b, mp);
+                            let warp_m_origin =
+                                b.add_u32(tile_m_origin, b.mul_u32(ms, b.const_u32(mma_m)));
+                            let in_m = b.cmp_u32(SimtCmp::Lt, warp_m_origin, global_m);
+                            for np in 0..n_passes {
+                                let ns = warp_n_slice(b, np);
+                                let warp_n_origin =
+                                    b.add_u32(tile_n_origin, b.mul_u32(ns, b.const_u32(mma_n)));
+                                let in_n = b.cmp_u32(SimtCmp::Lt, warp_n_origin, global_n);
+                                let idx = (mp * n_passes + np) as usize;
+                                let in_mn = b.and_pred(in_m, in_n);
+                                let guard = match (
+                                    if (mp + 1) * warps_m <= m_slices {
+                                        None
+                                    } else {
+                                        Some(b.cmp_u32(SimtCmp::Lt, ms, b.const_u32(m_slices)))
+                                    },
+                                    if (np + 1) * warps_n <= n_slices {
+                                        None
+                                    } else {
+                                        Some(b.cmp_u32(SimtCmp::Lt, ns, b.const_u32(n_slices)))
+                                    },
+                                ) {
+                                    (Some(pm), Some(pn)) => b.and_pred(in_mn, b.and_pred(pm, pn)),
+                                    (Some(pm), None) => b.and_pred(in_mn, pm),
+                                    (None, Some(pn)) => b.and_pred(in_mn, pn),
+                                    (None, None) => in_mn,
+                                };
+                                if parallel_warps {
+                                    b.if_else(
+                                        guard,
+                                        |b| {
+                                            emit_frag_convert(
+                                                b,
+                                                &reg_f32_accs[idx],
+                                                warp_stage_base,
+                                                warp_m_origin,
+                                                warp_n_origin,
+                                            )
+                                        },
+                                        |_| Ok(()),
+                                    )?;
+                                } else {
+                                    for w_turn in 0..total_warps {
+                                        let is_turn = b.and_pred(
+                                            guard,
+                                            b.cmp_u32(SimtCmp::Eq, warp_id, b.const_u32(w_turn)),
+                                        );
+                                        b.if_else(
+                                            is_turn,
+                                            |b| {
+                                                emit_frag_convert(
+                                                    b,
+                                                    &reg_f32_accs[idx],
+                                                    smem_arena,
+                                                    warp_m_origin,
+                                                    warp_n_origin,
+                                                )
+                                            },
+                                            |_| Ok(()),
+                                        )?;
+                                        b.barrier_shared();
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        return Err(format!(
+                            "emit_quantized_int8_group_fold_pipeline register-fold global store unsupported output dtype {out_dtype:?}"
+                        ));
+                    }
+                }
+                ValueResidency::Register => {}
+            }
+        }
+        return Ok(());
+    }
+
+    let smem_f32_acc = smem_f32_opt.unwrap();
+    for out in &node.outputs {
+        match out.residency {
+            ValueResidency::Shared { smem_offset, .. } => {
+                let existing = env.state.borrow().shared_bases.get(&smem_offset).copied();
+                match existing {
+                    None => {
+                        env.state
+                            .borrow_mut()
+                            .shared_bases
+                            .insert(smem_offset, smem_f32_acc);
+                    }
+                    Some(out_smem) => {
+                        let mut e_base = 0u32;
+                        while e_base < acc_elems {
+                            let idx = if e_base == 0 {
+                                tid
+                            } else {
+                                b.add_u32(tid, b.const_u32(e_base))
+                            };
+                            let emit_copy = |b: &B| -> Result<(), String> {
+                                let byte_off = b.shl_u32(idx, b.const_u32(2));
+                                let v = b.ld_shared_f32(b.add_u32(smem_f32_acc, byte_off));
+                                b.st_shared_f32(b.add_u32(out_smem, byte_off), v);
+                                Ok(())
+                            };
+                            if e_base + block_threads > acc_elems {
+                                let active = b.cmp_u32(SimtCmp::Lt, idx, b.const_u32(acc_elems));
+                                b.if_else(active, emit_copy, |_| Ok(()))?;
+                            } else {
+                                emit_copy(b)?;
+                            }
+                            e_base += block_threads;
+                        }
+                        b.barrier_shared();
+                    }
+                }
+            }
+            ValueResidency::Global(tid_out) => {
+                let out_base = env.buf_base(b, tid_out)?;
+                let out_dtype = env.ctx.abi.tensor_dtypes.get(&tid_out).copied().unwrap_or(DType::F32);
+                let out_elem_bytes = env.ctx.elem_bytes(tid_out)?;
+                let (global_row_stride_bytes64, _, _) = resolve_rank2_row_stride_bytes64(
+                    b,
+                    tid_out,
+                    n_ext,
+                    out_elem_bytes,
+                    false,
+                    env,
+                    "emit_quantized_int8_group_fold_pipeline",
+                )?;
+                let mut e_base = 0u32;
+                while e_base < acc_elems {
+                    let idx = if e_base == 0 {
+                        tid
+                    } else {
+                        b.add_u32(tid, b.const_u32(e_base))
+                    };
+                    let emit_st = |b: &B| -> Result<(), String> {
+                        let lr = if eff_tile_n.is_power_of_two() {
+                            b.shr_u32(idx, b.const_u32(eff_tile_n.trailing_zeros()))
+                        } else {
+                            b.cvt_u64_to_u32(b.div_u64(
+                                b.cvt_u32_to_u64(idx),
+                                b.const_u64(u64::from(eff_tile_n)),
+                            ))
+                        };
+                        let lc = if eff_tile_n.is_power_of_two() {
+                            b.and_u32(idx, b.const_u32(eff_tile_n - 1))
+                        } else {
+                            b.rem_u32(idx, b.const_u32(eff_tile_n))
+                        };
+                        let gr = b.add_u32(tile_m_origin, lr);
+                        let gc = b.add_u32(tile_n_origin, lc);
+                        let in_b = b.and_pred(
+                            b.cmp_u32(SimtCmp::Lt, gr, global_m),
+                            b.cmp_u32(SimtCmp::Lt, gc, global_n),
+                        );
+                        b.if_else(
+                            in_b,
+                            |b| {
+                                let val = b.ld_shared_f32(b.add_u32(
+                                    smem_f32_acc,
+                                    b.shl_u32(idx, b.const_u32(2)),
+                                ));
+                                let row_off = mul_simt64(
+                                    b,
+                                    SimtVal64::U32(gr),
+                                    global_row_stride_bytes64,
+                                )?;
+                                let col_off = b.mul_wide_u32(gc, b.const_u32(out_elem_bytes));
+                                let dst_ptr = b.add_base_u64(
+                                    b.add_base_u64(out_base, row_off.into_u64(b)),
+                                    col_off,
+                                );
+                                match out_dtype {
+                                    DType::F32 => b.st_global_f32(dst_ptr, zero_u, val),
+                                    DType::F16 => {
+                                        let h = b.cvt_f32_to_f16(val);
+                                        b.st_global_u16(dst_ptr, zero_u, h);
+                                    }
+                                    DType::BF16 => {
+                                        let bf = b.cvt_f32_to_bf16(val);
+                                        b.st_global_u16(dst_ptr, zero_u, bf);
+                                    }
+                                    other => {
+                                        return Err(format!(
+                                            "emit_quantized_int8_group_fold_pipeline unsupported output dtype {other:?}"
+                                        ))
+                                    }
+                                }
+                                Ok(())
+                            },
+                            |_| Ok(()),
+                        )
+                    };
+                    if e_base + block_threads > acc_elems {
+                        let active = b.cmp_u32(SimtCmp::Lt, idx, b.const_u32(acc_elems));
+                        b.if_else(active, emit_st, |_| Ok(()))?;
+                    } else {
+                        emit_st(b)?;
+                    }
+                    e_base += block_threads;
+                }
+            }
+            ValueResidency::Register => {}
+        }
+    }
+    Ok(())
+}
+
+/// Zero-SMEM / Zero-TG-SRAM tiled MMA lowering for `TileAsyncLoadKind::DirectDeviceTensor`.
+///
+/// Allocates 0 bytes of shared memory and emits 0 CTA barriers inside the K-loop:
+/// - Hoists 64-bit per-warp row base pointers `(a_row_base, b_col_base)` and
+///   remaining valid extents `(rem_m, rem_n)` outside the K-loop.
+/// - Streams `MmaOperand::DeviceTensorTile` directly into `b.mma_step`
+///   (Metal 4.0 NAX `metal::tensor<device const T, dextents<int32_t, 2>>` or
+///   Vulkan BDA `OpCooperativeMatrixLoadKHR`).
+/// - Hardware-clamps partial odd tails (`M % tile_m != 0`, `N % tile_n != 0`)
+///   and guards out-of-bounds warp slices so sentinels are never touched.
+pub(super) fn emit_direct_device_tensor_pipeline<B: SimtBuilder>(
+    b: &B,
+    node: &ScheduledNode,
+    stage: &DoubleBufferedTileStage,
+    pipeline: &TilePipelineSpec,
+    env: &LowerEnv<'_, B>,
+) -> Result<(), String> {
+    let spec = pipeline.mma;
+    let mma_m = spec.m.max(1);
+    let mma_n = spec.n.max(1);
+    let mma_k = spec.k.max(1);
+    let (eff_tile_m, eff_tile_n, eff_tile_k) = verified_pipeline_tiles(
+        stage,
+        Some(pipeline),
+        spec,
+        "emit_direct_device_tensor_pipeline",
+    )?;
+    let k_substeps = pipeline.k_substeps.max(1);
+    let m_slices = eff_tile_m.div_ceil(mma_m);
+    let n_slices = eff_tile_n.div_ceil(mma_n);
+
+    let a_elem_bytes = match spec.a {
+        MmaElem::F16 | MmaElem::BF16 => 2u32,
+        MmaElem::S8 | MmaElem::MxFp8 => 1u32,
+        _ => 4u32,
+    };
+    let b_elem_bytes = match spec.b {
+        MmaElem::F16 | MmaElem::BF16 => 2u32,
+        MmaElem::S8 | MmaElem::MxFp8 => 1u32,
+        _ => 4u32,
+    };
+    let a_access_mode = match pipeline.a_load {
+        TileAsyncLoadKind::DirectDeviceTensor { access_mode } => access_mode,
+        _ => seismic_schedule::AccessMode::Default,
+    };
+    let b_access_mode = match pipeline.b_load {
+        TileAsyncLoadKind::DirectDeviceTensor { access_mode } => access_mode,
+        _ => seismic_schedule::AccessMode::Default,
+    };
+
+    let a_is_reshaped_rank3 = env
+        .ctx
+        .abi
+        .tensor_extents
+        .get(&stage.a_tensor)
+        .is_some_and(|e| e.len() == 3)
+        && env
+            .ctx
+            .abi
+            .tensor_extents
+            .get(&stage.b_tensor)
+            .is_some_and(|e| e.len() == 2);
+    let (m_ext, n_ext, k_ext) =
+        resolve_mma_extents(b, node, stage.a_tensor, stage.b_tensor, env)?;
+    let a_stride = resolve_rank2_row_stride(
+        b,
+        stage.a_tensor,
+        k_ext,
+        a_elem_bytes,
+        a_is_reshaped_rank3,
+        env,
+        "emit_direct_device_tensor_pipeline",
+    )?;
+    let b_stride = resolve_rank2_row_stride(
+        b,
+        stage.b_tensor,
+        k_ext,
+        b_elem_bytes,
+        false,
+        env,
+        "emit_direct_device_tensor_pipeline",
+    )?;
+    let global_m = m_ext.runtime;
+    let global_n = n_ext.runtime;
+    let global_k = k_ext.runtime;
+    let exact_m = m_ext.static_val.is_some_and(|v| v % eff_tile_m == 0);
+    let exact_n = n_ext.static_val.is_some_and(|v| v % eff_tile_n == 0);
+    let exact_k = k_ext.static_val.is_some_and(|v| v % eff_tile_k == 0);
+
+    let a_base = env.buf_base(b, stage.a_tensor)?;
+    let b_base = env.buf_base(b, stage.b_tensor)?;
+
+    let tid = b.tid_x();
+    let zero_u = b.const_u32(0);
+    let (cta_m, cta_n) = decode_mma_cta_mn(b, n_ext, eff_tile_n, env);
+    let tile_m_origin = b.mul_u32(cta_m, b.const_u32(eff_tile_m));
+    let tile_n_origin = b.mul_u32(cta_n, b.const_u32(eff_tile_n));
+
+    let (warps_m, warps_n) = match pipeline.warp_split {
+        WarpRoleSplit::Uniform { warps_m, warps_n } => (warps_m.max(1), warps_n.max(1)),
+        WarpRoleSplit::ProducerConsumer {
+            warps_m, warps_n, ..
+        } => (warps_m.max(1), warps_n.max(1)),
+    };
+    let sg = SubgroupGeom::from_builder(b);
+    let warp_id = sg.subgroup_id(b, tid);
+    let (warp_m, warp_n) = if warps_m == 1 {
+        (zero_u, warp_id)
+    } else if warps_n == 1 {
+        (warp_id, zero_u)
+    } else if warps_n.is_power_of_two() {
+        (
+            b.shr_u32(warp_id, b.const_u32(warps_n.trailing_zeros())),
+            b.and_u32(warp_id, b.const_u32(warps_n - 1)),
+        )
+    } else {
+        let wn_u = b.const_u32(warps_n);
+        (
+            b.cvt_u64_to_u32(b.div_u64(
+                b.cvt_u32_to_u64(warp_id),
+                b.const_u64(u64::from(warps_n)),
+            )),
+            b.rem_u32(warp_id, wn_u),
+        )
+    };
+
+    let m_passes = m_slices.div_ceil(warps_m).max(1);
+    let n_passes = n_slices.div_ceil(warps_n).max(1);
+
+    let warp_m_slice = |b: &B, mp: u32| -> B::U32 {
+        let base = mp * warps_m;
+        if warps_m == 1 {
+            b.const_u32(base)
+        } else if base == 0 {
+            warp_m
+        } else {
+            b.add_u32(warp_m, b.const_u32(base))
+        }
+    };
+    let warp_n_slice = |b: &B, np: u32| -> B::U32 {
+        let base = np * warps_n;
+        if warps_n == 1 {
+            b.const_u32(base)
+        } else if base == 0 {
+            warp_n
+        } else {
+            b.add_u32(warp_n, b.const_u32(base))
+        }
+    };
+
+    let mut accs = Vec::with_capacity((m_passes * n_passes) as usize);
+    for _ in 0..(m_passes * n_passes) {
+        accs.push(b.mma_zero(spec)?);
+    }
+
+    // Hoist 64-bit per-warp A row base pointers, B col base pointers, and valid extents
+    // outside the K-loop (zero address multiplication per K-step, zero u32 stride overflow).
+    // Include explicit fragment-ownership guards (`ms < m_slices`, `ns < n_slices`) so idle
+    // participant subgroups never issue OOB MMA steps or race with adjacent CTAs' global stores.
+    let ownership = pipeline.fragment_ownership();
+    let a_row_stride_bytes64 = a_stride.bytes64;
+    let b_row_stride_bytes64 = b_stride.bytes64;
+    let a_row_stride_elems = a_stride.elems_u32;
+    let b_row_stride_elems = b_stride.elems_u32;
+    let mut a_row_bases = Vec::with_capacity(m_passes as usize);
+    let mut a_rem_ms = Vec::with_capacity(m_passes as usize);
+    let mut a_in_bounds = Vec::with_capacity(m_passes as usize);
+    for mp in 0..m_passes {
+        let ms = warp_m_slice(b, mp);
+        let row_start = b.add_u32(tile_m_origin, b.mul_u32(ms, b.const_u32(mma_m)));
+        let in_m_slice = if ownership.pass_needs_m_guard(mp) {
+            Some(b.cmp_u32(SimtCmp::Lt, ms, b.const_u32(ownership.m_slices)))
+        } else {
+            None
+        };
+        let in_m_global = if exact_m && in_m_slice.is_none() {
+            None
+        } else {
+            Some(b.cmp_u32(SimtCmp::Lt, row_start, global_m))
+        };
+        let in_m = match (in_m_slice, in_m_global) {
+            (Some(ps), Some(pg)) => Some(b.and_pred(ps, pg)),
+            (Some(ps), None) => Some(ps),
+            (None, Some(pg)) => Some(pg),
+            (None, None) => None,
+        };
+        let safe_row = match in_m {
+            Some(p) => b.selp_u32(row_start, zero_u, p),
+            None => row_start,
+        };
+        let rem_m = match in_m {
+            Some(p) => {
+                let diff = b.sub_u32(global_m, safe_row);
+                b.selp_u32(diff, zero_u, p)
+            }
+            None => b.const_u32(mma_m),
+        };
+        let row_delta = mul_simt64(b, SimtVal64::U32(safe_row), a_row_stride_bytes64)?;
+        let row_base = b.add_base_u64(a_base, row_delta.into_u64(b));
+        a_row_bases.push(row_base);
+        a_rem_ms.push(rem_m);
+        a_in_bounds.push(in_m);
+    }
+
+    let mut b_col_bases = Vec::with_capacity(n_passes as usize);
+    let mut b_rem_ns = Vec::with_capacity(n_passes as usize);
+    let mut b_in_bounds = Vec::with_capacity(n_passes as usize);
+    for np in 0..n_passes {
+        let ns = warp_n_slice(b, np);
+        let col_start = b.add_u32(tile_n_origin, b.mul_u32(ns, b.const_u32(mma_n)));
+        let in_n_slice = if ownership.pass_needs_n_guard(np) {
+            Some(b.cmp_u32(SimtCmp::Lt, ns, b.const_u32(ownership.n_slices)))
+        } else {
+            None
+        };
+        let in_n_global = if exact_n && in_n_slice.is_none() {
+            None
+        } else {
+            Some(b.cmp_u32(SimtCmp::Lt, col_start, global_n))
+        };
+        let in_n = match (in_n_slice, in_n_global) {
+            (Some(ps), Some(pg)) => Some(b.and_pred(ps, pg)),
+            (Some(ps), None) => Some(ps),
+            (None, Some(pg)) => Some(pg),
+            (None, None) => None,
+        };
+        let safe_col = match in_n {
+            Some(p) => b.selp_u32(col_start, zero_u, p),
+            None => col_start,
+        };
+        let rem_n = match in_n {
+            Some(p) => {
+                let diff = b.sub_u32(global_n, safe_col);
+                b.selp_u32(diff, zero_u, p)
+            }
+            None => b.const_u32(mma_n),
+        };
+        let col_delta = mul_simt64(b, SimtVal64::U32(safe_col), b_row_stride_bytes64)?;
+        let col_base = b.add_base_u64(b_base, col_delta.into_u64(b));
+        b_col_bases.push(col_base);
+        b_rem_ns.push(rem_n);
+        b_in_bounds.push(in_n);
+    }
+
+    // Tight zero-SMEM, zero-barrier K-loop streaming directly from device tensors.
+    let k_tiles = ceil_div_const_u32(b, k_ext, eff_tile_k);
+    let step_u = b.const_u32(eff_tile_k);
+    b.for_loop_u32(zero_u, k_tiles, b.const_u32(1), None, |b, tile_idx| {
+        let k_off = b.mul_u32(tile_idx, step_u);
+        for ks in 0..k_substeps {
+            let k_cur = if ks == 0 {
+                k_off
+            } else {
+                b.add_u32(k_off, b.const_u32(ks * mma_k))
+            };
+            let k_sub_in_bounds = if !exact_k && ks > 0 {
+                Some(b.cmp_u32(SimtCmp::Lt, k_cur, global_k))
+            } else {
+                None
+            };
+            let a_k_bytes = b.mul_wide_u32(k_cur, b.const_u32(a_elem_bytes));
+            let b_k_bytes = b.mul_wide_u32(k_cur, b.const_u32(b_elem_bytes));
+            let mma_k_u = b.const_u32(mma_k);
+            for mp in 0..m_passes {
+                let a_op = MmaOperand::DeviceTensorTile {
+                    base: a_row_bases[mp as usize],
+                    byte_offset: a_k_bytes,
+                    rows: a_rem_ms[mp as usize],
+                    cols: mma_k_u,
+                    row_stride_elems: a_row_stride_elems,
+                    transpose: false,
+                    elem_dtype: spec.a,
+                    access_mode: a_access_mode,
+                };
+                for np in 0..n_passes {
+                    let b_op = MmaOperand::DeviceTensorTile {
+                        base: b_col_bases[np as usize],
+                        byte_offset: b_k_bytes,
+                        rows: b_rem_ns[np as usize],
+                        cols: mma_k_u,
+                        row_stride_elems: b_row_stride_elems,
+                        transpose: true,
+                        elem_dtype: spec.b,
+                        access_mode: b_access_mode,
+                    };
+                    let idx = (mp * n_passes + np) as usize;
+                    let emit_one = |b: &B| -> Result<(), String> {
+                        let _ = b.mma_step(spec, &a_op, &b_op, accs[idx].clone(), None)?;
+                        Ok(())
+                    };
+                    let guard = match (a_in_bounds[mp as usize], b_in_bounds[np as usize]) {
+                        (Some(pm), Some(pn)) => Some(b.and_pred(pm, pn)),
+                        (Some(pm), None) => Some(pm),
+                        (None, Some(pn)) => Some(pn),
+                        (None, None) => None,
+                    };
+                    let guard = match (guard, k_sub_in_bounds) {
+                        (Some(g), Some(pk)) => Some(b.and_pred(g, pk)),
+                        (Some(g), None) => Some(g),
+                        (None, Some(pk)) => Some(pk),
+                        (None, None) => None,
+                    };
+                    if let Some(pred) = guard {
+                        b.if_else(pred, emit_one, |_| Ok(()))?;
+                    } else {
+                        emit_one(b)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    })?;
+
+    // Epilogue: predicated masked global store (or shared store for fused consumers).
+    for out in &node.outputs {
+        match out.residency {
+            ValueResidency::Shared { smem_offset, .. } => {
+                emit_mma_store_shared_epilogue(
+                    b,
+                    env,
+                    spec,
+                    ownership,
+                    eff_tile_m,
+                    eff_tile_n,
+                    smem_offset,
+                    &accs,
+                    &warp_m_slice,
+                    &warp_n_slice,
+                    false,
+                )?;
+            }
+            ValueResidency::Global(tid_out) => {
+                if let Some(absorbed) = detect_mma_absorbed_epilogue(node, out.val, env) {
+                    let ep_off = pipeline.smem_layout.epilogue_stage_offset.unwrap_or(0);
+                    emit_mma_absorbed_epilogue_store(
+                        b,
+                        env,
+                        spec,
+                        ownership,
+                        eff_tile_m,
+                        eff_tile_n,
+                        ep_off,
+                        &accs,
+                        &warp_m_slice,
+                        &warp_n_slice,
+                        tile_m_origin,
+                        tile_n_origin,
+                        global_m,
+                        global_n,
+                        n_ext,
+                        tid_out,
+                        absorbed,
+                        warps_m.saturating_mul(warps_n).saturating_mul(sg.size()).max(1),
+                    )?;
+                    continue;
+                }
+                let out_base = env.buf_base(b, tid_out)?;
+                let out_elem_bytes = env.ctx.elem_bytes(tid_out)?;
+                let elem_bytes_u = b.const_u32(out_elem_bytes);
+                let (global_row_stride_bytes64, _, _) = resolve_rank2_row_stride_bytes64(
+                    b,
+                    tid_out,
+                    n_ext,
+                    out_elem_bytes,
+                    false,
+                    env,
+                    "emit_direct_device_tensor_pipeline",
+                )?;
+                let global_row_stride_bytes = global_row_stride_bytes64.into_u64(b);
+                for mp in 0..m_passes {
+                    let ms = warp_m_slice(b, mp);
+                    let warp_m_origin =
+                        b.add_u32(tile_m_origin, b.mul_u32(ms, b.const_u32(mma_m)));
+                    let warp_valid_m = a_rem_ms[mp as usize];
+                    let safe_m = match a_in_bounds[mp as usize] {
+                        Some(p) => b.selp_u32(warp_m_origin, zero_u, p),
+                        None => warp_m_origin,
+                    };
+                    let row_byte_delta =
+                        mul_simt64(b, SimtVal64::U32(safe_m), global_row_stride_bytes64)?;
+                    let c_row_base = b.add_base_u64(out_base, row_byte_delta.into_u64(b));
+                    for np in 0..n_passes {
+                        let ns = warp_n_slice(b, np);
+                        let warp_n_origin =
+                            b.add_u32(tile_n_origin, b.mul_u32(ns, b.const_u32(mma_n)));
+                        let warp_valid_n = b_rem_ns[np as usize];
+                        let idx = (mp * n_passes + np) as usize;
+                        let emit_store = |b: &B| -> Result<(), String> {
+                            let c_warp_base = b.add_base_u64(
+                                c_row_base,
+                                b.mul_wide_u32(warp_n_origin, elem_bytes_u),
+                            );
+                            b.mma_store_global_masked(
+                                spec,
+                                &accs[idx],
+                                c_warp_base,
+                                zero_u,
+                                global_row_stride_bytes,
+                                warp_valid_m,
+                                warp_valid_n,
+                            )
+                        };
+                        let guard = match (a_in_bounds[mp as usize], b_in_bounds[np as usize]) {
+                            (Some(pm), Some(pn)) => Some(b.and_pred(pm, pn)),
+                            (Some(pm), None) => Some(pm),
+                            (None, Some(pn)) => Some(pn),
+                            (None, None) => None,
+                        };
+                        if let Some(pred) = guard {
+                            b.if_else(pred, emit_store, |_| Ok(()))?;
+                        } else {
+                            emit_store(b)?;
+                        }
+                    }
+                }
+            }
+            ValueResidency::Register => {}
+        }
+    }
+    Ok(())
+}
+
+/// SM120+ 1-CTA TMA Producer/Consumer warp-specialized pipeline driven by
+/// [`TilePipelineSpec`] (`TileAsyncLoadKind::TmaBulk2D` + `WarpRoleSplit::ProducerConsumer`).
+pub(super) fn emit_tma_producer_consumer_pipeline<B: SimtBuilder>(
+    b: &B,
+    node: &ScheduledNode,
+    stage: &DoubleBufferedTileStage,
+    pipeline: &TilePipelineSpec,
+    env: &LowerEnv<'_, B>,
+) -> Result<(), String> {
+    if !b.supports_tma_warp_spec() {
+        return Err("TMA warp-specialized prefill requires SM120+ PTX backend".to_string());
+    }
+    if !stage.spec.block_scaled || stage.a_needs_e2m1_quant {
+        return Err(
+            "TMA warp-specialized prefill requires native block-scaled NVFP4 A & B".to_string(),
+        );
+    }
+    let (a_geom, a_ppsb) = match stage.a_resident {
+        Some(
+            g @ ResidentRowGeometry {
+                code_order: ResidentCodeOrder::Mma16Fp4BFragment,
+                scale_order: ResidentScaleOrder::Mma16TileFactors { packets_per_sb },
+                ..
+            },
+        ) => (g, packets_per_sb),
+        _ => {
+            return Err(
+                "TMA warp-specialized prefill requires ResidentMma16 A operand".to_string(),
+            );
+        }
+    };
+    let (b_geom, b_ppsb) = match stage.b_resident {
+        Some(
+            g @ ResidentRowGeometry {
+                code_order: ResidentCodeOrder::Mma16Fp4BFragment,
+                scale_order: ResidentScaleOrder::Mma16TileFactors { packets_per_sb },
+                ..
+            },
+        ) => (g, packets_per_sb),
+        _ => {
+            return Err(
+                "TMA warp-specialized prefill requires ResidentMma16 B operand".to_string(),
+            );
+        }
+    };
+    if a_ppsb != b_ppsb || !a_ppsb.is_power_of_two() {
+        return Err(format!(
+            "TMA warp-spec requires matching power-of-2 packets_per_sb, got A={a_ppsb}, B={b_ppsb}"
+        ));
+    }
+    let packets_per_sb = a_ppsb;
+    let a_row_groups = u32::try_from(a_geom.row_groups)
+        .map_err(|_| "A row_groups exceeds u32".to_string())?;
+    let b_row_groups = u32::try_from(b_geom.row_groups)
+        .map_err(|_| "B row_groups exceeds u32".to_string())?;
+    if a_row_groups % packets_per_sb != 0 || b_row_groups % packets_per_sb != 0 {
+        return Err(format!(
+            "TMA warp-spec requires row_groups divisible by packets_per_sb ({packets_per_sb})"
+        ));
+    }
+
+    let sg = SubgroupGeom::from_builder(b);
+    let stage_count = u32::from(pipeline.stage_count.max(2));
+    let block_threads = env.state.borrow().block_dim_x.unwrap_or(384);
+    if block_threads < 256 || block_threads % 128 != 0 {
+        return Err(format!(
+            "TMA warp-spec requires block_threads >= 256 and multiple of 128 (warpgroup), got {block_threads}"
+        ));
+    }
+    let WarpRoleSplit::ProducerConsumer {
+        producer_warps,
+        consumer_warps: num_consumer_warps,
+        warps_m,
+        warps_n,
+        producer_regs,
+        consumer_regs,
+    } = pipeline.warp_split
+    else {
+        return Err(format!(
+            "TMA warp-spec requires WarpRoleSplit::ProducerConsumer in TilePipelineSpec, got {:?}",
+            pipeline.warp_split
+        ));
+    };
+    if warps_m == 0 || warps_n == 0 || warps_m * warps_n != num_consumer_warps {
+        return Err(format!(
+            "TMA warp-spec invalid consumer warp grid {warps_m}x{warps_n} for {num_consumer_warps} consumer warps"
+        ));
+    }
+    let producer_threads = producer_warps * sg.size();
+
+    let mma_m = stage.spec.m.max(1);
+    let mma_n = stage.spec.n.max(1);
+    let mma_k = stage.spec.k.max(1);
+    let (eff_tile_m, eff_tile_n, eff_tile_k) = verified_pipeline_tiles(
+        stage,
+        Some(pipeline),
+        stage.spec,
+        "emit_tma_producer_consumer_pipeline",
+    )?;
+    if eff_tile_m % 16 != 0 || eff_tile_n % 16 != 0 {
+        return Err(format!(
+            "TMA warp-spec requires tile_m/tile_n multiples of 16 and tile_k multiple of {mma_k}, got {}x{}x{}",
+            eff_tile_m, eff_tile_n, eff_tile_k
+        ));
+    }
+    let (a_code_tma_ord, a_scale_tma_ord) = match &pipeline.a_load {
+        TileAsyncLoadKind::TmaBulk2D {
+            code_tma_desc_ordinal,
+            scale_tma_desc_ordinal: Some(scale_ord),
+            ..
+        } => (usize::from(*code_tma_desc_ordinal), usize::from(*scale_ord)),
+        other => {
+            return Err(format!(
+                "TMA warp-spec requires TileAsyncLoadKind::TmaBulk2D with scale descriptor for A, got {other:?}"
+            ));
+        }
+    };
+    let (b_code_tma_ord, b_scale_tma_ord) = match &pipeline.b_load {
+        TileAsyncLoadKind::TmaBulk2D {
+            code_tma_desc_ordinal,
+            scale_tma_desc_ordinal: Some(scale_ord),
+            ..
+        } => (usize::from(*code_tma_desc_ordinal), usize::from(*scale_ord)),
+        other => {
+            return Err(format!(
+                "TMA warp-spec requires TileAsyncLoadKind::TmaBulk2D with scale descriptor for B, got {other:?}"
+            ));
+        }
+    };
+
+    let k_substeps = eff_tile_k / mma_k;
+    if k_substeps == 0 || k_substeps > packets_per_sb || packets_per_sb % k_substeps != 0 {
+        return Err(format!(
+            "TMA warp-spec requires k_substeps ({k_substeps}) dividing packets_per_sb ({packets_per_sb})"
+        ));
+    }
+    let a_cta_tiles16 = eff_tile_m / 16;
+    let b_cta_tiles16 = eff_tile_n / 16;
+    let geom_code_substep_bytes = u32::try_from(a_geom.tile_rows)
+        .map_err(|_| "TMA warp-spec A tile_rows exceeds u32".to_string())?
+        .saturating_mul(a_geom.code_bytes_per_block);
+    let code_tile_bytes = if pipeline.smem_layout.a_code_stage_bytes > 0
+        && a_cta_tiles16 > 0
+        && pipeline.smem_layout.a_code_stage_bytes % a_cta_tiles16 == 0
+    {
+        pipeline.smem_layout.a_code_stage_bytes / a_cta_tiles16
+    } else {
+        k_substeps * geom_code_substep_bytes
+    };
+    let code_substep_stride = (code_tile_bytes / k_substeps.max(1)).max(geom_code_substep_bytes);
+    let code_pkt_shift: u32 = if code_tile_bytes <= 1024 {
+        7
+    } else if code_tile_bytes <= 2048 {
+        6
+    } else {
+        return Err(format!(
+            "TMA warp-spec code_tile_bytes ({code_tile_bytes}) exceeds 2048B TMA boxDim limit"
+        ));
+    };
+    let scale_tile_bytes = 16 * packets_per_sb * 4;
+    let sb_scale_elems = scale_tile_bytes / 4;
+    if sb_scale_elems > 256 || !sb_scale_elems.is_power_of_two() {
+        return Err(format!(
+            "TMA warp-spec sb_scale_elems ({sb_scale_elems}) must be a power of 2 <= 256"
+        ));
+    }
+    let ppsb_shift = packets_per_sb.trailing_zeros();
+    let sb_scale_shift = sb_scale_elems.trailing_zeros();
+
+    let m_slices = eff_tile_m / mma_m;
+    let n_slices = eff_tile_n / mma_n;
+    if m_slices % warps_m != 0 || n_slices % warps_n != 0 {
+        return Err(format!(
+            "TMA warp-spec requires m_slices ({m_slices}) % warps_m ({warps_m}) == 0 and n_slices ({n_slices}) % warps_n ({warps_n}) == 0"
+        ));
+    }
+    let m_passes = m_slices / warps_m;
+    let n_passes = n_slices / warps_n;
+    if n_passes % 2 != 0 {
+        return Err(format!(
+            "TMA warp-spec paired B-load requires even n_passes, got {n_passes}"
+        ));
+    }
+    let n_pairs = n_passes / 2;
+
+    let a_code_stage_bytes = a_cta_tiles16 * code_tile_bytes;
+    let b_code_stage_bytes = b_cta_tiles16 * code_tile_bytes;
+    let a_scale_stage_bytes = a_cta_tiles16 * scale_tile_bytes;
+    let b_scale_stage_bytes = b_cta_tiles16 * scale_tile_bytes;
+    let tx_bytes =
+        a_code_stage_bytes + a_scale_stage_bytes + b_code_stage_bytes + b_scale_stage_bytes;
+
+    let (m_ext, n_ext, k_ext) =
+        resolve_mma_extents(b, node, stage.a_tensor, stage.b_tensor, env)?;
+    let k_tiles = ceil_div_const_u32(b, k_ext, eff_tile_k);
+    let global_m = m_ext.runtime;
+    let global_n = n_ext.runtime;
+
+    let smem_a_code = b.shared_alloc("tma_a_code", 128, a_code_stage_bytes * stage_count);
+    let smem_b_code = b.shared_alloc("tma_b_code", 128, b_code_stage_bytes * stage_count);
+    let smem_a_scale = b.shared_alloc("tma_a_scale", 128, a_scale_stage_bytes * stage_count);
+    let smem_b_scale = b.shared_alloc("tma_b_scale", 128, b_scale_stage_bytes * stage_count);
+    let mbar_full = b.shared_alloc("tma_mbar_full", 8, stage_count * 8);
+    let mbar_empty = b.shared_alloc("tma_mbar_empty", 8, stage_count * 8);
+
+    let tid = b.tid_x();
+    let zero_u = b.const_u32(0);
+    let one_u = b.const_u32(1);
+
+    let is_cta_leader = b.cmp_u32(SimtCmp::Eq, tid, zero_u);
+    b.if_else(
+        is_cta_leader,
+        |b| {
+            for s in 0..stage_count {
+                let off = b.const_u32(s * 8);
+                b.mbarrier_init(b.add_u32(mbar_full, off), 1)?;
+                b.mbarrier_init(b.add_u32(mbar_empty, off), num_consumer_warps)?;
+            }
+            Ok(())
+        },
+        |_| Ok(()),
+    )?;
+    b.fence_proxy_async_shared_cta()?;
+    b.barrier();
+
+    let grid_m_opt = m_ext.static_val.map(|v| v.div_ceil(eff_tile_m));
+    let grid_n_opt = n_ext.static_val.map(|v| v.div_ceil(eff_tile_n));
+    let grid_m_u = ceil_div_const_u32(b, m_ext, eff_tile_m);
+    let grid_n_u = ceil_div_const_u32(b, n_ext, eff_tile_n);
+    let total_tiles_u = match (grid_m_opt, grid_n_opt) {
+        (Some(gm), Some(gn)) => b.const_u32(gm.saturating_mul(gn)),
+        _ => b.mul_u32(grid_m_u, grid_n_u),
+    };
+    let persistent_grid = env
+        .ctx
+        .policy.persistent_sm_count
+        .or_else(|| match pipeline.cta_swizzle {
+            CtaSwizzlePolicy::SerpentineM {
+                persistent_sm_count,
+                ..
+            } => persistent_sm_count,
+            _ => None,
+        })
+        .map(|sms| {
+            let sms = sms.max(1);
+            match (grid_m_opt, grid_n_opt) {
+                (Some(gm), Some(gn)) => sms.min(gm.saturating_mul(gn).max(1)),
+                _ => sms,
+            }
+        });
+    let group_m: u32 = match (pipeline.cta_swizzle, grid_m_opt, grid_n_opt) {
+        (
+            CtaSwizzlePolicy::SerpentineM { group_m, .. },
+            Some(grid_m),
+            Some(grid_n),
+        ) if group_m > 1
+            && group_m.is_power_of_two()
+            && grid_m >= group_m
+            && grid_m % group_m == 0
+            && grid_n >= 4 =>
+        {
+            group_m
+        }
+        _ => 1,
+    };
+
+    let decode_tile_coords = |b: &B, tile_pid: Option<B::U32>| -> (B::U32, B::U32) {
+        if let Some(pid) = tile_pid {
+            if let (Some(grid_n), true) = (grid_n_opt, group_m > 1) {
+                let g_shift = b.const_u32(group_m.trailing_zeros());
+                let g_mask = b.const_u32(group_m - 1);
+                let group_sz = group_m * grid_n;
+                let (group_id, pid_in_g) = if group_sz.is_power_of_two() {
+                    (
+                        b.shr_u32(pid, b.const_u32(group_sz.trailing_zeros())),
+                        b.and_u32(pid, b.const_u32(group_sz - 1)),
+                    )
+                } else {
+                    let gs_u = b.const_u32(group_sz);
+                    (
+                        b.cvt_u64_to_u32(b.div_u64(
+                            b.cvt_u32_to_u64(pid),
+                            b.const_u64(u64::from(group_sz)),
+                        )),
+                        b.rem_u32(pid, gs_u),
+                    )
+                };
+                let swz_m = b.or_u32(b.shl_u32(group_id, g_shift), b.and_u32(pid_in_g, g_mask));
+                let swz_n_raw = b.shr_u32(pid_in_g, g_shift);
+                let odd_group = b.cmp_u32(SimtCmp::Ne, b.and_u32(group_id, one_u), zero_u);
+                let rev_n = b.sub_u32(b.const_u32(grid_n - 1), swz_n_raw);
+                (swz_m, b.selp_u32(rev_n, swz_n_raw, odd_group))
+            } else if let Some(grid_n) = grid_n_opt {
+                if grid_n.is_power_of_two() {
+                    (
+                        b.shr_u32(pid, b.const_u32(grid_n.trailing_zeros())),
+                        b.and_u32(pid, b.const_u32(grid_n - 1)),
+                    )
+                } else {
+                    let gn_u = b.const_u32(grid_n);
+                    (
+                        b.cvt_u64_to_u32(b.div_u64(
+                            b.cvt_u32_to_u64(pid),
+                            b.const_u64(u64::from(grid_n)),
+                        )),
+                        b.rem_u32(pid, gn_u),
+                    )
+                }
+            } else {
+                (
+                    b.cvt_u64_to_u32(b.div_u64(
+                        b.cvt_u32_to_u64(pid),
+                        b.cvt_u32_to_u64(grid_n_u),
+                    )),
+                    b.rem_u32(pid, grid_n_u),
+                )
+            }
+        } else {
+            let (raw_cta_m, raw_cta_n) = decode_mma_cta_mn(b, n_ext, eff_tile_n, env);
+            if let (Some(grid_n), true) = (grid_n_opt, group_m > 1) {
+                let g_shift = b.const_u32(group_m.trailing_zeros());
+                let g_mask = b.const_u32(group_m - 1);
+                let group_id = b.shr_u32(raw_cta_m, g_shift);
+                let m_in_group = b.and_u32(raw_cta_m, g_mask);
+                let pid_in_group =
+                    b.add_u32(b.mul_u32(m_in_group, b.const_u32(grid_n)), raw_cta_n);
+                let swz_m = b.or_u32(
+                    b.shl_u32(group_id, g_shift),
+                    b.and_u32(pid_in_group, g_mask),
+                );
+                let swz_n_raw = b.shr_u32(pid_in_group, g_shift);
+                let odd_group = b.cmp_u32(SimtCmp::Ne, b.and_u32(group_id, one_u), zero_u);
+                let rev_n = b.sub_u32(b.const_u32(grid_n - 1), swz_n_raw);
+                (swz_m, b.selp_u32(rev_n, swz_n_raw, odd_group))
+            } else {
+                (raw_cta_m, raw_cta_n)
+            }
+        }
+    };
+
+    let tile_m_u = b.const_u32(eff_tile_m);
+    let tile_n_u = b.const_u32(eff_tile_n);
+    let stage_count_u = b.const_u32(stage_count);
+    let stage_mask_u = b.const_u32(stage_count - 1);
+    let advance_stage_and_phase = |b: &B, st: B::U32, phase: B::U32| {
+        let next_raw = b.add_u32(st, one_u);
+        let (next_stage, wrapped) = if stage_count.is_power_of_two() {
+            let ns = b.and_u32(next_raw, stage_mask_u);
+            let w = b.cmp_u32(SimtCmp::Eq, ns, zero_u);
+            (ns, w)
+        } else {
+            let w = b.cmp_u32(SimtCmp::Eq, next_raw, stage_count_u);
+            let ns = b.selp_u32(zero_u, next_raw, w);
+            (ns, w)
+        };
+        let flipped = b.xor_u32(phase, one_u);
+        b.assign_u32(st, next_stage);
+        b.assign_u32(phase, b.selp_u32(flipped, phase, wrapped));
+    };
+    let k_substeps_u = b.const_u32(k_substeps);
+
+    let is_producer_wg = b.cmp_u32(SimtCmp::Lt, tid, b.const_u32(producer_threads));
+    b.if_else(
+        is_producer_wg,
+        |b| {
+            b.set_max_nreg_dec(producer_regs)?;
+            let is_warp0 = b.cmp_u32(SimtCmp::Lt, tid, b.const_u32(sg.size()));
+            b.if_else(
+                is_warp0,
+                |b| {
+                    let p_elect = b.elect_one_sync()?;
+                    let tma_a_code = b.load_tma_desc(a_code_tma_ord)?;
+                    let tma_a_scale = b.load_tma_desc(a_scale_tma_ord)?;
+                    let tma_b_code = b.load_tma_desc(b_code_tma_ord)?;
+                    let tma_b_scale = b.load_tma_desc(b_scale_tma_ord)?;
+                    let write_stage = b.alloc_u32(zero_u);
+                    let phase_empty = b.alloc_u32(one_u);
+                    let c3 = b.const_u32(3);
+
+                    let emit_producer_tile =
+                        |b: &B, tile_pid: Option<B::U32>| -> Result<(), String> {
+                            let (cta_m, cta_n) = decode_tile_coords(b, tile_pid);
+                            let cta_m_tile16 =
+                                b.shr_u32(b.mul_u32(cta_m, tile_m_u), b.const_u32(4));
+                            let cta_n_tile16 =
+                                b.shr_u32(b.mul_u32(cta_n, tile_n_u), b.const_u32(4));
+                            let kb_idx = b.alloc_u32(zero_u);
+                            b.for_loop_u32(zero_u, k_tiles, one_u, None, |b, _tile_idx| {
+                                let mbar_off = b.shl_u32(write_stage, c3);
+                                b.mbarrier_wait_parity(
+                                    b.add_u32(mbar_empty, mbar_off),
+                                    phase_empty,
+                                )?;
+                                let mbar_f = b.add_u32(mbar_full, mbar_off);
+                                b.mbarrier_arrive_expect_tx(mbar_f, tx_bytes, p_elect)?;
+                                let c0_code = b.shl_u32(kb_idx, b.const_u32(code_pkt_shift));
+                                let sb = b.shr_u32(kb_idx, b.const_u32(ppsb_shift));
+                                let c0_scale = b.shl_u32(sb, b.const_u32(sb_scale_shift));
+                                let dst_ac = b.add_u32(
+                                    smem_a_code,
+                                    b.mul_u32(write_stage, b.const_u32(a_code_stage_bytes)),
+                                );
+                                let dst_as = b.add_u32(
+                                    smem_a_scale,
+                                    b.mul_u32(write_stage, b.const_u32(a_scale_stage_bytes)),
+                                );
+                                let dst_bc = b.add_u32(
+                                    smem_b_code,
+                                    b.mul_u32(write_stage, b.const_u32(b_code_stage_bytes)),
+                                );
+                                let dst_bs = b.add_u32(
+                                    smem_b_scale,
+                                    b.mul_u32(write_stage, b.const_u32(b_scale_stage_bytes)),
+                                );
+                                b.cp_async_bulk_tensor_2d(
+                                    dst_ac,
+                                    tma_a_code,
+                                    c0_code,
+                                    cta_m_tile16,
+                                    mbar_f,
+                                    p_elect,
+                                )?;
+                                b.cp_async_bulk_tensor_2d(
+                                    dst_as,
+                                    tma_a_scale,
+                                    c0_scale,
+                                    cta_m_tile16,
+                                    mbar_f,
+                                    p_elect,
+                                )?;
+                                b.cp_async_bulk_tensor_2d(
+                                    dst_bc,
+                                    tma_b_code,
+                                    c0_code,
+                                    cta_n_tile16,
+                                    mbar_f,
+                                    p_elect,
+                                )?;
+                                b.cp_async_bulk_tensor_2d(
+                                    dst_bs,
+                                    tma_b_scale,
+                                    c0_scale,
+                                    cta_n_tile16,
+                                    mbar_f,
+                                    p_elect,
+                                )?;
+                                advance_stage_and_phase(b, write_stage, phase_empty);
+                                b.assign_u32(kb_idx, b.add_u32(kb_idx, k_substeps_u));
+                                Ok(())
+                            })
+                        };
+                    if let Some(p_grid) = persistent_grid {
+                        b.for_loop_u32(
+                            b.ctaid_x(),
+                            total_tiles_u,
+                            b.const_u32(p_grid),
+                            None,
+                            |b, pid| emit_producer_tile(b, Some(pid)),
+                        )
+                    } else {
+                        emit_producer_tile(b, None)
+                    }
+                },
+                |_| Ok(()),
+            )
+        },
+        |b| {
+            b.set_max_nreg_inc(consumer_regs)?;
+            let p_warp_elect = b.elect_one_sync()?;
+            let c_tid = b.sub_u32(tid, b.const_u32(producer_threads));
+            let c_warp_id = sg.subgroup_id(b, c_tid);
+            let lane = sg.lane_id(b, c_tid);
+            let lane_row0 = b.shr_u32(lane, b.const_u32(2));
+            let lane_t = b.and_u32(lane, b.const_u32(3));
+            let lane_16b = b.shl_u32(lane, b.const_u32(4));
+
+            let (warp_m, warp_n) = if warps_m == 1 {
+                (zero_u, c_warp_id)
+            } else if warps_n == 1 {
+                (c_warp_id, zero_u)
+            } else if warps_n.is_power_of_two() {
+                (
+                    b.shr_u32(c_warp_id, b.const_u32(warps_n.trailing_zeros())),
+                    b.and_u32(c_warp_id, b.const_u32(warps_n - 1)),
+                )
+            } else {
+                let wn_u = b.const_u32(warps_n);
+                (
+                    b.cvt_u64_to_u32(b.div_u64(
+                        b.cvt_u32_to_u64(c_warp_id),
+                        b.const_u64(u64::from(warps_n)),
+                    )),
+                    b.rem_u32(c_warp_id, wn_u),
+                )
+            };
+            let warp_n_contig_base = if warps_n > 1 {
+                b.mul_u32(warp_n, b.const_u32(n_passes))
+            } else {
+                zero_u
+            };
+            let warp_t_base = if warps_n > 1 {
+                b.mul_u32(warp_n, b.const_u32(n_pairs))
+            } else {
+                zero_u
+            };
+
+            let fr_stride_u = b.const_u32(packets_per_sb * 4);
+            let fr_a_off = b.mul_u32(
+                b.or_u32(b.shl_u32(lane_row0, one_u), b.and_u32(lane_t, one_u)),
+                fr_stride_u,
+            );
+            let fr_b0_off = b.mul_u32(b.shl_u32(lane_row0, one_u), fr_stride_u);
+
+            let mut a_mp_code_offs = Vec::with_capacity(m_passes as usize);
+            let mut a_mp_scale_offs = Vec::with_capacity(m_passes as usize);
+            for mp in 0..m_passes {
+                let base = mp * warps_m;
+                let ms = if warps_m == 1 {
+                    b.const_u32(base)
+                } else if base == 0 {
+                    warp_m
+                } else {
+                    b.add_u32(warp_m, b.const_u32(base))
+                };
+                a_mp_code_offs.push(b.add_u32(
+                    b.mul_u32(ms, b.const_u32(code_tile_bytes)),
+                    lane_16b,
+                ));
+                a_mp_scale_offs.push(b.add_u32(
+                    b.mul_u32(ms, b.const_u32(scale_tile_bytes)),
+                    fr_a_off,
+                ));
+            }
+            let mut b_p_code_offs = Vec::with_capacity(n_pairs as usize);
+            let mut b_p_scale_offs = Vec::with_capacity(n_pairs as usize);
+            for p in 0..n_pairs {
+                let pt = if warps_n == 1 {
+                    b.const_u32(p)
+                } else if p == 0 {
+                    warp_t_base
+                } else {
+                    b.add_u32(warp_t_base, b.const_u32(p))
+                };
+                b_p_code_offs.push(b.add_u32(
+                    b.mul_u32(pt, b.const_u32(code_tile_bytes)),
+                    lane_16b,
+                ));
+                b_p_scale_offs.push(b.add_u32(
+                    b.mul_u32(pt, b.const_u32(scale_tile_bytes)),
+                    fr_b0_off,
+                ));
+            }
+
+            let read_stage = b.alloc_u32(zero_u);
+            let phase_full = b.alloc_u32(zero_u);
+            let c3 = b.const_u32(3);
+            let ppsb_mask_u = b.const_u32(packets_per_sb - 1);
+            let preload_a = 5 * m_passes <= 3 * n_passes;
+
+            let emit_consumer_tile = |b: &B, tile_pid: Option<B::U32>| -> Result<(), String> {
+                let (cta_m, cta_n) = decode_tile_coords(b, tile_pid);
+                let tile_m_origin = b.mul_u32(cta_m, tile_m_u);
+                let tile_n_origin = b.mul_u32(cta_n, tile_n_u);
+                let mut accs = Vec::with_capacity((m_passes * n_passes) as usize);
+                for _ in 0..(m_passes * n_passes) {
+                    accs.push(b.mma_zero(stage.spec)?);
+                }
+                let kb_idx = b.alloc_u32(zero_u);
+
+                b.for_loop_u32(zero_u, k_tiles, one_u, None, |b, _tile_idx| {
+                    let mbar_off = b.shl_u32(read_stage, c3);
+                    b.mbarrier_wait_parity(b.add_u32(mbar_full, mbar_off), phase_full)?;
+                    let ac_stage = b.add_u32(
+                        smem_a_code,
+                        b.mul_u32(read_stage, b.const_u32(a_code_stage_bytes)),
+                    );
+                    let as_stage = b.add_u32(
+                        smem_a_scale,
+                        b.mul_u32(read_stage, b.const_u32(a_scale_stage_bytes)),
+                    );
+                    let bc_stage = b.add_u32(
+                        smem_b_code,
+                        b.mul_u32(read_stage, b.const_u32(b_code_stage_bytes)),
+                    );
+                    let bs_stage = b.add_u32(
+                        smem_b_scale,
+                        b.mul_u32(read_stage, b.const_u32(b_scale_stage_bytes)),
+                    );
+
+                    let within_base_bytes = if k_substeps < packets_per_sb {
+                        Some(b.shl_u32(b.and_u32(kb_idx, ppsb_mask_u), b.const_u32(2)))
+                    } else {
+                        None
+                    };
+                    let scale_ks_byte_off = |b: &B, ks: u32| -> B::U32 {
+                        match within_base_bytes {
+                            Some(wb) if ks == 0 => wb,
+                            Some(wb) => b.add_u32(wb, b.const_u32(ks * 4)),
+                            None => b.const_u32(ks * 4),
+                        }
+                    };
+                    let vec4_scales = k_substeps == 4 && packets_per_sb == 4;
+                    let a_scales_vec4: Option<Vec<[B::U32; 4]>> = vec4_scales.then(|| {
+                        (0..m_passes)
+                            .map(|mp| {
+                                b.ld_shared_u32x4(b.add_u32(as_stage, a_mp_scale_offs[mp as usize]))
+                            })
+                            .collect()
+                    });
+                    let b_scales_vec4: Option<Vec<([B::U32; 4], [B::U32; 4])>> = vec4_scales.then(|| {
+                        (0..n_pairs)
+                            .map(|p| {
+                                let s0 = b.add_u32(bs_stage, b_p_scale_offs[p as usize]);
+                                (
+                                    b.ld_shared_u32x4(s0),
+                                    b.ld_shared_u32x4(b.add_u32(s0, fr_stride_u)),
+                                )
+                            })
+                            .collect()
+                    });
+
+                    let load_a_mp = |b: &B, mp: u32, ks: u32| -> ([B::U32; 4], B::U32) {
+                        let c_base = b.add_u32(ac_stage, a_mp_code_offs[mp as usize]);
+                        let c_off = if ks == 0 {
+                            c_base
+                        } else {
+                            b.add_u32(c_base, b.const_u32(ks * code_substep_stride))
+                        };
+                        let frags = b.ld_shared_u32x4(c_off);
+                        let sfa = if let Some(ref v) = a_scales_vec4 {
+                            v[mp as usize][ks as usize]
+                        } else {
+                            let s_base = b.add_u32(as_stage, a_mp_scale_offs[mp as usize]);
+                            b.ld_shared_u32(b.add_u32(s_base, scale_ks_byte_off(b, ks)))
+                        };
+                        (frags, sfa)
+                    };
+                    let load_b_pair =
+                        |b: &B, p: u32, ks: u32| -> (([B::U32; 2], B::U32), ([B::U32; 2], B::U32)) {
+                            let c_base = b.add_u32(bc_stage, b_p_code_offs[p as usize]);
+                            let c_off = if ks == 0 {
+                                c_base
+                            } else {
+                                b.add_u32(c_base, b.const_u32(ks * code_substep_stride))
+                            };
+                            let [w0, w1, w2, w3] = b.ld_shared_u32x4(c_off);
+                            let (sfb0, sfb1) = if let Some(ref v) = b_scales_vec4 {
+                                let (ref s0, ref s1) = v[p as usize];
+                                (s0[ks as usize], s1[ks as usize])
+                            } else {
+                                let s_base = b.add_u32(bs_stage, b_p_scale_offs[p as usize]);
+                                let s0_off = b.add_u32(s_base, scale_ks_byte_off(b, ks));
+                                (
+                                    b.ld_shared_u32(s0_off),
+                                    b.ld_shared_u32(b.add_u32(s0_off, fr_stride_u)),
+                                )
+                            };
+                            (([w0, w2], sfb0), ([w1, w3], sfb1))
+                        };
+
+                    if preload_a {
+                        let load_all_a = |b: &B, ks: u32| -> Vec<([B::U32; 4], B::U32)> {
+                            (0..m_passes).map(|mp| load_a_mp(b, mp, ks)).collect()
+                        };
+                        let mut a_cur = load_all_a(b, 0);
+                        let mut b_cur = load_b_pair(b, 0, 0);
+                        for ks in 0..k_substeps {
+                            for p in 0..n_pairs {
+                                let (a_next, b_next) = if p + 1 < n_pairs {
+                                    (None, Some(load_b_pair(b, p + 1, ks)))
+                                } else if ks + 1 < k_substeps {
+                                    (Some(load_all_a(b, ks + 1)), Some(load_b_pair(b, 0, ks + 1)))
+                                } else {
+                                    (None, None)
+                                };
+                                let ((ref b_even, sfb_even), (ref b_odd, sfb_odd)) = b_cur;
+                                let b_even_op = MmaOperand::OpaqueFragment(
+                                    b.mma_pack_fragment(MmaFragRole::B, stage.spec.b, b_even)?,
+                                );
+                                let b_odd_op = MmaOperand::OpaqueFragment(
+                                    b.mma_pack_fragment(MmaFragRole::B, stage.spec.b, b_odd)?,
+                                );
+                                for mp in 0..m_passes {
+                                    let (ref a_frags, sfa) = a_cur[mp as usize];
+                                    let a_op = MmaOperand::OpaqueFragment(
+                                        b.mma_pack_fragment(MmaFragRole::A, stage.spec.a, a_frags)?,
+                                    );
+                                    let _ = b.mma_step(
+                                        stage.spec,
+                                        &a_op,
+                                        &b_even_op,
+                                        accs[(mp * n_passes + 2 * p) as usize].clone(),
+                                        Some(MmaScaleOperand::nvfp4(sfa, sfb_even)),
+                                    )?;
+                                }
+                                for mp in 0..m_passes {
+                                    let (ref a_frags, sfa) = a_cur[mp as usize];
+                                    let a_op = MmaOperand::OpaqueFragment(
+                                        b.mma_pack_fragment(MmaFragRole::A, stage.spec.a, a_frags)?,
+                                    );
+                                    let _ = b.mma_step(
+                                        stage.spec,
+                                        &a_op,
+                                        &b_odd_op,
+                                        accs[(mp * n_passes + 2 * p + 1) as usize].clone(),
+                                        Some(MmaScaleOperand::nvfp4(sfa, sfb_odd)),
+                                    )?;
+                                }
+                                if let Some(bn) = b_next {
+                                    b_cur = bn;
+                                }
+                                if let Some(an) = a_next {
+                                    a_cur = an;
+                                }
+                            }
+                        }
+                    } else {
+                        let load_all_b = |b: &B, ks: u32| -> Vec<_> {
+                            (0..n_pairs).map(|p| load_b_pair(b, p, ks)).collect()
+                        };
+                        let mut b_cur = load_all_b(b, 0);
+                        let mut a_cur = load_a_mp(b, 0, 0);
+                        for ks in 0..k_substeps {
+                            for mp in 0..m_passes {
+                                let (a_next, b_next) = if mp + 1 < m_passes {
+                                    (Some(load_a_mp(b, mp + 1, ks)), None)
+                                } else if ks + 1 < k_substeps {
+                                    (Some(load_a_mp(b, 0, ks + 1)), Some(load_all_b(b, ks + 1)))
+                                } else {
+                                    (None, None)
+                                };
+                                let (ref a_frags, sfa) = a_cur;
+                                let a_op = MmaOperand::OpaqueFragment(
+                                    b.mma_pack_fragment(MmaFragRole::A, stage.spec.a, a_frags)?,
+                                );
+                                for p in 0..n_pairs {
+                                    let ((ref b_even, sfb_even), (ref b_odd, sfb_odd)) =
+                                        b_cur[p as usize];
+                                    let b_even_op = MmaOperand::OpaqueFragment(
+                                        b.mma_pack_fragment(MmaFragRole::B, stage.spec.b, b_even)?,
+                                    );
+                                    let b_odd_op = MmaOperand::OpaqueFragment(
+                                        b.mma_pack_fragment(MmaFragRole::B, stage.spec.b, b_odd)?,
+                                    );
+                                    let _ = b.mma_step(
+                                        stage.spec,
+                                        &a_op,
+                                        &b_even_op,
+                                        accs[(mp * n_passes + 2 * p) as usize].clone(),
+                                        Some(MmaScaleOperand::nvfp4(sfa, sfb_even)),
+                                    )?;
+                                    let _ = b.mma_step(
+                                        stage.spec,
+                                        &a_op,
+                                        &b_odd_op,
+                                        accs[(mp * n_passes + 2 * p + 1) as usize].clone(),
+                                        Some(MmaScaleOperand::nvfp4(sfa, sfb_odd)),
+                                    )?;
+                                }
+                                if let Some(an) = a_next {
+                                    a_cur = an;
+                                }
+                                if let Some(bn) = b_next {
+                                    b_cur = bn;
+                                }
+                            }
+                        }
+                    }
+
+                    b.mbarrier_arrive(b.add_u32(mbar_empty, mbar_off), p_warp_elect)?;
+                    advance_stage_and_phase(b, read_stage, phase_full);
+                    b.assign_u32(kb_idx, b.add_u32(kb_idx, k_substeps_u));
+                    Ok(())
+                })?;
+
+                let exact_m = m_ext.static_val.is_some_and(|v| v % eff_tile_m == 0);
+                let exact_n = n_ext.static_val.is_some_and(|v| v % eff_tile_n == 0);
+                let cta_valid_m = if exact_m {
+                    tile_m_u
+                } else {
+                    let vm = b.alloc_u32(zero_u);
+                    let in_m = b.cmp_u32(SimtCmp::Lt, tile_m_origin, global_m);
+                    b.if_else(
+                        in_m,
+                        |b| {
+                            let rem = b.sub_u32(global_m, tile_m_origin);
+                            let is_tail = b.cmp_u32(SimtCmp::Lt, rem, tile_m_u);
+                            b.assign_u32(vm, b.selp_u32(rem, tile_m_u, is_tail));
+                            Ok(())
+                        },
+                        |_| Ok(()),
+                    )?;
+                    vm
+                };
+                let cta_valid_n = if exact_n {
+                    tile_n_u
+                } else {
+                    let vn = b.alloc_u32(zero_u);
+                    let in_n = b.cmp_u32(SimtCmp::Lt, tile_n_origin, global_n);
+                    b.if_else(
+                        in_n,
+                        |b| {
+                            let rem = b.sub_u32(global_n, tile_n_origin);
+                            let is_tail = b.cmp_u32(SimtCmp::Lt, rem, tile_n_u);
+                            b.assign_u32(vn, b.selp_u32(rem, tile_n_u, is_tail));
+                            Ok(())
+                        },
+                        |_| Ok(()),
+                    )?;
+                    vn
+                };
+
+                for edge in &node.outputs {
+                    if let ValueResidency::Global(out_tensor) = &edge.residency {
+                        let out_base = env.buf_base(b, *out_tensor)?;
+                        let elem_bytes = env.ctx.elem_bytes(*out_tensor)?;
+                        let elem_bytes_u = b.const_u32(elem_bytes);
+                        let global_row_stride_bytes64 = stride_bytes_simt64(b, n_ext, elem_bytes);
+                        let global_row_stride_bytes = global_row_stride_bytes64.into_u64(b);
+                        for mp in 0..m_passes {
+                            let base_m = mp * warps_m;
+                            let ms = if warps_m == 1 {
+                                b.const_u32(base_m)
+                            } else if base_m == 0 {
+                                warp_m
+                            } else {
+                                b.add_u32(warp_m, b.const_u32(base_m))
+                            };
+                            let warp_m_off = b.mul_u32(ms, b.const_u32(mma_m));
+                            let warp_valid_m = if exact_m {
+                                b.const_u32(mma_m)
+                            } else {
+                                let wvm = b.alloc_u32(zero_u);
+                                let in_w = b.cmp_u32(SimtCmp::Lt, warp_m_off, cta_valid_m);
+                                b.if_else(
+                                    in_w,
+                                    |b| {
+                                        b.assign_u32(wvm, b.sub_u32(cta_valid_m, warp_m_off));
+                                        Ok(())
+                                    },
+                                    |_| Ok(()),
+                                )?;
+                                wvm
+                            };
+                            let row_byte_delta = mul_simt64(
+                                b,
+                                SimtVal64::U32(b.add_u32(tile_m_origin, warp_m_off)),
+                                global_row_stride_bytes64,
+                            )?;
+                            let c_row_base = b.add_base_u64(out_base, row_byte_delta.into_u64(b));
+                            for np in 0..n_passes {
+                                let ns = if warps_n == 1 {
+                                    b.const_u32(np)
+                                } else if np == 0 {
+                                    warp_n_contig_base
+                                } else {
+                                    b.add_u32(warp_n_contig_base, b.const_u32(np))
+                                };
+                                let warp_n_off = b.mul_u32(ns, b.const_u32(mma_n));
+                                let warp_valid_n = if exact_n {
+                                    b.const_u32(mma_n)
+                                } else {
+                                    let wvn = b.alloc_u32(zero_u);
+                                    let in_w = b.cmp_u32(SimtCmp::Lt, warp_n_off, cta_valid_n);
+                                    b.if_else(
+                                        in_w,
+                                        |b| {
+                                            b.assign_u32(wvn, b.sub_u32(cta_valid_n, warp_n_off));
+                                            Ok(())
+                                        },
+                                        |_| Ok(()),
+                                    )?;
+                                    wvn
+                                };
+                                let c_warp_base = b.add_base_u64(
+                                    c_row_base,
+                                    b.mul_wide_u32(b.add_u32(tile_n_origin, warp_n_off), elem_bytes_u),
+                                );
+                                b.mma_store_global_masked(
+                                    stage.spec,
+                                    &accs[(mp * n_passes + np) as usize],
+                                    c_warp_base,
+                                    zero_u,
+                                    global_row_stride_bytes,
+                                    warp_valid_m,
+                                    warp_valid_n,
+                                )?;
+                            }
+                        }
+                    }
+                }
+                Ok(())
+            };
+
+            if let Some(p_grid) = persistent_grid {
+                b.for_loop_u32(
+                    b.ctaid_x(),
+                    total_tiles_u,
+                    b.const_u32(p_grid),
+                    None,
+                    |b, pid| emit_consumer_tile(b, Some(pid)),
+                )
+            } else {
+                emit_consumer_tile(b, None)
+            }
+        },
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Generic PartitionedReduce lowering (driven purely by PartialMergeSpec)
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ptx::{PtxArch, PtxEmitter};
+    use seismic_operand::DecodePlacement;
+    use seismic_schedule::{
+        EpilogueFusionPolicy, InlineDequantStage, ResultEdge, SmemPipelineLayout,
+    };
+
+    fn make_nvfp4_tma_recipe() -> (MmaSpec, ExecutableOperandRecipe) {
+        let mma = MmaSpec {
+            m: 16,
+            n: 8,
+            k: 64,
+            a: MmaElem::NvFp4,
+            b: MmaElem::NvFp4,
+            acc: MmaElem::F32,
+            block_scaled: true,
+        };
+        let fmt = OperandFormat::from_registry_name("nvfp4g16a4@mma16").expect("nvfp4g16a4@mma16");
+        let recipe = ExecutableOperandRecipe::try_new(
+            fmt,
+            OperandView::DirectNative(MmaElem::NvFp4),
+            None,
+            DecodePlacement::InRegister,
+            Some(mma),
+            None,
+            vec![],
+            false,
+        )
+        .expect("nvfp4 recipe");
+        (mma, recipe)
+    }
+
+    fn run_tma_with_ordinals(
+        a_code: usize,
+        a_scale: usize,
+        b_code: usize,
+        b_scale: usize,
+    ) -> Vec<String> {
+        let (mma, recipe) = make_nvfp4_tma_recipe();
+        let node = ScheduledNode {
+            work_domains: vec![WorkDomainId(0)],
+            kind: ScheduledNodeKind::Contract {
+                stmts: vec![],
+                recipes: vec![(TensorId(0), recipe.clone()), (TensorId(1), recipe.clone())],
+                tile_m: 128,
+                tile_n: 128,
+                tile_k: 128,
+                stages: 4,
+                use_cp_async: true,
+                streaming_loads: false,
+                smem_swizzle: None,
+            },
+            mapping: ExecutionMapping::GpuSimt {
+                cta_axes: [0, 1, 2],
+                warp_axis: 0,
+                lane_axis: 1,
+            },
+            outputs: vec![ResultEdge {
+                val: ValId(0),
+                residency: ValueResidency::Global(TensorId(2)),
+                consumers: vec![],
+            }],
+        };
+        let a_geom = recipe.format().resident_row_geometry(4096).ok();
+        let stage = DoubleBufferedTileStage {
+            spec: mma,
+            a_tensor: TensorId(0),
+            b_tensor: TensorId(1),
+            tile_m: 128,
+            tile_n: 128,
+            tile_k: 128,
+            stages: 4,
+            use_cp_async: true,
+            a_needs_e2m1_quant: false,
+            a_planes: recipe.format().planes().cloned(),
+            a_bytes_per_block: recipe.format().bytes_per_block(),
+            a_elems_per_block: recipe.format().elems_per_block(),
+            a_resident: a_geom,
+            b_planes: recipe.format().planes().cloned(),
+            b_bytes_per_block: recipe.format().bytes_per_block(),
+            b_elems_per_block: recipe.format().elems_per_block(),
+            b_resident: a_geom,
+        };
+        let pipeline = TilePipelineSpec {
+            mma,
+            tile_m: 128,
+            tile_n: 128,
+            tile_k: 128,
+            k_substeps: 2,
+            stage_count: 4,
+            register_buffered_copy: false,
+            a_load: TileAsyncLoadKind::TmaBulk2D {
+                code_tma_desc_ordinal: a_code,
+                scale_tma_desc_ordinal: Some(a_scale),
+                stage_tx_bytes: 16384,
+                box_elem_bytes: 4,
+                scale_packets_per_sb: Some(4),
+            },
+            b_load: TileAsyncLoadKind::TmaBulk2D {
+                code_tma_desc_ordinal: b_code,
+                scale_tma_desc_ordinal: Some(b_scale),
+                stage_tx_bytes: 16384,
+                box_elem_bytes: 4,
+                scale_packets_per_sb: Some(4),
+            },
+            a_dequant: InlineDequantStage::None,
+            b_dequant: InlineDequantStage::None,
+            warp_split: WarpRoleSplit::ProducerConsumer {
+                producer_warps: 4,
+                consumer_warps: 8,
+                warps_m: 2,
+                warps_n: 4,
+                producer_regs: 40,
+                consumer_regs: 232,
+            },
+            cta_swizzle: CtaSwizzlePolicy::None,
+            smem_layout: SmemPipelineLayout::default(),
+            epilogue: EpilogueFusionPolicy::DirectStoreMasked,
+            cpu_reg_tile: None,
+            contract_map: None,
+        };
+        let mut ctx = LoweringContext::default();
+        ctx.abi.tensor_ordinals.insert(TensorId(0), 0);
+        ctx.abi.tensor_ordinals.insert(TensorId(1), 1);
+        ctx.abi.tensor_ordinals.insert(TensorId(2), 2);
+        ctx.abi.tensor_elem_bytes.insert(TensorId(2), 4);
+        ctx.abi.m_extent = Some(4096);
+        ctx.abi.n_extent = Some(4096);
+        ctx.abi.k_extent = Some(4096);
+        ctx.abi.block_dim_x = Some(384);
+        let env = LowerEnv::<PtxEmitter>::new(&ctx);
+        env.state.borrow_mut().block_dim_x = Some(384);
+        let ptx_b = PtxEmitter::new(
+            PtxArch::Sm120,
+            "tma_ordinal_check",
+            ctx.direct_launch_abi(),
+        );
+        emit_tma_producer_consumer_pipeline(&ptx_b, &node, &stage, &pipeline, &env)
+            .expect("TMA pipeline emits");
+        let ptx = ptx_b.finish();
+        ptx.lines()
+            .filter_map(|line| {
+                let trimmed = line.trim();
+                if trimmed.starts_with("mov.u64 ") && trimmed.contains("tma_desc_") {
+                    trimmed
+                        .split(',')
+                        .nth(1)
+                        .map(|rhs| rhs.trim().trim_end_matches(';').to_string())
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn tma_pipeline_emits_exact_ordinals_from_spec() {
+        // Matches `driver/pipeline.rs` (`a_load: code=0, scale=2`, `b_load: code=1, scale=3`).
+        assert_eq!(
+            run_tma_with_ordinals(0, 2, 1, 3),
+            vec!["tma_desc_0", "tma_desc_2", "tma_desc_1", "tma_desc_3"]
+        );
+        // Non-default scrambled ordering must be honored verbatim.
+        assert_eq!(
+            run_tma_with_ordinals(3, 0, 2, 1),
+            vec!["tma_desc_3", "tma_desc_0", "tma_desc_2", "tma_desc_1"]
+        );
+    }
+
+    #[test]
+    fn mma_pipelines_fail_closed_on_missing_extents_and_lower_dynamic_params() {
+        let mma = MmaSpec {
+            m: 16,
+            n: 8,
+            k: 16,
+            a: MmaElem::F16,
+            b: MmaElem::F16,
+            acc: MmaElem::F32,
+            block_scaled: false,
+        };
+        let node = ScheduledNode {
+            work_domains: vec![WorkDomainId(0)],
+            kind: ScheduledNodeKind::Contract {
+                stmts: vec![],
+                recipes: vec![],
+                tile_m: 32,
+                tile_n: 32,
+                tile_k: 32,
+                stages: 2,
+                use_cp_async: true,
+                streaming_loads: false,
+                smem_swizzle: None,
+            },
+            mapping: ExecutionMapping::GpuSimt {
+                cta_axes: [0, 1, 2],
+                warp_axis: 0,
+                lane_axis: 1,
+            },
+            outputs: vec![ResultEdge {
+                val: ValId(0),
+                residency: ValueResidency::Global(TensorId(2)),
+                consumers: vec![],
+            }],
+        };
+        let stage = DoubleBufferedTileStage {
+            spec: mma,
+            a_tensor: TensorId(0),
+            b_tensor: TensorId(1),
+            tile_m: 32,
+            tile_n: 32,
+            tile_k: 32,
+            stages: 2,
+            use_cp_async: true,
+            a_needs_e2m1_quant: false,
+            a_planes: None,
+            a_bytes_per_block: 2,
+            a_elems_per_block: 1,
+            a_resident: None,
+            b_planes: None,
+            b_bytes_per_block: 2,
+            b_elems_per_block: 1,
+            b_resident: None,
+        };
+
+        // 1. Missing M/N/K must fail closed instead of fabricating tile_m / tile_n / tile_k*2.
+        let mut missing_ctx = LoweringContext::default();
+        missing_ctx.abi.tensor_ordinals.insert(TensorId(0), 0);
+        missing_ctx.abi.tensor_ordinals.insert(TensorId(1), 1);
+        missing_ctx.abi.tensor_ordinals.insert(TensorId(2), 2);
+        missing_ctx.abi.tensor_elem_bytes.insert(TensorId(2), 4);
+        let missing_env = LowerEnv::<PtxEmitter>::new(&missing_ctx);
+        let ptx_fail = PtxEmitter::new(
+            PtxArch::Sm120,
+            "missing_extents",
+            missing_ctx.direct_launch_abi(),
+        );
+        let err = stage
+            .emit(&ptx_fail, &node, &missing_env)
+            .expect_err("missing M/N/K must fail closed");
+        assert!(err.contains("cannot resolve MMA contraction"), "unexpected err: {err}");
+
+        // 2. Dynamic M/N/K via `tensor_extents` (`SymExpr::Param`) + `param_words` emits runtime loads.
+        let mut dyn_ctx = missing_ctx;
+        dyn_ctx.abi.tensor_extents.insert(
+            TensorId(0),
+            vec![SymExpr::Param(ValId(10)), SymExpr::Param(ValId(12))],
+        );
+        dyn_ctx.abi.tensor_extents.insert(
+            TensorId(1),
+            vec![SymExpr::Param(ValId(11)), SymExpr::Param(ValId(12))],
+        );
+        dyn_ctx.abi.param_words.insert(ValId(10), 0);
+        dyn_ctx.abi.param_words.insert(ValId(11), 1);
+        dyn_ctx.abi.param_words.insert(ValId(12), 2);
+        let dyn_env = LowerEnv::<PtxEmitter>::new(&dyn_ctx);
+        let ptx_dyn = PtxEmitter::new(
+            PtxArch::Sm120,
+            "dynamic_extents",
+            dyn_ctx.direct_launch_abi(),
+        );
+        stage
+            .emit(&ptx_dyn, &node, &dyn_env)
+            .expect("dynamic M/N/K via tensor_extents must lower cleanly");
+        let ptx_text = ptx_dyn.finish();
+        assert!(
+            ptx_text.contains("ld.param.u32"),
+            "dynamic MMA extents must emit runtime ld.param.u32:\n{ptx_text}"
+        );
+    }
+
+    #[test]
+    fn resolve_mma_extents_fails_closed_when_b_c_missing_instead_of_binding_a_axis0_as_k() {
+        let a_tensor = TensorId(0);
+        let b_tensor = TensorId(1);
+        let c_tensor = TensorId(2);
+        let node = ScheduledNode {
+            work_domains: vec![WorkDomainId(0)],
+            kind: ScheduledNodeKind::Contract {
+                stmts: vec![StmtId(1)],
+                recipes: vec![],
+                tile_m: 16,
+                tile_n: 16,
+                tile_k: 16,
+                stages: 1,
+                use_cp_async: false,
+                streaming_loads: false,
+                smem_swizzle: None,
+            },
+            mapping: ExecutionMapping::GpuSimt {
+                cta_axes: [0, 1, 2],
+                warp_axis: 0,
+                lane_axis: 1,
+            },
+            outputs: vec![ResultEdge {
+                val: ValId(1),
+                residency: ValueResidency::Global(c_tensor),
+                consumers: vec![],
+            }],
+        };
+
+        // Only A axis 0 is in extent_params and a source For loop exists; B/C extents and A's
+        // 2D shape are missing. Must fail closed instead of binding A axis 0 or For.end as K!
+        let mut ctx = LoweringContext::default();
+        ctx.abi.m_extent = Some(16);
+        ctx.abi.n_extent = Some(16);
+        ctx.abi.extent_params.insert((a_tensor, 0), 0);
+        ctx.index = std::mem::take(&mut ctx.index).into_builder().source_stmt(
+            StmtId(1),
+            Stmt::For {
+                domain: WorkDomainId(0),
+                axis: AxisId(0),
+                start: SymExpr::Const(0),
+                end: SymExpr::Const(16),
+                step: SymExpr::Const(1),
+                parallel: true,
+                carries: vec![],
+                body: Block {
+                    scope: seismic_loop_ir::ControlScopeId(0),
+                    domain: WorkDomainId(0),
+                    params: vec![],
+                    stmts: vec![],
+                    yields: vec![],
+                    local_scratches: Vec::new(),
+                },
+            },
+        ).build();
+        let env = LowerEnv::<PtxEmitter>::new(&ctx);
+        let ptx_b = PtxEmitter::new(
+            PtxArch::Sm120,
+            "resolve_extents_fail_closed",
+            ctx.direct_launch_abi(),
+        );
+        let err = match resolve_mma_extents(&ptx_b, &node, a_tensor, b_tensor, &env) {
+            Ok(_) => panic!("missing K tensor_extents must fail closed instead of binding A axis 0 or For.end"),
+            Err(e) => e,
+        };
+        assert!(
+            err.contains("K extent"),
+            "expected missing K extent error, got: {err}"
+        );
+
+        // Conflicting static K extents on A vs B must also fail closed.
+        let mut conflict_ctx = LoweringContext::default();
+        conflict_ctx
+            .abi.tensor_extents
+            .insert(a_tensor, vec![SymExpr::Const(16), SymExpr::Const(64)]);
+        conflict_ctx
+            .abi.tensor_extents
+            .insert(b_tensor, vec![SymExpr::Const(32), SymExpr::Const(128)]);
+        let conflict_env = LowerEnv::<PtxEmitter>::new(&conflict_ctx);
+        let conflict_err = match resolve_mma_extents(&ptx_b, &node, a_tensor, b_tensor, &conflict_env) {
+            Ok(_) => panic!("conflicting A/B K extents must fail closed"),
+            Err(e) => e,
+        };
+        assert!(
+            conflict_err.contains("ambiguous"),
+            "expected ambiguous K extent error, got: {conflict_err}"
+        );
+    }
+
+    #[test]
+    fn resolve_mma_extents_uses_output_c_logical_mn_when_a_is_dynamic_larger_at_runtime() {
+        // md548w #1: A[R, 64], B[32, 64], C[17, 32], logical rows 0..17, runtime R = 32.
+        // `launch.rs` admits MMA because C matches loops 0..17 x 0..32.
+        // `resolve_mma_extents` MUST use C's logical (17, 32) as the single authority for
+        // (m_ext, n_ext) instead of A's runtime extent R (32), so tail MMA can never write
+        // rows 17..31 past C's bounds.
+        let a_tensor = TensorId(0);
+        let b_tensor = TensorId(1);
+        let c_tensor = TensorId(2);
+        let node = ScheduledNode {
+            work_domains: vec![WorkDomainId(0)],
+            kind: ScheduledNodeKind::Contract {
+                stmts: vec![StmtId(1)],
+                recipes: vec![],
+                tile_m: 16,
+                tile_n: 16,
+                tile_k: 16,
+                stages: 1,
+                use_cp_async: false,
+                streaming_loads: false,
+                smem_swizzle: None,
+            },
+            mapping: ExecutionMapping::GpuSimt {
+                cta_axes: [0, 1, 2],
+                warp_axis: 0,
+                lane_axis: 1,
+            },
+            outputs: vec![ResultEdge {
+                val: ValId(1),
+                residency: ValueResidency::Global(c_tensor),
+                consumers: vec![],
+            }],
+        };
+
+        let mut ctx = LoweringContext::default();
+        ctx.abi.tensor_extents.insert(
+            a_tensor,
+            vec![
+                SymExpr::Extent {
+                    tensor: a_tensor,
+                    axis: 0,
+                },
+                SymExpr::Const(64),
+            ],
+        );
+        ctx.abi.extent_params.insert((a_tensor, 0), 0);
+        ctx.abi
+            .tensor_extents
+            .insert(b_tensor, vec![SymExpr::Const(32), SymExpr::Const(64)]);
+        ctx.abi
+            .tensor_extents
+            .insert(c_tensor, vec![SymExpr::Const(17), SymExpr::Const(32)]);
+        let env = LowerEnv::<PtxEmitter>::new(&ctx);
+        let ptx_b = PtxEmitter::new(
+            PtxArch::Sm120,
+            "resolve_extents_c_authority",
+            ctx.direct_launch_abi(),
+        );
+        let (m_ext, n_ext, k_ext) = resolve_mma_extents(&ptx_b, &node, a_tensor, b_tensor, &env)
+            .expect("resolve_mma_extents must succeed using C[17, 32] authority");
+        assert_eq!(
+            m_ext.static_val,
+            Some(17),
+            "M extent must come from output C[17, 32], not dynamic A[R, 64] (which may be R=32 at runtime)"
+        );
+        assert_eq!(n_ext.static_val, Some(32));
+        assert_eq!(k_ext.static_val, Some(64));
+
+        // Conversely, statically smaller A[16, 64] against C[17, 32] must fail closed.
+        let mut short_a_ctx = LoweringContext::default();
+        short_a_ctx
+            .abi
+            .tensor_extents
+            .insert(a_tensor, vec![SymExpr::Const(16), SymExpr::Const(64)]);
+        short_a_ctx
+            .abi
+            .tensor_extents
+            .insert(b_tensor, vec![SymExpr::Const(32), SymExpr::Const(64)]);
+        short_a_ctx
+            .abi
+            .tensor_extents
+            .insert(c_tensor, vec![SymExpr::Const(17), SymExpr::Const(32)]);
+        let short_a_env = LowerEnv::<PtxEmitter>::new(&short_a_ctx);
+        let err = match resolve_mma_extents(&ptx_b, &node, a_tensor, b_tensor, &short_a_env) {
+            Ok(_) => panic!("statically smaller A[16, 64] vs C[17, 32] must fail closed"),
+            Err(e) => e,
+        };
+        assert!(
+            err.contains("smaller than output C M extent"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn direct_device_tensor_pipeline_uses_64bit_mul_wide_for_dynamic_k_strides() {
+        let a_tensor = TensorId(0);
+        let b_tensor = TensorId(1);
+        let c_tensor = TensorId(2);
+        let spec = MmaSpec {
+            m: 16,
+            n: 8,
+            k: 16,
+            a: MmaElem::F16,
+            b: MmaElem::F16,
+            acc: MmaElem::F32,
+            block_scaled: false,
+        };
+        let stage = DoubleBufferedTileStage {
+            spec,
+            a_tensor,
+            b_tensor,
+            tile_m: 16,
+            tile_n: 16,
+            tile_k: 16,
+            stages: 1,
+            use_cp_async: false,
+            a_needs_e2m1_quant: false,
+            a_planes: None,
+            a_bytes_per_block: 2,
+            a_elems_per_block: 1,
+            a_resident: None,
+            b_planes: None,
+            b_bytes_per_block: 2,
+            b_elems_per_block: 1,
+            b_resident: None,
+        };
+        let pipeline = TilePipelineSpec {
+            mma: spec,
+            tile_m: 16,
+            tile_n: 16,
+            tile_k: 16,
+            k_substeps: 1,
+            stage_count: 1,
+            register_buffered_copy: false,
+            a_load: TileAsyncLoadKind::DirectDeviceTensor {
+                access_mode: seismic_schedule::AccessMode::Default,
+            },
+            b_load: TileAsyncLoadKind::DirectDeviceTensor {
+                access_mode: seismic_schedule::AccessMode::Default,
+            },
+            a_dequant: InlineDequantStage::None,
+            b_dequant: InlineDequantStage::None,
+            warp_split: WarpRoleSplit::Uniform {
+                warps_m: 1,
+                warps_n: 1,
+            },
+            cta_swizzle: CtaSwizzlePolicy::None,
+            smem_layout: SmemPipelineLayout::default(),
+            epilogue: EpilogueFusionPolicy::DirectStoreMasked,
+            cpu_reg_tile: None,
+            contract_map: None,
+        };
+        let node = ScheduledNode {
+            work_domains: vec![WorkDomainId(0)],
+            kind: ScheduledNodeKind::Contract {
+                stmts: vec![],
+                recipes: vec![],
+                tile_m: 16,
+                tile_n: 16,
+                tile_k: 16,
+                stages: 1,
+                use_cp_async: false,
+                streaming_loads: false,
+                smem_swizzle: None,
+            },
+            mapping: ExecutionMapping::GpuSimt {
+                cta_axes: [0, 1, 2],
+                warp_axis: 0,
+                lane_axis: 1,
+            },
+            outputs: vec![ResultEdge {
+                val: ValId(1),
+                residency: ValueResidency::Global(c_tensor),
+                consumers: vec![],
+            }],
+        };
+
+        let mut ctx = LoweringContext::default();
+        ctx.abi.tensor_ordinals.insert(a_tensor, 0);
+        ctx.abi.tensor_ordinals.insert(b_tensor, 1);
+        ctx.abi.tensor_ordinals.insert(c_tensor, 2);
+        ctx.abi.tensor_elem_bytes.insert(a_tensor, 2);
+        ctx.abi.tensor_elem_bytes.insert(b_tensor, 2);
+        ctx.abi.tensor_elem_bytes.insert(c_tensor, 4);
+        ctx.abi.tensor_extents.insert(
+            a_tensor,
+            vec![SymExpr::Param(ValId(10)), SymExpr::Param(ValId(12))],
+        );
+        ctx.abi.tensor_extents.insert(
+            b_tensor,
+            vec![SymExpr::Param(ValId(11)), SymExpr::Param(ValId(12))],
+        );
+        ctx.abi.param_words.insert(ValId(10), 0);
+        ctx.abi.param_words.insert(ValId(11), 1);
+        ctx.abi.param_words.insert(ValId(12), 2);
+        let env = LowerEnv::<crate::msl::MslEmitter>::new(&ctx);
+        let msl_b = crate::msl::MslEmitter::new(
+            crate::msl::MslVersion::Metal4_0,
+            "direct_tensor_64bit_strides",
+            ctx.direct_launch_abi(),
+        );
+        emit_direct_device_tensor_pipeline(&msl_b, &node, &stage, &pipeline, &env)
+            .expect("DirectDeviceTensor with dynamic K must lower cleanly");
+        let msl = msl_b.finish();
+        assert!(
+            msl.contains("ulong(u32_") && msl.contains(") * ulong(u32_"),
+            "dynamic K/N byte strides must use 64-bit mul_wide_u32 (ulong * ulong):\n{msl}"
+        );
+    }
+
+    #[test]
+    fn direct_device_tensor_supports_dynamic_pitched_bf16_stride_params() {
+        let a_tensor = TensorId(0);
+        let b_tensor = TensorId(1);
+        let c_tensor = TensorId(2);
+        let mma = MmaSpec {
+            m: 32,
+            n: 32,
+            k: 32,
+            a: MmaElem::BF16,
+            b: MmaElem::BF16,
+            acc: MmaElem::F32,
+            block_scaled: false,
+        };
+        let stage = DoubleBufferedTileStage {
+            spec: mma,
+            a_tensor,
+            b_tensor,
+            tile_m: 32,
+            tile_n: 32,
+            tile_k: 32,
+            stages: 1,
+            use_cp_async: false,
+            a_needs_e2m1_quant: false,
+            a_planes: None,
+            a_bytes_per_block: 2,
+            a_elems_per_block: 1,
+            a_resident: None,
+            b_planes: None,
+            b_bytes_per_block: 2,
+            b_elems_per_block: 1,
+            b_resident: None,
+        };
+        let pipeline = TilePipelineSpec {
+            mma,
+            tile_m: 32,
+            tile_n: 32,
+            tile_k: 32,
+            k_substeps: 1,
+            stage_count: 1,
+            register_buffered_copy: false,
+            a_load: TileAsyncLoadKind::DirectDeviceTensor {
+                access_mode: seismic_schedule::AccessMode::Default,
+            },
+            b_load: TileAsyncLoadKind::DirectDeviceTensor {
+                access_mode: seismic_schedule::AccessMode::Default,
+            },
+            a_dequant: InlineDequantStage::None,
+            b_dequant: InlineDequantStage::None,
+            warp_split: WarpRoleSplit::Uniform {
+                warps_m: 1,
+                warps_n: 1,
+            },
+            cta_swizzle: CtaSwizzlePolicy::None,
+            smem_layout: SmemPipelineLayout::default(),
+            epilogue: EpilogueFusionPolicy::DirectStoreMasked,
+            cpu_reg_tile: None,
+            contract_map: None,
+        };
+        let node = ScheduledNode {
+            work_domains: vec![WorkDomainId(0)],
+            kind: ScheduledNodeKind::Contract {
+                stmts: vec![],
+                recipes: vec![],
+                tile_m: 32,
+                tile_n: 32,
+                tile_k: 32,
+                stages: 1,
+                use_cp_async: false,
+                streaming_loads: false,
+                smem_swizzle: None,
+            },
+            mapping: ExecutionMapping::GpuSimt {
+                cta_axes: [0, 1, 2],
+                warp_axis: 0,
+                lane_axis: 1,
+            },
+            outputs: vec![ResultEdge {
+                val: ValId(1),
+                residency: ValueResidency::Global(c_tensor),
+                consumers: vec![],
+            }],
+        };
+
+        let mut ctx = LoweringContext::default();
+        ctx.abi.tensor_ordinals.insert(a_tensor, 0);
+        ctx.abi.tensor_ordinals.insert(b_tensor, 1);
+        ctx.abi.tensor_ordinals.insert(c_tensor, 2);
+        ctx.abi.tensor_elem_bytes.insert(a_tensor, 2);
+        ctx.abi.tensor_elem_bytes.insert(b_tensor, 2);
+        ctx.abi.tensor_elem_bytes.insert(c_tensor, 2);
+        ctx.abi.tensor_dtypes.insert(a_tensor, DType::BF16);
+        ctx.abi.tensor_dtypes.insert(b_tensor, DType::BF16);
+        ctx.abi.tensor_dtypes.insert(c_tensor, DType::BF16);
+        ctx.abi.tensor_extents.insert(
+            a_tensor,
+            vec![SymExpr::Const(512), SymExpr::Const(4096)],
+        );
+        ctx.abi.tensor_extents.insert(
+            b_tensor,
+            vec![SymExpr::Const(16384), SymExpr::Const(4096)],
+        );
+        ctx.abi.tensor_extents.insert(
+            c_tensor,
+            vec![SymExpr::Const(512), SymExpr::Const(16384)],
+        );
+        // Simulate `compile_bridge` populating dynamic 64-bit `stride_params`
+        // for external tensors, including output `TensorId(2)`.
+        ctx.abi.stride_params.insert((a_tensor, 0), 0);
+        ctx.abi.stride_params.insert((b_tensor, 0), 2);
+        ctx.abi.stride_params.insert((c_tensor, 0), 4);
+
+        let env = LowerEnv::<crate::msl::MslEmitter>::new(&ctx);
+        let msl_b = crate::msl::MslEmitter::new(
+            crate::msl::MslVersion::Metal4_0,
+            "direct_tensor_bf16_pitched",
+            ctx.direct_launch_abi(),
+        );
+        emit_direct_device_tensor_pipeline(&msl_b, &node, &stage, &pipeline, &env)
+            .expect("DirectDeviceTensor with dynamic pitched stride_params must lower cleanly");
+        let msl = msl_b.finish();
+        assert!(
+            msl.contains("metal::tensor<device"),
+            "Metal 4.0 NAX DirectDeviceTensor must emit metal::tensor<device:\n{msl}"
+        );
+        assert!(
+            !msl.contains("threadgroup "),
+            "DirectDeviceTensor must allocate 0 B TG-SRAM:\n{msl}"
+        );
+    }
+
+    #[test]
+    fn prefill_operand_and_row_global_scales_use_64bit_cta_base_rebasing() {
+        // 1. Dynamic Interleaved PrefillOperandStage must rebase CTA base in 64-bit
+        //    (mul.wide.u32 / add.u64), never narrowing CTA origin * row_stride via u32.
+        let ptx_b = PtxEmitter::new(
+            PtxArch::Sm120,
+            "prefill_interleaved_64bit",
+            crate::DirectLaunchAbi::new(1, 2),
+        );
+        let base = ptx_b.load_buf_base(0);
+        let cta_row_origin = ptx_b.mul_u32(ptx_b.ctaid_y(), ptx_b.const_u32(64));
+        let global_rows = ResolvedExtent {
+            runtime: ptx_b.load_param_u32(0),
+            static_val: None,
+        };
+        let k_limit = ResolvedExtent {
+            runtime: ptx_b.load_param_u32(1),
+            static_val: None,
+        };
+        let op = PrefillOperandStage::new(
+            &ptx_b,
+            "a_dyn",
+            base,
+            true,
+            cta_row_origin,
+            global_rows,
+            64,
+            64,
+            64,
+            k_limit,
+            1,
+            false,
+            2,
+            false,
+            64,
+            1,
+            2,
+            None,
+            None,
+        )
+        .expect("dynamic Interleaved PrefillOperandStage builds cleanly");
+        op.emit_stage_copy(
+            &ptx_b,
+            ptx_b.tid_x(),
+            128,
+            None,
+            ptx_b.const_u32(0),
+            ResolvedExtent {
+                runtime: ptx_b.const_u32(0),
+                static_val: Some(0),
+            },
+            SimtVal64::Const(0),
+            None,
+        )
+        .expect("dynamic Interleaved emit_stage_copy lowers cleanly");
+        let ptx = ptx_b.finish();
+        assert!(
+            ptx.contains("mul.wide.u32") && ptx.contains("add.u64"),
+            "dynamic PrefillOperandStage must rebase CTA base with 64-bit mul.wide.u32 + add.u64:\n{ptx}"
+        );
+
+        // 2. Block-scaled NVFP4 prefill with F16 A activation quantization
+        //    (`row_global_scales`) must rebase `a_base` in 64-bit for `tile_m_origin * a_row_bytes`.
+        let a_tensor = TensorId(0);
+        let b_tensor = TensorId(1);
+        let c_tensor = TensorId(2);
+        let spec = MmaSpec {
+            m: 16,
+            n: 8,
+            k: 64,
+            a: MmaElem::NvFp4,
+            b: MmaElem::NvFp4,
+            acc: MmaElem::F32,
+            block_scaled: true,
+        };
+        let stage = DoubleBufferedTileStage {
+            spec,
+            a_tensor,
+            b_tensor,
+            tile_m: 16,
+            tile_n: 16,
+            tile_k: 64,
+            stages: 2,
+            use_cp_async: false,
+            a_needs_e2m1_quant: true,
+            a_planes: None,
+            a_bytes_per_block: 2,
+            a_elems_per_block: 1,
+            a_resident: None,
+            b_planes: None,
+            b_bytes_per_block: 36,
+            b_elems_per_block: 64,
+            b_resident: None,
+        };
+        let node = ScheduledNode {
+            work_domains: vec![WorkDomainId(0)],
+            kind: ScheduledNodeKind::Contract {
+                stmts: vec![],
+                recipes: vec![],
+                tile_m: 16,
+                tile_n: 16,
+                tile_k: 64,
+                stages: 2,
+                use_cp_async: false,
+                streaming_loads: false,
+                smem_swizzle: None,
+            },
+            mapping: ExecutionMapping::GpuSimt {
+                cta_axes: [0, 1, 2],
+                warp_axis: 0,
+                lane_axis: 1,
+            },
+            outputs: vec![ResultEdge {
+                val: ValId(1),
+                residency: ValueResidency::Global(c_tensor),
+                consumers: vec![],
+            }],
+        };
+        let mut ctx = LoweringContext::default();
+        ctx.abi.tensor_ordinals.insert(a_tensor, 0);
+        ctx.abi.tensor_ordinals.insert(b_tensor, 1);
+        ctx.abi.tensor_ordinals.insert(c_tensor, 2);
+        ctx.abi.tensor_elem_bytes.insert(a_tensor, 2);
+        ctx.abi.tensor_dtypes.insert(a_tensor, DType::F16);
+        ctx.abi.tensor_elem_bytes.insert(b_tensor, 1);
+        ctx.abi.tensor_elem_bytes.insert(c_tensor, 4);
+        ctx.abi.tensor_extents.insert(
+            a_tensor,
+            vec![SymExpr::Param(ValId(10)), SymExpr::Param(ValId(12))],
+        );
+        ctx.abi.tensor_extents.insert(
+            b_tensor,
+            vec![SymExpr::Param(ValId(11)), SymExpr::Param(ValId(12))],
+        );
+        ctx.abi.param_words.insert(ValId(10), 0);
+        ctx.abi.param_words.insert(ValId(11), 1);
+        ctx.abi.param_words.insert(ValId(12), 2);
+        let env = LowerEnv::<PtxEmitter>::new(&ctx);
+        let ptx_gs = PtxEmitter::new(
+            PtxArch::Sm120,
+            "row_global_scales_64bit",
+            ctx.direct_launch_abi(),
+        );
+        stage
+            .emit(&ptx_gs, &node, &env)
+            .expect("NVFP4 prefill with dynamic K and row_global_scales lowers cleanly");
+        let ptx_gs_src = ptx_gs.finish();
+        assert!(
+            ptx_gs_src.contains("mul.wide.u32") && ptx_gs_src.contains("add.u64"),
+            "row_global_scales must rebase a_base with 64-bit mul.wide.u32 + add.u64:\n{ptx_gs_src}"
+        );
+        // Dynamic MMA output row stride (elem_bytes=4) is computed in 64-bit via
+        // `mul.wide.u32` and passed directly to `mma_store_global_masked` with 64-bit
+        // row addressing (`mul.lo.u64` + `add.u64`).
+        assert!(
+            ptx_gs_src.matches("add.u64").count() >= 4,
+            "expected 64-bit base rebasing (add.u64) for tile_a, tile_b, row_global_scales, and output:\n{ptx_gs_src}"
+        );
+        assert!(
+            ptx_gs_src.contains("mul.lo.u64"),
+            "expected 64-bit row stride multiply (`mul.lo.u64`) in mma_store_global_masked:\n{ptx_gs_src}"
+        );
+    }
+
+    #[test]
+    fn physical_k_bytes_simt64_widens_before_ceil_add_no_u32_wrap() {
+        use crate::cpu::{CpuExecMemory, CpuExecParams, CpuIsa, CpuSimdEmitter};
+        use crate::ptx::{PtxArch, PtxEmitter};
+
+        // 1. Live in-process SIMD VM verification at K = u32::MAX, epb = 32, bpb = 18:
+        //    Old u32 `add_u32(u32::MAX, 31)` wrapped to 30 -> 30 >> 5 == 0 blocks!
+        //    64-bit widened ceil_div must yield exact `ceil(u32::MAX / 32) * 18 = 2_415_919_104`.
+        let cpu = CpuSimdEmitter::new(CpuIsa::ArmNeonSdot, "phys_k_u32_max");
+        let out_base = cpu.load_buf_base(0);
+        let k_dyn = cpu.load_param_u32(0);
+        let k_ext = ResolvedExtent {
+            runtime: k_dyn,
+            static_val: None,
+        };
+        let bytes64 = physical_k_bytes_simt64(&cpu, k_ext, 32, 18).into_u64(&cpu);
+        let lo = cpu.cvt_u64_to_u32(bytes64);
+        let hi = cpu.cvt_u64_to_u32(cpu.div_u64(bytes64, cpu.const_u64(1u64 << 32)));
+        cpu.st_global_u32(out_base, cpu.const_u32(0), lo);
+        cpu.st_global_u32(out_base, cpu.const_u32(4), hi);
+
+        let mut mem = CpuExecMemory::new();
+        mem.set_bytes(0, vec![0u8; 8]);
+        let mut params = CpuExecParams::default();
+        params.u32_params.insert(0, u32::MAX);
+        cpu.execute(&mut mem, &params)
+            .expect("physical_k_bytes_simt64 VM execute");
+        let got_lo = mem.read_u32(0, 0).unwrap();
+        let got_hi = mem.read_u32(0, 1).unwrap();
+        let got = (u64::from(got_hi) << 32) | u64::from(got_lo);
+        let expected = u64::from(u32::MAX).div_ceil(32) * 18;
+        assert_eq!(
+            got, expected,
+            "physical_k_bytes_simt64 must not wrap u32::MAX + (epb - 1)"
+        );
+
+        // 2. PTX codegen verification: widens K to u64 before adding epb - 1.
+        let ptx_b = PtxEmitter::new(
+            PtxArch::Sm120,
+            "phys_k_ptx_64bit",
+            crate::DirectLaunchAbi::new(0, 1),
+        );
+        let k_p = ptx_b.load_param_u32(0);
+        let _ = physical_k_bytes_simt64(
+            &ptx_b,
+            ResolvedExtent {
+                runtime: k_p,
+                static_val: None,
+            },
+            32,
+            18,
+        )
+        .into_u64(&ptx_b);
+        let ptx = ptx_b.finish();
+        assert!(
+            ptx.contains("cvt.u64.u32") && ptx.contains("add.u64") && ptx.contains("div.u64"),
+            "physical_k_bytes_simt64 must widen to u64 before ceil add:\n{ptx}"
+        );
+        assert!(
+            !ptx.contains("add.u32"),
+            "physical_k_bytes_simt64 must not perform 32-bit add_u32 on K:\n{ptx}"
+        );
+    }
+
+    #[test]
+    fn mma_store_global_masked_uses_64bit_mul_wide_u32_row_stride_no_wrap() {
+        use crate::ptx::{PtxArch, PtxEmitter};
+
+        let ptx_b = PtxEmitter::new(
+            PtxArch::Sm120,
+            "mma_store_64bit_stride",
+            crate::DirectLaunchAbi::new(1, 1),
+        );
+        let dst = ptx_b.load_buf_base(0);
+        let n_dyn = ptx_b.load_param_u32(0);
+        let n_ext = ResolvedExtent {
+            runtime: n_dyn,
+            static_val: None,
+        };
+        let stride_u64 = stride_bytes_simt64(&ptx_b, n_ext, 4).into_u64(&ptx_b);
+        let spec = MmaSpec {
+            m: 16,
+            n: 8,
+            k: 16,
+            a: MmaElem::F16,
+            b: MmaElem::F16,
+            acc: MmaElem::F32,
+            block_scaled: false,
+        };
+        let acc = ptx_b.mma_zero(spec).expect("mma_zero");
+        ptx_b
+            .mma_store_global_masked(
+                spec,
+                &acc,
+                dst,
+                ptx_b.const_u32(0),
+                stride_u64,
+                ptx_b.const_u32(16),
+                ptx_b.const_u32(8),
+            )
+            .expect("mma_store_global_masked with 64-bit stride");
+        let ptx = ptx_b.finish();
+        assert!(
+            ptx.contains("mul.wide.u32"),
+            "dynamic N * elem_bytes stride must use mul.wide.u32:\n{ptx}"
+        );
+        assert!(
+            ptx.contains("mul.lo.u64"),
+            "mma_store_global_masked must compute row * row_stride_bytes in 64-bit (mul.lo.u64):\n{ptx}"
+        );
+    }
+
+    #[test]
+    fn dynamic_f16_k_uses_64bit_interleaved_k_byte_off_no_u32_wrap() {
+        use crate::ptx::{PtxArch, PtxEmitter};
+
+        let a_tensor = TensorId(0);
+        let b_tensor = TensorId(1);
+        let c_tensor = TensorId(2);
+        let spec = MmaSpec {
+            m: 16,
+            n: 8,
+            k: 64,
+            a: MmaElem::NvFp4,
+            b: MmaElem::NvFp4,
+            acc: MmaElem::F32,
+            block_scaled: true,
+        };
+        let stage = DoubleBufferedTileStage {
+            spec,
+            a_tensor,
+            b_tensor,
+            tile_m: 16,
+            tile_n: 16,
+            tile_k: 64,
+            stages: 2,
+            use_cp_async: false,
+            a_needs_e2m1_quant: true,
+            a_planes: None,
+            a_bytes_per_block: 2,
+            a_elems_per_block: 1,
+            a_resident: None,
+            b_planes: None,
+            b_bytes_per_block: 36,
+            b_elems_per_block: 64,
+            b_resident: None,
+        };
+        let node = ScheduledNode {
+            work_domains: vec![WorkDomainId(0)],
+            kind: ScheduledNodeKind::Contract {
+                stmts: vec![],
+                recipes: vec![],
+                tile_m: 16,
+                tile_n: 16,
+                tile_k: 64,
+                stages: 2,
+                use_cp_async: false,
+                streaming_loads: false,
+                smem_swizzle: None,
+            },
+            mapping: ExecutionMapping::GpuSimt {
+                cta_axes: [0, 1, 2],
+                warp_axis: 0,
+                lane_axis: 1,
+            },
+            outputs: vec![ResultEdge {
+                val: ValId(1),
+                residency: ValueResidency::Global(c_tensor),
+                consumers: vec![],
+            }],
+        };
+        let mut ctx = LoweringContext::default();
+        ctx.abi.tensor_ordinals.insert(a_tensor, 0);
+        ctx.abi.tensor_ordinals.insert(b_tensor, 1);
+        ctx.abi.tensor_ordinals.insert(c_tensor, 2);
+        ctx.abi.tensor_elem_bytes.insert(a_tensor, 2);
+        ctx.abi.tensor_dtypes.insert(a_tensor, DType::F16);
+        ctx.abi.tensor_elem_bytes.insert(b_tensor, 1);
+        ctx.abi.tensor_elem_bytes.insert(c_tensor, 4);
+        ctx.abi.tensor_extents.insert(
+            a_tensor,
+            vec![SymExpr::Param(ValId(10)), SymExpr::Param(ValId(12))],
+        );
+        ctx.abi.tensor_extents.insert(
+            b_tensor,
+            vec![SymExpr::Param(ValId(11)), SymExpr::Param(ValId(12))],
+        );
+        ctx.abi.param_words.insert(ValId(10), 0);
+        ctx.abi.param_words.insert(ValId(11), 1);
+        ctx.abi.param_words.insert(ValId(12), 2);
+
+        let env = LowerEnv::<PtxEmitter>::new(&ctx);
+        let ptx_b = PtxEmitter::new(
+            PtxArch::Sm120,
+            "dyn_f16_k_64bit_tile_off",
+            ctx.direct_launch_abi(),
+        );
+        stage
+            .emit(&ptx_b, &node, &env)
+            .expect("dynamic F16 K prefill lowers cleanly");
+        let ptx = ptx_b.finish();
+
+        // Loop-carried interleaved K-tile byte offsets (`prefetch_a_k_bytes`, `prefetch_b_k_bytes`)
+        // must be 64-bit (`mov.u64` + `add.u64`) and `prefetch_k < k_limit` must compare in 64-bit
+        // (`setp.lt.u64`) so dynamic F16 `K = 2^31 + 64` never wraps at byte 2^32.
+        assert!(
+            ptx.contains("mov.u64") && ptx.contains("setp.lt.u64"),
+            "expected 64-bit loop-carried K-tile byte offsets (mov.u64) and 64-bit prefetch_k bound (setp.lt.u64):\n{ptx}"
+        );
+        assert!(
+            ptx.contains("ld.global.u16") && ptx.contains("st.shared.u16"),
+            "dynamic F16 K must emit 2-byte-aligned ld.global.u16 / st.shared.u16 fallback for odd K:\n{ptx}"
+        );
+    }
+
+    #[test]
+    fn static_odd_k65_uses_u16_row_global_scales_and_guards_partial_tail_tile() {
+        use crate::cpu::{CpuExecMemory, CpuExecParams, CpuIsa, CpuSimdEmitter};
+        use crate::ptx::{PtxArch, PtxEmitter};
+
+        // 1. PTX verification: static odd K = 65 dense F16 PrefillOperandStage must use
+        //    2-byte-aligned `ld.global.u16` + `st.shared.u16` and emit ZERO `ld.global.u32`
+        //    (odd rows start at 130 == 2 mod 4!).
+        let ptx_stage = PtxEmitter::new(
+            PtxArch::Sm120,
+            "odd_k65_f16_stage",
+            crate::DirectLaunchAbi::new(1, 0),
+        );
+        let a_base = ptx_stage.load_buf_base(0);
+        let op = PrefillOperandStage::new(
+            &ptx_stage,
+            "a_odd65",
+            a_base,
+            true,
+            ptx_stage.const_u32(0),
+            2u32,
+            16,
+            16,
+            64,
+            65u32,
+            1,
+            false,
+            2,
+            false,
+            64,
+            1,
+            2,
+            None,
+            None,
+        )
+        .expect("static K=65 F16 PrefillOperandStage builds cleanly");
+        op.emit_stage_copy(
+            &ptx_stage,
+            ptx_stage.tid_x(),
+            128,
+            None,
+            ptx_stage.const_u32(1),
+            ResolvedExtent {
+                runtime: ptx_stage.const_u32(64),
+                static_val: Some(64),
+            },
+            SimtVal64::Const(128),
+            None,
+        )
+        .expect("static K=65 tail tile copy lowers cleanly");
+        let ptx_stage_src = ptx_stage.finish();
+        assert!(
+            ptx_stage_src.contains("ld.global.u16") && ptx_stage_src.contains("st.shared.u16"),
+            "static odd K=65 staging must use 2-byte-aligned ld.global.u16 + st.shared.u16:\n{ptx_stage_src}"
+        );
+        assert!(
+            !ptx_stage_src.contains("ld.global.u32") && !ptx_stage_src.contains("ld.global.v4.u32"),
+            "static odd K=65 staging must NOT emit 4B/16B global loads on 2-mod-4 rows:\n{ptx_stage_src}"
+        );
+
+        // 2. PTX verification: full NVFP4 prefill with static odd K = 65 and F16 A activation
+        //    quantization (`row_global_scales`) must scan F16 A via `ld.global.u16` + `cvt.f32.f16`
+        //    (never `ld.global.u32` on 2-mod-4 rows).
+        let a_tensor = TensorId(0);
+        let b_tensor = TensorId(1);
+        let c_tensor = TensorId(2);
+        let spec = MmaSpec {
+            m: 16,
+            n: 8,
+            k: 64,
+            a: MmaElem::NvFp4,
+            b: MmaElem::NvFp4,
+            acc: MmaElem::F32,
+            block_scaled: true,
+        };
+        let stage = DoubleBufferedTileStage {
+            spec,
+            a_tensor,
+            b_tensor,
+            tile_m: 16,
+            tile_n: 16,
+            tile_k: 64,
+            stages: 2,
+            use_cp_async: false,
+            a_needs_e2m1_quant: true,
+            a_planes: None,
+            a_bytes_per_block: 2,
+            a_elems_per_block: 1,
+            a_resident: None,
+            b_planes: None,
+            b_bytes_per_block: 36,
+            b_elems_per_block: 64,
+            b_resident: None,
+        };
+        let node = ScheduledNode {
+            work_domains: vec![WorkDomainId(0)],
+            kind: ScheduledNodeKind::Contract {
+                stmts: vec![],
+                recipes: vec![],
+                tile_m: 16,
+                tile_n: 16,
+                tile_k: 64,
+                stages: 2,
+                use_cp_async: false,
+                streaming_loads: false,
+                smem_swizzle: None,
+            },
+            mapping: ExecutionMapping::GpuSimt {
+                cta_axes: [0, 1, 2],
+                warp_axis: 0,
+                lane_axis: 1,
+            },
+            outputs: vec![ResultEdge {
+                val: ValId(1),
+                residency: ValueResidency::Global(c_tensor),
+                consumers: vec![],
+            }],
+        };
+        let mut ctx = LoweringContext::default();
+        ctx.abi.tensor_ordinals.insert(a_tensor, 0);
+        ctx.abi.tensor_ordinals.insert(b_tensor, 1);
+        ctx.abi.tensor_ordinals.insert(c_tensor, 2);
+        ctx.abi.tensor_elem_bytes.insert(a_tensor, 2);
+        ctx.abi.tensor_dtypes.insert(a_tensor, DType::F16);
+        ctx.abi.tensor_elem_bytes.insert(b_tensor, 1);
+        ctx.abi.tensor_elem_bytes.insert(c_tensor, 4);
+        ctx.abi.tensor_extents
+            .insert(a_tensor, vec![SymExpr::Const(4), SymExpr::Const(65)]);
+        ctx.abi.tensor_extents
+            .insert(b_tensor, vec![SymExpr::Const(16), SymExpr::Const(65)]);
+        let env = LowerEnv::<PtxEmitter>::new(&ctx);
+        let ptx_full = PtxEmitter::new(
+            PtxArch::Sm120,
+            "odd_k65_nvfp4_prefill",
+            ctx.direct_launch_abi(),
+        );
+        stage
+            .emit(&ptx_full, &node, &env)
+            .expect("static K=65 NVFP4 prefill lowers cleanly");
+        let ptx_full_src = ptx_full.finish();
+        assert!(
+            ptx_full_src.contains("ld.global.u16") && ptx_full_src.contains("cvt.f32.f16"),
+            "static odd K=65 row_global_scales must scan via ld.global.u16 + cvt.f32.f16:\n{ptx_full_src}"
+        );
+
+        // 3. Live CPU SIMD VM verification on an exact 2-row x 130-byte (260 B) buffer:
+        //    Row 1 starts at byte 130 (2 mod 4). Staging the trailing partial K-tile
+        //    (k_start = 64, live_k_bytes = 2) must read ONLY byte 128..130 (row 0) and
+        //    byte 258..260 (row 1), never reading past byte 260, and must zero-fill
+        //    bytes 2..128 of every staged SMEM row (overwriting any prior stale SMEM data).
+        let cpu = CpuSimdEmitter::new(CpuIsa::ArmNeonSdot, "odd_k65_tail_vm");
+        let g_base = cpu.load_buf_base(0);
+        let out_base = cpu.load_buf_base(1);
+        let smem = cpu.shared_alloc("tile_a", 16, 2 * 128);
+        // Pre-poison SMEM with 0xDEAD_BEEF to verify tail bytes are explicitly zero-filled.
+        let poison = cpu.const_u32(0xDEAD_BEEF);
+        for w in 0..(2 * 32u32) {
+            cpu.st_shared_u32(cpu.add_u32(smem, cpu.const_u32(w * 4)), poison);
+        }
+        // Run cooperative copy with block_threads = 1 (single-thread CPU VM covers all passes).
+        emit_tile_stage_copy(
+            &cpu,
+            cpu.const_u32(0),
+            1,
+            g_base,
+            cpu.const_u32(0),
+            cpu.const_u32(2),
+            true,
+            2,
+            2,
+            128,
+            1,
+            SimtVal64::Const(130),
+            smem,
+            SimtVal64::Const(128),
+            Some(cpu.const_u32(2)),
+            RowAlign4::Unaligned2B,
+            None,
+            TileStageCopyMode::Scalar4,
+        )
+        .expect("emit_tile_stage_copy K=65 tail lowers on CPU VM");
+        for w in 0..(2 * 32u32) {
+            let v = cpu.ld_shared_u32(cpu.add_u32(smem, cpu.const_u32(w * 4)));
+            cpu.st_global_u32(out_base, cpu.const_u32(w * 4), v);
+        }
+
+        let mut a_bytes = vec![0u8; 2 * 130];
+        // Row 0 element 64 at bytes 128..130 -> 0x3C00 (1.0f16)
+        a_bytes[128..130].copy_from_slice(&0x3C00u16.to_le_bytes());
+        // Row 1 starts at byte 130 (2 mod 4); element 64 at bytes 258..260 -> 0x4000 (2.0f16)
+        a_bytes[258..260].copy_from_slice(&0x4000u16.to_le_bytes());
+
+        let mut mem = CpuExecMemory::new();
+        mem.set_bytes(0, a_bytes);
+        mem.set_bytes(1, vec![0xFFu8; 2 * 128]);
+        cpu.execute(&mut mem, &CpuExecParams::default())
+            .expect("K=65 partial tail staging must execute with ZERO OOB reads past byte 260");
+
+        // Row 0 in SMEM: word 0 == 0x0000_3C00 (lo = 1.0f16, hi = 0.0f16), words 1..32 == 0.
+        assert_eq!(mem.read_u32(1, 0).unwrap(), 0x0000_3C00);
+        for w in 1..32 {
+            assert_eq!(
+                mem.read_u32(1, w).unwrap(),
+                0,
+                "row 0 tail word {w} must be zero-filled"
+            );
+        }
+        // Row 1 in SMEM: word 32 == 0x0000_4000 (lo = 2.0f16, hi = 0.0f16), words 33..64 == 0.
+        assert_eq!(mem.read_u32(1, 32).unwrap(), 0x0000_4000);
+        for w in 33..64 {
+            assert_eq!(
+                mem.read_u32(1, w).unwrap(),
+                0,
+                "row 1 tail word {w} must be zero-filled"
+            );
+        }
+    }
+
+    #[test]
+    fn unaligned_base_plus_2_even_k64_uses_u16_staging_and_row_global_scales() {
+        use crate::cpu::{CpuExecMemory, CpuExecParams, CpuIsa, CpuSimdEmitter};
+        use crate::ptx::{PtxArch, PtxEmitter};
+
+        // 1. Live CPU SIMD VM: dense F16 view starting at `base + 2` (2 mod 4) with
+        //    even `K = 64` (128 B stride, 0 mod 4). Every row is 2 mod 4, so
+        //    `PrefillOperandStage` with `base_aligned_16b = false` must dynamically check
+        //    `(base & 3) == 0` and execute the 2-byte-aligned `ld_global_u16` path.
+        let cpu = CpuSimdEmitter::new(CpuIsa::ArmNeonSdot, "base_plus_2_even_k64_vm");
+        let orig_base = cpu.load_buf_base(0);
+        let a_base = cpu.add_base_u64(orig_base, cpu.const_u64(2));
+        let out_base = cpu.load_buf_base(1);
+        let op = PrefillOperandStage::new(
+            &cpu,
+            "a_off2",
+            a_base,
+            false,
+            cpu.const_u32(0),
+            2u32,
+            2,
+            2,
+            64,
+            64u32,
+            1,
+            false,
+            1,
+            false,
+            64,
+            1,
+            2,
+            None,
+            None,
+        )
+        .expect("unaligned base+2 K=64 PrefillOperandStage builds cleanly");
+        let (smem, smem_sub_row_bytes) = match &op.kind {
+            PrefillOperandKind::Interleaved {
+                smem,
+                smem_sub_row_bytes,
+                row_aligned_4b,
+                ..
+            } => {
+                assert!(
+                    matches!(row_aligned_4b, RowAlign4::Dynamic(_)),
+                    "unproven base origin with even K=64 must use RowAlign4::Dynamic"
+                );
+                assert_eq!(
+                    *smem_sub_row_bytes, 144,
+                    "128B row stride must receive +16B bank-conflict padding"
+                );
+                (*smem, *smem_sub_row_bytes)
+            }
+            _ => panic!("expected Interleaved stage"),
+        };
+        op.emit_stage_copy(
+            &cpu,
+            cpu.const_u32(0),
+            1,
+            None,
+            cpu.const_u32(0),
+            ResolvedExtent {
+                runtime: cpu.const_u32(0),
+                static_val: Some(0),
+            },
+            SimtVal64::Const(0),
+            None,
+        )
+        .expect("base+2 K=64 stage copy lowers on CPU VM");
+        for row in 0..2u32 {
+            for w in 0..32u32 {
+                let src_off = row * smem_sub_row_bytes + w * 4;
+                let dst_off = row * 128 + w * 4;
+                let v = cpu.ld_shared_u32(cpu.add_u32(smem, cpu.const_u32(src_off)));
+                cpu.st_global_u32(out_base, cpu.const_u32(dst_off), v);
+            }
+        }
+
+        let mut a_bytes = vec![0xAAu8; 2 + 2 * 128];
+        for row in 0..2usize {
+            for col in 0..64usize {
+                let h = ((row as u16 + 1) << 12) | (col as u16 + 1);
+                let off = 2 + row * 128 + col * 2;
+                a_bytes[off..off + 2].copy_from_slice(&h.to_le_bytes());
+            }
+        }
+        let mut mem = CpuExecMemory::new();
+        mem.set_bytes(0, a_bytes);
+        mem.set_bytes(1, vec![0u8; 2 * 128]);
+        cpu.execute(&mut mem, &CpuExecParams::default())
+            .expect("base+2 even K=64 staging executes cleanly via ld_global_u16");
+        for row in 0..2usize {
+            for w in 0..32usize {
+                let c0 = 2 * w;
+                let c1 = 2 * w + 1;
+                let h0 = ((row as u16 + 1) << 12) | (c0 as u16 + 1);
+                let h1 = ((row as u16 + 1) << 12) | (c1 as u16 + 1);
+                let expected = u32::from(h0) | (u32::from(h1) << 16);
+                let got = mem.read_u32(1, row * 32 + w).unwrap();
+                assert_eq!(
+                    got, expected,
+                    "row {row} word {w} mismatch on base+2 even K=64"
+                );
+            }
+        }
+
+        // 2. PTX verification: full NVFP4 prefill with unproven base origin (e.g. `base + 2`)
+        //    and even `K = 64` must guard BOTH `PrefillOperandStage` and `row_global_scales`
+        //    with runtime `(addr & 3) == 0` and emit the `ld.global.u16` fallback.
+        let a_tensor = TensorId(0);
+        let b_tensor = TensorId(1);
+        let c_tensor = TensorId(2);
+        let spec = MmaSpec {
+            m: 16,
+            n: 8,
+            k: 64,
+            a: MmaElem::NvFp4,
+            b: MmaElem::NvFp4,
+            acc: MmaElem::F32,
+            block_scaled: true,
+        };
+        let stage = DoubleBufferedTileStage {
+            spec,
+            a_tensor,
+            b_tensor,
+            tile_m: 16,
+            tile_n: 16,
+            tile_k: 64,
+            stages: 2,
+            use_cp_async: false,
+            a_needs_e2m1_quant: true,
+            a_planes: None,
+            a_bytes_per_block: 2,
+            a_elems_per_block: 1,
+            a_resident: None,
+            b_planes: None,
+            b_bytes_per_block: 36,
+            b_elems_per_block: 64,
+            b_resident: None,
+        };
+        let node = ScheduledNode {
+            work_domains: vec![WorkDomainId(0)],
+            kind: ScheduledNodeKind::Contract {
+                stmts: vec![],
+                recipes: vec![],
+                tile_m: 16,
+                tile_n: 16,
+                tile_k: 64,
+                stages: 2,
+                use_cp_async: false,
+                streaming_loads: false,
+                smem_swizzle: None,
+            },
+            mapping: ExecutionMapping::GpuSimt {
+                cta_axes: [0, 1, 2],
+                warp_axis: 0,
+                lane_axis: 1,
+            },
+            outputs: vec![ResultEdge {
+                val: ValId(1),
+                residency: ValueResidency::Global(c_tensor),
+                consumers: vec![],
+            }],
+        };
+        let mut ctx = LoweringContext::default();
+        ctx.abi.tensor_ordinals.insert(a_tensor, 0);
+        ctx.abi.tensor_ordinals.insert(b_tensor, 1);
+        ctx.abi.tensor_ordinals.insert(c_tensor, 2);
+        ctx.abi.tensor_elem_bytes.insert(a_tensor, 2);
+        ctx.abi.tensor_dtypes.insert(a_tensor, DType::F16);
+        ctx.abi.tensor_elem_bytes.insert(b_tensor, 1);
+        ctx.abi.tensor_elem_bytes.insert(c_tensor, 4);
+        ctx.abi.tensor_byte_offsets.insert(a_tensor, SymExpr::Const(2));
+        ctx.abi.tensor_extents
+            .insert(a_tensor, vec![SymExpr::Const(16), SymExpr::Const(64)]);
+        ctx.abi.tensor_extents
+            .insert(b_tensor, vec![SymExpr::Const(16), SymExpr::Const(64)]);
+        let env = LowerEnv::<PtxEmitter>::new(&ctx);
+        let ptx_full = PtxEmitter::new(
+            PtxArch::Sm120,
+            "base_plus_2_even_k64_prefill",
+            ctx.direct_launch_abi(),
+        );
+        stage
+            .emit(&ptx_full, &node, &env)
+            .expect("unaligned base+2 even K=64 NVFP4 prefill lowers cleanly");
+        let ptx_src = ptx_full.finish();
+        assert!(
+            ptx_src.contains("cvt.u32.u64")
+                && ptx_src.contains("ld.global.u16")
+                && ptx_src.contains("cvt.f32.f16"),
+            "unaligned base+2 even K=64 must guard 4B loads with runtime (addr & 3) == 0 and emit ld.global.u16 + cvt.f32.f16 fallback:\n{ptx_src}"
+        );
+    }
+
+    #[test]
+    fn static_f16_k_2pow31_lowers_without_u32_overflow_and_uses_unit_step_k_loop() {
+        use crate::cpu::{CpuExecMemory, CpuExecParams, CpuIsa, CpuSimdEmitter};
+        use crate::ptx::{PtxArch, PtxEmitter};
+
+        // 1. 64-bit `physical_k_bytes_u64` handles static F16 `K = 2^31` (4 GiB row) without overflow.
+        let k_2pow31 = 1u32 << 31;
+        assert_eq!(physical_k_bytes_u64(k_2pow31, 1, 2), 1u64 << 32);
+
+        // 2. Full prefill lowering with static F16 `K = 2^31` lowers cleanly without panicking,
+        //    and the main K-loop iterates over `k_tiles = 2^31 / 64 = 33554432` with unit step `1`
+        //    (never stepping `k_idx` by `64` where `u32` addition could wrap at `K = u32::MAX`).
+        let a_tensor = TensorId(0);
+        let b_tensor = TensorId(1);
+        let c_tensor = TensorId(2);
+        let spec = MmaSpec {
+            m: 16,
+            n: 8,
+            k: 16,
+            a: MmaElem::F16,
+            b: MmaElem::F16,
+            acc: MmaElem::F32,
+            block_scaled: false,
+        };
+        let stage = DoubleBufferedTileStage {
+            spec,
+            a_tensor,
+            b_tensor,
+            tile_m: 16,
+            tile_n: 16,
+            tile_k: 64,
+            stages: 2,
+            use_cp_async: false,
+            a_needs_e2m1_quant: false,
+            a_planes: None,
+            a_bytes_per_block: 2,
+            a_elems_per_block: 1,
+            a_resident: None,
+            b_planes: None,
+            b_bytes_per_block: 2,
+            b_elems_per_block: 1,
+            b_resident: None,
+        };
+        let node = ScheduledNode {
+            work_domains: vec![WorkDomainId(0)],
+            kind: ScheduledNodeKind::Contract {
+                stmts: vec![],
+                recipes: vec![],
+                tile_m: 16,
+                tile_n: 16,
+                tile_k: 64,
+                stages: 2,
+                use_cp_async: false,
+                streaming_loads: false,
+                smem_swizzle: None,
+            },
+            mapping: ExecutionMapping::GpuSimt {
+                cta_axes: [0, 1, 2],
+                warp_axis: 0,
+                lane_axis: 1,
+            },
+            outputs: vec![ResultEdge {
+                val: ValId(1),
+                residency: ValueResidency::Global(c_tensor),
+                consumers: vec![],
+            }],
+        };
+        let mut ctx = LoweringContext::default();
+        ctx.abi.tensor_ordinals.insert(a_tensor, 0);
+        ctx.abi.tensor_ordinals.insert(b_tensor, 1);
+        ctx.abi.tensor_ordinals.insert(c_tensor, 2);
+        ctx.abi.tensor_elem_bytes.insert(a_tensor, 2);
+        ctx.abi.tensor_elem_bytes.insert(b_tensor, 2);
+        ctx.abi.tensor_elem_bytes.insert(c_tensor, 4);
+        ctx.abi.tensor_origin_aligned_16b.insert(a_tensor);
+        ctx.abi.tensor_origin_aligned_16b.insert(b_tensor);
+        ctx.abi.tensor_extents.insert(
+            a_tensor,
+            vec![SymExpr::Const(16), SymExpr::Const(i64::from(k_2pow31))],
+        );
+        ctx.abi.tensor_extents.insert(
+            b_tensor,
+            vec![SymExpr::Const(16), SymExpr::Const(i64::from(k_2pow31))],
+        );
+        let env = LowerEnv::<PtxEmitter>::new(&ctx);
+        let ptx = PtxEmitter::new(
+            PtxArch::Sm120,
+            "static_f16_k_2pow31",
+            ctx.direct_launch_abi(),
+        );
+        stage
+            .emit(&ptx, &node, &env)
+            .expect("static F16 K = 2^31 prefill must lower cleanly without u32 overflow");
+        let ptx_src = ptx.finish();
+        assert!(
+            ptx_src.contains("0x02000000"),
+            "K = 2^31 main K-loop must bound tile_idx by k_tiles = 0x02000000 (2^31 / 64):\n{ptx_src}"
+        );
+        // Verify the K-loop induction variable steps by `1` (`0x00000001`), NOT `64` (`0x00000040`),
+        // and derives `k_idx = tile_idx * 64` inside the loop body.
+        let one_regs: std::collections::HashSet<&str> = ptx_src
+            .lines()
+            .filter_map(|line| {
+                let t = line.trim();
+                let rest = t.strip_prefix("mov.u32 ")?;
+                let (reg, val) = rest.split_once(", ")?;
+                (val == "0x00000001;").then_some(reg)
+            })
+            .collect();
+        let step64_regs: std::collections::HashSet<&str> = ptx_src
+            .lines()
+            .filter_map(|line| {
+                let t = line.trim();
+                let rest = t.strip_prefix("mov.u32 ")?;
+                let (reg, val) = rest.split_once(", ")?;
+                (val == "0x00000040;").then_some(reg)
+            })
+            .collect();
+        let lines: Vec<&str> = ptx_src.lines().map(str::trim).collect();
+        let backedge_idx = lines
+            .iter()
+            .position(|l| *l == "bra L_for_head_0;")
+            .expect("expected main K-loop backedge `bra L_for_head_0;`");
+        let inc_line = lines[backedge_idx - 1];
+        let inc_rhs = inc_line
+            .rsplit(", ")
+            .next()
+            .and_then(|s| s.strip_suffix(';'))
+            .unwrap_or("");
+        assert!(
+            inc_line.starts_with("add.u32 ") && one_regs.contains(inc_rhs),
+            "main K-loop must step tile_idx by 1 (`0x00000001`), got `{inc_line}`:\n{ptx_src}"
+        );
+        assert!(
+            !step64_regs.contains(inc_rhs),
+            "main K-loop must NOT step induction variable by 64 (`0x00000040`), got `{inc_line}`:\n{ptx_src}"
+        );
+
+        // 3. Live CPU VM check: `ceil_div_const_u32` at runtime `K = u32::MAX` with `eff_tile_k = 64`
+        //    must compute `67_108_864` (2^26) without wrapping `u32::MAX + 63`.
+        let cpu = CpuSimdEmitter::new(CpuIsa::ArmNeonSdot, "ceil_div_u32_max_vm");
+        let k_dyn = ResolvedExtent {
+            runtime: cpu.load_param_u32(0),
+            static_val: None,
+        };
+        let k_tiles = ceil_div_const_u32(&cpu, k_dyn, 64);
+        let out_base = cpu.load_buf_base(0);
+        cpu.st_global_u32(out_base, cpu.const_u32(0), k_tiles);
+
+        let mut mem = CpuExecMemory::new();
+        mem.set_bytes(0, vec![0u8; 4]);
+        let params = CpuExecParams {
+            u32_params: [(0usize, u32::MAX)].into_iter().collect(),
+            ..Default::default()
+        };
+        cpu.execute(&mut mem, &params)
+            .expect("ceil_div_const_u32 at K = u32::MAX executes cleanly");
+        assert_eq!(
+            mem.read_u32(0, 0).unwrap(),
+            1u32 << 26,
+            "ceil(u32::MAX / 64) must equal 2^26 without u32 overflow"
+        );
+    }
+
+    #[test]
+    fn nc5_e2m1_fast_path_gates_mxfp4_non_f16_unaligned_k_and_indexes_ctaid_y_for_multibatch() {
+        use seismic_operand::{DecodePlacement, GroupFold};
+
+        let make_contract = |w_fmt_name: &str,
+                             x_dtype: DType,
+                             m: u32,
+                             n: u32,
+                             k: u32,
+                             tile_n: u32|
+         -> (ScheduledNode, LoweringContext) {
+            let w_fmt = OperandFormat::from_registry_name(w_fmt_name).expect(w_fmt_name);
+            let x_repr_name = match x_dtype {
+                DType::F16 => "f16",
+                DType::BF16 => "bf16",
+                DType::F32 => "f32",
+                _ => unreachable!(),
+            };
+            let x_fmt = OperandFormat::dense(
+                seismic_lang::registry::representation(x_repr_name).unwrap(),
+                x_dtype,
+            );
+            let w_recipe = ExecutableOperandRecipe::try_new(
+                w_fmt.clone(),
+                OperandView::NativeUnpack {
+                    from: NarrowCode::E2M1,
+                    to: PackedFloat::F16x2,
+                },
+                w_fmt.planes().map(|p| GroupFold {
+                    group_elems: u32::from(p.group_elems),
+                    has_min_bias: false,
+                    has_external_tensor_scale: false,
+                }),
+                DecodePlacement::InRegister,
+                None,
+                None,
+                vec![],
+                false,
+            )
+            .expect("valid E2M1 NativeUnpack recipe");
+            let x_recipe = ExecutableOperandRecipe::try_new(
+                x_fmt.clone(),
+                OperandView::DirectNative(match x_dtype {
+                    DType::F16 => MmaElem::F16,
+                    DType::BF16 => MmaElem::BF16,
+                    _ => MmaElem::F32,
+                }),
+                None,
+                DecodePlacement::InRegister,
+                None,
+                None,
+                vec![],
+                false,
+            )
+            .expect("valid dense x recipe");
+            let node = ScheduledNode {
+                work_domains: vec![WorkDomainId(0)],
+                kind: ScheduledNodeKind::Contract {
+                    stmts: vec![],
+                    recipes: vec![(TensorId(0), w_recipe), (TensorId(1), x_recipe)],
+                    tile_m: 1,
+                    tile_n,
+                    tile_k: 64,
+                    stages: 1,
+                    use_cp_async: false,
+                    streaming_loads: true,
+                    smem_swizzle: None,
+                },
+                mapping: ExecutionMapping::GpuSimt {
+                    cta_axes: [0, 1, 2],
+                    warp_axis: 0,
+                    lane_axis: 1,
+                },
+                outputs: vec![ResultEdge {
+                    val: ValId(0),
+                    residency: ValueResidency::Global(TensorId(2)),
+                    consumers: vec![],
+                }],
+            };
+            let mut ctx = LoweringContext::default();
+            ctx.abi.tensor_ordinals.insert(TensorId(0), 0);
+            ctx.abi.tensor_ordinals.insert(TensorId(1), 1);
+            ctx.abi.tensor_ordinals.insert(TensorId(2), 2);
+            ctx.abi.tensor_dtypes.insert(TensorId(1), x_dtype);
+            ctx.abi.tensor_dtypes.insert(TensorId(2), DType::F32);
+            ctx.abi.tensor_formats.insert(TensorId(0), w_fmt);
+            ctx.abi.tensor_formats.insert(TensorId(1), x_fmt);
+            ctx.abi.m_extent = Some(m);
+            ctx.abi.n_extent = Some(n);
+            ctx.abi.k_extent = Some(k);
+            ctx.abi.block_dim_x = Some(128);
+            (node, ctx)
+        };
+
+        // 1. MXFP4 (`mxfp4g32`, group_elems=32) must NOT enter the E2M1 F16x2 fast path (`fma.rn.f16x2`).
+        let (node_mx, ctx_mx) = make_contract("mxfp4g32", DType::F16, 1, 8, 64, 1);
+        let e_mx = PtxEmitter::new(
+            PtxArch::Sm120,
+            "nc5_mxfp4_fallback",
+            ctx_mx.direct_launch_abi(),
+        );
+        let env_mx = LowerEnv::with_block_dim_x(&ctx_mx, Some(128));
+        lower_scheduled_node(&e_mx, &node_mx, &env_mx).expect("MXFP4 lowers via quantized path");
+        let ptx_mx = e_mx.finish();
+        assert!(
+            !ptx_mx.contains("fma.rn.f16x2"),
+            "MXFP4 (group_elems=32) must route to general quantized path, not E2M1 F16x2 fast path:\n{ptx_mx}"
+        );
+
+        // 2. Non-F16 activation (BF16) must route to general quantized path.
+        let (node_bf16, ctx_bf16) = make_contract("gguf_nvfp4", DType::BF16, 1, 8, 64, 1);
+        let e_bf16 = PtxEmitter::new(
+            PtxArch::Sm120,
+            "nc5_bf16_fallback",
+            ctx_bf16.direct_launch_abi(),
+        );
+        let env_bf16 = LowerEnv::with_block_dim_x(&ctx_bf16, Some(128));
+        lower_scheduled_node(&e_bf16, &node_bf16, &env_bf16).expect("BF16 x lowers cleanly");
+        assert!(
+            !e_bf16.finish().contains("fma.rn.f16x2"),
+            "BF16 x must not enter F16x2 fast path"
+        );
+
+        // 3. Unaligned K (K=48 for gguf_nvfp4; K=32 for nvfp4g16@rows16) must route to general quantized path.
+        for (fmt, k) in [("gguf_nvfp4", 48u32), ("nvfp4g16@rows16", 32u32)] {
+            let (node_k, ctx_k) = make_contract(fmt, DType::F16, 1, 8, k, 1);
+            let e_k = PtxEmitter::new(
+                PtxArch::Sm120,
+                "nc5_unaligned_k",
+                ctx_k.direct_launch_abi(),
+            );
+            let env_k = LowerEnv::with_block_dim_x(&ctx_k, Some(128));
+            lower_scheduled_node(&e_k, &node_k, &env_k).expect("unaligned K lowers cleanly");
+            assert!(
+                !e_k.finish().contains("fma.rn.f16x2"),
+                "{fmt} with unaligned K={k} must not enter E2M1 fast path"
+            );
+        }
+
+        // 4. Multi-batch M=2 on all 3 E2M1 fast paths must use `%ctaid.y` for both X and Y.
+        for (fmt, tile_n) in [
+            ("gguf_nvfp4", 1u32),
+            ("nvfp4g16@rows16", 1u32),
+            ("nvfp4g16a4@mma16", 16u32),
+        ] {
+            let (node_m2, ctx_m2) = make_contract(fmt, DType::F16, 2, 16, 64, tile_n);
+            let e_m2 = PtxEmitter::new(
+                PtxArch::Sm120,
+                "nc5_m2_fast",
+                ctx_m2.direct_launch_abi(),
+            );
+            let env_m2 = LowerEnv::with_block_dim_x(&ctx_m2, Some(128));
+            lower_scheduled_node(&e_m2, &node_m2, &env_m2).expect("M=2 fast path lowers");
+            let ptx = e_m2.finish();
+            assert!(
+                ptx.contains("fma.rn.f16x2"),
+                "{fmt} M=2 F16 K=64 must use E2M1 fast path:\n{ptx}"
+            );
+            let ctaid_y_uses = ptx.matches("%ctaid.y").count();
+            assert!(
+                ctaid_y_uses >= 2,
+                "{fmt} M=2 must index %ctaid.y for BOTH X row base and Y output store (found {ctaid_y_uses}):\n{ptx}"
+            );
+        }
+    }
+
+    #[test]
+    fn nc6_online_e2m1_quant_rejects_bf16_activation_in_stage_and_contract() {
+        let a_tensor = TensorId(0);
+        let b_tensor = TensorId(1);
+        let c_tensor = TensorId(2);
+        let spec = MmaSpec {
+            m: 16,
+            n: 8,
+            k: 64,
+            a: MmaElem::NvFp4,
+            b: MmaElem::NvFp4,
+            acc: MmaElem::F32,
+            block_scaled: true,
+        };
+        let stage = DoubleBufferedTileStage {
+            spec,
+            a_tensor,
+            b_tensor,
+            tile_m: 16,
+            tile_n: 16,
+            tile_k: 64,
+            stages: 2,
+            use_cp_async: false,
+            a_needs_e2m1_quant: true,
+            a_planes: None,
+            a_bytes_per_block: 2,
+            a_elems_per_block: 1,
+            a_resident: None,
+            b_planes: None,
+            b_bytes_per_block: 36,
+            b_elems_per_block: 64,
+            b_resident: None,
+        };
+        let node = ScheduledNode {
+            work_domains: vec![WorkDomainId(0)],
+            kind: ScheduledNodeKind::Contract {
+                stmts: vec![],
+                recipes: vec![],
+                tile_m: 16,
+                tile_n: 16,
+                tile_k: 64,
+                stages: 2,
+                use_cp_async: false,
+                streaming_loads: false,
+                smem_swizzle: None,
+            },
+            mapping: ExecutionMapping::GpuSimt {
+                cta_axes: [0, 1, 2],
+                warp_axis: 0,
+                lane_axis: 1,
+            },
+            outputs: vec![ResultEdge {
+                val: ValId(1),
+                residency: ValueResidency::Global(c_tensor),
+                consumers: vec![],
+            }],
+        };
+        let mut ctx = LoweringContext::default();
+        ctx.abi.tensor_ordinals.insert(a_tensor, 0);
+        ctx.abi.tensor_ordinals.insert(b_tensor, 1);
+        ctx.abi.tensor_ordinals.insert(c_tensor, 2);
+        ctx.abi.tensor_elem_bytes.insert(a_tensor, 2);
+        ctx.abi.tensor_dtypes.insert(a_tensor, DType::BF16);
+        ctx.abi.tensor_elem_bytes.insert(b_tensor, 1);
+        ctx.abi.tensor_elem_bytes.insert(c_tensor, 4);
+        ctx.abi.tensor_extents
+            .insert(a_tensor, vec![SymExpr::Const(16), SymExpr::Const(64)]);
+        ctx.abi.tensor_extents
+            .insert(b_tensor, vec![SymExpr::Const(16), SymExpr::Const(64)]);
+        let env = LowerEnv::<PtxEmitter>::new(&ctx);
+        let ptx_b = PtxEmitter::new(
+            PtxArch::Sm120,
+            "nc6_bf16_reject",
+            ctx.direct_launch_abi(),
+        );
+        let err = stage
+            .emit(&ptx_b, &node, &env)
+            .expect_err("BF16 A must be rejected by online E2M1 activation quantization");
+        assert!(
+            err.contains("dense F16 A"),
+            "expected clear F16-only error message, got: {err}"
+        );
+    }
+
+    #[test]
+    fn nc7_cp_async_16_guards_smem_and_includes_live_k_bytes_predicate() {
+        let b = PtxEmitter::new(
+            PtxArch::Sm120,
+            "nc7_cp_async_live_k",
+            crate::DirectLaunchAbi::new(1, 1),
+        );
+        let base = b.load_buf_base(0);
+        let smem = b.shared_alloc("tile", 16, 16 * 64);
+        let tid = b.tid_x();
+        let zero = b.const_u32(0);
+        let live_k = b.load_param_u32(0);
+        let global_rows = b.const_u32(16);
+        emit_tile_stage_copy(
+            &b,
+            tid,
+            128,
+            base,
+            zero,
+            global_rows,
+            false,
+            16,
+            16,
+            64,
+            1,
+            SimtVal64::Const(64),
+            smem,
+            SimtVal64::Const(0),
+            Some(live_k),
+            RowAlign4::Aligned,
+            None,
+            TileStageCopyMode::CpAsync16,
+        )
+        .expect("CpAsync16 with live_k_bytes emits cleanly");
+        let ptx = b.finish();
+        assert!(
+            ptx.contains("ld.param.u32") && ptx.contains("setp.le.u32"),
+            "CpAsync16 must compare chunk end against live_k_bytes (`setp.le.u32`):\n{ptx}"
+        );
+        assert!(
+            ptx.contains("cp.async.cg.shared.global"),
+            "CpAsync16 must emit cp.async.cg.shared.global:\n{ptx}"
+        );
+    }
+
+    #[test]
+    fn proven_tensor_load_align_requires_true_base_alignment() {
+        let t_aligned = TensorId(0);
+        let t_offset_2 = TensorId(1);
+        let t_unproven = TensorId(2);
+        let mut ctx = LoweringContext::default();
+        ctx.abi.tensor_origin_aligned_16b.insert(t_aligned);
+        ctx.abi.tensor_origin_aligned_16b.insert(t_offset_2);
+        ctx.abi
+            .tensor_byte_offsets
+            .insert(t_offset_2, SymExpr::Const(2));
+        // `t_unproven` is NOT in `tensor_origin_aligned_16b`.
+
+        let env = LowerEnv::<PtxEmitter>::new(&ctx);
+        // Contiguous tensor starting at `base + 2` MUST NOT admit wide vector loads.
+        assert_eq!(proven_tensor_load_align(&env, t_offset_2, 16), 1);
+        // Unproven origin MUST NOT admit wide vector loads.
+        assert_eq!(proven_tensor_load_align(&env, t_unproven, 16), 1);
+        // Relative align < 4 MUST NOT record 16-byte origin alignment.
+        assert_eq!(proven_tensor_load_align(&env, t_aligned, 2), 1);
+        assert!(
+            !env.take_used_origin_aligned_16b().contains(&t_aligned),
+            "byte-aligned loads must not spuriously require 16-byte origin alignment"
+        );
+        // Proven 16-byte base + 16-byte relative offset admits 16-byte wide load and records origin check.
+        assert_eq!(proven_tensor_load_align(&env, t_aligned, 16), 16);
+        assert!(env.take_used_origin_aligned_16b().contains(&t_aligned));
+    }
+
+    #[test]
+    fn online_f16_to_nvfp4_pipeline_smem_budget_matches_codegen_exact_bytes_at_tile_k_64() {
+        use seismic_operand::{
+            BackendTarget, DecodePlacement, ExecutableOperandRecipe, OperandFormat, OperandView,
+            TargetCapabilities,
+        };
+        use seismic_schedule::{
+            derive_tile_pipeline_spec, ScheduledGraph, TargetContext, TargetPhysics,
+        };
+
+        let a_tensor = TensorId(0);
+        let b_tensor = TensorId(1);
+        let c_tensor = TensorId(2);
+        let mma = MmaSpec {
+            m: 16,
+            n: 8,
+            k: 64,
+            a: MmaElem::NvFp4,
+            b: MmaElem::NvFp4,
+            acc: MmaElem::F32,
+            block_scaled: true,
+        };
+        let a_fmt = OperandFormat::from_registry_name("f16").expect("f16 format");
+        let b_fmt = OperandFormat::from_registry_name("nvfp4").expect("nvfp4 format");
+        let a_recipe = ExecutableOperandRecipe::try_new(
+            a_fmt.clone(),
+            OperandView::DirectNative(MmaElem::F16),
+            None,
+            DecodePlacement::SharedTile,
+            None,
+            None,
+            Vec::new(),
+            false,
+        )
+        .expect("a_recipe");
+        let b_recipe = ExecutableOperandRecipe::try_new(
+            b_fmt.clone(),
+            OperandView::DirectNative(MmaElem::NvFp4),
+            None,
+            DecodePlacement::SharedTile,
+            Some(mma),
+            None,
+            Vec::new(),
+            false,
+        )
+        .expect("b_recipe");
+        let node = ScheduledNode {
+            work_domains: vec![WorkDomainId(0)],
+            kind: ScheduledNodeKind::Contract {
+                stmts: vec![],
+                recipes: vec![(a_tensor, a_recipe), (b_tensor, b_recipe)],
+                tile_m: 64,
+                tile_n: 64,
+                tile_k: 64,
+                stages: 2,
+                use_cp_async: false,
+                streaming_loads: false,
+                smem_swizzle: None,
+            },
+            mapping: ExecutionMapping::GpuSimt {
+                cta_axes: [0, 1, 2],
+                warp_axis: 0,
+                lane_axis: 1,
+            },
+            outputs: vec![ResultEdge {
+                val: ValId(1),
+                residency: ValueResidency::Global(c_tensor),
+                consumers: vec![],
+            }],
+        };
+        let graph = ScheduledGraph {
+            nodes: vec![node.clone()],
+        };
+        let target = TargetContext {
+            name: "cuda-sm120".to_string(),
+            max_threads_per_cta: 1024,
+            max_ctas_per_sm: 24,
+            max_smem_bytes_per_cta: 100 * 1024,
+            max_smem_bytes_per_sm: 100 * 1024,
+            max_regs_per_thread: 255,
+            max_regs_per_sm: 65536,
+            reg_alloc_granularity: 4,
+            supported_subgroup_sizes: [32, 32],
+            supported_mmas: vec![mma],
+            supports_in_dispatch_host_poll: true,
+            supports_shared_u16: true,
+            max_grid_dim: None,
+        };
+        let caps = TargetCapabilities {
+            backend: BackendTarget::Cuda {
+                sm_arch: 120,
+                has_nvfp4_mma: true,
+                has_dp4a: true,
+                has_bf16: true,
+            },
+            batch_m: 64,
+        };
+        let physics = TargetPhysics::reference_for_tests();
+        let spec = derive_tile_pipeline_spec(&graph, [128, 1, 1], &target, caps, &physics)
+            .expect("online F16->NVFP4 uniform SMEM pipeline must derive");
+
+        // At tile_k = 64, dense F16 A is 128 B/row -> bank_conflict_padded_stride(128) = 144 B/row.
+        assert_eq!(
+            spec.smem_layout.a_code_stage_bytes,
+            64 * 144,
+            "online F16->NVFP4 A stage must price 144 B/row (F16 + bank padding), not 80 B/row"
+        );
+        assert_eq!(
+            spec.smem_layout.a_scale_stage_bytes,
+            64 * 4,
+            "online F16->NVFP4 must budget row_g (eff_tile_m * 4 bytes)"
+        );
+
+        let stage = DoubleBufferedTileStage {
+            spec: mma,
+            a_tensor,
+            b_tensor,
+            tile_m: spec.tile_m,
+            tile_n: spec.tile_n,
+            tile_k: spec.tile_k,
+            stages: spec.stage_count,
+            use_cp_async: false,
+            a_needs_e2m1_quant: true,
+            a_planes: a_fmt.planes().cloned(),
+            a_bytes_per_block: a_fmt.bytes_per_block(),
+            a_elems_per_block: a_fmt.elems_per_block(),
+            a_resident: None,
+            b_planes: b_fmt.planes().cloned(),
+            b_bytes_per_block: b_fmt.bytes_per_block(),
+            b_elems_per_block: b_fmt.elems_per_block(),
+            b_resident: None,
+        };
+        let mut ctx = LoweringContext::default();
+        ctx.abi.tensor_ordinals.insert(a_tensor, 0);
+        ctx.abi.tensor_ordinals.insert(b_tensor, 1);
+        ctx.abi.tensor_ordinals.insert(c_tensor, 2);
+        ctx.abi.tensor_elem_bytes.insert(a_tensor, 2);
+        ctx.abi.tensor_dtypes.insert(a_tensor, DType::F16);
+        ctx.abi.tensor_elem_bytes.insert(b_tensor, 1);
+        ctx.abi.tensor_elem_bytes.insert(c_tensor, 4);
+        ctx.abi.tensor_extents.insert(
+            a_tensor,
+            vec![SymExpr::Const(128), SymExpr::Const(128)],
+        );
+        ctx.abi.tensor_extents.insert(
+            b_tensor,
+            vec![SymExpr::Const(128), SymExpr::Const(128)],
+        );
+        let env = LowerEnv::<PtxEmitter>::new(&ctx);
+        env.state.borrow_mut().tile_pipeline = Some(spec.clone());
+        let ptx = PtxEmitter::new(
+            PtxArch::Sm120,
+            "nvfp4_smem_accounting",
+            ctx.direct_launch_abi(),
+        );
+        stage
+            .emit(&ptx, &node, &env)
+            .expect("online F16->NVFP4 stage emits cleanly");
+        let ptx_src = ptx.finish();
+        let allocated_bytes: u32 = ptx_src
+            .lines()
+            .filter_map(|line| {
+                let trimmed = line.trim();
+                if !trimmed.starts_with(".shared ") {
+                    return None;
+                }
+                let start = trimmed.find('[')? + 1;
+                let end = trimmed[start..].find(']')? + start;
+                trimmed[start..end].parse::<u32>().ok()
+            })
+            .sum();
+        assert_eq!(
+            spec.smem_layout.total_bytes, allocated_bytes,
+            "pipeline.rs SMEM budget must match contract_pipeline.rs allocated SMEM byte-for-byte at tile_k=64"
+        );
+    }
+
+    /// Astra `m7bh9q #2`:
+    /// 1. `Q8@mma16` B at `allocation + 4` (not 16B-aligned) MUST NOT emit
+    ///    unproven `ld.global.nc.v4.u32` (or `v2.u32`) and MUST NOT record
+    ///    `used_origin_aligned_16b` for B.
+    /// 2. Rank-2 runtime-M F16/BF16 A with `stride_params` and statically
+    ///    aligned `K` (multiple of `group_elems = 32`) + 16B-aligned origin
+    ///    MUST preserve proven alignment and emit `ld.global.v2.u32` (not
+    ///    degrade to alignment `1`).
+    #[test]
+    fn m7bh9q_2_q8_mma16_b_unaligned_rejects_v4_and_runtime_m_rank2_a_emits_v2() {
+        use seismic_operand::{
+            BackendTarget, DecodePlacement, ExecutableOperandRecipe, GroupFold, OperandFormat,
+            OperandView, TargetCapabilities,
+        };
+        use seismic_schedule::{
+            derive_tile_pipeline_spec, ScheduledGraph, TargetContext, TargetPhysics,
+        };
+
+        let a_tensor = TensorId(0);
+        let b_tensor = TensorId(1);
+        let c_tensor = TensorId(2);
+        let s8_spec = MmaSpec {
+            m: 16,
+            n: 8,
+            k: 32,
+            a: MmaElem::S8,
+            b: MmaElem::S8,
+            acc: MmaElem::S32,
+            block_scaled: false,
+        };
+        let a_fmt = OperandFormat::from_registry_name("f16").expect("f16 format");
+        let b_fmt =
+            OperandFormat::from_registry_name("q8g32s@mma16").expect("q8g32s@mma16 format");
+        let a_recipe = ExecutableOperandRecipe::try_new(
+            a_fmt.clone(),
+            OperandView::DirectNative(MmaElem::F16),
+            None,
+            DecodePlacement::SharedTile,
+            None,
+            None,
+            Vec::new(),
+            false,
+        )
+        .expect("a_recipe");
+        let b_recipe = ExecutableOperandRecipe::try_new(
+            b_fmt.clone(),
+            OperandView::ExactSignedI8 { code_multiplier: 1 },
+            Some(GroupFold {
+                group_elems: 32,
+                has_min_bias: false,
+                has_external_tensor_scale: false,
+            }),
+            DecodePlacement::SharedTile,
+            Some(s8_spec),
+            None,
+            Vec::new(),
+            false,
+        )
+        .expect("b_recipe");
+        let node = ScheduledNode {
+            work_domains: vec![WorkDomainId(0)],
+            kind: ScheduledNodeKind::Contract {
+                stmts: vec![],
+                recipes: vec![(a_tensor, a_recipe), (b_tensor, b_recipe)],
+                tile_m: 64,
+                tile_n: 64,
+                tile_k: 32,
+                stages: 2,
+                use_cp_async: false,
+                streaming_loads: false,
+                smem_swizzle: None,
+            },
+            mapping: ExecutionMapping::GpuSimt {
+                cta_axes: [0, 1, 2],
+                warp_axis: 0,
+                lane_axis: 1,
+            },
+            outputs: vec![ResultEdge {
+                val: ValId(1),
+                residency: ValueResidency::Global(c_tensor),
+                consumers: vec![],
+            }],
+        };
+        let graph = ScheduledGraph {
+            nodes: vec![node.clone()],
+        };
+        let target = TargetContext {
+            name: "cuda-sm120".to_string(),
+            max_threads_per_cta: 1024,
+            max_ctas_per_sm: 24,
+            max_smem_bytes_per_cta: 100 * 1024,
+            max_smem_bytes_per_sm: 100 * 1024,
+            max_regs_per_thread: 255,
+            max_regs_per_sm: 65536,
+            reg_alloc_granularity: 4,
+            supported_subgroup_sizes: [32, 32],
+            supported_mmas: vec![s8_spec],
+            supports_in_dispatch_host_poll: true,
+            supports_shared_u16: true,
+            max_grid_dim: None,
+        };
+        let caps = TargetCapabilities {
+            backend: BackendTarget::Cuda {
+                sm_arch: 120,
+                has_nvfp4_mma: true,
+                has_dp4a: true,
+                has_bf16: true,
+            },
+            batch_m: 32,
+        };
+        let physics = TargetPhysics::reference_for_tests();
+        let spec = derive_tile_pipeline_spec(&graph, [128, 1, 1], &target, caps, &physics)
+            .expect("plan int8 group fold pipeline for q8_0_g32_mma16");
+
+        let stage = DoubleBufferedTileStage {
+            spec: s8_spec,
+            a_tensor,
+            b_tensor,
+            tile_m: spec.tile_m,
+            tile_n: spec.tile_n,
+            tile_k: spec.tile_k,
+            stages: spec.stage_count,
+            use_cp_async: false,
+            a_needs_e2m1_quant: false,
+            a_planes: a_fmt.planes().cloned(),
+            a_bytes_per_block: a_fmt.bytes_per_block(),
+            a_elems_per_block: a_fmt.elems_per_block(),
+            a_resident: None,
+            b_planes: b_fmt.planes().cloned(),
+            b_bytes_per_block: b_fmt.bytes_per_block(),
+            b_elems_per_block: b_fmt.elems_per_block(),
+            b_resident: None,
+        };
+
+        let mut ctx = LoweringContext::default();
+        ctx.policy.quant_accum_admission =
+            crate::lower::QuantAccumulationAdmission::QuantizedActI8;
+        ctx.policy.quant_accum_explicit = true;
+        ctx.abi.tensor_ordinals.insert(a_tensor, 0);
+        ctx.abi.tensor_ordinals.insert(b_tensor, 1);
+        ctx.abi.tensor_ordinals.insert(c_tensor, 2);
+        ctx.abi.tensor_elem_bytes.insert(a_tensor, 2);
+        ctx.abi.tensor_dtypes.insert(a_tensor, DType::F16);
+        ctx.abi.tensor_elem_bytes.insert(b_tensor, 1);
+        ctx.abi.tensor_elem_bytes.insert(c_tensor, 4);
+        ctx.abi.tensor_formats.insert(a_tensor, a_fmt);
+        ctx.abi.tensor_formats.insert(b_tensor, b_fmt);
+        // Rank-2 A with runtime M (Param) and static K = 128, loaded via `stride_params`,
+        // with 16B-aligned origin.
+        ctx.abi.tensor_origin_aligned_16b.insert(a_tensor);
+        ctx.abi.tensor_extents.insert(
+            a_tensor,
+            vec![
+                SymExpr::Extent {
+                    tensor: a_tensor,
+                    axis: 0,
+                },
+                SymExpr::Const(128),
+            ],
+        );
+        ctx.abi.tensor_strides.insert(
+            a_tensor,
+            vec![SymExpr::Const(128), SymExpr::Const(1)],
+        );
+        ctx.abi.extent_params.insert((a_tensor, 0), 0);
+        ctx.abi.extent_params.insert((a_tensor, 1), 1);
+        ctx.abi.stride_params.insert((a_tensor, 0), 2);
+        ctx.abi.stride_params.insert((a_tensor, 1), 3);
+
+        // Contiguous B at `allocation + 4` (4B-aligned, NOT 16B-aligned!).
+        ctx.abi.tensor_origin_aligned_16b.insert(b_tensor);
+        ctx.abi
+            .tensor_byte_offsets
+            .insert(b_tensor, SymExpr::Const(4));
+        ctx.abi.tensor_extents.insert(
+            b_tensor,
+            vec![SymExpr::Const(64), SymExpr::Const(128)],
+        );
+        ctx.abi.tensor_strides.insert(
+            b_tensor,
+            vec![SymExpr::Const(128), SymExpr::Const(1)],
+        );
+        ctx.abi.tensor_extents.insert(
+            c_tensor,
+            vec![
+                SymExpr::Extent {
+                    tensor: a_tensor,
+                    axis: 0,
+                },
+                SymExpr::Const(64),
+            ],
+        );
+        ctx.abi.tensor_strides.insert(
+            c_tensor,
+            vec![SymExpr::Const(64), SymExpr::Const(1)],
+        );
+
+        let env = LowerEnv::<PtxEmitter>::new(&ctx);
+        env.state.borrow_mut().tile_pipeline = Some(spec.clone());
+        let ptx = PtxEmitter::new(
+            PtxArch::Sm120,
+            "m7bh9q_2_alignment",
+            ctx.direct_launch_abi(),
+        );
+        assert!(
+            spec.uses_quantized_int8_group_fold(),
+            "q8g32s@mma16 S8 recipe must derive QuantizedInt8GroupFold pipeline"
+        );
+        emit_quantized_int8_group_fold_pipeline(&ptx, &node, &stage, &spec, &env)
+            .expect("emit q8g32s@mma16 with unaligned B and runtime-M rank-2 A");
+        let used_16b = env.take_used_origin_aligned_16b();
+        let ptx_src = ptx.finish();
+
+        // 1. Unaligned B (`allocation + 4`) MUST NOT emit `v4.u32` and MUST NOT record 16B origin alignment.
+        assert!(
+            !ptx_src.contains("ld.global.nc.v4.u32") && !ptx_src.contains("ld.global.v4.u32"),
+            "m7bh9q #2: unaligned B (offset=4) must NOT emit v4.u32:\n{ptx_src}"
+        );
+        assert!(
+            !used_16b.contains(&b_tensor),
+            "m7bh9q #2: unaligned B (offset=4) must NOT record used_origin_aligned_16b"
+        );
+        // 2. Runtime-M rank-2 F16 A (with `stride_params` and static K=128) MUST emit `ld.global.v2.u32`.
+        assert!(
+            ptx_src.contains("ld.global.v2.u32"),
+            "m7bh9q #2: rank-2 runtime-M F16 A with static K=128 must emit ld.global.v2.u32:\n{ptx_src}"
+        );
+        assert!(
+            used_16b.contains(&a_tensor),
+            "m7bh9q #2: rank-2 F16 A using ld.global.v2.u32 must record used_origin_aligned_16b"
+        );
+    }
+
+    /// Astra `mzx5mu`:
+    /// 1. `resolve_b_physical_n_ext` must NEVER substitute logical `C.N` for a
+    ///    matrix-planar quantized `B` tensor when `B`'s physical row extent is
+    ///    neither in scope nor bound via `extent_params`.
+    /// 2. When `extent_params` binds `B`'s physical row extent word, planar
+    ///    addressing reads that word instead of logical `C.N`.
+    #[test]
+    fn mzx5mu_planar_b_physical_n_never_substitutes_logical_c_n() {
+        use crate::ptx::{PtxArch, PtxEmitter};
+        use crate::DirectLaunchAbi;
+
+        let b_tensor = TensorId(1);
+        let planar_fmt = OperandFormat::from_registry_name("gguf_f8_e4m3_f32_128x128")
+            .expect("builtin gguf_f8_e4m3_f32_128x128 planar format");
+        assert!(
+            planar_fmt
+                .physical_address_plan()
+                .expect("gguf_f8_e4m3_f32_128x128 plan")
+                .plane_offsets_depend_on_n(),
+            "gguf_f8_e4m3_f32_128x128 must be matrix-planar (plane offsets depend on physical N)"
+        );
+
+        // Case 1: B's row extent references an out-of-scope Param and no extent_params word is bound.
+        let mut ctx = LoweringContext::default();
+        ctx.abi.tensor_extents.insert(
+            b_tensor,
+            vec![SymExpr::Param(seismic_loop_ir::ValId(99)), SymExpr::Const(128)],
+        );
+        let env = LowerEnv::<PtxEmitter>::new(&ctx);
+        let ptx = PtxEmitter::new(
+            PtxArch::Sm120,
+            "mzx5mu_planar_reject",
+            DirectLaunchAbi {
+                buffer_count: 2,
+                word_count: 2,
+            },
+        );
+        let logical_n = ResolvedExtent {
+            runtime: ptx.const_u32(64),
+            static_val: Some(64),
+        };
+        let err = resolve_b_physical_n_ext(&ptx, b_tensor, &planar_fmt, logical_n, &env)
+            .err()
+            .expect("planar B without in-scope physical N or extent word must fail closed");
+        assert!(
+            err.contains("refusing to substitute logical output C.N"),
+            "unexpected error: {err}"
+        );
+
+        // Case 2: Binding B's physical row extent word in `extent_params` succeeds and reads that word.
+        let mut ctx_word = LoweringContext::default();
+        ctx_word.abi.tensor_extents.insert(
+            b_tensor,
+            vec![SymExpr::Param(seismic_loop_ir::ValId(99)), SymExpr::Const(128)],
+        );
+        ctx_word.abi.extent_params.insert((b_tensor, 0), 1);
+        let env_word = LowerEnv::<PtxEmitter>::new(&ctx_word);
+        let ptx_word = PtxEmitter::new(
+            PtxArch::Sm120,
+            "mzx5mu_planar_word",
+            DirectLaunchAbi {
+                buffer_count: 2,
+                word_count: 2,
+            },
+        );
+        let logical_n_w = ResolvedExtent {
+            runtime: ptx_word.const_u32(64),
+            static_val: Some(64),
+        };
+        let resolved =
+            resolve_b_physical_n_ext(&ptx_word, b_tensor, &planar_fmt, logical_n_w, &env_word)
+                .expect("planar B with bound physical extent word must resolve");
+        assert_eq!(
+            resolved.static_val, None,
+            "physical extent word must be loaded dynamically (never silently folded to logical C.N=64)"
+        );
+    }
+
+    /// Astra `mzx5mu`: `resolve_mma_extents` must reject contradictory direct-lowering
+    /// `m_extent` / `n_extent` overrides when `C`'s resolved shape disagrees.
+    #[test]
+    fn mzx5mu_resolve_mma_extents_rejects_contradictory_m_and_n_overrides() {
+        use crate::ptx::{PtxArch, PtxEmitter};
+        use crate::DirectLaunchAbi;
+        use seismic_schedule::{
+            ExecutionMapping, ResultEdge, ScheduledNode, ScheduledNodeKind, ValueResidency,
+        };
+
+        let a_tensor = TensorId(0);
+        let b_tensor = TensorId(1);
+        let c_tensor = TensorId(2);
+        let node = ScheduledNode {
+            work_domains: vec![],
+            kind: ScheduledNodeKind::Contract {
+                stmts: vec![],
+                recipes: vec![],
+                tile_m: 16,
+                tile_n: 16,
+                tile_k: 16,
+                stages: 1,
+                use_cp_async: false,
+                streaming_loads: false,
+                smem_swizzle: None,
+            },
+            mapping: ExecutionMapping::GpuSimt {
+                cta_axes: [0, 1, 2],
+                warp_axis: 0,
+                lane_axis: 1,
+            },
+            outputs: vec![ResultEdge {
+                val: seismic_loop_ir::ValId(0),
+                residency: ValueResidency::Global(c_tensor),
+                consumers: vec![],
+            }],
+        };
+
+        let base_ctx = || {
+            let mut ctx = LoweringContext::default();
+            ctx.abi
+                .tensor_extents
+                .insert(a_tensor, vec![SymExpr::Const(32), SymExpr::Const(128)]);
+            ctx.abi
+                .tensor_extents
+                .insert(b_tensor, vec![SymExpr::Const(64), SymExpr::Const(128)]);
+            ctx.abi
+                .tensor_extents
+                .insert(c_tensor, vec![SymExpr::Const(32), SymExpr::Const(64)]);
+            ctx
+        };
+
+        // 1. Contradictory m_extent (16 vs C.M=32) -> Err.
+        let mut ctx_bad_m = base_ctx();
+        ctx_bad_m.abi.m_extent = Some(16);
+        let env_bad_m = LowerEnv::<PtxEmitter>::new(&ctx_bad_m);
+        let ptx_m = PtxEmitter::new(
+            PtxArch::Sm120,
+            "mzx5mu_bad_m",
+            DirectLaunchAbi {
+                buffer_count: 3,
+                word_count: 0,
+            },
+        );
+        let err_m = resolve_mma_extents(&ptx_m, &node, a_tensor, b_tensor, &env_bad_m)
+            .err()
+            .expect("contradictory m_extent=16 vs C.M=32 must be rejected");
+        assert!(
+            err_m.contains("contradictory MMA contraction m_extent override"),
+            "unexpected m_extent error: {err_m}"
+        );
+
+        // 2. Contradictory n_extent (32 vs C.N=64) -> Err.
+        let mut ctx_bad_n = base_ctx();
+        ctx_bad_n.abi.n_extent = Some(32);
+        let env_bad_n = LowerEnv::<PtxEmitter>::new(&ctx_bad_n);
+        let ptx_n = PtxEmitter::new(
+            PtxArch::Sm120,
+            "mzx5mu_bad_n",
+            DirectLaunchAbi {
+                buffer_count: 3,
+                word_count: 0,
+            },
+        );
+        let err_n = resolve_mma_extents(&ptx_n, &node, a_tensor, b_tensor, &env_bad_n)
+            .err()
+            .expect("contradictory n_extent=32 vs C.N=64 must be rejected");
+        assert!(
+            err_n.contains("contradictory MMA contraction n_extent override"),
+            "unexpected n_extent error: {err_n}"
+        );
+
+        // 3. Matching overrides (32, 64) -> Ok.
+        let mut ctx_ok = base_ctx();
+        ctx_ok.abi.m_extent = Some(32);
+        ctx_ok.abi.n_extent = Some(64);
+        let env_ok = LowerEnv::<PtxEmitter>::new(&ctx_ok);
+        let ptx_ok = PtxEmitter::new(
+            PtxArch::Sm120,
+            "mzx5mu_ok",
+            DirectLaunchAbi {
+                buffer_count: 3,
+                word_count: 0,
+            },
+        );
+        let (m_ext, n_ext, k_ext) =
+            resolve_mma_extents(&ptx_ok, &node, a_tensor, b_tensor, &env_ok)
+                .expect("matching m_extent/n_extent overrides must succeed");
+        assert_eq!(m_ext.static_val, Some(32));
+        assert_eq!(n_ext.static_val, Some(64));
+        assert_eq!(k_ext.static_val, Some(128));
+    }
+
+    /// Astra `mzvzjx` #3: when output `C`'s resolved trailing shape has a
+    /// symbolic `M` or `N` (`C = [R, 32]`), `resolve_mma_extents` must NEVER
+    /// allow a direct-lowering `m_extent` / `n_extent` override to silently
+    /// replace or widen the symbolic `C` dimension.
+    #[test]
+    fn mzvzjx_resolve_mma_extents_rejects_override_over_symbolic_c() {
+        use crate::ptx::{PtxArch, PtxEmitter};
+        use crate::DirectLaunchAbi;
+        use seismic_schedule::{
+            ExecutionMapping, ResultEdge, ScheduledNode, ScheduledNodeKind, ValueResidency,
+        };
+
+        let a_tensor = TensorId(0);
+        let b_tensor = TensorId(1);
+        let c_tensor = TensorId(2);
+        let r_param = ValId(7);
+        let node = ScheduledNode {
+            work_domains: vec![],
+            kind: ScheduledNodeKind::Contract {
+                stmts: vec![],
+                recipes: vec![],
+                tile_m: 16,
+                tile_n: 16,
+                tile_k: 16,
+                stages: 1,
+                use_cp_async: false,
+                streaming_loads: false,
+                smem_swizzle: None,
+            },
+            mapping: ExecutionMapping::GpuSimt {
+                cta_axes: [0, 1, 2],
+                warp_axis: 0,
+                lane_axis: 1,
+            },
+            outputs: vec![ResultEdge {
+                val: seismic_loop_ir::ValId(0),
+                residency: ValueResidency::Global(c_tensor),
+                consumers: vec![],
+            }],
+        };
+
+        // 1. C = [R, 32] (symbolic M in scope) + m_extent = Some(32) -> Err.
+        let mut ctx_sym_m = LoweringContext::default();
+        ctx_sym_m.abi.param_words.insert(r_param, 0);
+        ctx_sym_m
+            .abi
+            .tensor_extents
+            .insert(a_tensor, vec![SymExpr::Param(r_param), SymExpr::Const(128)]);
+        ctx_sym_m
+            .abi
+            .tensor_extents
+            .insert(b_tensor, vec![SymExpr::Const(32), SymExpr::Const(128)]);
+        ctx_sym_m
+            .abi
+            .tensor_extents
+            .insert(c_tensor, vec![SymExpr::Param(r_param), SymExpr::Const(32)]);
+        ctx_sym_m.abi.m_extent = Some(32);
+
+        let env_sym_m = LowerEnv::<PtxEmitter>::new(&ctx_sym_m);
+        let ptx_m = PtxEmitter::new(
+            PtxArch::Sm120,
+            "mzvzjx_sym_c_m",
+            DirectLaunchAbi {
+                buffer_count: 3,
+                word_count: 1,
+            },
+        );
+        let err_m = resolve_mma_extents(&ptx_m, &node, a_tensor, b_tensor, &env_sym_m)
+            .err()
+            .expect("m_extent=Some(32) must NOT override symbolic C=[R, 32]");
+        assert!(
+            err_m.contains("contradictory MMA contraction m_extent override"),
+            "unexpected symbolic C.M override error: {err_m}"
+        );
+
+        // 2. Without m_extent override, C = [R, 32] resolves dynamically (static_val == None).
+        ctx_sym_m.abi.m_extent = None;
+        let env_dyn_m = LowerEnv::<PtxEmitter>::new(&ctx_sym_m);
+        let ptx_dyn = PtxEmitter::new(
+            PtxArch::Sm120,
+            "mzvzjx_dyn_c_m",
+            DirectLaunchAbi {
+                buffer_count: 3,
+                word_count: 1,
+            },
+        );
+        let (m_ext, n_ext, k_ext) =
+            resolve_mma_extents(&ptx_dyn, &node, a_tensor, b_tensor, &env_dyn_m)
+                .expect("symbolic C=[R, 32] without m_extent override must succeed");
+        assert_eq!(m_ext.static_val, None);
+        assert_eq!(n_ext.static_val, Some(32));
+        assert_eq!(k_ext.static_val, Some(128));
+
+        // 3. C = [32, R] (symbolic N in scope) + n_extent = Some(32) -> Err.
+        let mut ctx_sym_n = LoweringContext::default();
+        ctx_sym_n.abi.param_words.insert(r_param, 0);
+        ctx_sym_n
+            .abi
+            .tensor_extents
+            .insert(a_tensor, vec![SymExpr::Const(32), SymExpr::Const(128)]);
+        ctx_sym_n
+            .abi
+            .tensor_extents
+            .insert(b_tensor, vec![SymExpr::Param(r_param), SymExpr::Const(128)]);
+        ctx_sym_n
+            .abi
+            .tensor_extents
+            .insert(c_tensor, vec![SymExpr::Const(32), SymExpr::Param(r_param)]);
+        ctx_sym_n.abi.n_extent = Some(32);
+
+        let env_sym_n = LowerEnv::<PtxEmitter>::new(&ctx_sym_n);
+        let ptx_n = PtxEmitter::new(
+            PtxArch::Sm120,
+            "mzvzjx_sym_c_n",
+            DirectLaunchAbi {
+                buffer_count: 3,
+                word_count: 1,
+            },
+        );
+        let err_n = resolve_mma_extents(&ptx_n, &node, a_tensor, b_tensor, &env_sym_n)
+            .err()
+            .expect("n_extent=Some(32) must NOT override symbolic C=[32, R]");
+        assert!(
+            err_n.contains("contradictory MMA contraction n_extent override"),
+            "unexpected symbolic C.N override error: {err_n}"
+        );
+    }
+}
+

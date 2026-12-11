@@ -1,0 +1,31 @@
+[package]
+name = "seismic-exec"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+live-cuda = []
+live-metal = []
+live-vulkan = []
+
+[dependencies]
+libloading = "0.8.9"
+seismic-codegen = { path = "../codegen" }
+seismic-lang.workspace = true
+seismic-loop-ir = { path = "../loop-ir" }
+seismic-operand = { path = "../operand" }
+seismic-schedule = { path = "../schedule" }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = { version = "0.6", features = ["disable-encoding-assertions"] }
+objc2-foundation = { version = "0.3", features = ["NSString", "NSError", "NSObject"] }
+objc2-metal = { version = "0.3", features = ["MTLDevice", "MTLLibrary", "MTLCommandQueue", "MTLCommandBuffer", "MTLCommandEncoder", "MTLComputeCommandEncoder", "MTLComputePipeline", "MTLBuffer", "MTLResource", "MTLTypes", "MTLAllocation", "objc2-core-foundation", "block2"] }
+block2 = "0.6"
+libc.workspace = true
+
+[dev-dependencies]
+seismic-std = { path = "../../../seismic-std" }
+
+[lints]
+workspace = true
