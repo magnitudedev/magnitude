@@ -1348,6 +1348,22 @@ impl HostRecords {
         self.lacking.len()
     }
 
+    /// Restrict this tier's tracked expert set to static EP-owned ranges on
+    /// `P >= 2` ranks so `lacking`, `experts`, `covers()`, and background cover
+    /// never track or read unowned experts. Must run at load before any expert
+    /// is kept, landed, graced, or written back.
+    pub fn restrict_owned_experts(&mut self, owns: impl Fn(usize, usize) -> bool) {
+        assert!(
+            self.kept.is_empty()
+                && self.landing.is_empty()
+                && self.graced.is_empty()
+                && self.writing_back.is_empty(),
+            "restrict_owned_experts must run before any experts are kept or landed"
+        );
+        self.lacking.retain(|&(layer, expert)| owns(layer, expert));
+        self.experts = self.lacking.len();
+    }
+
     /// Whether the records past the lent ones are as many as the group's
     /// experts: the tier can hold every one, so there is no choice of which
     /// to keep.
@@ -4367,6 +4383,31 @@ mod tests {
             host.located((0, 5)),
             Located::Kept(base_lent + 1),
             "committed extension seed remains Host::Kept"
+        );
+    }
+
+    #[test]
+    fn restrict_owned_experts_filters_lacking_and_updates_covers() {
+        // Two layers with 8 experts each = 16 total; 10 records with 2 lent -> 8 unlent slots.
+        // Without ownership filtering: 8 < 16 -> covers() is false.
+        // With EP rank owning experts [4..8) on both layers (8 owned experts): 8 >= 8 -> covers() is true.
+        let mut host = HostRecords::new(
+            10,
+            2,
+            vec![(0, 8, None), (1, 8, None)],
+            Resolution::BeforeStamp,
+            (2, 0),
+            inbound(2),
+        );
+        assert!(!host.covers(), "unfiltered 16 experts do not fit in 8 unlent records");
+
+        host.restrict_owned_experts(|_layer, expert| (4..8).contains(&expert));
+        assert!(host.covers(), "8 owned experts fit in 8 unlent records");
+        let lacking: Vec<Staged> = host.lacking_unskipped(|_| false).collect();
+        assert_eq!(
+            lacking,
+            vec![(0, 4), (0, 5), (0, 6), (0, 7), (1, 4), (1, 5), (1, 6), (1, 7)],
+            "lacking must contain only owned experts"
         );
     }
 }

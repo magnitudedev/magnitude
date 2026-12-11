@@ -625,7 +625,8 @@ impl LinkMover {
                                 let row_slices: Vec<&[u16]> = experts.chunks(selected).collect();
                                 cands = ledger
                                     .predict_next_layer(wait_layer, &row_slices, |e2| {
-                                        core.directory.held(next_stack, e2).is_none()
+                                        core.owns_stack_expert(next_stack, e2)
+                                            && core.directory.held(next_stack, e2).is_none()
                                             && !core.directory.placing((next_stack, e2))
                                             && core.directory.tier_record(next_stack, e2).is_some()
                                             && core.directory.staged_entry(group, (next_stack, e2)).is_none()
@@ -639,6 +640,7 @@ impl LinkMover {
                             let reuse = core.directory.reuse_now();
                             for cand in reuse.next_step_candidates(room, false, |l, e| {
                                 l == next_stack
+                                    && core.owns_stack_expert(l, e)
                                     && core.directory.held(l, e).is_none()
                                     && !core.directory.placing((l, e))
                                     && core.directory.tier_record(l, e).is_some()
@@ -742,6 +744,7 @@ impl LinkMover {
                     let reuse = core.directory.reuse_now();
                     reuse.next_step_candidates(room, false, |stack, expert| {
                         core.layers[core.stack_rep(stack)].group == group
+                            && core.owns_stack_expert(stack, expert)
                             && core.directory.held(stack, expert).is_none()
                             && !core.directory.placing((stack, expert))
                             && core.directory.tier_record(stack, expert).is_some()

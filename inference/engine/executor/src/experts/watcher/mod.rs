@@ -1155,6 +1155,7 @@ impl Watcher {
             retired: steps.frontier(),
             steps: steps.clone(),
             taken: Vec::new(),
+            owned_experts: None,
         };
         let reads = telemetry::GroupReadWords { layers: group_reads, places: flags.len() };
         // Beside a host tier, the resident bytes the fill's tier copy reads
@@ -1365,7 +1366,7 @@ impl Watcher {
             }
             None => (0, 0, 0),
         };
-        let held = residency::lock(&self.state);
+        let mut held = residency::lock(&self.state);
         if let Some((start, _)) = owned {
             for (index, layer) in held.core.layers.iter().enumerate() {
                 if !layer.draft && end_u64 > layer.experts as u64 {
@@ -1376,6 +1377,13 @@ impl Watcher {
                 }
             }
         }
+        let owned_usize = match owned {
+            Some((start, end)) => Some((
+                usize::try_from(start).map_err(|_| format!("EP own_start {start} overflows usize"))?,
+                usize::try_from(end).map_err(|_| format!("EP own_end {end} overflows usize"))?,
+            )),
+            None => None,
+        };
         let written = held.shared.steps.while_idle(|| {
             for (index, layer) in held.core.layers.iter().enumerate() {
                 let (masked, start, end) = if owned.is_some() && !layer.draft {
@@ -1399,6 +1407,16 @@ impl Watcher {
         });
         if written.is_none() {
             return Err("cannot configure EP ownership while steps are in flight".to_owned());
+        }
+        held.core.owned_experts = owned_usize;
+        held.shared.telemetry.set_owned_experts(owned_usize);
+        if let Some((start, end)) = owned_usize {
+            let stack_draft: Vec<bool> = (0..held.core.stack_visits.len())
+                .map(|stack| held.core.layers[held.core.stack_rep(stack)].draft)
+                .collect();
+            held.core
+                .directory
+                .restrict_owned_experts(|stack, expert| stack_draft[stack] || (start..end).contains(&expert));
         }
         Ok(())
     }

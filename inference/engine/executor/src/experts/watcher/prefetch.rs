@@ -1886,6 +1886,9 @@ impl Prefetch {
     /// lives in `HostTier` and is eligible for Path 0 `LinkMover` staging.
     fn candidate(core: &Core, staged: Staged) -> bool {
         let (layer, expert) = staged;
+        if !core.owns_stack_expert(layer, expert) {
+            return false;
+        }
         if core.directory.held(layer, expert).is_some() {
             return false;
         }

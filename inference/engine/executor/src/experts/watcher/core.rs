@@ -571,9 +571,27 @@ pub(super) struct Core {
     /// which steps end beside serving (`Steps::frontier`).
     pub(super) retired: super::Step,
     pub(super) taken: Vec<Taken>,
+    /// Static EP expert ownership range `[start, end)` for non-draft layers on
+    /// `P >= 2` ranks (`None` when unsharded).
+    pub(super) owned_experts: Option<(usize, usize)>,
 }
 
 impl Core {
+    /// Whether this rank owns `expert` at streamed visit layer `layer`
+    /// (always `true` when unsharded or for draft layers).
+    #[inline]
+    pub(super) fn owns_layer_expert(&self, layer: usize, expert: usize) -> bool {
+        match self.owned_experts {
+            None => true,
+            Some((start, end)) => self.layers[layer].draft || (start..end).contains(&expert),
+        }
+    }
+
+    /// Whether this rank owns `expert` at physical stack `stack`.
+    #[inline]
+    pub(super) fn owns_stack_expert(&self, stack: usize, expert: usize) -> bool {
+        self.owns_layer_expert(self.stack_rep(stack), expert)
+    }
     /// Physical expert stack index for visit layer `visit`.
     pub(super) fn stack(&self, visit: usize) -> usize {
         self.layers[visit].stack

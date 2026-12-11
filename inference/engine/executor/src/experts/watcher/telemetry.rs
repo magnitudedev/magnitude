@@ -2517,6 +2517,11 @@ pub(super) struct Telemetry {
     /// Test-only explicit [`magnitude_cost_model::ReadAdmission`] override.
     #[cfg(test)]
     test_admission: Mutex<Option<magnitude_cost_model::ReadAdmission>>,
+    /// Static EP expert ownership range `[own_start, own_end)` for non-draft
+    /// layers when `own_masked` is set (`P >= 2`); lock-free on the hot path.
+    own_masked: AtomicBool,
+    own_start: AtomicUsize,
+    own_end: AtomicUsize,
     /// Whether a block's span is the device's cost of its work: its backend
     /// times spans of a graph run (`seismic::BackendName::times_spans`) and
     /// its parks wait inside kernels (`parks_in_kernels`). Where parks are
@@ -2821,6 +2826,9 @@ impl Telemetry {
             even: Mutex::new(None),
             #[cfg(test)]
             test_admission: Mutex::new(None),
+            own_masked: AtomicBool::new(false),
+            own_start: AtomicUsize::new(0),
+            own_end: AtomicUsize::new(0),
             spans,
             sampled: Mutex::new(BTreeMap::new()),
             engagement: DriveEngagement::default(),
@@ -2835,6 +2843,50 @@ impl Telemetry {
 
     pub(super) fn layer_count(&self) -> usize {
         self.routing.maps.len()
+    }
+
+    /// Configure static EP expert ownership `[start, end)` on every non-draft
+    /// streamed layer (`None` for unsharded `P = 1`).
+    pub(super) fn set_owned_experts(&self, owned: Option<(usize, usize)>) {
+        match owned {
+            Some((start, end)) => {
+                self.own_start.store(start, Ordering::Relaxed);
+                self.own_end.store(end, Ordering::Relaxed);
+                self.own_masked.store(true, Ordering::Release);
+            }
+            None => {
+                self.own_masked.store(false, Ordering::Release);
+                self.own_start.store(0, Ordering::Relaxed);
+                self.own_end.store(0, Ordering::Relaxed);
+            }
+        }
+    }
+
+    #[inline]
+    fn owns_expert(&self, layer: usize, expert: usize) -> bool {
+        if !self.own_masked.load(Ordering::Acquire) || self.routing.draft[layer] {
+            return true;
+        }
+        let start = self.own_start.load(Ordering::Relaxed);
+        let end = self.own_end.load(Ordering::Relaxed);
+        (start..end).contains(&expert)
+    }
+
+    fn layer_owned_ranges(&self) -> Option<Arc<[Option<(usize, usize)>]>> {
+        if !self.own_masked.load(Ordering::Acquire) {
+            return None;
+        }
+        let range = (
+            self.own_start.load(Ordering::Relaxed),
+            self.own_end.load(Ordering::Relaxed),
+        );
+        Some(Arc::from(
+            self.routing
+                .draft
+                .iter()
+                .map(|&is_draft| (!is_draft).then_some(range))
+                .collect::<Vec<_>>(),
+        ))
     }
 
     pub(super) fn take_route_stats_summary(&self, residency: ResidencySnapshot) -> Option<String> {
@@ -3342,7 +3394,11 @@ impl Telemetry {
                 let keys = decoded
                     .launch
                     .filter(|_| needs_keys)
-                    .map(|launch| std::sync::Arc::new(self.keys.read(steps, sequence, launch)));
+                    .map(|launch| {
+                        let mut k = self.keys.read(steps, sequence, launch);
+                        k.layer_owned = self.layer_owned_ranges();
+                        std::sync::Arc::new(k)
+                    });
                 if decoded.domain == DecodeDomain::TargetDecode {
                     if let Some(routes) = &self.routes {
                         let launch = decoded.launch.expect("a recording load's decode step has its launch");
@@ -3372,7 +3428,14 @@ impl Telemetry {
                 });
                 let row_experts = records
                     .iter()
-                    .map(|record| record.row_experts(front, selected))
+                    .enumerate()
+                    .map(|(layer, record)| {
+                        let mut pairs = record.row_experts(front, selected);
+                        if self.own_masked.load(Ordering::Acquire) && !self.routing.draft[layer] {
+                            pairs.retain(|&(_, expert)| self.owns_expert(layer, expert as usize));
+                        }
+                        pairs
+                    })
                     .collect::<Vec<_>>();
                 let records = records.into_iter().map(|record| record.exact(front, selected)).collect::<Vec<_>>();
                 if seismic_io::timeline::recording() {
@@ -3397,7 +3460,7 @@ impl Telemetry {
                     // first standing choice's source serves every one.
                     chose.dedup_by_key(|chosen| chosen.expert);
                 }
-                Some(((decoded, keys), self.routed(sequence, &records), Self::tiered(&records), chose, Self::absent(&records), blocks, guesses, row_experts, physical_rows))
+                Some(((decoded, keys), self.routed(sequence, &records), self.tiered(&records), chose, self.absent(&records), blocks, guesses, row_experts, physical_rows))
             }
         };
         let mut recorded = self.lock();
@@ -3744,8 +3807,11 @@ impl Telemetry {
         let clock = (!prompt).then(|| self.horizon.lock().clock.at(first + steps - 1));
         let mut recorded = self.lock();
         for ((layer, choices), merged) in choices.into_iter().enumerate().zip(merges) {
-            let (experts, choices): (Vec<_>, Vec<_>) =
-                choices.into_iter().enumerate().filter(|&(_, count)| count > 0).unzip();
+            let (experts, choices): (Vec<_>, Vec<_>) = choices
+                .into_iter()
+                .enumerate()
+                .filter(|&(expert, count)| count > 0 && self.owns_expert(layer, expert))
+                .unzip();
             let routed = choices.iter().map(|&count| u64::from(count)).sum();
             let read = RoutedRead { sequence: first + steps - 1, layer, experts, choices: routed };
             let fed = match clock {
@@ -3806,18 +3872,25 @@ impl Telemetry {
             .iter()
             .enumerate()
             .map(|(layer, record)| {
+                let mut owned_choices = 0u64;
                 let mut routed = record
                     .choices()
-                    .map(|(expert, _)| {
-                        usize::try_from(expert)
+                    .filter_map(|(expert, _)| {
+                        let expert = usize::try_from(expert)
                             .ok()
                             .filter(|expert| *expert < self.routing.experts[layer])
-                            .unwrap_or_else(|| panic!("step {sequence}'s routing record at layer {layer} names expert {expert}"))
+                            .unwrap_or_else(|| panic!("step {sequence}'s routing record at layer {layer} names expert {expert}"));
+                        if self.owns_expert(layer, expert) {
+                            owned_choices += 1;
+                            Some(expert)
+                        } else {
+                            None
+                        }
                     })
                     .collect::<Vec<_>>();
                 routed.sort_unstable();
                 routed.dedup();
-                RoutedRead { sequence, layer, experts: routed, choices: record.count() as u64 }
+                RoutedRead { sequence, layer, experts: routed, choices: owned_choices }
             })
             .collect()
     }
@@ -3825,11 +3898,16 @@ impl Telemetry {
     /// The experts each streamed layer's routing record of `records`
     /// resolved absent (`routed.seismic`'s `resolve`: the file's), each
     /// once: misses landed into the tier during the step.
-    fn absent(records: &[RoutingRecord]) -> Vec<u64> {
+    fn absent(&self, records: &[RoutingRecord]) -> Vec<u64> {
         records
             .iter()
-            .map(|record| {
-                let mut absent = record.choices().filter(|&(_, source)| source == -1).map(|(expert, _)| expert).collect::<Vec<_>>();
+            .enumerate()
+            .map(|(layer, record)| {
+                let mut absent = record
+                    .choices()
+                    .filter(|&(expert, source)| source == -1 && usize::try_from(expert).is_ok_and(|e| self.owns_expert(layer, e)))
+                    .map(|(expert, _)| expert)
+                    .collect::<Vec<_>>();
                 absent.sort_unstable();
                 absent.dedup();
                 absent.len() as u64
@@ -3840,11 +3918,16 @@ impl Telemetry {
     /// The experts each streamed layer's routing record of `records`
     /// names served from the host tier (a source the route resolved to a
     /// tier record, `routed.seismic`'s `resolve`), each once.
-    fn tiered(records: &[RoutingRecord]) -> Vec<Vec<usize>> {
+    fn tiered(&self, records: &[RoutingRecord]) -> Vec<Vec<usize>> {
         records
             .iter()
-            .map(|record| {
-                let mut served = record.choices().filter(|&(_, source)| source <= -2).map(|(expert, _)| expert as usize).collect::<Vec<_>>();
+            .enumerate()
+            .map(|(layer, record)| {
+                let mut served = record
+                    .choices()
+                    .filter(|&(expert, source)| source <= -2 && usize::try_from(expert).is_ok_and(|e| self.owns_expert(layer, e)))
+                    .map(|(expert, _)| expert as usize)
+                    .collect::<Vec<_>>();
                 served.sort_unstable();
                 served.dedup();
                 served
@@ -3861,7 +3944,13 @@ impl Telemetry {
         records
             .iter()
             .enumerate()
-            .flat_map(|(layer, record)| record.choices().map(|(expert, source)| (layer, expert as usize, Use::of(source, placer))).collect::<Vec<_>>())
+            .flat_map(|(layer, record)| {
+                record
+                    .choices()
+                    .filter(|&(expert, _)| usize::try_from(expert).is_ok_and(|e| self.owns_expert(layer, e)))
+                    .map(|(expert, source)| (layer, expert as usize, Use::of(source, placer)))
+                    .collect::<Vec<_>>()
+            })
             .collect()
     }
 
@@ -5026,6 +5115,7 @@ mod served_tests {
                 0.0, 0.0, 1.0, 0.0, // row 2 -> expert 2 (rejected)
                 0.0, 0.0, 0.0, 1.0, // row 3 -> expert 3 (rejected)
             ]],
+            layer_owned: None,
         });
         let mut feed = Feed {
             pending: Vec::new(),
@@ -5075,6 +5165,7 @@ mod served_tests {
                     verifies: true,
                     positions: std::sync::Arc::from([(req.0, 11)]),
                     layers: vec![vec![1.0, 0.0, 0.0, 1.0]],
+                    layer_owned: None,
                 }),
                 counted: None,
                 clock: crate::experts::horizon::Tokens::default(),

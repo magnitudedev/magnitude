@@ -1824,6 +1824,14 @@ impl Directory {
         self.host[group].settled()
     }
 
+    /// Restrict every group's host tier to static EP-owned expert ranges
+    /// (`owns(stack, expert)`), called once at load before any landings run.
+    pub fn restrict_owned_experts(&mut self, owns: impl Fn(usize, usize) -> bool) {
+        for tier in &mut self.host {
+            tier.restrict_owned_experts(&owns);
+        }
+    }
+
     /// Whether every group's layers are whole in Tier 0 (no expert of any
     /// group can miss Tier 0). On unified memory this equals `tier_complete()`;
     /// on discrete GPUs it is true only when every expert is held in VRAM.
