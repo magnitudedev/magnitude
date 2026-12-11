@@ -11,15 +11,21 @@ import { randomUUID } from "node:crypto";
 
 import type { GlobalStoragePaths } from "../paths/global-paths";
 import type { StoredLogEntry } from "../types/log";
+import { rotateJsonLinesIfFullSync, rotatedJsonLinesFile } from "./jsonl-rotation";
 
 /**
- * Append entries to a JSONL file. This MUST remain a simple O(1) appendFileSync.
+ * Append entries to a JSONL file. The append itself MUST remain a simple O(1)
+ * appendFileSync.
  *
  * Do NOT change this to read-rewrite, atomic write, temp-file+rename, or any
  * other pattern that touches the entire file. This function is called on every
  * log entry and every trace span from every worker. A read-rewrite approach
  * makes each call O(file_size), which causes catastrophic lag spikes that worsen
  * over the lifetime of a session — especially with multiple concurrent workers.
+ *
+ * The file is capped (see `./jsonl-rotation`) at one live file plus a single
+ * rotated copy, so a long-running session cannot fill the disk. Capping is a
+ * rename of the whole file before the append, which keeps each call O(1).
  *
  * JSONL reads fail on malformed lines; recovery belongs at a higher layer.
  */
@@ -31,12 +37,10 @@ export function appendJsonLinesSync<T>(
     return;
   }
 
+  const content = entries.map((entry) => JSON.stringify(entry)).join("\n") + "\n";
   mkdirSync(dirname(filePath), { recursive: true });
-  appendFileSync(
-    filePath,
-    entries.map((entry) => JSON.stringify(entry)).join("\n") + "\n",
-    "utf-8"
-  );
+  rotateJsonLinesIfFullSync(filePath, Buffer.byteLength(content, "utf-8"));
+  appendFileSync(filePath, content, "utf-8");
 }
 
 export function readJsonLinesSync<T>(filePath: string): T[] {
@@ -152,7 +156,9 @@ export function clearSessionLogSync(
   paths: GlobalStoragePaths,
   sessionId: string
 ): void {
-  clearFileSync(paths.sessionLogFile(sessionId));
+  const logFile = paths.sessionLogFile(sessionId);
+  clearFileSync(logFile);
+  clearFileSync(rotatedJsonLinesFile(logFile));
 }
 
 export function getSessionLogPath(
