@@ -1421,6 +1421,9 @@ struct Service<F: ProgramFamily> {
     reread: Reread,
     wakes: Arc<dyn Wakes>,
     pre_submit: Option<PreSubmitTrace>,
+    /// Most recent 1-row-per-sequence plain target decode step duration
+    /// (seconds), consumed once by runtime drafter yield counterfactual verification.
+    last_plain_step_seconds: Option<f64>,
     /// Boxed as it is made (`ExecutorDomain::with_family`). Declared last so
     /// `requests` and `prefix_cache` (which may hold `OwnedTensor`-backed
     /// `FeatureRef`s and `StateCheckpoint`s) drop while the domain's ledger
@@ -1634,6 +1637,12 @@ pub trait MemoryHost {
     /// Evict `sequences`, the requests a real shortage's relief named, each
     /// of them evictable since the reading that named them.
     fn preempt(&mut self, sequences: &[RequestId]) -> Result<(), RequestError>;
+    /// Evaluate runtime drafter memory yield between unchained flights (if any
+    /// active adaptive drafting method or existing runtime yield applies) and
+    /// propagate the resulting yielded flag into live generations.
+    fn evaluate_runtime_drafter_yield(&mut self, _bindings: &mut StateBindings) -> Result<(), RequestError> {
+        Ok(())
+    }
 }
 
 pub struct Owner<F: ProgramFamily = NativeFamily> {
@@ -1696,6 +1705,7 @@ impl<F: ProgramFamily> Owner<F> {
                 reread: Reread::Unread,
                 wakes,
                 pre_submit: None,
+                last_plain_step_seconds: None,
             },
             pipeline: Pipeline::Idle(bindings),
         })
@@ -2557,6 +2567,7 @@ trait MemoryStep: MemoryHost + Sized {
             }
         };
         if let Some(bindings) = bindings {
+            self.evaluate_runtime_drafter_yield(bindings)?;
             let sizing = [BankTier::Bank, BankTier::Host].map(|tier| self.domain().sizing_terms(tier));
             self.follow_yields(bindings)?;
             // `follow_cache_targets` runs only here (in `between_flights`) for
@@ -3182,6 +3193,13 @@ impl<F: ProgramFamily> Service<F> {
         // builds.
         let mut reserved = Vec::new();
         let mut attempted = 0;
+        let drafter_yielded = self.domain.drafter_is_runtime_yielded();
+        for id in &requests {
+            self.requests[id]
+                .state
+                .generation()
+                .observe_drafter_yielded(drafter_yielded);
+        }
         if matches!(selection.phase(), Phase::Decode) {
             let prior = self
                 .domain
@@ -4233,7 +4251,13 @@ impl<F: ProgramFamily> Service<F> {
             // a member held here would be dropped without its outcome.
             let (state, fatal) = match state {
                 Membership::Started(mut started) if !ended(started.generation()) => {
-                    started.timed(TimedLaunch::Target, item.launch_duration(), sequences, rows);
+                    let dur = item.launch_duration();
+                    if rows == sequences && sequences > 0 {
+                        if let Some(d) = dur {
+                            self.last_plain_step_seconds = Some(d.duration.as_secs_f64());
+                        }
+                    }
+                    started.timed(TimedLaunch::Target, dur, sequences, rows);
                     let output = started.generation().generated().len();
                     match reconcile_forward(started, &mut self.domain, request, item) {
                         Ok((generation, effects)) => {
@@ -4781,12 +4805,14 @@ impl<F: ProgramFamily> Service<F> {
 
     /// Close a terminal request's executor state and forget it.
     fn retire(&mut self, id: RequestId) -> Result<(), RequestError> {
-        if self
-            .requests
-            .get(&id)
-            .is_some_and(|request| request.record.error.is_some())
-        {
-            self.invalidate_failed_prefixes(id);
+        if let Some(request) = self.requests.get(&id) {
+            request
+                .state
+                .generation()
+                .log_draft_summary(id, self.domain.drafter_is_runtime_yielded());
+            if request.record.error.is_some() {
+                self.invalidate_failed_prefixes(id);
+            }
         }
         self.domain.close(id).map_err(invariant("request retirement"))?;
         let request = self.requests.remove(&id).expect("retiring a terminal request");
@@ -4981,6 +5007,39 @@ impl<F: ProgramFamily> MemoryHost for Service<F> {
         let evictable = self.evictable();
         assert!(sequences.iter().all(|id| evictable.contains(id)), "invariant violated: a relief names a request that cannot be evicted: {sequences:?}");
         self.evict(sequences).map_err(classify_domain_error)
+    }
+
+    fn evaluate_runtime_drafter_yield(&mut self, bindings: &mut StateBindings) -> Result<(), RequestError> {
+        let plain_step = self.last_plain_step_seconds.take();
+        let mut any_adaptive = false;
+        let mut external_signal = None;
+        for req in self.requests.values() {
+            let gen = req.state.generation();
+            if gen.is_adaptive_draft() {
+                any_adaptive = true;
+                if external_signal.is_none() {
+                    if let Some(stats) = gen.draft_runtime_stats() {
+                        external_signal = Some(magnitude_executor::DrafterYieldSignal {
+                            plain_streak: stats.plain_streak,
+                            draft_streak: stats.neural_streak,
+                            draft_tps: stats.draft_tps,
+                            plain_seconds: stats.plain_seconds,
+                        });
+                    }
+                }
+            }
+        }
+        if !any_adaptive && !self.domain.drafter_is_runtime_yielded() {
+            return Ok(());
+        }
+        let yielded = self
+            .domain
+            .evaluate_drafter_yield(bindings, external_signal, plain_step)
+            .map_err(classify_domain_error)?;
+        for req in self.requests.values() {
+            req.state.generation().observe_drafter_yielded(yielded);
+        }
+        Ok(())
     }
 }
 

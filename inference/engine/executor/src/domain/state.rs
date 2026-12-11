@@ -342,11 +342,37 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             return Ok(());
         };
         self.bind_component(lane)?;
-        // A primed chunk's drafter entry and a chained forward's front head launch both run on the head.
-        if lane != ReservationLane::Head && super::operations_require_head(operations) {
-            self.bind_component(ReservationLane::Head)?;
+        // A primed chunk's drafter entry and a chained forward's front head
+        // launch both run on the head. When restoring a parked drafter head
+        // from host RAM (zero `head_upload_peak_bytes` staging) for a prefill
+        // whose warm `IdleClass` is already held at the exact needed size,
+        // promote `IdleClass` into `group_class` FIRST so restoring the drafter
+        // reclaims elastic `Bank` (~50 ms) instead of evicting `IdleClass` only
+        // for `open_group()` to rebuild it synchronously moments later (1-5 s).
+        let needs_head = lane != ReservationLane::Head && super::operations_require_head(operations);
+        if needs_head
+            && self.head_component.is_parked()
+            && self.idle_class.held_places().is_some()
+            && self.operations_need_prefill_arena(operations)
+        {
+            self.open_group(bindings, operations)?;
+            if let Err(error) = self.bind_component(ReservationLane::Head) {
+                let _ = self.close_group();
+                if matches!(error, DomainError::Capacity(_)) {
+                    // Tight device where warm `IdleClass` + restored drafter
+                    // cannot coexist: fall back to releasing `IdleClass` first.
+                    self.bind_component(ReservationLane::Head)?;
+                    self.open_group(bindings, operations)?;
+                } else {
+                    return Err(error);
+                }
+            }
+        } else {
+            if needs_head {
+                self.bind_component(ReservationLane::Head)?;
+            }
+            self.open_group(bindings, operations)?;
         }
-        self.open_group(bindings, operations)?;
         let outcome = self.provision_after_open(bindings, operations, ceiling, lane);
         if outcome.is_err() {
             // Roll back any unchained `GroupClass` opened above into `IdleClass`
@@ -1358,7 +1384,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         }
         let began = std::time::Instant::now();
         self.family.unbind_optional(super::OptionalComponent::Drafter);
-        match self.head_component.park_to_host(Some(host_claim)) {
+        match self.head_component.park_to_host(Some(host_claim), super::serving_heap::ParkReason::Prefill) {
             Ok(Some(bytes)) => {
                 tracing::info!(
                     bytes,
@@ -1545,8 +1571,16 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                 });
                 match held {
                     Ok(()) => {
-                        self.idle_class.record_rebuild(open_started.elapsed().as_secs_f64(), idle_places.is_some());
-                        self.served.borrow_mut().prompt_groups += 1;
+                        let open_elapsed = open_started.elapsed().as_secs_f64();
+                        self.idle_class.record_rebuild(open_elapsed, idle_places.is_some());
+                        {
+                            let mut served = self.served.borrow_mut();
+                            served.prompt_groups += 1;
+                            served.idle_class_rebuilds += 1;
+                            if served.idle_class_evictions > 0 {
+                                served.record_idle_class_rebuild(open_elapsed);
+                            }
+                        }
                         // Claimed at the class's priced demand: each claim now
                         // holds what its allocations charged, so its graphs'
                         // price, which CUDA charges to the device's own entry,
@@ -1652,6 +1686,8 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             self.idle_class.idle(None, idle);
             if graph_record_s > 0.0 {
                 self.idle_class.record_rebuild(graph_record_s, true);
+                let total_rebuild = self.idle_class.rebuild_seconds();
+                self.served.borrow_mut().record_idle_class_rebuild(total_rebuild);
             }
             self.value_idle_class();
             Ok::<(), DomainError>(())
@@ -2163,6 +2199,16 @@ impl IdleClass {
             } else {
                 inner.rebuild_seconds = Some(seconds);
             }
+        }
+    }
+
+    pub(super) fn record_rebuild_floor(&mut self, seconds: f64) {
+        if seconds.is_finite() && seconds > 0.0 {
+            let mut inner = self.inner.borrow_mut();
+            inner.rebuild_seconds = Some(match inner.rebuild_seconds {
+                Some(cur) => cur.max(seconds),
+                None => seconds,
+            });
         }
     }
 

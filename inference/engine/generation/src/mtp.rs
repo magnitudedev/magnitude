@@ -44,7 +44,13 @@ use magnitude_executor::{
     LaunchDuration, Guess, GuessKind, Operation, Outcome, RequestId, SelectSpec, Selected,
     StreamedVerifyPrior, TokenId,
 };
-use std::{num::NonZeroUsize, sync::Arc};
+use std::{
+    num::NonZeroUsize,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+};
 
 #[derive(Clone, Debug)]
 pub struct Mtp {
@@ -61,6 +67,8 @@ pub struct Mtp {
     /// Whether non-closing prompt chunks defer host drafter priming until
     /// prefill completes (e.g. drafter parked in host RAM or sharded mesh).
     defer_prefill_priming: bool,
+    /// Shared runtime-yield flag for fronting MTP (`FrontState`) and adaptive `DraftLoad`.
+    yielded: Arc<AtomicBool>,
 }
 
 impl Mtp {
@@ -93,6 +101,7 @@ impl Mtp {
             fronting: false,
             max_entry_rows: None,
             defer_prefill_priming: false,
+            yielded: Arc::new(AtomicBool::new(false)),
         })
     }
     /// Cap every emitted `Operation::Head` to at most `max_entry_rows` rows
@@ -178,10 +187,11 @@ impl Method for Mtp {
         checkpoint: Option<&MethodCheckpoint>,
     ) -> Result<Box<dyn MethodState>, String> {
         if self.fronting {
-            return Ok(Box::new(FrontState::restore(
+            return Ok(Box::new(FrontState::restore_with_yield(
                 self.proposals,
                 self.max_entry_rows,
                 checkpoint,
+                self.yielded.clone(),
             )?));
         }
         Ok(Box::new(DrafterState::restore(
@@ -207,6 +217,18 @@ impl Method for Mtp {
         if let Some(adaptive) = &self.adaptive {
             adaptive.observe_launch_prices(prices);
         }
+    }
+    fn observe_drafter_yielded(&self, yielded: bool) {
+        self.yielded.store(yielded, Ordering::Relaxed);
+        if let Some(adaptive) = &self.adaptive {
+            adaptive.set_drafter_yielded(yielded);
+        }
+    }
+    fn draft_runtime_stats(&self) -> Option<crate::DraftRuntimeStats> {
+        self.adaptive.as_deref().map(DraftLoad::runtime_stats)
+    }
+    fn is_adaptive_draft(&self) -> bool {
+        self.fronting || self.adaptive.is_some()
     }
 }
 
@@ -894,6 +916,9 @@ impl DrafterState {
         let span = FeatureSpan::new(features, start, count).map_err(|error| error.to_string())?;
         reader.read(&span)
     }
+    fn is_drafter_yielded(&self) -> bool {
+        matches!(&self.width, WidthPolicy::Adaptive(control) if control.drafter_yielded())
+    }
 }
 
 impl MethodState for DrafterState {
@@ -901,8 +926,19 @@ impl MethodState for DrafterState {
         Box::new(self.clone())
     }
 
+    fn suppresses_head_work(&self) -> bool {
+        self.is_drafter_yielded()
+    }
+
+    fn draft_summary(&self) -> Option<(&'static str, crate::DraftSummary)> {
+        match &self.width {
+            WidthPolicy::Adaptive(control) => Some((self.drafter.name(), control.summary())),
+            WidthPolicy::Fixed(_) => None,
+        }
+    }
+
     fn priming_position(&self) -> Option<usize> {
-        if self.defer_prefill_priming {
+        if self.defer_prefill_priming || self.is_drafter_yielded() {
             return None;
         }
         // A drafter without history has no entry to draft behind a chunk.
@@ -939,6 +975,30 @@ impl MethodState for DrafterState {
         self.suffix.push_tokens(tokens);
         if let Some(next) = next {
             self.suffix.push_token(next);
+        }
+        // When the drafter is runtime-yielded, skip all head feature reads and
+        // `Operation::Head` priming so prefill stays purely target-only while
+        // preserving zero-cost `PLD` suffix indexing and contiguous `skipped`
+        // accounting for clean future re-activation.
+        if self.is_drafter_yielded() {
+            if !is_idle {
+                return Err(format!("{name} method already has unresolved work"));
+            }
+            match &mut self.history {
+                HistoryState::TargetReading { position, anchor } => {
+                    *position = position
+                        .checked_add(tokens.len())
+                        .ok_or_else(|| format!("{name} drafter position exhausted"))?;
+                    *anchor = None;
+                }
+                HistoryState::OwnHistory { tail, skipped, .. } => {
+                    *tail = OwnHistoryTail::Empty;
+                    *skipped = skipped
+                        .checked_add(tokens.len())
+                        .ok_or_else(|| format!("{name} drafter position exhausted"))?;
+                }
+            }
+            return Ok(MethodEffects::default());
         }
         let (keep, draft_from) = match &mut self.history {
             // Enter a committed target chunk into a head reading the target's
@@ -1538,6 +1598,9 @@ impl MethodState for DrafterState {
     /// drafted (its rows' successors are the next draft's pairs) or one
     /// preparing to draft, so a round drafting nothing costs a plain step.
     fn taps(&self) -> bool {
+        if self.is_drafter_yielded() {
+            return false;
+        }
         match &self.width {
             WidthPolicy::Adaptive(control) if self.drafter.fuses_taps() => {
                 self.round.is_drafting() || control.preparing()

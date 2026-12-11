@@ -29,6 +29,7 @@ pub struct TwoRowPricing {
     rows: usize,
     verifies: usize,
     whole: bool,
+    yielded: bool,
     pub(super) overhead: Option<magnitude_cost_model::VerifyOverhead>,
 }
 
@@ -157,7 +158,7 @@ impl TwoRowPricing {
     /// pass is timed, or on Pass 1 of a `verify_reprobe_due()` burst so Pass 2
     /// pipelines right behind Pass 1 and measures true steady-state `T(0)`.
     pub fn breaks_plain_continuation(&self, requests: usize) -> Result<bool, DomainError> {
-        if self.verifies == 0 && self.whole {
+        if self.yielded || (self.verifies == 0 && self.whole) {
             return Ok(false);
         }
         let Some(measured) = self.measured.as_ref() else {
@@ -365,6 +366,76 @@ pub(super) struct IdleCache {
     pub(super) binding_floors: Vec<u64>,
 }
 
+/// Why an optional component's weights were parked in host RAM.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ParkReason {
+    /// Temporarily parked during wide single-stream target prefill (or vision
+    /// encode): reserves `parked_bytes` from elastic expert bank growth so the
+    /// bank does not expand into the drafter's VRAM before decode handoff.
+    Prefill,
+    /// Yielded by runtime adaptive draft control because plain decode / larger
+    /// expert bank beats drafting: reserves 0 bytes so the elastic expert bank
+    /// immediately grows into the freed VRAM.
+    RuntimeYield,
+}
+
+/// Input from runtime adaptive draft control (`DraftController` or
+/// `TwoRowPricing`) for evaluating runtime drafter memory yield.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct DrafterYieldSignal {
+    /// Consecutive non-measuring plain decode rounds/passes.
+    pub plain_streak: u64,
+    /// Consecutive active drafting rounds/passes.
+    pub draft_streak: u64,
+    /// Live committed tokens/sec during active drafting, if measured.
+    pub draft_tps: Option<f64>,
+    /// Live measured plain decode step duration `V(1)` in seconds, if measured.
+    pub plain_seconds: Option<f64>,
+}
+
+/// Consecutive plain decode rounds/passes before Trigger A yields a resident
+/// drafter on a partial expert bank.
+const RUNTIME_YIELD_PLAIN_STREAK: u64 = 32;
+/// Consecutive drafting rounds/passes before Trigger B evaluates the
+/// memory-rent counterfactual on a partial expert bank.
+const RUNTIME_YIELD_DRAFT_STREAK: u64 = 16;
+/// Initial backed-off re-probe cadence (in decode steps) after runtime yield.
+const RUNTIME_YIELD_REPROBE_BASE_STEPS: u64 = 512;
+/// Plain steps measured after bank growth during a Trigger B counterfactual
+/// trial before confirming or reverting the yield.
+const COUNTERFACTUAL_MEASURE_STEPS: u64 = 16;
+/// Required predicted speedup margin (`>= 5%` faster) before Trigger B yields
+/// an actively drafting drafter for a counterfactual trial.
+const COUNTERFACTUAL_MARGIN: f64 = 0.95;
+
+#[derive(Clone, Copy, Debug)]
+struct CounterfactualTrial {
+    baseline_draft_tps: f64,
+    slots_before: u64,
+    plain_samples: u64,
+    plain_seconds_sum: f64,
+}
+
+/// Single-owner runtime drafter memory yield state on [`ExecutorDomain`].
+#[derive(Clone, Debug, Default)]
+pub(super) struct RuntimeDrafterYield {
+    yielded: bool,
+    yielded_at_steps: u64,
+    yielded_structural_epoch: u64,
+    reprobe_opened_at_steps: u64,
+    next_reprobe_at_steps: u64,
+    backoff: u32,
+    pending_restore_at_idle: bool,
+    counterfactual: Option<CounterfactualTrial>,
+    counterfactual_rejected_epoch: Option<u64>,
+}
+
+impl RuntimeDrafterYield {
+    pub(super) fn is_yielded(&self) -> bool {
+        self.yielded
+    }
+}
+
 /// Lifecycle state of an optional component (drafter head or vision encoder).
 /// A component without a loader is [`Self::Absent`] and can never hold
 /// binding claims or idle cache.
@@ -389,11 +460,12 @@ pub(super) enum OptionalSlotState {
         binding: Vec<Claim>,
         binding_floors: Vec<u64>,
     },
-    /// Temporarily parked in host RAM during wide single-stream target prefill
-    /// so its device VRAM can serve `IdleClass`, without resetting `Served` or
-    /// forcing disk re-import at the prefill→decode handoff.
+    /// Parked in host RAM so its device VRAM can serve `IdleClass` (prefill)
+    /// or elastic expert bank growth (runtime yield), without resetting
+    /// `Served` or forcing disk re-import when restored.
     Parked {
         parked: crate::residency::ParkedComponent,
+        reason: ParkReason,
     },
 }
 
@@ -433,9 +505,29 @@ pub(super) struct Served {
     pub(super) drafter_import_seconds: f64,
     /// Measured wall-clock seconds to import and bind the vision projector from cold.
     pub(super) vision_import_seconds: f64,
+    /// Persistent measured round-trip wall-clock seconds to rebuild `IdleClass`
+    /// after eviction (buffer alloc + synchronous bank shrink/regrow + graph
+    /// re-recording across the rebuilt request), preserved across `IdleClass`
+    /// releases so an evicted class never forgets its true rebuild cost.
+    pub(super) idle_class_rebuild_seconds: Option<f64>,
+    /// Number of times `claim_group_class` allocated/rebuilt `IdleClass`.
+    pub(super) idle_class_rebuilds: u64,
+    /// Number of times `IdleClass` was detached/evicted.
+    pub(super) idle_class_evictions: u64,
 }
 
 impl Served {
+    /// Record an observed round-trip wall-clock rebuild penalty (seconds) for
+    /// `IdleClass`, keeping the learned cost across future evictions.
+    pub(super) fn record_idle_class_rebuild(&mut self, seconds: f64) {
+        if seconds.is_finite() && seconds > 0.0 {
+            self.idle_class_rebuild_seconds = Some(match self.idle_class_rebuild_seconds {
+                Some(prev) => prev.max(seconds),
+                None => seconds,
+            });
+        }
+    }
+
     /// Record an observed `GraphSlots` detach with its detached device
     /// `IdleClass` byte size (`detached_bytes`) and exposed wall time
     /// (`detach_seconds`).
@@ -560,6 +652,7 @@ impl<T: Clone> OptionalSlotInner<T> {
     pub(super) fn park_to_host(
         &mut self,
         host_claim: Option<Claim>,
+        reason: ParkReason,
     ) -> Result<Option<u64>, crate::ResidencyError> {
         if !matches!(self.state, OptionalSlotState::Bound { .. } | OptionalSlotState::Idle { .. }) {
             return Ok(None);
@@ -576,7 +669,7 @@ impl<T: Clone> OptionalSlotInner<T> {
             OptionalSlotState::Idle { cache } => drop(cache),
             _ => unreachable!(),
         }
-        self.state = OptionalSlotState::Parked { parked };
+        self.state = OptionalSlotState::Parked { parked, reason };
         Ok(Some(bytes))
     }
 
@@ -687,9 +780,13 @@ impl<T: Clone> OptionalSlot<T> {
         matches!(self.inner.borrow().state, OptionalSlotState::Parked { .. })
     }
 
+    /// Device VRAM bytes reserved from elastic bank growth for a temporarily
+    /// parked component (`ParkReason::Prefill`). Returns `0` when parked for
+    /// `ParkReason::RuntimeYield` so the expert bank immediately grows into
+    /// the yielded VRAM.
     pub(super) fn parked_bytes(&self) -> u64 {
         match &self.inner.borrow().state {
-            OptionalSlotState::Parked { parked } => parked.total_bytes(),
+            OptionalSlotState::Parked { parked, reason: ParkReason::Prefill } => parked.total_bytes(),
             _ => 0,
         }
     }
@@ -747,28 +844,29 @@ impl<T: Clone> OptionalSlot<T> {
     pub(super) fn park_to_host(
         &mut self,
         host_claim: Option<Claim>,
+        reason: ParkReason,
     ) -> Result<Option<u64>, crate::ResidencyError> {
-        self.inner.borrow_mut().park_to_host(host_claim)
+        self.inner.borrow_mut().park_to_host(host_claim, reason)
     }
 
-    pub(super) fn take_parked(&mut self) -> Option<crate::residency::ParkedComponent> {
+    pub(super) fn take_parked(&mut self) -> Option<(crate::residency::ParkedComponent, ParkReason)> {
         let mut inner = self.inner.borrow_mut();
         if !matches!(inner.state, OptionalSlotState::Parked { .. }) {
             return None;
         }
-        let OptionalSlotState::Parked { parked } = std::mem::replace(&mut inner.state, OptionalSlotState::Unloaded) else {
+        let OptionalSlotState::Parked { parked, reason } = std::mem::replace(&mut inner.state, OptionalSlotState::Unloaded) else {
             unreachable!()
         };
-        Some(parked)
+        Some((parked, reason))
     }
 
-    pub(super) fn put_parked(&mut self, parked: crate::residency::ParkedComponent) {
+    pub(super) fn put_parked(&mut self, parked: crate::residency::ParkedComponent, reason: ParkReason) {
         let mut inner = self.inner.borrow_mut();
         assert!(
             matches!(inner.state, OptionalSlotState::Unloaded),
             "invariant violated: returning parked weights to a slot that is not unloaded"
         );
-        inner.state = OptionalSlotState::Parked { parked };
+        inner.state = OptionalSlotState::Parked { parked, reason };
     }
 
     pub(super) fn imported(&self) -> bool {
@@ -1441,11 +1539,11 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                     let current_charge = charge(current);
                     let lo_slots = if hold_without < current { hold_without } else { free_base };
                     let lo_held = plan.held_slots_runtime(lo_slots, host_slots);
-                    let at_lo = if lo_slots == current {
-                        held_step_seconds.unwrap_or_else(|| price.step(&lo_held).total_seconds)
-                    } else {
-                        price.step(&lo_held).total_seconds
-                    };
+                    // Always evaluate `at_lo` on the exact same `price`
+                    // instance as `victim_held` below — never subtract a fresh
+                    // `DecodePrice` from a stale cached `held_step_seconds`
+                    // whose `compute.streamed` calibration may have drifted.
+                    let at_lo = price.step(&lo_held).total_seconds;
                     // Price the physically surrendered victim extent:
                     // - `GraphSlots` (`evicts_graph_slots = true`) releases whole
                     //   (`release_unit == victim_bytes`).
@@ -1634,11 +1732,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                                     Value::NONE
                                 } else if let Some(bytes) = std::num::NonZeroU64::new(total_gs) {
                                     let lo_held = plan.held_slots_runtime(bank.slots(), lo_host);
-                                    let at_lo = if lo_host == current_host {
-                                        held_step_seconds.unwrap_or_else(|| price.step(&lo_held).total_seconds)
-                                    } else {
-                                        price.step(&lo_held).total_seconds
-                                    };
+                                    let at_lo = price.step(&lo_held).total_seconds;
                                     let victim_held = plan.held_slots_runtime(bank.slots(), hi_host);
                                     let saved = (at_lo - price.step(&victim_held).total_seconds).max(0.0);
                                     Value::recompute(saved, bank_uses.max(1), bytes)
@@ -1709,7 +1803,19 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         let host_store = ledgers.host().store();
         let device_bytes = self.idle_class.bytes_in(&device_store);
         let served = *self.served.borrow();
-        let total_cost = self.idle_class.rebuild_seconds()
+        let rebuild_s = self
+            .idle_class
+            .measured_rebuild_seconds()
+            .map(|m| {
+                if served.idle_class_evictions > 0 {
+                    served.idle_class_rebuild_seconds.map_or(m, |learned| m.max(learned))
+                } else {
+                    m
+                }
+            })
+            .or_else(|| (served.idle_class_evictions > 0).then_some(served.idle_class_rebuild_seconds).flatten())
+            .unwrap_or(0.0);
+        let total_cost = rebuild_s
             + served
                 .graph_slots_surrender_seconds_for(device_bytes, scale_by_bytes)
                 .unwrap_or(0.0);
@@ -1750,10 +1856,20 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             let device_store = resources.ledgers().device().store();
             let detached_bytes = idle_class.detached_bytes_in(&device_store);
             if detached_bytes > 0 {
-                served.borrow_mut().record_graph_slots_surrender(detach_s, detached_bytes);
+                let dev_est = resources.ledgers().device().estimate();
+                let mut s = served.borrow_mut();
+                s.idle_class_evictions += 1;
+                s.record_graph_slots_surrender(detach_s, detached_bytes);
                 tracing::info!(
                     detach_micros = (detach_s * 1e6) as u64,
                     detached_bytes,
+                    rebuild_s = idle_class.rebuild_seconds.unwrap_or(0.0),
+                    learned_rebuild_s = s.idle_class_rebuild_seconds.unwrap_or(0.0),
+                    prompt_groups = s.prompt_groups,
+                    decode_steps = s.decode_steps,
+                    evictions = s.idle_class_evictions,
+                    bank_spb = dev_est.bank_value().seconds_per_byte(),
+                    gs_yields = dev_est.graph_slots_yield_to_bank(),
                     "detached retired prompt group buffers"
                 );
             }
@@ -2149,6 +2265,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             rows: self.chained_rows(),
             verifies: self.execution.policy().method().draft_rows(),
             whole,
+            yielded: self.drafter_yield.is_yielded(),
             overhead: self.verify_turns.overhead(bank.regime_epoch(), bank.bank_epoch()),
         }))
     }
@@ -2251,6 +2368,12 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         {
             return Ok(crate::FrontPass::Claim(queued.into_iter().collect()));
         }
+        if self.drafter_yield.is_yielded() {
+            return Ok(crate::FrontPass::Built {
+                form: crate::BuiltForm::Plain,
+                depths: std::collections::BTreeMap::new(),
+            });
+        }
         Ok(match self.two_row_pricing()? {
             Some(_) if fronted.is_empty() => {
                 crate::FrontPass::Built { form: crate::BuiltForm::Front, depths: std::collections::BTreeMap::new() }
@@ -2258,6 +2381,297 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             Some(pricing) => pricing.built(requests, fronted)?,
             None => crate::FrontPass::Built { form: crate::BuiltForm::Plain, depths: std::collections::BTreeMap::new() },
         })
+    }
+
+    /// Whether runtime adaptive control has yielded the drafter's VRAM/UMA back
+    /// to the elastic expert bank.
+    pub fn drafter_is_runtime_yielded(&self) -> bool {
+        self.drafter_yield.is_yielded()
+    }
+
+    /// Evaluate runtime drafter memory yield between flights (both Trigger A
+    /// sustained plain decode and Trigger B memory-rent counterfactual) for
+    /// partial expert banks (`!whole_at(slots)`).
+    ///
+    /// Returns whether the drafter is currently runtime-yielded so the owner
+    /// can propagate the flag into active generations (`DraftLoad` / `FrontState`).
+    pub fn evaluate_drafter_yield(
+        &mut self,
+        bindings: &mut StateBindings,
+        external_signal: Option<DrafterYieldSignal>,
+        plain_step_seconds: Option<f64>,
+    ) -> Result<bool, DomainError> {
+        if self.head_component.loader().is_none() {
+            return Ok(false);
+        }
+        let Some(bank) = self.family.expert_bank() else {
+            return Ok(false);
+        };
+        let Some(plan) = self.expert_bank_plan() else {
+            return Ok(false);
+        };
+        let current_slots = bank.slots();
+        let bank_regime_epoch = bank.regime_epoch();
+        let structural_epoch = bank.structural_regime_epoch();
+        let cover_reading = bank.cover().reading;
+        let decode_steps = self.served.borrow().decode_steps;
+
+        if self.drafter_yield.yielded {
+            // A structural service-path regime transition (e.g., cold SSD host
+            // tier finishing warmup into RAM) invalidates a cold-regime yield:
+            // reset backoff and restore cleanly at the next idle boundary.
+            if structural_epoch != self.drafter_yield.yielded_structural_epoch {
+                self.drafter_yield.counterfactual = None;
+                self.drafter_yield.backoff = 0;
+                self.drafter_yield.pending_restore_at_idle = true;
+                self.drafter_yield.next_reprobe_at_steps = decode_steps;
+            }
+            // Trigger B counterfactual verification: measure actual plain
+            // throughput after the bank grew into the yielded drafter's memory.
+            if let Some(mut trial) = self.drafter_yield.counterfactual {
+                let bank_grew = current_slots > trial.slots_before;
+                let timed_out = decode_steps >= self.drafter_yield.yielded_at_steps + 12;
+                if bank_grew || timed_out {
+                    if let Some(step_s) = plain_step_seconds.filter(|&s| s.is_finite() && s > 0.0) {
+                        trial.plain_samples += 1;
+                        trial.plain_seconds_sum += step_s;
+                    }
+                    if trial.plain_samples >= COUNTERFACTUAL_MEASURE_STEPS {
+                        let measured_plain_tps = trial.plain_samples as f64 / trial.plain_seconds_sum.max(1e-9);
+                        if measured_plain_tps >= trial.baseline_draft_tps {
+                            let interval = (RUNTIME_YIELD_REPROBE_BASE_STEPS << self.drafter_yield.backoff.min(3)).min(4096);
+                            self.drafter_yield.counterfactual = None;
+                            self.drafter_yield.next_reprobe_at_steps = decode_steps.saturating_add(interval);
+                            tracing::info!(
+                                measured_plain_tps,
+                                baseline_draft_tps = trial.baseline_draft_tps,
+                                slots_before = trial.slots_before,
+                                current_slots,
+                                next_reprobe_at_steps = self.drafter_yield.next_reprobe_at_steps,
+                                "runtime drafter yield counterfactual confirmed: plain with larger bank beats drafting"
+                            );
+                        } else {
+                            self.drafter_yield.counterfactual = None;
+                            self.drafter_yield.counterfactual_rejected_epoch = Some(bank_regime_epoch);
+                            self.drafter_yield.pending_restore_at_idle = true;
+                            tracing::info!(
+                                measured_plain_tps,
+                                baseline_draft_tps = trial.baseline_draft_tps,
+                                slots_before = trial.slots_before,
+                                current_slots,
+                                "runtime drafter yield counterfactual reverted: drafting beats larger bank; restoring at idle"
+                            );
+                        }
+                    } else {
+                        self.drafter_yield.counterfactual = Some(trial);
+                    }
+                }
+            }
+            self.maybe_open_drafter_reprobe_at_idle();
+            return Ok(self.drafter_yield.yielded);
+        }
+
+        // Only yield while the drafter is resident, the expert bank is partial,
+        // and initial SSD cover reads are not actively warming the bank.
+        if !self.head_component.is_bound_or_idle() || plan.whole_at(current_slots) || cover_reading {
+            return Ok(false);
+        }
+        // Only yield between unchained flights so no active chain holds head bindings.
+        if self.unchained(bindings).is_none() {
+            return Ok(false);
+        }
+
+        // Gather signal from external adaptive controller (`DraftController`)
+        // or derive directly from `TwoRowPricing` (`Passes` on the bank watcher).
+        let signal = match external_signal {
+            Some(sig) => sig,
+            None => {
+                let Some(pricing) = self.two_row_pricing()? else {
+                    return Ok(false);
+                };
+                let Some(measured) = pricing.measured.as_ref() else {
+                    return Ok(false);
+                };
+                let mut draft_tps = None;
+                let mut plain_seconds = None;
+                if let Some(front_regime) = pricing.regime(1, 1)? {
+                    let t0 = front_regime.regime.time(0);
+                    if t0.is_finite() && t0 > 0.0 {
+                        plain_seconds = Some(t0);
+                    }
+                    if let magnitude_cost_model::Form::Verify(depth) = front_regime.pass {
+                        let tok_s = front_regime.regime.verify_time(depth);
+                        if tok_s.is_finite() && tok_s > 0.0 {
+                            draft_tps = Some(1.0 / tok_s);
+                        }
+                    }
+                }
+                DrafterYieldSignal {
+                    plain_streak: measured.plain_streak,
+                    draft_streak: measured.verify_streak,
+                    draft_tps,
+                    plain_seconds,
+                }
+            }
+        };
+
+        // Trigger A: sustained plain decode on a partial bank -> yield drafter
+        // immediately so the elastic bank expands into its VRAM/UMA.
+        // Require at least `RUNTIME_YIELD_PLAIN_STREAK` fresh decode steps
+        // since the last re-probe window opened so plain steps accumulated
+        // while yielded never immediately re-trigger a yield before probing.
+        if signal.plain_streak >= RUNTIME_YIELD_PLAIN_STREAK
+            && decode_steps >= self.drafter_yield.reprobe_opened_at_steps.saturating_add(RUNTIME_YIELD_PLAIN_STREAK)
+        {
+            let freed_bytes = self.head_component.own_bytes().unwrap_or(0);
+            if self.yield_drafter_for_bank(bindings)? {
+                let interval = (RUNTIME_YIELD_REPROBE_BASE_STEPS << self.drafter_yield.backoff.min(3)).min(4096);
+                self.drafter_yield.yielded = true;
+                self.drafter_yield.yielded_at_steps = decode_steps;
+                self.drafter_yield.yielded_structural_epoch = structural_epoch;
+                self.drafter_yield.pending_restore_at_idle = false;
+                self.drafter_yield.next_reprobe_at_steps = decode_steps.saturating_add(interval);
+                self.drafter_yield.counterfactual = None;
+                tracing::info!(
+                    plain_streak = signal.plain_streak,
+                    slots = current_slots,
+                    freed_bytes,
+                    next_reprobe_at_steps = self.drafter_yield.next_reprobe_at_steps,
+                    "runtime-yielded drafter after sustained plain decode to grow expert bank"
+                );
+                return Ok(true);
+            }
+            return Ok(false);
+        }
+
+        // Trigger B: memory-rent counterfactual — while drafting on a partial
+        // bank, check whether handing the drafter's footprint to the expert
+        // bank is predicted (via `decode_price()`) to beat active drafting by
+        // at least 5%.
+        if signal.draft_streak >= RUNTIME_YIELD_DRAFT_STREAK
+            && self.drafter_yield.counterfactual_rejected_epoch != Some(bank_regime_epoch)
+        {
+            if let Some(draft_tps) = signal.draft_tps.filter(|&r| r.is_finite() && r > 0.0) {
+                let draft_bytes = self.head_component.own_bytes().unwrap_or(0);
+                if draft_bytes > 0 {
+                    let charge = |slots| {
+                        plan.resident_charge(slots)
+                            .expect("invariant violated: a bank plan charges every size within its ceiling")
+                    };
+                    let s_without = crate::experts::derived::slots_within(
+                        draft_bytes,
+                        (current_slots, plan.ceiling),
+                        &|s| Ok::<_, std::convert::Infallible>(charge(s)),
+                    )
+                    .unwrap_or_else(|never| match never {});
+                    if s_without > current_slots {
+                        let host_slots = if plan.tiered() { bank.host_slots() } else { 0 };
+                        let held_with = plan.held_slots_runtime(current_slots, host_slots);
+                        let held_without = plan.held_slots_runtime(s_without, host_slots);
+                        if let Some(price) = self.decode_price()? {
+                            let t_model_with = price.step(&held_with).total_seconds;
+                            let t_model_without = price.step(&held_without).total_seconds;
+                            if t_model_with > 0.0 && t_model_without > 0.0 {
+                                let t_plain_with = signal
+                                    .plain_seconds
+                                    .filter(|&s| s.is_finite() && s > 0.0)
+                                    .unwrap_or(t_model_with);
+                                let t_plain_pred = t_plain_with * (t_model_without / t_model_with);
+                                let t_draft_tok = 1.0 / draft_tps;
+                                if t_plain_pred < t_draft_tok * COUNTERFACTUAL_MARGIN {
+                                    if self.yield_drafter_for_bank(bindings)? {
+                                        self.drafter_yield.yielded = true;
+                                        self.drafter_yield.yielded_at_steps = decode_steps;
+                                        self.drafter_yield.yielded_structural_epoch = structural_epoch;
+                                        self.drafter_yield.pending_restore_at_idle = false;
+                                        self.drafter_yield.counterfactual = Some(CounterfactualTrial {
+                                            baseline_draft_tps: draft_tps,
+                                            slots_before: current_slots,
+                                            plain_samples: 0,
+                                            plain_seconds_sum: 0.0,
+                                        });
+                                        tracing::info!(
+                                            slots_before = current_slots,
+                                            target_slots = s_without,
+                                            draft_bytes,
+                                            draft_tps,
+                                            pred_plain_tps = 1.0 / t_plain_pred,
+                                            "runtime-yielded drafter for memory-rent counterfactual trial"
+                                        );
+                                        return Ok(true);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(false)
+    }
+
+    /// Open a pending runtime-yield restore or backed-off re-probe window at
+    /// a clean idle request boundary (`self.requests.is_empty()`), so restoring
+    /// the drafter never interrupts an active decode stream with a synchronous
+    /// bank shrink / `IdleClass` eviction / CUDA graph re-recording stall.
+    pub(super) fn maybe_open_drafter_reprobe_at_idle(&mut self) {
+        if !self.drafter_yield.yielded || !self.requests.is_empty() {
+            return;
+        }
+        let decode_steps = self.served.borrow().decode_steps;
+        let current_slots = self.family.expert_bank().map_or(0, |b| b.slots());
+        if let Some(bank) = self.family.expert_bank() {
+            if bank.structural_regime_epoch() != self.drafter_yield.yielded_structural_epoch {
+                self.drafter_yield.counterfactual = None;
+                self.drafter_yield.backoff = 0;
+                self.drafter_yield.pending_restore_at_idle = true;
+                self.drafter_yield.next_reprobe_at_steps = decode_steps;
+            }
+        }
+        if self.drafter_yield.pending_restore_at_idle
+            || (self.drafter_yield.counterfactual.is_none()
+                && decode_steps >= self.drafter_yield.next_reprobe_at_steps)
+        {
+            let forced_restore = self.drafter_yield.pending_restore_at_idle;
+            self.drafter_yield.yielded = false;
+            self.drafter_yield.pending_restore_at_idle = false;
+            self.drafter_yield.reprobe_opened_at_steps = decode_steps;
+            if !forced_restore {
+                self.drafter_yield.backoff = self.drafter_yield.backoff.saturating_add(1).min(3);
+            }
+            tracing::info!(
+                decode_steps,
+                current_slots,
+                forced_restore,
+                backoff = self.drafter_yield.backoff,
+                "runtime drafter yield re-probe window opened at idle"
+            );
+        }
+    }
+
+    /// Park (discrete GPU, `ParkReason::RuntimeYield`, reserving 0 VRAM bytes)
+    /// or unload (UMA / tight host RAM) the drafter head atomically so the
+    /// elastic expert bank immediately grows into its footprint.
+    fn yield_drafter_for_bank(&mut self, bindings: &mut StateBindings) -> Result<bool, DomainError> {
+        if self.unchained(bindings).is_none() {
+            return Ok(false);
+        }
+        self.conclude_chain()?;
+        let changes = self.resources.ledgers().changes().clone();
+        let freed = changes.change(|keeping| {
+            self.evict_optional_component_with_reason(
+                &keeping.claims(),
+                OptionalComponent::Drafter,
+                super::ParkPolicy::PreferPark,
+                ParkReason::RuntimeYield,
+            )
+        })?;
+        if freed {
+            self.bank_value_cache = None;
+            self.memory.borrow().settled_read_after(self.resources.ledgers(), false);
+        }
+        Ok(freed)
     }
 
     /// Take a settled post-startup reading (`after_idle = true`) and grow the

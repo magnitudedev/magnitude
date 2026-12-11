@@ -147,4 +147,15 @@ impl Method for DFlash {
             adaptive.observe_launch_prices(prices);
         }
     }
+    fn observe_drafter_yielded(&self, yielded: bool) {
+        if let Some(adaptive) = &self.adaptive {
+            adaptive.set_drafter_yielded(yielded);
+        }
+    }
+    fn draft_runtime_stats(&self) -> Option<crate::DraftRuntimeStats> {
+        self.adaptive.as_deref().map(DraftLoad::runtime_stats)
+    }
+    fn is_adaptive_draft(&self) -> bool {
+        self.adaptive.is_some()
+    }
 }

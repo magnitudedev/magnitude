@@ -6600,7 +6600,7 @@ fn an_explore_drafter_fit_is_news_once_known_or_unreachable() {
         model.clone(),
         env_measured.clone(),
         ContextChoice::Auto,
-        Some(DrafterWithheldReason::NotFasterOnThisMachine)
+        Some(DrafterWithheldReason::DoesNotFit)
     ));
     assert!(enrichment.has_explore_drafter_fit(&model, &env_measured, ContextChoice::Auto));
     assert!(CustomModelEnrichment::explore_drafter_withheld(
@@ -6614,7 +6614,7 @@ fn an_explore_drafter_fit_is_news_once_known_or_unreachable() {
             &model,
             ContextChoice::Auto,
         ),
-        Some(DrafterWithheldReason::NotFasterOnThisMachine)
+        Some(DrafterWithheldReason::DoesNotFit)
     );
     // Changing context choice invalidates the cached Explore fit until recomputed for that choice.
     let fixed = ContextChoice::Fixed { tokens: 65_536 };
@@ -6633,18 +6633,16 @@ fn an_explore_drafter_fit_is_news_once_known_or_unreachable() {
     assert!(knows(&unreachable, &other));
 }
 
-/// Startup `Pending` -> `assessor.adopt(Measured)` re-evaluates Explore drafter admission and
-/// flips the withholding decision automatically when measured speeds show the drafter does not
-/// speed up decoding on this machine (and admits it again if a faster measured environment is
-/// adopted).
+/// Startup `Pending` -> `assessor.adopt(Measured)` never withholds a fitting automatic drafter
+/// based on pre-load decode-speed estimates, even when the measured environment looks compute-bound
+/// under generic priors — runtime adaptive draft control decides whether drafting pays off.
 #[tokio::test(flavor = "multi_thread")]
-async fn explore_drafter_admission_re_evaluates_on_environment_adoption() {
+async fn explore_drafter_admission_keeps_fitting_drafter_after_environment_adoption() {
     use magnitude_engine::assessment::{AssessmentSetup, Measurements};
     use magnitude_executor::assessment::{
         ChainCost, ExecutorCosts, HISTORY_LAYOUTS, HistoryCosts, MatrixCosts, MeasuredCost,
         Placement, Placements, Priced, RouteCosts, WeightRate,
     };
-    use magnitude_service_contracts::models::DrafterWithheldReason;
     use magnitude_service_models::ModelDomainResolver;
 
     let make_costs = |weight_bps: f64, flops: f64| -> ExecutorCosts {
@@ -6754,13 +6752,11 @@ async fn explore_drafter_admission_re_evaluates_on_environment_adoption() {
     assert_eq!(resolver.explore_drafter_withheld_reason(&model_id), None);
     assert!(!resolver.explore_drafter_withheld(&model_id));
 
-    // 2. Adopt a Measured environment whose compute throughput is heavily compute-bound (low
-    //    matrix FLOPs, high memory bandwidth), so batched speculative verification + drafting is
-    //    slower than plain decode. `run_explore_drafter_fits` must wake up and flip withholding
-    //    automatically to `NotFasterOnThisMachine`.
+    // 2. Adopt a compute-bound Measured environment: DFlash still fits, so pre-load admission
+    //    keeps it automatic instead of withholding it on pre-load speed priors.
     let structure = Arc::clone(&fixture.assessor.environment().setup.structure);
     let slow_setup = AssessmentSetup {
-        structure: Arc::clone(&structure),
+        structure,
         measurements: Measurements::Measured {
             costs: Arc::new(make_costs(300e9, 1e9)),
             records: Arc::new(make_record(1)),
@@ -6773,28 +6769,6 @@ async fn explore_drafter_admission_re_evaluates_on_environment_adoption() {
         "adopting measured environment must advance environment ID"
     );
 
-    {
-        let resolver = Arc::clone(&resolver);
-        let model_id = model_id.clone();
-        wait_until(Box::new(move || {
-            resolver.explore_drafter_withheld_reason(&model_id)
-                == Some(DrafterWithheldReason::NotFasterOnThisMachine)
-        }))
-        .await;
-    }
-    assert!(resolver.explore_drafter_withheld(&model_id));
-    assert!(matches!(
-        resolver
-            .assessment_configuration(&magnitude_service_contracts::models::ModelAssessmentSubject {
-                model_id: model_id.clone(),
-            })
-            .expect("assessment configuration")
-            .bundle,
-        ServableModelBundle::Standalone { .. }
-    ));
-
-    // Drafter listing also reflects the speed-based withholding while keeping the candidate bound
-    // so manual override remains available.
     let listed = fixture
         .candidates
         .drafters(DrafterCandidatesRequest::Model {
@@ -6809,33 +6783,18 @@ async fn explore_drafter_admission_re_evaluates_on_environment_adoption() {
         .find(|candidate| candidate.category == DrafterCategory::CuratedDrafter)
         .expect("curated DFlash candidate listed");
     assert!(is_bound(&curated.verdict));
-    assert!(!curated.automatic);
-    assert_eq!(
-        curated.withheld_reason,
-        Some(DrafterWithheldReason::NotFasterOnThisMachine)
-    );
-
-    // 3. Adopt a fast memory-bound Measured environment: DFlash delivers a clear speedup and is
-    //    automatically re-admitted!
-    let fast_setup = AssessmentSetup {
-        structure,
-        measurements: Measurements::Measured {
-            costs: Arc::new(make_costs(300e9, 20e12)),
-            records: Arc::new(make_record(2)),
-            pending: false,
-            streamed: Priced::Unavailable("resident test".to_owned()),
-        },
-    };
-    assert!(fixture.assessor.adopt(fast_setup).is_some());
-    {
-        let resolver = Arc::clone(&resolver);
-        let model_id = model_id.clone();
-        wait_until(Box::new(move || {
-            resolver.explore_drafter_withheld_reason(&model_id).is_none()
-        }))
-        .await;
-    }
+    assert!(curated.automatic);
+    assert_eq!(curated.withheld_reason, None);
     assert!(!resolver.explore_drafter_withheld(&model_id));
+    assert!(matches!(
+        resolver
+            .assessment_configuration(&magnitude_service_contracts::models::ModelAssessmentSubject {
+                model_id: model_id.clone(),
+            })
+            .expect("assessment configuration")
+            .bundle,
+        ServableModelBundle::SpeculativeDecoding { .. }
+    ));
     fixture.candidates.shutdown();
 }
 

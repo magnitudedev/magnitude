@@ -30,8 +30,7 @@ use magnitude_service_contracts::models::{
     LocalModelState, LocalModels, ModelAssessment, ModelAssessmentProfile, ModelAssessmentSubject,
     ModelCandidate, ModelCandidates, ModelDeveloper, ModelFileRole, ModelFingerprint, ModelId,
     ModelPackage, ModelPackageSource, ModelPerformance, ModelResidency, ParsedModelId,
-    PerformanceEvidence, ServableModelBundle, ServingProfile, SpeculativeDraftSource,
-    SpeculativeMethod,
+    ServableModelBundle, ServingProfile, SpeculativeDraftSource, SpeculativeMethod,
 };
 use magnitude_service_models::SearchRecommendation;
 use magnitude_service_contracts::{
@@ -1064,11 +1063,10 @@ impl ManagedModelCandidates {
     }
 
     /// How a catalog model serves without its catalog drafter. Catalog models use their catalog
-    /// drafter unless it doesn't fit or measured decode speeds show it is not faster on this
-    /// machine: withheld when the engine binds it and [`drafter_admission`] rejects it, so the
-    /// model is served plain, and loads when it fits plain or is refused with its own shortfall.
-    /// Its built-in heads serve while the drafter is not on this computer when they are automatic:
-    /// the engine binds them and [`drafter_admission`] admits them.
+    /// drafter whenever it fits: withheld only when the engine binds it and the model does not fit
+    /// with it, so the model is served plain, and loads when it fits plain or is refused with its
+    /// own shortfall. Runtime adaptive draft control decides whether drafting pays off on real
+    /// traffic.
     fn explore_drafter_withheld_in<'a>(
         &'a self,
         environment: &'a Arc<AssessmentEnvironment>,
@@ -1099,16 +1097,7 @@ impl ManagedModelCandidates {
                     } else if !fits(&drafted.profile) {
                         Some(DrafterWithheldReason::DoesNotFit)
                     } else {
-                        let plain = self
-                            .assess_in_with_context(
-                                environment,
-                                &target,
-                                None,
-                                ModelMethod::Plain,
-                                context_choice,
-                            )
-                            .await?;
-                        drafter_admission(&plain.profile, &drafted.profile).err()
+                        None
                     }
                 }
                 ServableModelBundle::Standalone { .. } => None,
@@ -5690,187 +5679,35 @@ fn fits(assessment: &ModelAssessment) -> bool {
     matches!(assessment, ModelAssessment::Fits { .. })
 }
 
-/// Minimum predicted decode speedup (`drafted / plain`) required to auto-attach a drafter when
-/// drafting keeps the same (or larger) served context tier as plain serving. A smaller margin
-/// is within acceptance-rate estimation noise and does not pay for the extra VRAM, warmup, and
-/// download cost.
-const DRAFTER_MIN_SPEEDUP: f64 = 1.10;
-
-/// Minimum predicted decode speedup (`drafted / plain`) required to auto-attach a drafter when
-/// drafting reduces the served context tier below plain serving (for example, 128K -> 64K on a
-/// tight-VRAM GPU). Trading away served context requires a clear, unmistakable speed win.
-const DRAFTER_MIN_SPEEDUP_ON_CONTEXT_LOSS: f64 = 1.25;
-
-fn estimated_samples(residency: &ModelResidency) -> Option<&[PerformanceEvidence]> {
-    let (ModelResidency::Resident { performance } | ModelResidency::Streamed { performance, .. }) =
-        residency;
-    match performance {
-        ModelPerformance::Estimated { samples } if !samples.is_empty() => Some(samples),
-        ModelPerformance::Estimated { .. }
-        | ModelPerformance::Pending
-        | ModelPerformance::Unavailable { .. } => None,
-    }
-}
-
-/// Comparable `(plain_tok_s, drafted_tok_s)` decode-speed estimates for speed-aware drafter
-/// admission. Prefers an exact shared context depth closest to
-/// `min(plain_served, drafted_served, COMPARISON_CONTEXT_TOKENS)` so both sides are compared
-/// apples-to-apples, falling back to each side's sample closest to that target depth when they
-/// have no exact depth in common. Returns `None` while measurements are pending or unavailable.
-fn paired_comparison_speeds(
-    plain_served: &ServingProfile,
-    plain_residency: &ModelResidency,
-    drafted_served: &ServingProfile,
-    drafted_residency: &ModelResidency,
-) -> Option<(f64, f64)> {
-    let plain_samples = estimated_samples(plain_residency)?;
-    let drafted_samples = estimated_samples(drafted_residency)?;
-    let target_depth = plain_served
-        .context_length
-        .min(drafted_served.context_length)
-        .min(COMPARISON_CONTEXT_TOKENS);
-    let shared = plain_samples
-        .iter()
-        .filter_map(|plain| {
-            let drafted = drafted_samples
-                .iter()
-                .find(|drafted| drafted.context_tokens == plain.context_tokens)?;
-            Some((
-                plain.context_tokens,
-                plain.estimated_tokens_per_second,
-                drafted.estimated_tokens_per_second,
-            ))
-        })
-        .min_by_key(|(depth, _, _)| (depth.abs_diff(target_depth), std::cmp::Reverse(*depth)));
-    let (plain_tok_s, drafted_tok_s) = match shared {
-        Some((_, plain_tok_s, drafted_tok_s)) => (plain_tok_s, drafted_tok_s),
-        None => {
-            let plain = plain_samples
-                .iter()
-                .min_by_key(|sample| sample.context_tokens.abs_diff(target_depth))?;
-            let drafted = drafted_samples
-                .iter()
-                .min_by_key(|sample| sample.context_tokens.abs_diff(target_depth))?;
-            (
-                plain.estimated_tokens_per_second,
-                drafted.estimated_tokens_per_second,
-            )
-        }
-    };
-    if plain_tok_s.is_finite() && plain_tok_s > 0.0 && drafted_tok_s.is_finite() {
-        Some((plain_tok_s, drafted_tok_s))
-    } else {
-        None
-    }
-}
-
-/// Single-owner physics-guided drafter admission gate for two fitting sides: plain serving and
-/// drafted serving on this machine.
-///
-/// - When measured decode speeds are available for both sides, rejects with
-///   [`DrafterWithheldReason::NotFasterOnThisMachine`] unless `drafted` beats `plain` by at least
-///   [`DRAFTER_MIN_SPEEDUP`] (or [`DRAFTER_MIN_SPEEDUP_ON_CONTEXT_LOSS`] when drafting reduces
-///   the served context tier below plain).
-/// - When measurements are still `Pending` or `Unavailable`, falls back to fit-based admission
-///   (and background enrichment re-evaluates automatically once [`ModelAssessor::adopt`] lands
-///   measured costs).
-fn drafter_admission_for_fits(
-    plain_context_length: u32,
-    plain_residency: &ModelResidency,
-    drafted_context_length: u32,
-    drafted_residency: &ModelResidency,
-) -> Result<(), DrafterWithheldReason> {
-    let plain_served = ServingProfile {
-        context_length: plain_context_length,
-    };
-    let drafted_served = ServingProfile {
-        context_length: drafted_context_length,
-    };
-    if let Some((plain_tok_s, drafted_tok_s)) = paired_comparison_speeds(
-        &plain_served,
-        plain_residency,
-        &drafted_served,
-        drafted_residency,
-    ) {
-        let required_speedup = if drafted_context_length < plain_context_length {
-            DRAFTER_MIN_SPEEDUP_ON_CONTEXT_LOSS
-        } else {
-            DRAFTER_MIN_SPEEDUP
-        };
-        if drafted_tok_s < plain_tok_s * required_speedup {
-            return Err(DrafterWithheldReason::NotFasterOnThisMachine);
-        }
-    }
-    Ok(())
-}
-
-/// Single-owner physics-guided drafter admission gate: compares a bound automatic drafter
+/// Single-owner pre-load drafter admission gate: compares a bound automatic drafter
 /// assessment against plain serving on this machine.
 ///
-/// - Rejects with [`DrafterWithheldReason::DoesNotFit`] if either plain or drafted does not fit.
-/// - Delegates fitting-pair speed comparison to [`drafter_admission_for_fits`].
+/// Pre-load admission is strictly fit-based: any bound automatic drafter that fits is admitted,
+/// and runtime adaptive draft control decides whether drafting pays off on real traffic.
+/// Rejects with [`DrafterWithheldReason::DoesNotFit`] only when either plain or drafted does
+/// not fit.
 fn drafter_admission(
     plain: &ModelAssessment,
     drafted: &ModelAssessment,
 ) -> Result<(), DrafterWithheldReason> {
-    let (
-        ModelAssessment::Fits {
-            served: plain_served,
-            residency: plain_residency,
-            ..
-        },
-        ModelAssessment::Fits {
-            served: drafted_served,
-            residency: drafted_residency,
-            ..
-        },
-    ) = (plain, drafted)
-    else {
-        return Err(DrafterWithheldReason::DoesNotFit);
-    };
-
-    drafter_admission_for_fits(
-        plain_served.context_length,
-        plain_residency,
-        drafted_served.context_length,
-        drafted_residency,
-    )
+    if fits(plain) && fits(drafted) {
+        Ok(())
+    } else {
+        Err(DrafterWithheldReason::DoesNotFit)
+    }
 }
 
-/// Evaluates the single-owner [`drafter_admission_for_fits`] rule on a pair of engine context-rung
+/// Evaluates the single-owner fit-based drafter admission rule on a pair of engine context-rung
 /// assessments (`plain`, `drafted`), so `context_candidates`, model assessment, and live load all
 /// agree on when an `Auto` drafter is admitted vs withheld at any rung.
 fn rung_drafter_admitted(
     plain: &ContextRungAssessment,
     drafted: &ContextRungAssessment,
-) -> Result<Result<(), DrafterWithheldReason>, InventoryError> {
-    let (
-        ModelExecution::Fits {
-            fit: plain_fit,
-            residency: plain_residency,
-        },
-        ModelExecution::Fits {
-            fit: drafted_fit,
-            residency: drafted_residency,
-        },
-    ) = (&plain.execution, &drafted.execution)
-    else {
-        return Ok(Err(DrafterWithheldReason::DoesNotFit));
-    };
-    let plain_residency = map_model_residency(
-        plain_residency.clone(),
-        &performance_depths(plain_fit.fit_context_tokens),
-    )?;
-    let drafted_residency = map_model_residency(
-        drafted_residency.clone(),
-        &performance_depths(drafted_fit.fit_context_tokens),
-    )?;
-    Ok(drafter_admission_for_fits(
-        plain_fit.fit_context_tokens,
-        &plain_residency,
-        drafted_fit.fit_context_tokens,
-        &drafted_residency,
-    ))
+) -> Result<(), DrafterWithheldReason> {
+    match (&plain.execution, &drafted.execution) {
+        (ModelExecution::Fits { .. }, ModelExecution::Fits { .. }) => Ok(()),
+        _ => Err(DrafterWithheldReason::DoesNotFit),
+    }
 }
 
 /// Whether an automatic-eligible candidate should be selected automatically, or why it was
@@ -6456,7 +6293,7 @@ fn build_context_candidates_response(
         .and_then(|(_, rungs)| select_auto_context_rung(native_limit, rungs));
     let auto_fits_with_drafter = match (plain_auto, drafted_auto) {
         (Some(plain_rung), Some(drafted_rung)) => {
-            rung_drafter_admitted(plain_rung, drafted_rung)?.is_ok()
+            rung_drafter_admitted(plain_rung, drafted_rung).is_ok()
         }
         _ => false,
     };
@@ -6482,7 +6319,7 @@ fn build_context_candidates_response(
     for plain_rung in &plain_rungs {
         let drafted_rung = drafted_by_tokens.get(&plain_rung.tokens).copied();
         let drafted_admitted = match drafted_rung {
-            Some(drafted_rung) => rung_drafter_admitted(plain_rung, drafted_rung)?.is_ok(),
+            Some(drafted_rung) => rung_drafter_admitted(plain_rung, drafted_rung).is_ok(),
             None => false,
         };
         let chosen = if drafted_admitted {
@@ -7738,7 +7575,7 @@ mod tests {
         };
         let measured_result = CustomModelEnrichmentResult {
             license: None,
-            drafter_withheld_reason: Some(DrafterWithheldReason::NotFasterOnThisMachine),
+            drafter_withheld_reason: Some(DrafterWithheldReason::DoesNotFit),
             ..CustomModelEnrichmentResult::default()
         };
 
@@ -7755,7 +7592,7 @@ mod tests {
         assert!(!enrichment.computed_in(&model_id, &env_measured, ContextChoice::Auto));
 
         // Synchronous measured refresh supersedes the stale Pending Hub entry and preserves
-        // prior remote metadata (license) while publishing NotFasterOnThisMachine immediately.
+        // prior remote metadata (license) while publishing the updated fit decision immediately.
         assert!(enrichment.record_measured_refresh(
             (model_id.clone(), "target-a".to_owned()),
             1,
@@ -7774,7 +7611,7 @@ mod tests {
             .clone();
         assert_eq!(
             stored.drafter_withheld_reason,
-            Some(DrafterWithheldReason::NotFasterOnThisMachine)
+            Some(DrafterWithheldReason::DoesNotFit)
         );
         assert_eq!(stored.license.as_deref(), Some("apache-2.0"));
 
@@ -7806,7 +7643,7 @@ mod tests {
             .clone();
         assert_eq!(
             still_measured.drafter_withheld_reason,
-            Some(DrafterWithheldReason::NotFasterOnThisMachine)
+            Some(DrafterWithheldReason::DoesNotFit)
         );
 
         // Background Hub pass in env_measured still sees itself as not yet Hub-current and
@@ -8001,6 +7838,7 @@ mod tests {
     }
 
     fn estimated(samples: &[(u32, f64)]) -> ModelPerformance {
+        use magnitude_service_contracts::models::PerformanceEvidence;
         ModelPerformance::Estimated {
             samples: samples
                 .iter()
@@ -8013,103 +7851,45 @@ mod tests {
     }
 
     #[test]
-    fn speed_aware_drafter_admission_withholds_ties_and_context_loss_without_clear_speedup() {
+    fn drafter_admission_admits_any_fitting_drafter_regardless_of_estimated_speed() {
         let bound = DrafterVerdict::Bound {
             method: SpeculativeMethod::DFlash2,
             memory_bytes: 790_000_000,
         };
-        // RTX 3050 6 GB Qwen4-35B-A3B NVFP4 scenario: DFlash2 ties plain (+1.8% / ~28.73 vs 28.74)
-        // while halving served context from 128K to 64K.
         let plain_128k = test_fit_assessment(
             131_072,
-            estimated(&[(25_000, 29.1), (50_000, 28.74), (75_000, 28.2), (131_072, 27.5)]),
+            estimated(&[(25_000, 79.6), (50_000, 78.6), (75_000, 77.8), (131_072, 70.9)]),
             DrafterVerdict::None,
         );
+        // Even when pre-load speed estimates are lower than plain (e.g. conservative priors or
+        // smaller VRAM bank), pre-load admission admits any fitting drafter so runtime adaptive
+        // draft control can decide on real traffic.
+        let drafted_lower_est = test_fit_assessment(
+            131_072,
+            estimated(&[(25_000, 75.0), (50_000, 74.0), (75_000, 73.0), (131_072, 66.0)]),
+            bound.clone(),
+        );
+        assert_eq!(drafter_admission(&plain_128k, &drafted_lower_est), Ok(()));
+        assert_eq!(
+            automatic_admission(true, &bound, &plain_128k, &drafted_lower_est),
+            (true, None)
+        );
+
+        // Fitting at a smaller context tier also admits; runtime decides whether it pays.
         let drafted_64k_tie = test_fit_assessment(
             65_536,
             estimated(&[(25_000, 29.0), (50_000, 28.73), (65_536, 28.4)]),
             bound.clone(),
         );
-        assert_eq!(
-            drafter_admission(&plain_128k, &drafted_64k_tie),
-            Err(DrafterWithheldReason::NotFasterOnThisMachine)
-        );
+        assert_eq!(drafter_admission(&plain_128k, &drafted_64k_tie), Ok(()));
         assert_eq!(
             automatic_admission(true, &bound, &plain_128k, &drafted_64k_tie),
-            (false, Some(DrafterWithheldReason::NotFasterOnThisMachine))
-        );
-
-        // Even a +1.8% gain at half context (19.40 -> 19.74) is withheld.
-        let plain_live = test_fit_assessment(
-            131_072,
-            estimated(&[(25_000, 19.40), (50_000, 19.40), (131_072, 18.90)]),
-            DrafterVerdict::None,
-        );
-        let drafted_live = test_fit_assessment(
-            65_536,
-            estimated(&[(25_000, 19.74), (50_000, 19.74), (65_536, 19.50)]),
-            bound.clone(),
-        );
-        assert_eq!(
-            drafter_admission(&plain_live, &drafted_live),
-            Err(DrafterWithheldReason::NotFasterOnThisMachine)
-        );
-
-        // Same-context +1.8% tie is also below DRAFTER_MIN_SPEEDUP (1.10x).
-        let drafted_same_ctx_tie = test_fit_assessment(
-            131_072,
-            estimated(&[(25_000, 29.6), (50_000, 29.25), (131_072, 28.0)]),
-            bound.clone(),
-        );
-        assert_eq!(
-            drafter_admission(&plain_128k, &drafted_same_ctx_tie),
-            Err(DrafterWithheldReason::NotFasterOnThisMachine)
-        );
-
-        // A +18% gain while losing context tier (128K -> 64K) is below 1.25x -> withheld.
-        let drafted_ctx_loss_modest = test_fit_assessment(
-            65_536,
-            estimated(&[(25_000, 34.0), (50_000, 28.74 * 1.18), (65_536, 33.5)]),
-            bound.clone(),
-        );
-        assert_eq!(
-            drafter_admission(&plain_128k, &drafted_ctx_loss_modest),
-            Err(DrafterWithheldReason::NotFasterOnThisMachine)
-        );
-
-        // A clear 1.8x speedup on higher VRAM (same context or even with context loss) is admitted.
-        let drafted_fast_same_ctx = test_fit_assessment(
-            131_072,
-            estimated(&[(25_000, 52.0), (50_000, 28.74 * 1.80), (131_072, 48.0)]),
-            bound.clone(),
-        );
-        assert_eq!(drafter_admission(&plain_128k, &drafted_fast_same_ctx), Ok(()));
-        assert_eq!(
-            automatic_admission(true, &bound, &plain_128k, &drafted_fast_same_ctx),
             (true, None)
-        );
-
-        let drafted_fast_ctx_loss = test_fit_assessment(
-            65_536,
-            estimated(&[(25_000, 52.0), (50_000, 28.74 * 1.80), (65_536, 50.0)]),
-            bound.clone(),
-        );
-        assert_eq!(drafter_admission(&plain_128k, &drafted_fast_ctx_loss), Ok(()));
-
-        // Exact same-context threshold (1.10x) admits.
-        let drafted_same_ctx_threshold = test_fit_assessment(
-            131_072,
-            estimated(&[(50_000, 28.74 * DRAFTER_MIN_SPEEDUP)]),
-            bound.clone(),
-        );
-        assert_eq!(
-            drafter_admission(&plain_128k, &drafted_same_ctx_threshold),
-            Ok(())
         );
     }
 
     #[test]
-    fn drafter_admission_handles_pending_fit_failures_depth_pairing_and_ineligible_candidates() {
+    fn drafter_admission_handles_pending_fit_failures_and_ineligible_candidates() {
         let bound = DrafterVerdict::Bound {
             method: SpeculativeMethod::DFlash2,
             memory_bytes: 790_000_000,
@@ -8119,14 +7899,13 @@ mod tests {
         let drafted_pending =
             test_fit_assessment(65_536, ModelPerformance::Pending, bound.clone());
 
-        // While measurements are Pending, fall back gracefully to fit-based admission.
         assert_eq!(drafter_admission(&plain_pending, &drafted_pending), Ok(()));
         assert_eq!(
             automatic_admission(true, &bound, &plain_pending, &drafted_pending),
             (true, None)
         );
 
-        // Fit failures report DoesNotFit, distinct from NotFasterOnThisMachine.
+        // Fit failures withhold with DoesNotFit.
         let no_fit_drafted = test_does_not_fit(bound.clone());
         let no_fit_plain = test_does_not_fit(DrafterVerdict::None);
         assert_eq!(
@@ -8138,30 +7917,10 @@ mod tests {
             Err(DrafterWithheldReason::DoesNotFit)
         );
 
-        // Depth pairing: when plain serves 64K ([25K, 50K, 64K]) and drafted serves 32K
-        // ([25K, 32K]), both are compared apples-to-apples at their shared 25K depth rather than
-        // comparing plain@50K (slower) against drafted@32K (faster).
-        let plain_64k = test_fit_assessment(
-            65_536,
-            estimated(&[(25_000, 30.0), (50_000, 20.0), (65_536, 18.0)]),
-            DrafterVerdict::None,
-        );
-        let drafted_32k = test_fit_assessment(
-            32_768,
-            estimated(&[(25_000, 31.0), (32_768, 29.0)]),
-            bound.clone(),
-        );
-        // At shared 25K: 31.0 / 30.0 = 1.03x (< 1.25x on context loss) -> NotFasterOnThisMachine!
-        // (Had it mistakenly compared plain@50K=20.0 vs drafted@32K=29.0, 1.45x would have falsely passed.)
-        assert_eq!(
-            drafter_admission(&plain_64k, &drafted_32k),
-            Err(DrafterWithheldReason::NotFasterOnThisMachine)
-        );
-
         // Ineligible (user-entered Other or untested Fingerprint) and rejected candidates are
         // never marked automatic and never marked withheld.
         assert_eq!(
-            automatic_admission(false, &bound, &plain_64k, &drafted_32k),
+            automatic_admission(false, &bound, &plain_pending, &drafted_pending),
             (false, None)
         );
         let rejected = DrafterVerdict::Rejected {
@@ -8169,7 +7928,7 @@ mod tests {
             detail: "incompatible".to_owned(),
         };
         assert_eq!(
-            automatic_admission(true, &rejected, &plain_64k, &drafted_32k),
+            automatic_admission(true, &rejected, &plain_pending, &drafted_pending),
             (false, None)
         );
     }
@@ -8296,6 +8055,7 @@ mod tests {
                             lookup_disk_bytes: 0,
                         },
                         bank: None,
+                        short_context_resident: false,
                     },
                     residency: EngineResidency::Resident { performance },
                 },
@@ -8349,8 +8109,8 @@ mod tests {
         assert!(rung_32k.fits);
         assert_eq!(rung_32k.drafter_effect, None);
 
-        // Case 2 (Speed withholding): 32K drafted fits at 31 tok/s vs 64K plain at 30 tok/s
-        // (1.03x < 1.25x on context loss) -> Auto withholds drafter and selects 64K plain!
+        // Case 2 (Fit-only admission): even when 32K drafted has a lower pre-load speed estimate
+        // than 64K plain, Auto still admits the fitting drafter and lets runtime control decide.
         let slow_drafted = vec![
             shortfall_rung(65_536, 138_200_000),
             fit_rung(32_768, 9_600_000_000, Some(31.0)),
@@ -8360,7 +8120,7 @@ mod tests {
             Some((SpeculativeMethod::Mtp, slow_drafted)),
         )
         .expect("slow response");
-        assert_eq!(slow_response.auto_rung, Some(65_536));
+        assert_eq!(slow_response.auto_rung, Some(32_768));
         assert_eq!(
             slow_response
                 .rungs
@@ -8368,7 +8128,9 @@ mod tests {
                 .find(|r| r.tokens == 65_536)
                 .unwrap()
                 .drafter_effect,
-            None
+            Some(ContextDrafterEffect::Withholds {
+                method: SpeculativeMethod::Mtp
+            })
         );
 
         // Case 3 (Explicit pinned drafter): drafted rungs passed as the sole rung set -> 64K

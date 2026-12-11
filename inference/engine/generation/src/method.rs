@@ -1,4 +1,4 @@
-use crate::{DraftOutlook, TimedLaunch};
+use crate::{DraftOutlook, DraftRuntimeStats, DraftSummary, TimedLaunch};
 use magnitude_executor::{
     ChainEntry, Demand, FeatureReader, FeatureRef, FeatureRows, FrontGrant, Guess, LaunchDuration, Operation, Outcome,
     RequestId, SelectSpec, StreamedVerifyPrior, TokenId, WeakFeatureRef,
@@ -426,6 +426,19 @@ pub trait Method: Send + Sync {
     /// Observe the load's analytical [`magnitude_cost_model::LaunchPrices`]
     /// snapshot for unmeasured draft/verify launch priors.
     fn observe_launch_prices(&self, _prices: Option<magnitude_cost_model::LaunchPrices>) {}
+    /// Notify the method whether the executor has runtime-yielded the drafter's
+    /// memory back to the expert bank.
+    fn observe_drafter_yielded(&self, _yielded: bool) {}
+    /// Live adaptive drafting snapshot for runtime drafter memory yield
+    /// (`None` for fixed/non-adaptive methods).
+    fn draft_runtime_stats(&self) -> Option<DraftRuntimeStats> {
+        None
+    }
+    /// Whether this method uses runtime adaptive drafting control eligible for
+    /// runtime drafter memory yield.
+    fn is_adaptive_draft(&self) -> bool {
+        false
+    }
 }
 
 /// Per-request method state remains confined to its owner thread.
@@ -525,6 +538,15 @@ pub trait MethodState {
     /// The single-owner [`crate::DecodePassPlan`] sealed by an adaptive
     /// drafter for the upcoming target round, if any.
     fn pass_plan(&self) -> Option<crate::DecodePassPlan> {
+        None
+    }
+    /// Whether this state currently suppresses head priming and feature demands
+    /// (e.g. while the drafter is runtime-yielded).
+    fn suppresses_head_work(&self) -> bool {
+        false
+    }
+    /// Per-request drafting summary for `tracing::info!` telemetry, if tracked.
+    fn draft_summary(&self) -> Option<(&'static str, DraftSummary)> {
         None
     }
     fn checkpoint(&self) -> Result<MethodCheckpoint, MethodCheckpointError>;

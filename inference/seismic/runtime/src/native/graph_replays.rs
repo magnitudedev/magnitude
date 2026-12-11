@@ -517,6 +517,18 @@ impl<G> Replays<G> {
     /// Count a recording of a graph of `key` beside [`Self::record`]'s: one
     /// a backend makes again in replaying it (a Vulkan division formed
     /// again).
+    /// Time a single graph recording closure and accumulate its wall-clock
+    /// duration into `record_nanos` when it succeeds.
+    fn timed_record<T, E>(&self, f: impl FnOnce() -> Result<T, E>) -> Result<T, E> {
+        let record_t0 = std::time::Instant::now();
+        let out = f();
+        if out.is_ok() {
+            let record_ns = record_t0.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+            self.record_nanos.fetch_add(record_ns, std::sync::atomic::Ordering::Relaxed);
+        }
+        out
+    }
+
     pub(crate) fn count_recorded(&self, key: &[u64]) {
         self.recorded.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.of_plan(key, |counts| counts.recorded += 1);
@@ -583,10 +595,7 @@ impl<G: RecordedGraph> Replays<G> {
                                     match existing {
                                         Some(identity) => identity,
                                         None => {
-                                            let record_t0 = std::time::Instant::now();
-                                            let graph = record(index)?;
-                                            let record_ns = record_t0.elapsed().as_nanos().min(u64::MAX as u128) as u64;
-                                            self.record_nanos.fetch_add(record_ns, std::sync::atomic::Ordering::Relaxed);
+                                            let graph = self.timed_record(|| record(index))?;
                                             let binding = if G::recorded_bound() {
                                                 GraphBinding::Bound {
                                                     launch: launch_bound.clone(),
@@ -672,7 +681,7 @@ impl<G: RecordedGraph> Replays<G> {
                                         if let Some(identity) = existing {
                                             Some(identity)
                                         } else {
-                                            let recorded = match record(index) {
+                                            let recorded = match self.timed_record(|| record(index)) {
                                                 Ok(graph) => Some(graph),
                                                 Err(ref error) if is_capacity_refusal(error) => {
                                                     let keep: Vec<u64> = resolved
@@ -696,7 +705,7 @@ impl<G: RecordedGraph> Replays<G> {
                                                             break;
                                                         }
                                                         Self::defer_or_drop(&mut entries, released);
-                                                        match record(index) {
+                                                        match self.timed_record(|| record(index)) {
                                                             Ok(graph) => {
                                                                 recovered = Some(graph);
                                                                 break;
@@ -917,7 +926,7 @@ impl<G: RecordedGraph> Replays<G> {
             count = beside(&entries) + per_flight * flights.load(std::sync::atomic::Ordering::Acquire);
         }
         for _ in kept(&entries)..count {
-            let graph = record()?;
+            let graph = self.timed_record(&mut record)?;
             self.keep(&mut entries, key, graph, GraphBinding::Unbound, retained);
         }
         if let Some(replay) = entries.graphs.get_mut(key) {
@@ -2589,5 +2598,50 @@ mod tests {
         idle_flag.store(true, std::sync::atomic::Ordering::Relaxed);
         replays.fit_to(budget);
         assert_eq!(replays.entries.lock().unwrap().pending_drop.len(), 0);
+    }
+
+    /// Regression for Fix 3: `record_or_direct` and `ensure` must both
+    /// accumulate wall-clock recording time into `record_seconds()`, not just
+    /// `record()`.
+    #[test]
+    fn record_or_direct_and_ensure_accumulate_record_seconds() {
+        let replays = Replays::<CudaLikeGraph>::default();
+        let budget = GraphCensus { graphs: 4, launches: 16, arguments: 256, largest: 16 };
+        let run_a = shaped(77, 0x4000);
+        assert_eq!(replays.record_seconds(), 0.0);
+
+        let (_ids, guard) = replays
+            .record_or_direct(
+                std::slice::from_ref(&run_a),
+                budget,
+                GraphCost::None,
+                |_| graph::<false>(4).census(),
+                &retained(),
+                || Ok(()),
+                |_| {
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                    Ok(CudaLikeGraph(graph(4)))
+                },
+            )
+            .unwrap();
+        drop(guard);
+        let after_direct = replays.record_seconds();
+        assert!(
+            after_direct >= 0.001,
+            "record_or_direct must accumulate record_seconds(), got {after_direct}"
+        );
+
+        let flights = Arc::new(std::sync::atomic::AtomicUsize::new(1));
+        replays
+            .ensure(&[88], 1, &flights, budget, &retained(), || Ok(()), || {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+                Ok(CudaLikeGraph(graph(4)))
+            })
+            .unwrap();
+        let after_ensure = replays.record_seconds();
+        assert!(
+            after_ensure > after_direct,
+            "ensure must accumulate record_seconds(): before={after_direct}, after={after_ensure}"
+        );
     }
 }

@@ -1190,6 +1190,8 @@ impl<'a> RoundCosts<'a> {
         let mut points: Vec<(usize, f64)> = Vec::new();
         let mut ratios: Vec<f64> = Vec::new();
         let mut distinct_widths = 0usize;
+        let mut plain_has_fresh = false;
+        let mut has_proven_wider = false;
         let plain_rows = self.sequences.max(1);
         for (r, d) in own.pure_verify_iter() {
             if !d.is_fresh(self.round) {
@@ -1214,8 +1216,36 @@ impl<'a> RoundCosts<'a> {
             }
             if points.len() > before {
                 distinct_widths += 1;
+                if r == plain_rows {
+                    plain_has_fresh = true;
+                } else if d.proven() {
+                    has_proven_wider = true;
+                }
             }
         }
+        let prior_rows = Self::prior_verify_seconds(prior, self.sequences, rows).filter(|&p| p > 0.0);
+        // Never let wider verify widths (`r > plain_rows`) extrapolate `V(1)`
+        // upward:
+        // - If `V(1)` already has fresh live samples (even 1-2 unproven ones),
+        //   cap `V(1)` at its own live measured cost so thrashing `V(k > 1)`
+        //   never overwrites a fast live `V(1)` measurement.
+        // - If `V(1)` is unmeasured and at least one wider width is proven
+        //   (`>= COST_SAMPLES` samples, ruling out single-round SSD spikes),
+        //   cap `V(1)` at `prior(1)` so persistent thrashing (`alpha > 1`)
+        //   cannot cancel out of `V(k) / V(1)`.
+        let plain_cap = if rows == plain_rows {
+            if plain_has_fresh {
+                own.pure_verify(plain_rows)
+                    .filter(|d| d.is_fresh(self.round))
+                    .map(Durations::cost)
+            } else if has_proven_wider {
+                prior_rows
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         if distinct_widths >= 2 {
             let mut slopes: Vec<f64> = Vec::new();
             for i in 0..points.len() {
@@ -1238,7 +1268,10 @@ impl<'a> RoundCosts<'a> {
                         .collect();
                     intercepts.sort_by(f64::total_cmp);
                     let intercept = intercepts[(intercepts.len() - 1) / 2].max(0.0);
-                    let est = intercept + slope * rows.saturating_sub(1) as f64;
+                    let mut est = intercept + slope * rows.saturating_sub(1) as f64;
+                    if let Some(cap) = plain_cap {
+                        est = est.min(cap);
+                    }
                     if est > 0.0 {
                         return Some(est);
                     }
@@ -1248,10 +1281,13 @@ impl<'a> RoundCosts<'a> {
         if ratios.is_empty() {
             return None;
         }
-        let prior_rows = Self::prior_verify_seconds(prior, self.sequences, rows).filter(|&p| p > 0.0)?;
+        let prior_rows = prior_rows?;
         ratios.sort_by(f64::total_cmp);
         let alpha = ratios[(ratios.len() - 1) / 2];
-        let est = alpha * prior_rows;
+        let mut est = alpha * prior_rows;
+        if let Some(cap) = plain_cap {
+            est = est.min(cap);
+        }
         (est > 0.0).then_some(est)
     }
 
@@ -1321,32 +1357,46 @@ impl<'a> RoundCosts<'a> {
         });
         if let Some(prior) = self.verify_prior {
             if let Some(prior_rows) = Self::prior_verify_seconds(prior, self.sequences, rows) {
-                let pooled = self.pooled_streamed_estimate(prior, rows);
                 if has_live {
-                    if let Some(pooled_est) = pooled {
-                        if let Some(d) = self.own_target().and_then(|own| own.pure_verify(rows)) {
-                            let samples = d.as_slice();
-                            let min_s = samples
-                                .iter()
-                                .map(|s| d.projected_seconds(s))
-                                .fold(f64::INFINITY, f64::min);
-                            let max_s = samples
-                                .iter()
-                                .map(|s| d.projected_seconds(s))
-                                .fold(0.0f64, f64::max);
-                            // Override the pooled miss-normalized physics curve only when
-                            // EVERY sample at `rows` consistently deviates from it (a true
-                            // non-miss compute/hardware cliff), never on single-round SSD
-                            // miss bursts whose min/max bracket the pooled curve.
-                            let consistent_slow_cliff = min_s > pooled_est * 1.25;
-                            let consistent_fast_regime = max_s < pooled_est * 0.80;
-                            if !consistent_slow_cliff && !consistent_fast_regime {
-                                return pooled_est;
+                    if let Some(own) = self.own_target() {
+                        if let Some(d) = own.pure_verify(rows) {
+                            // Once `V(1)` itself is proven and fresh, trust its
+                            // live 3-sample median unconditionally — never let
+                            // thrashing `V(k > 1)` pull `V(1)` upward.
+                            if !is_non_plain {
+                                return d.cost();
+                            }
+                            // Once both `V(1)` and `V(rows)` are proven and
+                            // fresh, trust `V(rows)`'s proven 3-sample median
+                            // directly so fast `V(1)` never pulls a proven
+                            // thrashing `V(k > 1)` downward (the 3-sample
+                            // median already rejects single-round SSD spikes).
+                            let plain_proven = own
+                                .pure_verify(plain_rows)
+                                .is_some_and(|p| p.proven() && p.is_fresh(self.round));
+                            if plain_proven {
+                                return d.cost();
+                            }
+                            if let Some(pooled_est) = self.pooled_streamed_estimate(prior, rows) {
+                                let samples = d.as_slice();
+                                let min_s = samples
+                                    .iter()
+                                    .map(|s| d.projected_seconds(s))
+                                    .fold(f64::INFINITY, f64::min);
+                                let max_s = samples
+                                    .iter()
+                                    .map(|s| d.projected_seconds(s))
+                                    .fold(0.0f64, f64::max);
+                                let consistent_slow_cliff = min_s > pooled_est * 1.25;
+                                let consistent_fast_regime = max_s < pooled_est * 0.80;
+                                if !consistent_slow_cliff && !consistent_fast_regime {
+                                    return pooled_est;
+                                }
                             }
                         }
                     }
                 } else {
-                    if let Some(anchored) = pooled {
+                    if let Some(anchored) = self.pooled_streamed_estimate(prior, rows) {
                         // When anchoring a wider width from plain `M = 1`
                         // decode, if a fresh re-probe already measured strictly
                         // faster than the anchored prior, trust it immediately so
@@ -1660,6 +1710,28 @@ struct DraftLoadState {
     /// launches (replaced on first live observation via `Durations`) and
     /// structural `sigma_prior` for unscored depths (replaced via `DepthMeans`).
     launch_prices: Option<LaunchPrices>,
+    /// Consecutive drafting rounds on a streamed target (`verify_prior.is_some()`),
+    /// driving backed-off live `V(1)` calibration.
+    streamed_draft_streak: u64,
+    /// Exponential backoff shift (`0..=4`) for streamed `V(1)` calibration probes.
+    streamed_plain_backoff: u32,
+    /// Set `true` when a streamed `V(1)` probe beats the active drafting rate so
+    /// `plain_unsettled` settles the remaining `COST_SAMPLES - 1` samples cleanly.
+    streamed_plain_settling: bool,
+    /// Consecutive non-measuring plain decode rounds (`fastest == 0`), read by
+    /// runtime drafter memory yield (Trigger A).
+    plain_streak: u64,
+    /// Consecutive neural drafting rounds, read by runtime drafter memory yield
+    /// (Trigger B).
+    neural_streak: u64,
+    /// EMA of committed tokens/sec during active neural drafting rounds.
+    last_draft_rate_tps: f64,
+    /// Latest live measured plain decode duration (`V(1)`) in seconds.
+    last_plain_seconds: Option<f64>,
+    /// Set by the executor when runtime adaptive control yielded the drafter's
+    /// VRAM/UMA back to the expert bank: suppresses neural drafting and head
+    /// priming while keeping zero-cost `PLD` active.
+    drafter_yielded: bool,
 }
 
 impl Default for DraftLoadState {
@@ -1676,6 +1748,14 @@ impl Default for DraftLoadState {
             beside_cover: false,
             verify_prior: None,
             launch_prices: None,
+            streamed_draft_streak: 0,
+            streamed_plain_backoff: 0,
+            streamed_plain_settling: false,
+            plain_streak: 0,
+            neural_streak: 0,
+            last_draft_rate_tps: 0.0,
+            last_plain_seconds: None,
+            drafter_yielded: false,
         }
     }
 }
@@ -1811,6 +1891,10 @@ impl DraftLoad {
                     .target_costs
                     .retain(|&(regime, ..), _| regime == next_target_regime);
                 state.plain_seconds = 0.0;
+                state.streamed_draft_streak = 0;
+                state.streamed_plain_backoff = 0;
+                state.streamed_plain_settling = false;
+                state.last_plain_seconds = None;
             }
         }
         if prev_draft_regime != next_draft_regime {
@@ -1843,6 +1927,72 @@ impl DraftLoad {
                 .draft_costs
                 .retain(|&(regime, ..), _| regime == next_draft_regime);
         }
+    }
+
+    /// Notify the adaptive draft load whether the executor has runtime-yielded
+    /// the drafter's memory back to the expert bank.
+    pub fn set_drafter_yielded(&self, yielded: bool) {
+        let mut state = self.lock();
+        if state.drafter_yielded != yielded {
+            state.drafter_yielded = yielded;
+            state.plain_streak = 0;
+            state.neural_streak = 0;
+            state.streamed_draft_streak = 0;
+            state.streamed_plain_settling = false;
+        }
+    }
+
+    /// Whether the drafter is currently runtime-yielded on this load.
+    pub fn drafter_yielded(&self) -> bool {
+        self.lock().drafter_yielded
+    }
+
+    /// Snapshot of live adaptive drafting streaks and throughput for runtime
+    /// drafter memory yield evaluation.
+    pub fn runtime_stats(&self) -> DraftRuntimeStats {
+        let state = self.lock();
+        DraftRuntimeStats {
+            plain_streak: state.plain_streak,
+            neural_streak: state.neural_streak,
+            draft_tps: (state.last_draft_rate_tps > 0.0).then_some(state.last_draft_rate_tps),
+            plain_seconds: state.last_plain_seconds,
+        }
+    }
+}
+
+/// Live adaptive drafting snapshot consumed by runtime drafter memory yield.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct DraftRuntimeStats {
+    /// Consecutive non-measuring plain decode rounds (`fastest == 0`).
+    pub plain_streak: u64,
+    /// Consecutive neural drafting rounds.
+    pub neural_streak: u64,
+    /// EMA committed tokens/sec during recent neural drafting rounds.
+    pub draft_tps: Option<f64>,
+    /// Latest live measured plain decode duration (`V(1)`) in seconds.
+    pub plain_seconds: Option<f64>,
+}
+
+/// Per-request adaptive drafting summary for `tracing::info!` telemetry.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct DraftSummary {
+    pub plain_rounds: u64,
+    pub neural_rounds: u64,
+    pub pld_rounds: u64,
+    pub total_committed: u64,
+    pub total_verified: u64,
+    pub total_accepted: u64,
+    pub plain_seconds: f64,
+    pub plain_samples: u64,
+    pub draft_seconds: f64,
+    pub draft_samples: u64,
+    pub verify_seconds: f64,
+    pub verify_samples: u64,
+}
+
+impl DraftSummary {
+    pub fn total_rounds(self) -> u64 {
+        self.plain_rounds + self.neural_rounds + self.pld_rounds
     }
 }
 
@@ -2057,6 +2207,19 @@ pub struct DraftController {
     /// probe so `choose` and `seal` (`verify()`) agree by construction.
     probe_verify: Option<usize>,
     switch: SwitchStage,
+    /// Per-request drafting counters for `tracing::info!` telemetry.
+    summary: DraftSummary,
+    /// Timing and mode tracking for the round currently in flight.
+    last_round_draft_seconds: f64,
+    last_round_target_seconds: f64,
+    last_round_was_neural: bool,
+    last_round_was_pld: bool,
+    last_round_was_plain_probe: bool,
+    /// Pass 2 follow-up of a 2-pass plain probe started from drafting
+    /// (`Switch::Leave`): Pass 1 absorbs the unpipelined transition (skipped
+    /// from `pure_verify(1)`), and Pass 2 pipelines behind Pass 1 to measure
+    /// true steady-state `V(1)`.
+    plain_probe_followup: bool,
 }
 
 impl DraftController {
@@ -2115,7 +2278,29 @@ impl DraftController {
             sealed_plan: None,
             probe_verify: None,
             switch: SwitchStage::Ready,
+            summary: DraftSummary::default(),
+            last_round_draft_seconds: 0.0,
+            last_round_target_seconds: 0.0,
+            last_round_was_neural: false,
+            last_round_was_pld: false,
+            last_round_was_plain_probe: false,
+            plain_probe_followup: false,
         }
+    }
+
+    /// Whether the executor has runtime-yielded the drafter's memory on this load.
+    pub fn drafter_yielded(&self) -> bool {
+        self.load.drafter_yielded()
+    }
+
+    /// Per-request adaptive drafting summary.
+    pub fn summary(&self) -> DraftSummary {
+        self.summary
+    }
+
+    /// Live adaptive drafting snapshot on the shared load.
+    pub fn runtime_stats(&self) -> DraftRuntimeStats {
+        self.load.runtime_stats()
     }
 
     /// A controller for a block drafter whose native proposal count
@@ -2458,6 +2643,87 @@ impl DraftController {
         // pairs held past their bound by rounds that drafted nothing.
         self.timing.entered = EntryTiming::default();
         self.probe_verify = None;
+        self.last_round_draft_seconds = 0.0;
+        self.last_round_target_seconds = 0.0;
+        self.last_round_was_neural = false;
+        self.last_round_was_pld = false;
+        self.last_round_was_plain_probe = false;
+        if self.load.drafter_yielded() {
+            self.switch = SwitchStage::Ready;
+            self.plain_probe_followup = false;
+            let mut load = self.load.lock();
+            let state = &mut *load;
+            let costs = RoundCosts::from_parts(
+                &state.draft_costs,
+                &state.target_costs,
+                state.verify_prior.as_ref(),
+                state.launch_prices.as_ref(),
+                state.rounds,
+                self.context_class,
+                self.sequences,
+                self.chosen,
+            )
+            .sharing_switches(self.depths.first().map_or(MEMORY, |slot| slot.means.weight()));
+            let plain_rate = 1.0 / costs.round(0, 0);
+            let max_pld = if self.plain_probe_followup {
+            0
+        } else {
+            pld_match_len.min(limit).min(self.pld_depths.len())
+        };
+            if max_pld > 0 {
+                let pld_right = self.pld_right(max_pld);
+                let pass_costs = costs.pass_cost_model(max_pld, max_pld);
+                let acceptance = AcceptanceProfile::Cumulative(pld_right);
+                let pass_id = PassId {
+                    request: RequestId(0),
+                    generation: 0,
+                    pass: state.rounds,
+                };
+                let max_front = if costs.verify_prior.is_some() { max_pld } else { 0 };
+                let pld_widths = self
+                    .verify_widths(max_pld, costs.is_streamed())
+                    .into_iter()
+                    .filter(|&v| v > 0);
+                let pld_plan = DecodePassScorer::seal_unchained_plan_on_widths(
+                    pass_id,
+                    max_pld,
+                    0.0,
+                    1 + max_pld,
+                    pld_widths,
+                    max_front,
+                    &acceptance,
+                    HorizonLimits::UNBOUNDED,
+                    &pass_costs,
+                )
+                .expect("1 + max_pld >= 1");
+                if pld_plan.verify > 0 && pld_plan.pricing.rate_tps > plain_rate {
+                    drop(load);
+                    self.chosen = Some(true);
+                    self.sealed_plan = Some(pld_plan);
+                    self.choice = RoundChoice {
+                        generated: max_pld,
+                        verified: pld_plan.verify,
+                        look: false,
+                    };
+                    self.timing.drafter = DrafterTiming::None;
+                    self.timing.expected = ExpectedLaunch::Target;
+                    self.last_round_was_pld = true;
+                    return DraftDecision::Pld {
+                        verified: pld_plan.verify,
+                        front: pld_plan.front,
+                    };
+                }
+            }
+            drop(load);
+            self.chosen = Some(false);
+            self.choice = RoundChoice {
+                generated: 0,
+                verified: 0,
+                look: false,
+            };
+            self.timing.expected = ExpectedLaunch::Target;
+            return DraftDecision::Plain;
+        }
         match std::mem::replace(&mut self.switch, SwitchStage::Ready) {
             // The round after the choice prepares: it is the decode queued
             // publishing its feature, and drafts nothing.
@@ -2476,6 +2742,7 @@ impl DraftController {
                 self.choice = choice;
                 self.probe_verify = probe_verify;
                 self.timing.expected = ExpectedLaunch::Draft(choice.generated);
+                self.last_round_was_neural = true;
                 return DraftDecision::Neural(choice.generated);
             }
             _ => {}
@@ -2508,7 +2775,11 @@ impl DraftController {
         // Compete zero-cost suffix-lookup (`PLD`, `draft_seconds = 0.0`) directly
         // against the fastest neural option under the exact same `DecodePassScorer`
         // objective whenever a suffix match is available.
-        let max_pld = pld_match_len.min(limit).min(self.pld_depths.len());
+        let max_pld = if self.plain_probe_followup {
+            0
+        } else {
+            pld_match_len.min(limit).min(self.pld_depths.len())
+        };
         if max_pld > 0 {
             let pld_right = self.pld_right(max_pld);
             // PLD verifies `v >= 1` suffix proposals in a drafting round (so
@@ -2540,6 +2811,7 @@ impl DraftController {
             )
             .expect("1 + max_pld >= 1");
             if pld_plan.verify > 0 && pld_plan.pricing.rate_tps > rate {
+                state.plain_streak = 0;
                 drop(load);
                 self.chosen = Some(true);
                 self.sealed_plan = Some(pld_plan);
@@ -2550,6 +2822,7 @@ impl DraftController {
                 };
                 self.timing.drafter = DrafterTiming::None;
                 self.timing.expected = ExpectedLaunch::Target;
+                self.last_round_was_pld = true;
                 return DraftDecision::Pld {
                     verified: pld_plan.verify,
                     front: pld_plan.front,
@@ -2572,7 +2845,7 @@ impl DraftController {
         // periodic `plain_look` probes to adapt to live disk-backed table latency.
         let streamed_target = costs.verify_prior.is_some();
         let plain_unsettled = fastest > 0
-            && !streamed_target
+            && (!streamed_target || state.streamed_plain_settling)
             && plain.is_some_and(|plain| !plain.proven());
         // How much faster than the fastest pair a width could be at best:
         // its rate if every proposal it drafts were right, over the fastest
@@ -2717,9 +2990,43 @@ impl DraftController {
         // decode-time look share (`LOOK_SHARE`), so a cold plain price never
         // locks drafting in forever while steady-state drafting spends at most
         // `LOOK_SHARE` of decode time verifying plain decode.
-        let plain_look = fastest > 0
-            && (!streamed_target || (plain.is_none() && costs.derived_plain_prior().is_none()))
-            && {
+        let streamed_plain_look = if streamed_target
+            && fastest > 0
+            && !plain_unsettled
+            && generated == kept
+            && kept == fastest
+        {
+            let prior_1_rate = costs
+                .verify_prior
+                .and_then(|prior| {
+                    RoundCosts::prior_verify_seconds(prior, costs.sequences, costs.sequences.max(1))
+                })
+                .filter(|&s| s > 0.0)
+                .map(|s| 1.0 / s);
+            // Marginal drafting margin over `prior(1)` (<1.25x, e.g. thrashing
+            // SSD reads or near break-even) calibrates live `V(1)` after 16
+            // rounds so a pessimistic prior never masks real plain speed; clear
+            // >=1.25x drafting wins defer to 48 rounds (zero probes during
+            // short bursts) and back off exponentially up to 256.
+            let base_interval = if prior_1_rate.is_some_and(|pr| rate >= pr * 1.25) {
+                48u64
+            } else {
+                16u64
+            };
+            let interval = (base_interval << state.streamed_plain_backoff.min(4)).min(256);
+            if state.streamed_draft_streak >= interval {
+                state.streamed_draft_streak = 0;
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        let plain_look = streamed_plain_look
+            || (fastest > 0
+                && !streamed_target
+                && {
             let min_wider_verify = costs.own_target().and_then(|own| {
                 own.pure_verify_iter()
                     .filter(|&(r, d)| r > costs.sequences && d.measured())
@@ -2770,15 +3077,41 @@ impl DraftController {
                 }
                 due
             }
-        };
+        });
         // A plain decode taken to measure it changes no choice (see
-        // [`Self::costs`]).
-        let measuring = plain_unsettled || plain_look;
+        // [`Self::costs`]). When a plain probe begins from drafting
+        // (`after_drafting == Some(true)`), Pass 1 pays the unpipelined
+        // `Switch::Leave` transition (skipped from `pure_verify(1)` in
+        // `timed()`) and schedules a pipelined Pass 2 follow-up so `V(1)`
+        // always reflects true steady-state pipelined decode latency.
+        let plain_probe_followup = std::mem::take(&mut self.plain_probe_followup);
+        let measuring = plain_probe_followup || plain_unsettled || plain_look;
+        if plain_look
+            && !plain_probe_followup
+            && self.after_drafting == Some(true)
+            && (plain.is_none_or(|p| !p.proven()) || costs.switch(Switch::Leave).is_none())
+        {
+            self.plain_probe_followup = true;
+        }
         let generated = if measuring {
             0
         } else {
             knee_probe.or(wider_unsettled).unwrap_or(generated)
         };
+        if !measuring {
+            if generated == 0 {
+                state.plain_streak = state.plain_streak.saturating_add(1);
+                state.neural_streak = 0;
+                state.streamed_draft_streak = 0;
+                state.streamed_plain_settling = false;
+            } else {
+                state.plain_streak = 0;
+                state.neural_streak = state.neural_streak.saturating_add(1);
+                if streamed_target {
+                    state.streamed_draft_streak = state.streamed_draft_streak.saturating_add(1);
+                }
+            }
+        }
         let debug_transition = if !measuring && self.chosen != Some(generated > 0) {
             Some((
                 costs.verify(costs.sequences.max(1)),
@@ -2790,6 +3123,8 @@ impl DraftController {
             None
         };
         drop(load);
+        self.last_round_was_plain_probe =
+            streamed_target && (plain_probe_followup || streamed_plain_look || plain_unsettled);
         if !measuring {
             if let Some((plain_s, draft_s, verify_s, streamed)) = debug_transition {
                 tracing::debug!(
@@ -2831,6 +3166,7 @@ impl DraftController {
             ExpectedLaunch::Target
         };
         if generated > 0 {
+            self.last_round_was_neural = true;
             DraftDecision::Neural(generated)
         } else {
             DraftDecision::Plain
@@ -3101,7 +3437,29 @@ impl DraftController {
                 slot.means.unscored();
             }
         }
+        let accepted_proposals = tokens.len().saturating_sub(1).min(self.choice.verified);
+        self.summary.total_committed += tokens.len() as u64;
+        self.summary.total_verified += self.choice.verified as u64;
+        self.summary.total_accepted += accepted_proposals as u64;
+        if self.last_round_was_pld {
+            self.summary.pld_rounds += 1;
+        } else if self.last_round_was_neural {
+            self.summary.neural_rounds += 1;
+        } else {
+            self.summary.plain_rounds += 1;
+        }
         let mut state = self.load.lock();
+        if self.last_round_was_neural {
+            let round_s = self.last_round_draft_seconds + self.last_round_target_seconds;
+            if round_s > 0.0 && !tokens.is_empty() {
+                let round_tps = tokens.len() as f64 / round_s;
+                state.last_draft_rate_tps = if state.last_draft_rate_tps > 0.0 {
+                    0.75 * state.last_draft_rate_tps + 0.25 * round_tps
+                } else {
+                    round_tps
+                };
+            }
+        }
         state.depths = self
             .depths
             .iter()
@@ -3191,17 +3549,15 @@ impl DraftController {
         // duration would carry the discarded decode, a switch measured
         // against it would come out as nothing, and drafting measured only
         // as it enters (as looks from plain decoding are) would keep that
-        // price for good. A target launch that paid it is measured if it
-        // has no other measurement: it carries only the restarted pipeline,
-        // and the plain decode is taken again until the median of its
-        // durations leaves that one out.
-        let paid = |paying: Switch, target: Option<&TargetCosts>, size: usize| {
+        // price for good. For `Switch::Leave`, the transition plain pass is
+        // unpipelined behind a verify pass (so it never records into steady-
+        // state `pure_verify(1)`); `plain_probe_followup` pipelines Pass 2
+        // right behind it to measure true steady-state `V(1)`.
+        let paid_enter = |paying: Switch| {
             if switch != Some(paying) {
                 return Some(0.0);
             }
-            switch_cost.or_else(|| {
-                (paying == Switch::Leave && target.is_none_or(|t| !t.contains_pure(size))).then_some(0.0)
-            })
+            switch_cost
         };
         let took = self.timing.entered.take_with(seconds);
         if launch == TimedLaunch::Target {
@@ -3215,9 +3571,13 @@ impl DraftController {
                 Some(seconds) => DrafterTiming::Replayed(seconds),
                 None => DrafterTiming::Recorded,
             };
-            if let (Some(took), Some(paid)) = (took, paid(Switch::Enter, load.target_costs.get(&target_key), size)) {
+            if let (Some(took), Some(paid)) = (took, paid_enter(Switch::Enter)) {
+                let draft_s = (took - paid).max(0.0);
+                self.last_round_draft_seconds = draft_s;
+                self.summary.draft_seconds += draft_s;
+                self.summary.draft_samples += 1;
                 let drafts = load.draft_costs.entry(draft_key).or_default();
-                LaunchCosts::record(drafts, round, size, (took - paid).max(0.0), covering);
+                LaunchCosts::record(drafts, round, size, draft_s, covering);
             }
             prune_draft_costs(&mut load.draft_costs, draft_key);
             return;
@@ -3247,11 +3607,28 @@ impl DraftController {
             prune_target_costs(&mut load_state.target_costs, target_key);
             return;
         }
-        let Some(paid) = paid(Switch::Leave, Some(target), size) else {
+        let paid_leave = if switch != Some(Switch::Leave) {
+            Some(0.0)
+        } else if self.plain_probe_followup {
+            // Pass 1 of a 2-pass plain probe: skip unpipelined `Switch::Leave`
+            // from `pure_verify(1)` so Pass 2 measures steady-state pipelined V(1).
+            None
+        } else {
+            switch_cost.or_else(|| (!target.contains_pure(size)).then_some(0.0))
+        };
+        let Some(paid) = paid_leave else {
             prune_target_costs(&mut load_state.target_costs, target_key);
             return;
         };
         let seconds = (took - paid).max(0.0);
+        self.last_round_target_seconds = seconds;
+        if size <= self.sequences.max(1) && self.choice.generated == 0 {
+            self.summary.plain_seconds += seconds;
+            self.summary.plain_samples += 1;
+        } else {
+            self.summary.verify_seconds += seconds;
+            self.summary.verify_samples += 1;
+        }
         // Form the typed `TargetTimingKey` from the actual issued (possibly
         // budget/stop-truncated) `PassShape` BEFORE recording so:
         // 1. Truncated passes never record under their pre-truncation shape;
@@ -3280,14 +3657,42 @@ impl DraftController {
             // the plain duration directly without rescaling `verify(rows > 1)`
             // or `draft_costs` by `plain_new / plain_old`.
             (1, 0, 0) if streamed => {
-                target
+                let entry = target
                     .outcomes
                     .entry(TargetTimingKey::pure(1))
-                    .or_default()
-                    .record(round, seconds, covering);
+                    .or_default();
+                entry.record(round, seconds, covering);
+                let proven = entry.proven();
+                let cost = entry.cost();
+                load_state.last_plain_seconds = Some(cost);
+                if self.last_round_was_plain_probe && seconds > 0.0 {
+                    let probe_tps = 1.0 / seconds;
+                    let draft_tps = load_state.last_draft_rate_tps;
+                    if draft_tps > 0.0 && probe_tps > draft_tps {
+                        // Plain probe beat drafting: reset backoff and finish
+                        // proving `COST_SAMPLES` samples so we switch to plain
+                        // cleanly without single-sample jitter.
+                        load_state.streamed_plain_backoff = 0;
+                        load_state.streamed_plain_settling = !proven;
+                    } else {
+                        // Drafting confirmed faster than plain: back off
+                        // exponentially and stop settling.
+                        load_state.streamed_plain_backoff =
+                            load_state.streamed_plain_backoff.saturating_add(1).min(4);
+                        load_state.streamed_plain_settling = false;
+                    }
+                } else if proven {
+                    load_state.streamed_plain_settling = false;
+                }
                 None
             }
-            (1, 0, 0) => target.record_plain(round, seconds, covering),
+            (1, 0, 0) => {
+                let factor = target.record_plain(round, seconds, covering);
+                if let Some(d) = target.pure_verify(1) {
+                    load_state.last_plain_seconds = Some(d.cost());
+                }
+                factor
+            }
             // A drafting round that verified nothing decoded one row behind
             // its drafter's launch, not in a decode pipeline.
             (1, 0, _) => None,

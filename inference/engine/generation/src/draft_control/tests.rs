@@ -4560,3 +4560,234 @@ fn whole_bank_resident_moe_without_verify_prior_settles_plain_and_adapts_on_any_
         "controller must keep drafting enabled on RAM-cached / high-IOPS hosts where drafting is faster"
     );
 }
+
+/// Regression for Fix 1: on a streamed MoE (`verify_prior.is_some()`), thrashing
+/// wider verify passes (`V(k > 1)` = 3x prior) must NEVER inflate unmeasured
+/// `V(1)` above `prior(1)` via `alpha` cancellation, and periodic backed-off
+/// `plain_look` calibration must measure live `V(1)` and switch to plain decode
+/// when thrashing drafting is slower than plain.
+#[test]
+fn streamed_plain_not_poisoned_by_thrashing_verify_and_calibrates_live_plain() {
+    let load = Arc::new(DraftLoad::default());
+    // Analytical prior says V(1) = 40 ms and V(16) = 75 ms.
+    let mut verify_seconds = Vec::with_capacity(16);
+    for k in 0..=15 {
+        verify_seconds.push(0.040 + (0.035 * k as f64 / 15.0));
+    }
+    load.observe_streamed(Some(StreamedVerifyPrior {
+        regime_epoch: 1,
+        verify_seconds,
+        vram_knee_rows: None,
+        ..Default::default()
+    }));
+    let mut ctrl = DraftController::new(15, Arc::clone(&load));
+
+    // Seed 3 thrashing wider verify measurements (210 ms vs 75 ms prior = 2.8x)
+    // with NO V(1) measurements yet.
+    let ctx = CONTEXT.next_power_of_two();
+    {
+        let mut state = load.lock();
+        let entry = state.target_costs.entry((TargetRegimeId(Some(1)), ctx, 1)).or_default();
+        for r in 0..3 {
+            entry.outcomes.entry(TargetTimingKey::pure(16)).or_default().record(r, 0.210, false);
+        }
+        state.rounds = 3;
+        let costs = RoundCosts::from_parts(
+            &state.draft_costs,
+            &state.target_costs,
+            state.verify_prior.as_ref(),
+            state.launch_prices.as_ref(),
+            state.rounds,
+            ctx,
+            1,
+            Some(true),
+        );
+        let v1_est = costs.verify(1);
+        assert!(
+            v1_est <= 0.040 + 1e-6,
+            "unmeasured streamed V(1) must not be inflated above prior(1)=40ms by thrashing V(16)=210ms, got {v1_est:.4}s"
+        );
+    }
+
+    // Run 80 rounds where real plain V(1) = 38 ms (26.3 tok/s) and drafting
+    // thrashes SSD (draft = 13 ms, verify = 185 ms, accepted = 1.5 -> 2.5 / 198 ms = 12.6 tok/s).
+    // Backed-off streamed plain calibration must measure real V(1) and switch to plain.
+    let mut plain_rounds = 0usize;
+    for _ in 0..80 {
+        let g = ctrl.generate(15, CONTEXT, true);
+        if g == 0 {
+            plain_rounds += 1;
+            ctrl.timed(
+                TimedLaunch::Target,
+                Some(LaunchDuration::settled(Duration::from_millis(38))),
+                1,
+                1,
+            );
+            ctrl.committed(&[TokenId(1)]);
+        } else {
+            ctrl.timed(
+                TimedLaunch::Draft,
+                Some(LaunchDuration::settled(Duration::from_millis(13))),
+                1,
+                g,
+            );
+            let block: Vec<TokenId> = (1..=g as u32).map(TokenId).collect();
+            ctrl.drafted(g, &block, None);
+            let v = ctrl.verify(15);
+            ctrl.timed(
+                TimedLaunch::Target,
+                Some(LaunchDuration::settled(Duration::from_millis(185))),
+                1,
+                v + 1,
+            );
+            let mut committed = block[..v.min(1)].to_vec();
+            committed.push(TokenId(99));
+            ctrl.committed(&committed);
+        }
+    }
+    assert!(
+        plain_rounds >= 10,
+        "streamed DraftController must calibrate live V(1) and switch to plain on SSD thrash, got only {plain_rounds} plain rounds"
+    );
+    let steady = ctrl.generate(15, CONTEXT, true);
+    if !ctrl.choice().look {
+        assert_eq!(steady, 0, "steady state must stay plain when drafting thrashes SSD");
+    }
+}
+
+/// Regression for Fix 2: when the executor runtime-yields the drafter back to
+/// the expert bank (`DraftLoad::set_drafter_yielded(true)`), `DraftController`
+/// emits `DraftDecision::Plain` for neural drafting (zero head ops) while
+/// still permitting zero-cost `PLD` suffix verification when profitable.
+#[test]
+fn runtime_yielded_drafter_suppresses_neural_drafting_while_allowing_pld() {
+    let load = Arc::new(DraftLoad::default());
+    let mut ctrl = DraftController::new(5, Arc::clone(&load));
+
+    // Train PLD acceptance high and fast verify cost so PLD beats plain.
+    let ctx = CONTEXT.next_power_of_two();
+    {
+        let mut state = load.lock();
+        let entry = state.target_costs.entry((TargetRegimeId(None), ctx, 1)).or_default();
+        for r in 0..3 {
+            entry.outcomes.entry(TargetTimingKey::pure(1)).or_default().record(r, 0.030, false);
+            entry.outcomes.entry(TargetTimingKey::pure(4)).or_default().record(r, 0.035, false);
+        }
+        state.rounds = 3;
+    }
+
+    load.set_drafter_yielded(true);
+    assert!(load.drafter_yielded());
+    assert_eq!(
+        ctrl.generate_with_pld(5, CONTEXT, true, 0),
+        super::DraftDecision::Plain,
+        "yielded drafter with no PLD match must choose Plain"
+    );
+    let pld_decision = ctrl.generate_with_pld(5, CONTEXT, true, 3);
+    assert!(
+        matches!(pld_decision, super::DraftDecision::Pld { verified, .. } if verified > 0),
+        "yielded drafter must still allow profitable zero-cost PLD, got {pld_decision:?}"
+    );
+}
+
+/// Regression for unpipelined `Switch::Leave` poisoning `pure_verify(1)` on
+/// non-fronting drafters (e.g. DFlash2): when a plain probe starts from active
+/// drafting (`after_drafting == Some(true)`), Pass 1 pays the unpipelined
+/// `Switch::Leave` transition (e.g. 10.5 ms vs 6.5 ms pipelined) and must NEVER
+/// pollute `pure_verify(1)`; Pass 2 (`plain_probe_followup`) pipelines right
+/// behind Pass 1 (`switch == None`) to record the true steady-state `V(1)`.
+#[test]
+fn switch_leave_unpipelined_plain_probe_never_poisons_pure_verify_1() {
+    let load = Arc::new(DraftLoad::default());
+    let mut ctrl = DraftController::new(5, Arc::clone(&load));
+    let ctx = CONTEXT.next_power_of_two();
+
+    // Run several drafting rounds so `after_drafting == Some(true)` and
+    // `verify(4)` / `draft(3)` are measured at `ctx`, while `pure_verify(1)`
+    // is still unmeasured in `ctx`.
+    for _ in 0..8 {
+        let g = ctrl.generate(5, CONTEXT, true);
+        if g > 0 {
+            ctrl.timed(
+                TimedLaunch::Draft,
+                Some(LaunchDuration::settled(Duration::from_micros(2000))),
+                1,
+                g,
+            );
+            let block: Vec<_> = (0..g).map(|i| TokenId(10 + i as u32)).collect();
+            ctrl.drafted(g, &block, None);
+            let v = ctrl.verify(5);
+            ctrl.timed(
+                TimedLaunch::Target,
+                Some(LaunchDuration::settled(Duration::from_micros(12000))),
+                1,
+                v + 1,
+            );
+            // Accept 1 token per round (~2.0 / 14.0ms = 143 tok/s, slower than
+            // 6.5ms = 154 tok/s plain, but faster than poisoned 10.5ms = 95 tok/s!).
+            let mut committed = block[..v.min(1)].to_vec();
+            committed.push(TokenId(99));
+            ctrl.committed(&committed);
+        } else {
+            // Pass 1 (Switch::Leave, unpipelined) takes 10.5ms; steady-state
+            // pipelined plain takes 6.5ms.
+            let was_drafting = ctrl.after_drafting == Some(true);
+            let dur = if was_drafting { Duration::from_micros(10500) } else { Duration::from_micros(6500) };
+            ctrl.timed(
+                TimedLaunch::Target,
+                Some(LaunchDuration::settled(dur)),
+                1,
+                1,
+            );
+            ctrl.committed(&[TokenId(77)]);
+        }
+    }
+
+    // Continue running rounds until `pure_verify(1)` has been measured.
+    for _ in 0..60 {
+        let g = ctrl.generate(5, CONTEXT, true);
+        if g > 0 {
+            ctrl.timed(
+                TimedLaunch::Draft,
+                Some(LaunchDuration::settled(Duration::from_micros(2000))),
+                1,
+                g,
+            );
+            let block: Vec<_> = (0..g).map(|i| TokenId(10 + i as u32)).collect();
+            ctrl.drafted(g, &block, None);
+            let v = ctrl.verify(5);
+            ctrl.timed(
+                TimedLaunch::Target,
+                Some(LaunchDuration::settled(Duration::from_micros(12000))),
+                1,
+                v + 1,
+            );
+            let mut committed = block[..v.min(1)].to_vec();
+            committed.push(TokenId(99));
+            ctrl.committed(&committed);
+        } else {
+            let was_drafting = ctrl.after_drafting == Some(true);
+            let dur = if was_drafting { Duration::from_micros(10500) } else { Duration::from_micros(6500) };
+            ctrl.timed(
+                TimedLaunch::Target,
+                Some(LaunchDuration::settled(dur)),
+                1,
+                1,
+            );
+            ctrl.committed(&[TokenId(77)]);
+        }
+    }
+
+    let state = load.lock();
+    let plain = state
+        .target_costs
+        .get(&(TargetRegimeId(None), ctx, 1))
+        .and_then(|t| t.pure_verify(1))
+        .expect("2-pass plain probe must measure pure_verify(1)");
+    assert!(plain.proven(), "pure_verify(1) must settle to proven");
+    assert!(
+        (plain.cost() - 0.0065).abs() < 1e-6,
+        "pure_verify(1) must record true pipelined 6.5ms without Switch::Leave 10.5ms contamination, got {:.4}ms",
+        plain.cost() * 1000.0
+    );
+}

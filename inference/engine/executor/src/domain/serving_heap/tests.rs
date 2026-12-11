@@ -385,6 +385,7 @@ fn a_built_pass_fronts_nothing_before_a_pass_is_timed() {
             rows: crate::CHAINED_ROWS,
             verifies: 3,
             whole,
+            yielded: false,
             overhead: None,
         };
         assert_eq!(
@@ -437,6 +438,7 @@ fn whole_bank_and_zero_miss_loads_price_verify_passes_and_transition_cleanly() {
         rows: crate::CHAINED_ROWS,
         verifies,
         whole,
+        yielded: false,
         overhead: overhead.map(magnitude_cost_model::VerifyOverhead::fixed),
     };
 
@@ -1410,6 +1412,7 @@ fn two_row_pricing_scales_verify_overhead_with_depth_instead_of_collapsing_to_fr
         rows: crate::CHAINED_ROWS,
         verifies: crate::experts::DEPTHS - 1,
         whole: true,
+        yielded: false,
         overhead: Some(overhead),
     };
 
@@ -1534,6 +1537,7 @@ fn slow_verify_falls_back_to_plain_and_reprobes_when_due() {
         rows: crate::CHAINED_ROWS,
         verifies: 4,
         whole: true,
+        yielded: false,
         overhead: None,
     };
 
@@ -1663,6 +1667,7 @@ fn verify_streak_reprobes_plain_and_plain_reprobe_obeys_backed_off_interval() {
         rows: crate::CHAINED_ROWS,
         verifies: 4,
         whole: true,
+        yielded: false,
         overhead: Some(magnitude_cost_model::VerifyOverhead::fixed(0.009)),
     };
     // Before verify_reprobe_interval: Regime chooses Verify (locked in over inflated 60 ms T(0)).
@@ -1803,6 +1808,7 @@ fn owner3_legal_width_beyond_learned_shadow_depth_receives_explicit_prior_never_
             rows: crate::CHAINED_ROWS,
             verifies: 15,
             whole: false,
+            yielded: false,
             overhead: None,
         };
         let front_regime = pricing
@@ -2101,6 +2107,7 @@ fn whole_bank_mtp_expands_without_empty_fresh_cliff_and_narrows_on_partial_or_dr
         rows: crate::CHAINED_ROWS,
         verifies: 15,
         whole,
+        yielded: false,
         overhead: Some(VerifyOverhead { fixed: 0.0052, per_step: 0.0030 }),
     };
 
@@ -3733,6 +3740,79 @@ fn vision_graph_pool_releases_prior_classes_and_reclaims_idle_slots_without_idle
     assert_eq!(device_ledger.estimate().cache_of(CacheKind::GraphSlots), 0);
     drop(reclaim_claim);
     assert_eq!(device_ledger.estimate().committed(), base_committed);
+
+    drop(domain);
+    let _ = std::fs::remove_dir_all(directory);
+}
+
+/// Regression for Fix 2: parking the drafter for `ParkReason::Prefill` reserves
+/// its footprint (`parked_bytes() > 0`) from elastic expert-bank growth, while
+/// `ParkReason::RuntimeYield` (`yield_drafter_for_bank`) reserves `0` bytes so
+/// the elastic bank immediately grows into the freed VRAM/UMA.
+#[test]
+fn runtime_yield_park_reserves_zero_vram_unlike_prefill_park() {
+    use super::ParkReason;
+    use crate::domain::ReservationLane;
+
+    let (directory, _, mut domain, mut bindings) =
+        crate::domain::fixtures::loaded::drafted_with_vision("runtime-yield-park-reason");
+
+    domain.bind_component(ReservationLane::Head).unwrap();
+    let head_bytes = domain.head_component.own_bytes().unwrap();
+    assert!(head_bytes > 0, "bound drafter must report non-zero weight bytes");
+    assert_eq!(domain.head_component.parked_bytes(), 0);
+
+    // Park with `ParkReason::Prefill`: must reserve the drafter's footprint.
+    let parked = domain
+        .head_component
+        .park_to_host(None, ParkReason::Prefill)
+        .unwrap();
+    assert!(parked.is_some());
+    assert_eq!(
+        domain.head_component.parked_bytes(),
+        head_bytes,
+        "Prefill park must reserve drafter bytes from elastic bank growth"
+    );
+
+    // Re-park with `ParkReason::RuntimeYield`: must reserve 0 bytes so the
+    // elastic bank can grow into the freed device memory immediately.
+    let (parked_comp, reason) = domain.head_component.take_parked().expect("parked head");
+    assert_eq!(reason, ParkReason::Prefill);
+    domain
+        .head_component
+        .put_parked(parked_comp, ParkReason::RuntimeYield);
+    assert!(domain.head_component.is_parked());
+    assert_eq!(
+        domain.head_component.parked_bytes(),
+        0,
+        "RuntimeYield park must reserve 0 bytes so expert bank expands immediately"
+    );
+
+    // Restoring from `RuntimeYield` park returns the head to bound cleanly.
+    let (restored_comp, reason) = domain.head_component.take_parked().expect("parked head");
+    assert_eq!(reason, ParkReason::RuntimeYield);
+    domain
+        .head_component
+        .put_parked(restored_comp, ParkReason::RuntimeYield);
+    let _ = &mut bindings;
+
+    drop(domain);
+    let _ = std::fs::remove_dir_all(directory);
+}
+
+/// Regression for Fix 1/2 pipelining: `plain_continuation_blocked` must NEVER
+/// consult `TwoRowPricing` on a non-fronting load (`!self.fronts()`, e.g.
+/// DFlash2 or adaptive non-fronting MTP), even when `head_store.is_some()`.
+#[test]
+fn plain_continuation_not_blocked_on_non_fronting_drafter() {
+    let (directory, _, domain, _bindings) =
+        crate::domain::fixtures::loaded::drafted_with_vision("non-fronting-continuation");
+    assert!(domain.head_store.is_some(), "fixture has an attached drafter head");
+    assert!(!domain.fronts(), "fixture is a non-fronting load");
+    assert!(
+        !domain.plain_continuation_blocked(1).unwrap(),
+        "non-fronting load must never block pipelined plain decode continuations"
+    );
 
     drop(domain);
     let _ = std::fs::remove_dir_all(directory);

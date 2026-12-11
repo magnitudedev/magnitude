@@ -189,6 +189,8 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             (image_features, encodes)
         };
         let graph_replays_at_open = self.graph_replays();
+        let graph_record_seconds_at_open = self.domain.device().graph_record_seconds();
+        let idle_class_rebuilds_at_open = self.served.borrow().idle_class_rebuilds;
         self.change_state(|this, _| {
             this.requests
                 .get_mut(&request)
@@ -200,6 +202,8 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                 tokens,
                 boundary,
                 graph_replays_at_open,
+                graph_record_seconds_at_open,
+                idle_class_rebuilds_at_open,
                 image_features,
                 verifying: false,
                 publishing: false,
@@ -349,22 +353,41 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             self.conclude_chain().map_err(|error| error.to_string())?;
         }
         let entry = self.requests.get(&request).ok_or("request is not open")?;
-        let graph_replays_at_open = if let RequestResidency::Resident(resident) = &entry.residency {
+        let close_metrics = if let RequestResidency::Resident(resident) = &entry.residency {
             if resident.target.is_none() || (self.head_store.is_some() && resident.head.is_none()) {
                 return Err("request has unresolved work".into());
             }
-            Some(resident.graph_replays_at_open)
+            Some((
+                resident.graph_replays_at_open,
+                resident.graph_record_seconds_at_open,
+                resident.idle_class_rebuilds_at_open,
+            ))
         } else {
             None
         };
         self.release_prefetches(&[request])?;
-        if let Some(before) = graph_replays_at_open {
+        if let Some((before, record_s_before, rebuilds_before)) = close_metrics {
             let delta = self.graph_replays().since(before);
+            let record_s = (self.domain.device().graph_record_seconds() - record_s_before).max(0.0);
+            let rebuilt = self.served.borrow().idle_class_rebuilds > rebuilds_before;
+            if rebuilt && self.served.borrow().idle_class_evictions > 0 && record_s > 0.0 {
+                // After an `IdleClass` eviction, graph re-recordings across the
+                // rebuilt request (both prefill and resize-invalidated decode
+                // graphs) plus the bank regrow pause reflect the true wall-clock
+                // cost of evicting `IdleClass`.
+                let grow_pause = self.last_grow_pause[crate::planning::BankTier::Bank.index()]
+                    .map_or(0.0, |p| p.0);
+                let round_trip_s = record_s + grow_pause;
+                self.served.borrow_mut().record_idle_class_rebuild(round_trip_s);
+                self.idle_class.record_rebuild_floor(round_trip_s);
+                self.value_idle_class();
+            }
             tracing::info!(
-                "graph replays (request {}): recorded={} updated={}",
+                "graph replays (request {}): recorded={} updated={} record_ms={:.1}",
                 request.0,
                 delta.recorded,
                 delta.updated,
+                record_s * 1000.0,
             );
         }
         self.change_state(|this, _| {
@@ -373,6 +396,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         self.idle_vision_slots();
         if self.requests.is_empty() {
             let _ = self.close_group();
+            self.maybe_open_drafter_reprobe_at_idle();
         }
         if let Some(bank) = self.family.expert_bank() {
             bank.closed(request);

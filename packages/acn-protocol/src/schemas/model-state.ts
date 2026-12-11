@@ -1316,7 +1316,7 @@ export type AttachedDrafter = typeof AttachedDrafterSchema.Type
 export const LocalModelPartSchema = Schema.Literal("Projector", "Drafter", "Update")
 export type LocalModelPart = typeof LocalModelPartSchema.Type
 
-export const DrafterWithheldReasonSchema = Schema.Literal("DoesNotFit", "NotFasterOnThisMachine")
+export const DrafterWithheldReasonSchema = Schema.Literal("DoesNotFit")
 export type DrafterWithheldReason = typeof DrafterWithheldReasonSchema.Type
 
 /**

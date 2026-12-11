@@ -33,6 +33,10 @@ use magnitude_executor::{
     ChainEntry, DraftForm, FeatureReader, FeatureRef, FrontGrant, HeadPhase, Operation, Outcome, RequestId,
     SelectSpec, TokenId,
 };
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 
 /// Unentered verify pairs whose conditioning features remain on the device
 /// (`FeatureRef`, zero D2H copy) until the immediately following `Operation::Head`
@@ -70,6 +74,10 @@ pub(crate) struct FrontState {
     /// Maximum rows any single `Operation::Head` emitted by this state may
     /// carry (bound by the executor domain's `max_launch_rows`).
     max_entry_rows: Option<usize>,
+    /// Shared runtime-yield flag owned by `Mtp` and driven by `ExecutorDomain`.
+    yielded: Arc<AtomicBool>,
+    /// Per-request pass counters for `tracing::info!` telemetry.
+    summary: crate::DraftSummary,
 }
 
 /// The form of a pass ([`FrontState::front`]).
@@ -98,10 +106,25 @@ enum FrontRound {
 }
 
 impl FrontState {
+    #[cfg(test)]
     pub(crate) fn restore(
         proposals: usize,
         max_entry_rows: Option<usize>,
         checkpoint: Option<&MethodCheckpoint>,
+    ) -> Result<Self, String> {
+        Self::restore_with_yield(
+            proposals,
+            max_entry_rows,
+            checkpoint,
+            Arc::new(AtomicBool::new(false)),
+        )
+    }
+
+    pub(crate) fn restore_with_yield(
+        proposals: usize,
+        max_entry_rows: Option<usize>,
+        checkpoint: Option<&MethodCheckpoint>,
+        yielded: Arc<AtomicBool>,
     ) -> Result<Self, String> {
         let state = match checkpoint {
             None => {
@@ -113,6 +136,8 @@ impl FrontState {
                     round: FrontRound::Idle,
                     proposals,
                     max_entry_rows,
+                    yielded,
+                    summary: crate::DraftSummary::default(),
                 });
             }
             Some(MethodCheckpoint::Mtp(state)) => state,
@@ -126,6 +151,8 @@ impl FrontState {
             round: FrontRound::Idle,
             proposals,
             max_entry_rows,
+            yielded,
+            summary: crate::DraftSummary::default(),
         })
     }
 
@@ -135,6 +162,10 @@ impl FrontState {
             Some(cap) => base.min(cap.saturating_sub(proposals.saturating_sub(1)).max(1)),
             None => base,
         }
+    }
+
+    fn is_yielded(&self) -> bool {
+        self.yielded.load(Ordering::Relaxed)
     }
 
     /// Enter `pairs` as a head transaction at the head's position, drafting
@@ -193,8 +224,16 @@ impl MethodState for FrontState {
     /// feature; level with the target, having entered the chunk's first
     /// token (a prefix resumed past a closing chunk's or a pass's entry),
     /// its entry is the chunk's pairs past that token (`Priming`).
+    fn suppresses_head_work(&self) -> bool {
+        self.is_yielded()
+    }
+
+    fn draft_summary(&self) -> Option<(&'static str, crate::DraftSummary)> {
+        Some(("MTP-front", self.summary))
+    }
+
     fn priming_position(&self) -> Option<usize> {
-        if self.pending_device.is_some() {
+        if self.pending_device.is_some() || self.is_yielded() {
             return None;
         }
         match (&self.tail, &self.round) {
@@ -224,6 +263,15 @@ impl MethodState for FrontState {
             FrontRound::Idle => {}
             FrontRound::Pass { .. } => return Err("MTP cannot prime while a pass is in flight".into()),
             FrontRound::Head(_) => return Err("MTP already has an unresolved head transaction".into()),
+        }
+        if self.is_yielded() {
+            self.skipped = self
+                .skipped
+                .checked_add(tokens.len())
+                .ok_or("MTP head position exhausted")?;
+            self.tail = DraftTail::EMPTY;
+            self.pending_device = None;
+            return Ok(MethodEffects::default());
         }
         let features = features.ok_or("MTP priming requires the chunk's target features")?;
         if let Some(primed) = primed {
@@ -540,6 +588,8 @@ impl MethodState for FrontState {
                 if accepted != 1 || verification.inputs.len() != 1 {
                     return Err("a plain pass commits its exact row alone".into());
                 }
+                self.summary.plain_rounds += 1;
+                self.summary.total_committed += 1;
                 let dropped_device = self.pending_device.take().map_or(0, |d| d.tokens.len());
                 let dropped_tail = std::mem::replace(&mut self.tail, DraftTail::EMPTY).rows();
                 self.skipped = self
@@ -551,6 +601,8 @@ impl MethodState for FrontState {
                 if accepted != 1 || verification.inputs.len() != 1 {
                     return Err("a front pass commits its exact row alone".into());
                 }
+                self.summary.neural_rounds += 1;
+                self.summary.total_committed += 1;
                 self.position = self
                     .position
                     .checked_add(1)
@@ -558,6 +610,10 @@ impl MethodState for FrontState {
                 self.tail = DraftTail::Entered(verification.next);
             }
             PassForm::Verify => {
+                self.summary.neural_rounds += 1;
+                self.summary.total_committed += accepted as u64;
+                self.summary.total_verified += verification.inputs.len().saturating_sub(1) as u64;
+                self.summary.total_accepted += accepted.saturating_sub(1) as u64;
                 let features = verification
                     .features
                     .ok_or("a verify pass publishes its rows' features")?;
@@ -705,6 +761,8 @@ mod tests {
             round: FrontRound::Idle,
             proposals: 3,
             max_entry_rows: None,
+            yielded: Arc::new(AtomicBool::new(false)),
+            summary: crate::DraftSummary::default(),
         };
 
         // Start a Verify pass of 3 tokens [10, 11, 12], accepting all 3 and producing next = 13.
@@ -813,6 +871,8 @@ mod tests {
             round: FrontRound::Idle,
             proposals: 3,
             max_entry_rows: None,
+            yielded: Arc::new(AtomicBool::new(false)),
+            summary: crate::DraftSummary::default(),
         };
 
         // Depth-0 Plain grant returns Plain (no ChainEntry) and leaves state unmutated until observe.
@@ -951,6 +1011,8 @@ mod tests {
             round: FrontRound::Idle,
             proposals: 3,
             max_entry_rows: None,
+            yielded: Arc::new(AtomicBool::new(false)),
+            summary: crate::DraftSummary::default(),
         };
         assert!(!state.trails());
         assert!(!state.can_front());
@@ -1004,6 +1066,8 @@ mod tests {
             round: FrontRound::Idle,
             proposals: 3,
             max_entry_rows: Some(512),
+            yielded: Arc::new(AtomicBool::new(false)),
+            summary: crate::DraftSummary::default(),
         };
         let chunk: Vec<TokenId> = (1..=512).map(TokenId).collect();
         let next = TokenId(999);
@@ -1078,6 +1142,8 @@ mod tests {
             round: FrontRound::Idle,
             proposals: 3,
             max_entry_rows: Some(4),
+            yielded: Arc::new(AtomicBool::new(false)),
+            summary: crate::DraftSummary::default(),
         };
         let mut drafted = false;
         for _ in 0..8 {

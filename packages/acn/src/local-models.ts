@@ -145,7 +145,7 @@ type CoordinatedLocalModelAssessment =
       readonly capabilities: ModelCapabilities
       readonly drafter: DrafterVerdict | undefined
       readonly drafterWithheld: boolean
-      readonly drafterWithheldReason?: "DoesNotFit" | "NotFasterOnThisMachine" | undefined
+      readonly drafterWithheldReason?: "DoesNotFit" | undefined
     }
   | { readonly _tag: "Dropped" }
 

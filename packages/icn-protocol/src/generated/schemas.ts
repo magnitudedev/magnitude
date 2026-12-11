@@ -1102,7 +1102,7 @@ export const DrafterVerdict = S.Union(
 export type DrafterVerdict = S.Schema.Type<typeof DrafterVerdict>
 export type DrafterVerdictEncoded = S.Schema.Encoded<typeof DrafterVerdict>
 
-export const DrafterWithheldReason = S.Union(S.Literal("DoesNotFit"), S.Literal("NotFasterOnThisMachine"))
+export const DrafterWithheldReason = S.Literal("DoesNotFit")
 export type DrafterWithheldReason = S.Schema.Type<typeof DrafterWithheldReason>
 export type DrafterWithheldReasonEncoded = S.Schema.Encoded<typeof DrafterWithheldReason>
 

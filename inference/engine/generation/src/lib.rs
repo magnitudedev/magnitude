@@ -26,8 +26,8 @@ pub use decode_pass_plan::{
 pub use dflash::DFlash;
 pub use draft_budget::{DraftBudget, DraftPolicy};
 pub use draft_control::{
-    DraftController, DraftDecision, DraftLoad, DraftOutlook, DraftRegimeId, RoundChoice,
-    TargetRegimeId, TimedLaunch, share_rows,
+    DraftController, DraftDecision, DraftLoad, DraftOutlook, DraftRegimeId, DraftRuntimeStats,
+    DraftSummary, RoundChoice, TargetRegimeId, TimedLaunch, share_rows,
 };
 pub use draft_transition::{
     CATCH_UP_ROWS, DraftHeadCall, DraftHistory, DraftRoundState, DraftTargetTransition,
@@ -1337,10 +1337,19 @@ impl Generation {
         end: usize,
         drafter: Option<usize>,
     ) -> Result<RoundState, String> {
-        let requirements = self.method_factory.requires();
+        let mut requirements = self.method_factory.requires();
+        if self.method.suppresses_head_work() {
+            requirements.prefill_demand = Demand::NONE;
+            requirements.closing_demand = Demand::NONE;
+            requirements.head = false;
+        }
         let successor_dependent = self.method_factory.priming_requires_successor();
         let prime = drafter
-            .filter(|_| requirements.head && requirements.prefill_demand.contains(Demand::FEATURES))
+            .filter(|&drafter| {
+                requirements.head
+                    && requirements.prefill_demand.contains(Demand::FEATURES)
+                    && (!successor_dependent || drafter + 1 >= position)
+            })
             .map(|drafter| Priming {
                 tokens: if successor_dependent {
                     self.prompt[drafter + 1..end].to_vec()
@@ -1653,6 +1662,70 @@ impl Generation {
             .expect("generation pricing lock poisoned")
             .launch_prices = prices.clone();
         self.method_factory.observe_launch_prices(prices);
+    }
+
+    /// Notify this generation's method whether the executor has runtime-yielded
+    /// the drafter's memory back to the expert bank.
+    pub fn observe_drafter_yielded(&self, yielded: bool) {
+        self.method_factory.observe_drafter_yielded(yielded);
+    }
+
+    /// Live adaptive drafting snapshot for runtime drafter memory yield.
+    pub fn draft_runtime_stats(&self) -> Option<DraftRuntimeStats> {
+        self.method_factory.draft_runtime_stats()
+    }
+
+    /// Whether this generation uses runtime adaptive drafting control.
+    pub fn is_adaptive_draft(&self) -> bool {
+        self.method_factory.is_adaptive_draft()
+    }
+
+    /// Log a concise per-request adaptive drafting summary at `INFO` level.
+    pub fn log_draft_summary(&self, request: RequestId, yielded: bool) {
+        let Some((mode, summary)) = self.method.draft_summary() else {
+            return;
+        };
+        let total = summary.total_rounds();
+        if total == 0 {
+            return;
+        }
+        let avg_accepted = if summary.neural_rounds + summary.pld_rounds > 0 {
+            summary.total_accepted as f64 / (summary.neural_rounds + summary.pld_rounds) as f64
+        } else {
+            0.0
+        };
+        let plain_ms = if summary.plain_samples > 0 {
+            summary.plain_seconds * 1000.0 / summary.plain_samples as f64
+        } else {
+            0.0
+        };
+        let draft_ms = if summary.draft_samples > 0 {
+            summary.draft_seconds * 1000.0 / summary.draft_samples as f64
+        } else {
+            0.0
+        };
+        let verify_ms = if summary.verify_samples > 0 {
+            summary.verify_seconds * 1000.0 / summary.verify_samples as f64
+        } else {
+            0.0
+        };
+        tracing::info!(
+            "draft summary (request {}): mode={} rounds={} (plain={} neural={} pld={}) committed={} verified={} accepted={} avg_acc={:.2} plain_ms={:.1} draft_ms={:.1} verify_ms={:.1} yielded={}",
+            request.0,
+            mode,
+            total,
+            summary.plain_rounds,
+            summary.neural_rounds,
+            summary.pld_rounds,
+            summary.total_committed,
+            summary.total_verified,
+            summary.total_accepted,
+            avg_accepted,
+            plain_ms,
+            draft_ms,
+            verify_ms,
+            yielded,
+        );
     }
 
     pub fn commit_method_transition(&mut self, transition: PreparedMethodTransition) {

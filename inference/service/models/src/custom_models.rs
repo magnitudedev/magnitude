@@ -8216,13 +8216,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn speed_withheld_drafter_reports_reason_and_preserves_manual_override() {
-        struct WithheldNotFaster(DrafterReference);
+    async fn withheld_drafter_reports_reason_and_preserves_manual_override() {
+        struct WithheldDoesNotFit(DrafterReference);
 
-        impl CustomModelEnrichment for WithheldNotFaster {
+        impl CustomModelEnrichment for WithheldDoesNotFit {
             fn enrich(&self, _model: &CustomModelFacts<'_>) -> CustomModelEnrichmentResult {
                 CustomModelEnrichmentResult {
-                    drafter_withheld_reason: Some(DrafterWithheldReason::NotFasterOnThisMachine),
+                    drafter_withheld_reason: Some(DrafterWithheldReason::DoesNotFit),
                     chosen: Some(bound(self.0.clone(), SpeculativeMethod::DFlash2)),
                     ..CustomModelEnrichmentResult::default()
                 }
@@ -8241,7 +8241,7 @@ mod tests {
         };
         fixture
             .resolver
-            .set_custom_model_enrichment(Arc::new(WithheldNotFaster(reference.clone())));
+            .set_custom_model_enrichment(Arc::new(WithheldDoesNotFit(reference.clone())));
 
         let listed = fixture
             .apply(roots(vec![root(ModelRootKind::Folder, &folder)]))
@@ -8254,12 +8254,12 @@ mod tests {
         assert!(model.drafter_withheld);
         assert_eq!(
             model.drafter_withheld_reason,
-            Some(DrafterWithheldReason::NotFasterOnThisMachine)
+            Some(DrafterWithheldReason::DoesNotFit)
         );
         assert!(model.drafter.is_none());
         assert_eq!(
             fixture.resolver.model_drafter_withheld_reason(&id),
-            Some(DrafterWithheldReason::NotFasterOnThisMachine)
+            Some(DrafterWithheldReason::DoesNotFit)
         );
         assert!(matches!(
             fixture.resolver.serving_configuration(&id).unwrap().bundle,

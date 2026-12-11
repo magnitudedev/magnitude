@@ -1149,10 +1149,12 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
 
     /// Whether a plain pipelined decode continuation should pause so the next
     /// launch returns to [`ExecutorDomain::front_pass`]: only on a fronting
-    /// load (`head_store.is_some()`) once [`TwoRowPricing`] wants a non-plain
-    /// pass or a backed-off plain-streak verify re-probe is due.
-    fn plain_continuation_blocked(&self, requests: usize) -> Result<bool, DomainError> {
-        if self.head_store.is_none() {
+    /// load (`self.fronts()`) once [`TwoRowPricing`] wants a non-plain
+    /// pass or a backed-off plain-streak verify re-probe is due. Non-fronting
+    /// loads (e.g. DFlash or adaptive non-fronting MTP) are driven by
+    /// `DraftController` and must keep plain continuations pipelined.
+    pub(super) fn plain_continuation_blocked(&self, requests: usize) -> Result<bool, DomainError> {
+        if !self.fronts() || self.head_store.is_none() || self.drafter_is_runtime_yielded() {
             return Ok(false);
         }
         match self.two_row_pricing()? {

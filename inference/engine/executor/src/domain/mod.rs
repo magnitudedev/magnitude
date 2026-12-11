@@ -32,7 +32,7 @@ mod features;
 pub(crate) mod head;
 mod reader;
 mod serving_heap;
-pub use serving_heap::{Followed, FrontRegime, StreamedVerifyPrior, TwoRowPricing, Yielded};
+pub use serving_heap::{DrafterYieldSignal, Followed, FrontRegime, StreamedVerifyPrior, TwoRowPricing, Yielded};
 pub(crate) mod in_flight;
 mod input;
 mod ownership;
@@ -736,6 +736,10 @@ pub(super) struct ResidentRequest {
     pub(super) boundary: Option<FeatureRef>,
     /// Cumulative graph-replay counts when this request opened residency.
     pub(super) graph_replays_at_open: seismic::GraphReplays,
+    /// Cumulative host wall time spent recording graphs when this request opened.
+    pub(super) graph_record_seconds_at_open: f64,
+    /// Number of `IdleClass` rebuilds recorded before this request opened.
+    pub(super) idle_class_rebuilds_at_open: u64,
     /// Encoded image features for this residency, keyed by image identity.
     pub(super) image_features: BTreeMap<String, FeatureRef>,
     /// Next target launch is this round's verification: its drafter proposed
@@ -881,7 +885,7 @@ fn reclaim_idle_optional<F: ProgramFamily, T: Clone>(
                     }
                     let began = std::time::Instant::now();
                     family.unbind_optional(component);
-                    match slot.borrow_mut().park_to_host(Some(host_claim)) {
+                    match slot.borrow_mut().park_to_host(Some(host_claim), serving_heap::ParkReason::Prefill) {
                         Ok(Some(bytes)) => {
                             if component == OptionalComponent::Vision {
                                 resources.release_idle_vision_slots_now();
@@ -1199,6 +1203,9 @@ pub struct ExecutorDomain<F: ProgramFamily = NativeFamily> {
     /// Optional drafter head component lifecycle (absent, unloaded, bound,
     /// idle cache, or kept during open).
     head_component: serving_heap::OptionalSlot<ResidentHead>,
+    /// Runtime drafter memory yield state (Trigger A sustained plain decode &
+    /// Trigger B memory-rent counterfactual).
+    drafter_yield: serving_heap::RuntimeDrafterYield,
     /// Optional vision encoder component lifecycle.
     vision_component: serving_heap::OptionalSlot<ResidentVision>,
     /// The latest reading's answer ([`MemoryProbe::answer`]): each store's
@@ -3361,6 +3368,21 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         component: OptionalComponent,
         policy: ParkPolicy,
     ) -> Result<bool, DomainError> {
+        self.evict_optional_component_with_reason(
+            claiming,
+            component,
+            policy,
+            serving_heap::ParkReason::Prefill,
+        )
+    }
+
+    pub(super) fn evict_optional_component_with_reason(
+        &mut self,
+        claiming: &crate::memory::ledger::Claiming,
+        component: OptionalComponent,
+        policy: ParkPolicy,
+        reason: serving_heap::ParkReason,
+    ) -> Result<bool, DomainError> {
         let is_active = match component {
             OptionalComponent::Drafter => self.head_component.is_bound_or_idle(),
             OptionalComponent::Vision => self.vision_component.is_bound_or_idle(),
@@ -3407,10 +3429,10 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                         self.family.unbind_optional(component);
                         let parked = match component {
                             OptionalComponent::Drafter => {
-                                self.head_component.park_to_host(Some(host_claim))
+                                self.head_component.park_to_host(Some(host_claim), reason)
                             }
                             OptionalComponent::Vision => {
-                                self.vision_component.park_to_host(Some(host_claim))
+                                self.vision_component.park_to_host(Some(host_claim), reason)
                             }
                         };
                         match parked {
@@ -3516,7 +3538,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         let device = self.domain.device().clone();
         match lane {
             ReservationLane::Head if !self.family.head_is_bound() => {
-                if let Some(parked) = self.head_component.take_parked() {
+                if let Some((parked, park_reason)) = self.head_component.take_parked() {
                     let restore_began = std::time::Instant::now();
                     let bytes = parked.total_bytes();
                     let available_room = Some(
@@ -3556,7 +3578,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                     })() {
                         Ok(claims) => claims,
                         Err(error) => {
-                            self.head_component.put_parked(parked);
+                            self.head_component.put_parked(parked, park_reason);
                             return Err(error);
                         }
                     };
@@ -3589,18 +3611,18 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                                         match loader.restore_from_parked(weights, parked) {
                                             Ok(resident) => Ok(resident),
                                             Err((retry_err, parked)) => {
-                                                self.head_component.put_parked(parked);
+                                                self.head_component.put_parked(parked, park_reason);
                                                 Err(self.import_error(&retry_err))
                                             }
                                         }
                                     }
                                     Err(claim_err) => {
-                                        self.head_component.put_parked(parked);
+                                        self.head_component.put_parked(parked, park_reason);
                                         Err(claim_err)
                                     }
                                 }
                             } else {
-                                self.head_component.put_parked(parked);
+                                self.head_component.put_parked(parked, park_reason);
                                 Err(domain_error)
                             };
                             retried?
@@ -3688,7 +3710,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                 bound
             }
             ReservationLane::Vision if !self.family.vision_is_bound() => {
-                if let Some(parked) = self.vision_component.take_parked() {
+                if let Some((parked, park_reason)) = self.vision_component.take_parked() {
                     let restore_began = std::time::Instant::now();
                     let bytes = parked.total_bytes();
                     let available_room = Some(
@@ -3725,7 +3747,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                     })() {
                         Ok(claims) => claims,
                         Err(error) => {
-                            self.vision_component.put_parked(parked);
+                            self.vision_component.put_parked(parked, park_reason);
                             return Err(error);
                         }
                     };
@@ -3758,18 +3780,18 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                                         match loader.restore_from_parked(weights, parked) {
                                             Ok(resident) => Ok(resident),
                                             Err((retry_err, parked)) => {
-                                                self.vision_component.put_parked(parked);
+                                                self.vision_component.put_parked(parked, park_reason);
                                                 Err(self.import_error(&retry_err))
                                             }
                                         }
                                     }
                                     Err(claim_err) => {
-                                        self.vision_component.put_parked(parked);
+                                        self.vision_component.put_parked(parked, park_reason);
                                         Err(claim_err)
                                     }
                                 }
                             } else {
-                                self.vision_component.put_parked(parked);
+                                self.vision_component.put_parked(parked, park_reason);
                                 Err(domain_error)
                             };
                             retried?
@@ -4240,6 +4262,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             head_store,
             family,
             head_component: serving_heap::OptionalSlot::from_loader(head_loader),
+            drafter_yield: serving_heap::RuntimeDrafterYield::default(),
             vision_component: serving_heap::OptionalSlot::from_loader(vision_loader),
             queue: queue::Queue::Empty,
             queue_pinned,
