@@ -63,7 +63,11 @@ interface Upgrade {
 // One upgrade for each earlier format, oldest first: a version bump does not compile until it adds its upgrade.
 type Upgrades<Version extends number, Earlier extends ReadonlyArray<Upgrade> = []> =
   [...Earlier, Upgrade]["length"] extends Version ? Earlier : Upgrades<Version, [...Earlier, Upgrade]>
-const upgrades: Upgrades<typeof chatStoreVersion> = []
+const upgrades: Upgrades<typeof chatStoreVersion> = [
+  // 2 adds the images a message carried to `message_sent` and to the transcript's user messages. It
+  // is an optional field, so every event of format 1 decodes as it is and no row changes.
+  { tables, statements: [] },
+]
 const earlier: ReadonlyArray<Upgrade> = upgrades
 // Each format's tables, by version from 1.
 const formats = [...earlier.map((upgrade) => upgrade.tables), tables]
