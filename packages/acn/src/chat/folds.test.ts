@@ -52,7 +52,7 @@ describe("Transcript", () => {
       finished(response, 200),
     ])
     const [user, assistant] = yield* runtime.read.get(Transcript)
-    expect(user).toEqual({ _tag: "user", id: message, text: "Hi", time: at(0) })
+    expect(user).toEqual({ _tag: "user", id: message, text: "Hi", time: at(0), images: Option.none() })
     if (assistant?._tag !== "assistant") throw new Error("Expected the response")
     expect(assistant.content).toEqual([part("reasoning", "Let me think", 20, 60), part("text", "Hello", 100, 100)])
     expect(assistant.started).toEqual(at(10))
