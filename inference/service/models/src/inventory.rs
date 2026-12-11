@@ -2271,6 +2271,29 @@ pub(crate) fn build_model(
             .and_then(gguf::LocalGguf::complete)
         {
             Ok(inspection) => {
+                let sibling_shards = sibling_weight_shard_paths(&location, primary);
+                let (quantization, quantization_name) = if sibling_shards.is_empty() {
+                    (
+                        inspection.quantization.clone(),
+                        inspection.quantization_name.clone(),
+                    )
+                } else {
+                    let mut all_shards = Vec::with_capacity(1 + sibling_shards.len());
+                    all_shards.push(inspection.clone());
+                    for shard_path in sibling_shards {
+                        if let Ok(shard) = shard_path
+                            .metadata()
+                            .map_err(gguf::GgufError::from)
+                            .and_then(|metadata| {
+                                local_gguf_of(cache, &shard_path, &metadata, |_| {})
+                            })
+                            .and_then(gguf::LocalGguf::complete)
+                        {
+                            all_shards.push(shard);
+                        }
+                    }
+                    gguf::quantization_for_shards(&all_shards)
+                };
                 let evidence = fingerprint(&inspection.fingerprint_material);
                 let name = inspection.name.clone().unwrap_or_else(|| {
                     primary
@@ -2283,8 +2306,8 @@ pub(crate) fn build_model(
                     name,
                     properties: InventoryProperties::Inspected {
                         architecture: inspection.architecture,
-                        quantization: inspection.quantization,
-                        quantization_name: inspection.quantization_name,
+                        quantization,
+                        quantization_name,
                         parameter_count: inspection.parameter_count,
                         active_parameter_count: inspection.active_parameter_count,
                         training_context_length: inspection.training_context_length,
@@ -2353,6 +2376,55 @@ fn model_metadata_evidence(
 ) -> Result<String, InventoryError> {
     serde_json::to_string(&(gguf::RULES, &content_id.0, primary_name))
         .map_err(|error| InventoryError::Internal(error.to_string()))
+}
+
+/// Non-primary weight shard paths belonging to `location`, sorted by `shard_index`, so split GGUF
+/// quantization weighs decoder body tensors across all shards rather than shard 1 alone.
+fn sibling_weight_shard_paths(location: &ModelLocation, primary: &Path) -> Vec<PathBuf> {
+    let base: PathBuf = match location {
+        ModelLocation::File { .. } => return Vec::new(),
+        ModelLocation::Directory { root, .. }
+        | ModelLocation::External { root, .. }
+        | ModelLocation::HuggingFaceCache {
+            cache_root: root, ..
+        } => root.clone(),
+        ModelLocation::MagnitudeCache { components, .. } => {
+            let Some(primary_component) = primary_weight_component(components) else {
+                return Vec::new();
+            };
+            let Some(stripped) = strip_path_suffix(primary, &primary_component.path) else {
+                return Vec::new();
+            };
+            stripped
+        }
+    };
+    let mut shards = location
+        .components()
+        .iter()
+        .filter(|component| {
+            matches!(
+                component.role,
+                ComponentRole::Weights | ComponentRole::Shard
+            )
+        })
+        .map(|component| (component.shard_index.unwrap_or(0), base.join(&component.path)))
+        .filter(|(_, path)| path != primary)
+        .collect::<Vec<_>>();
+    shards.sort_by(|left, right| left.0.cmp(&right.0).then_with(|| left.1.cmp(&right.1)));
+    shards.into_iter().map(|(_, path)| path).collect()
+}
+
+fn strip_path_suffix(path: &Path, suffix: &Path) -> Option<PathBuf> {
+    let suffix_count = suffix.components().count();
+    let mut current = path;
+    for expected in suffix.components().rev() {
+        let actual = current.components().next_back()?;
+        if actual != expected {
+            return None;
+        }
+        current = current.parent()?;
+    }
+    (suffix_count > 0).then(|| current.to_path_buf())
 }
 
 fn model_metadata_evidence_for_model(model: &InventoryModel) -> Result<String, InventoryError> {

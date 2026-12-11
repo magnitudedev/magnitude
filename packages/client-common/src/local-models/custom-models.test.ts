@@ -16,7 +16,7 @@ import {
 import { customModelId, makeFoundModel, makeSetupModel, providerModelId } from "../application/fixtures/model"
 import { activeLocalModel } from "../application/session"
 import { localModelsFromCatalog } from "../model-catalog/projection"
-import { catalogVariantOfName, localModelSourceTag, unsupportedLocalModelSourceTag } from "../utils/model-presentation"
+import { catalogVariantOfFamily, catalogVariantOfName, localModelSourceTag, unsupportedLocalModelSourceTag } from "../utils/model-presentation"
 import {
   candidateDownloadBytes,
   customModelDrafterOffer,
@@ -332,6 +332,10 @@ describe("custom models in client projections", () => {
     const listed = makeSetupModel(false)
     const otherVariant = HuggingFaceFormModelIdSchema.make("hf:owner/Setup-Model-GGUF/Setup-Model-Q2_K.gguf")
     expect(catalogVariantOfName([listed], Option.some(otherVariant))).toEqual(Option.some("Setup Model"))
+    expect(catalogVariantOfFamily([listed], Option.some(otherVariant))).toEqual(Option.some({
+      displayName: "Setup Model",
+      groupId: "setup-model",
+    }))
     const unavailable = makeFoundModel({
       acquisitionState: {
         _tag: "Unavailable",

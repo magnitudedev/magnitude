@@ -150,28 +150,37 @@ fn file_id(sha256: &str) -> ModelFileId {
     ModelFileId(format!("file_{sha256}"))
 }
 
-fn intrinsic_target_identity(
-    inspected: &[(ComponentRole, crate::gguf::GgufInspection)],
-) -> (Option<String>, Option<String>) {
-    let inspected = inspected
+fn ordered_weight_inspections(
+    inspected: &[(ComponentRole, Option<u32>, crate::gguf::GgufInspection)],
+) -> Vec<&crate::gguf::GgufInspection> {
+    let mut weights = inspected
         .iter()
-        .filter_map(|(role, inspection)| {
-            matches!(role, ComponentRole::Weights | ComponentRole::Shard).then_some(inspection)
-        })
+        .filter(|(role, _, _)| matches!(role, ComponentRole::Weights | ComponentRole::Shard))
+        .map(|(_, shard_index, inspection)| (*shard_index, inspection))
         .collect::<Vec<_>>();
-    let model_ids = inspected
+    weights.sort_by_key(|(shard_index, _)| *shard_index);
+    weights.into_iter().map(|(_, inspection)| inspection).collect()
+}
+
+fn intrinsic_target_identity(
+    inspected: &[(ComponentRole, Option<u32>, crate::gguf::GgufInspection)],
+) -> (Option<String>, Option<String>) {
+    let weights = ordered_weight_inspections(inspected);
+    let model_ids = weights
         .iter()
         .filter_map(|inspection| inspection.name.clone())
         .collect::<BTreeSet<_>>();
-    let quality_ids = inspected
+    let declared_file_types = weights
         .iter()
-        .filter_map(|inspection| inspection.quantization.clone())
+        .filter_map(|inspection| inspection.body_weights.declared_file_type)
         .collect::<BTreeSet<_>>();
-    let complete = !inspected.is_empty() && model_ids.len() == 1 && quality_ids.len() == 1;
+    let quality = crate::gguf::quantization_for_shards(weights.iter().copied()).0;
+    let complete =
+        !weights.is_empty() && model_ids.len() == 1 && declared_file_types.len() <= 1 && quality.is_some();
     if !complete {
         return (None, None);
     }
-    (model_ids.into_iter().next(), quality_ids.into_iter().next())
+    (model_ids.into_iter().next(), quality)
 }
 
 /// What a GGUF package intrinsically is, as its weights' headers declare it: the model they name,
@@ -204,10 +213,12 @@ impl<'a> IntrinsicIdentity<'a> {
 
 fn package_properties(
     resolved: &ResolvedModel,
-    inspections: &[(ComponentRole, crate::gguf::GgufInspection)],
+    inspections: &[(ComponentRole, Option<u32>, crate::gguf::GgufInspection)],
+    split_quantization: (Option<String>, Option<String>),
 ) -> ModelPackageProperties {
     let properties = &resolved.model.properties;
     let (intrinsic_model_id, intrinsic_quality_id) = intrinsic_target_identity(inspections);
+    let (combined_quantization, combined_quantization_name) = split_quantization;
     match properties {
         InventoryProperties::Inspected {
             architecture,
@@ -217,9 +228,11 @@ fn package_properties(
             ..
         } => ModelPackageProperties {
             format: "gguf".to_owned(),
-            quantization: quantization.clone().unwrap_or_else(|| "unknown".to_owned()),
-            quantization_name: quantization_name
-                .clone()
+            quantization: combined_quantization
+                .or_else(|| quantization.clone())
+                .unwrap_or_else(|| "unknown".to_owned()),
+            quantization_name: combined_quantization_name
+                .or_else(|| quantization_name.clone())
                 .unwrap_or_else(|| "unknown".to_owned()),
             architecture: architecture.clone().unwrap_or_else(|| "unknown".to_owned()),
             maximum_context_length: *training_context_length,
@@ -365,7 +378,11 @@ fn package_from_resolved_with(
             .then(|| inspect(absolute, &declared.content))
             .flatten();
         if let Some(inspection) = inspection.as_ref() {
-            inspections.push((declared.role.clone(), inspection.clone()));
+            inspections.push((
+                declared.role.clone(),
+                declared.shard_index,
+                inspection.clone(),
+            ));
         }
         if matches!(declared.role, ComponentRole::Weights | ComponentRole::Shard) {
             samples.push((
@@ -443,12 +460,18 @@ fn package_from_resolved_with(
         }
     }
     relationships.sort_by_key(|relationship| format!("{relationship:?}"));
-    let properties = package_properties(resolved, &inspections);
+    let weight_inspections = ordered_weight_inspections(&inspections);
+    let split_quantization = crate::gguf::quantization_for_shards(weight_inspections.iter().copied());
+    let properties = package_properties(resolved, &inspections, split_quantization.clone());
     let id = canonical_package_id(&files, &relationships);
-    let primary = inspections
-        .iter()
-        .find(|(role, _)| matches!(role, ComponentRole::Weights | ComponentRole::Shard))
-        .map(|(_, inspection)| inspection.clone());
+    let primary = weight_inspections.first().map(|inspection| {
+        let mut primary = (*inspection).clone();
+        if split_quantization.0.is_some() {
+            primary.quantization = split_quantization.0;
+            primary.quantization_name = split_quantization.1;
+        }
+        primary
+    });
     samples.sort_by_key(|(index, _)| *index);
     let local_digest = samples
         .into_iter()
@@ -1639,6 +1662,181 @@ mod tests {
         assert_eq!(
             crate::model_projection::primary_model_path(&installed),
             shard1_disk
+        );
+    }
+
+    #[test]
+    fn split_gguf_quantization_weighs_all_shards_and_excludes_per_layer_token_embd() {
+        fn build_complete_gguf(
+            file_type: Option<u32>,
+            split_no: u32,
+            split_count: u32,
+            tensors: &[(&str, &[u64], u32, u64)],
+        ) -> Vec<u8> {
+            fn push_str(buf: &mut Vec<u8>, s: &str) {
+                buf.extend_from_slice(&(s.len() as u64).to_le_bytes());
+                buf.extend_from_slice(s.as_bytes());
+            }
+            fn push_kv_str(buf: &mut Vec<u8>, k: &str, v: &str) {
+                push_str(buf, k);
+                buf.extend_from_slice(&8_u32.to_le_bytes());
+                push_str(buf, v);
+            }
+            fn push_kv_u32(buf: &mut Vec<u8>, k: &str, v: u32) {
+                push_str(buf, k);
+                buf.extend_from_slice(&4_u32.to_le_bytes());
+                buf.extend_from_slice(&v.to_le_bytes());
+            }
+            let mut entries = Vec::new();
+            push_kv_str(&mut entries, "general.architecture", "qwen4exp");
+            push_kv_str(&mut entries, "general.name", "Swift-1.5-Qwen3.8-Flash-Next");
+            push_kv_u32(&mut entries, "split.no", split_no);
+            push_kv_u32(&mut entries, "split.count", split_count);
+            let mut count = 4_u64;
+            if let Some(ft) = file_type {
+                push_kv_u32(&mut entries, "general.file_type", ft);
+                count += 1;
+            }
+            let mut bytes = Vec::new();
+            bytes.extend_from_slice(b"GGUF");
+            bytes.extend_from_slice(&3_u32.to_le_bytes());
+            bytes.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
+            bytes.extend_from_slice(&count.to_le_bytes());
+            bytes.extend_from_slice(&entries);
+            let mut offset = 0_u64;
+            for (name, dims, ggml_type, size) in tensors {
+                push_str(&mut bytes, name);
+                bytes.extend_from_slice(&(dims.len() as u32).to_le_bytes());
+                for dim in *dims {
+                    bytes.extend_from_slice(&dim.to_le_bytes());
+                }
+                bytes.extend_from_slice(&ggml_type.to_le_bytes());
+                bytes.extend_from_slice(&offset.to_le_bytes());
+                offset = (offset + size).next_multiple_of(32);
+            }
+            bytes.resize(bytes.len().next_multiple_of(32), 0);
+            let total_len = bytes.len() + usize::try_from(offset).unwrap();
+            bytes.resize(total_len, 0);
+            bytes
+        }
+
+        // Shard 1 declares file_type = 26 (IQ3_S) and carries a huge IQ4_NL PLE table plus
+        // high-precision early Q6_K body weights (and a small IQ3_S block) so shard 1's own body
+        // is mostly Q6_K; shard 2 carries the bulk of the decoder layers in IQ3_S (type 21).
+        let temp = tempfile::tempdir().expect("tempdir");
+        let model_dir = temp.path().join("swift-iq3s");
+        std::fs::create_dir_all(&model_dir).unwrap();
+        let shard1_name = PathBuf::from("Swift-IQ3_S-00001-of-00002.gguf");
+        let shard2_name = PathBuf::from("Swift-IQ3_S-00002-of-00002.gguf");
+        let shard1_bytes = build_complete_gguf(
+            Some(26),
+            0,
+            2,
+            &[
+                ("per_layer_token_embd.weight", &[256, 2048], 20, 256 * 2048 / 32 * 18),
+                ("blk.0.ffn_up.weight", &[256, 512], 14, 512 * 210),
+                ("blk.0.ffn_down.weight", &[256, 512], 14, 512 * 210),
+                ("blk.1.ffn_up.weight", &[256, 64], 21, 64 * 110),
+            ],
+        );
+        let shard2_bytes = build_complete_gguf(
+            None,
+            1,
+            2,
+            &[
+                ("blk.2.ffn_gate_exps.weight", &[256, 2048], 21, 2048 * 110),
+                ("blk.2.ffn_down_exps.weight", &[256, 2048], 21, 2048 * 110),
+                ("blk.3.ffn_gate_exps.weight", &[256, 2048], 21, 2048 * 110),
+            ],
+        );
+        let shard1_path = model_dir.join(&shard1_name);
+        let shard2_path = model_dir.join(&shard2_name);
+        std::fs::write(&shard1_path, &shard1_bytes).unwrap();
+        std::fs::write(&shard2_path, &shard2_bytes).unwrap();
+
+        let components = vec![
+            ModelComponent {
+                path: shard1_name.clone(),
+                role: ComponentRole::Shard,
+                size_bytes: shard1_bytes.len() as u64,
+                content: ContentIdentity::Sha256 { value: "1".repeat(64) },
+                shard_index: Some(1),
+                relationship: None,
+            },
+            ModelComponent {
+                path: shard2_name.clone(),
+                role: ComponentRole::Shard,
+                size_bytes: shard2_bytes.len() as u64,
+                content: ContentIdentity::Sha256 { value: "2".repeat(64) },
+                shard_index: Some(2),
+                relationship: None,
+            },
+        ];
+        let cache = crate::cache::ModelCache::new(&temp.path().join("cache")).unwrap();
+        let location = ModelLocation::External {
+            origin: magnitude_service_contracts::ExternalOrigin::Folder,
+            root: model_dir.clone(),
+            total_bytes: (shard1_bytes.len() + shard2_bytes.len()) as u64,
+            components: components.clone(),
+            integrity: Integrity::Unverified { reason: "test".to_owned() },
+        };
+        let model = crate::inventory::build_model(
+            InventoryEntryId("swift-iq3s".to_owned()),
+            ContentId("swift-iq3s-content".to_owned()),
+            0,
+            0,
+            ModelSource::Local {
+                declared_by: magnitude_service_contracts::LocalDeclaration::Discovery,
+            },
+            location,
+            &shard1_path,
+            false,
+            &cache,
+        )
+        .expect("build_model");
+        assert!(
+            matches!(
+                &model.properties,
+                InventoryProperties::Inspected {
+                    quantization: Some(q),
+                    quantization_name: Some(bits),
+                    ..
+                } if q == "IQ3_S - 3.4375 bpw" && bits == "3-bit"
+            ),
+            "inventory properties must combine all shards: {:?}",
+            model.properties
+        );
+
+        let resolved = ResolvedModel {
+            components: vec![
+                magnitude_service_contracts::ResolvedComponent {
+                    path: shard1_path,
+                    role: ComponentRole::Shard,
+                    shard_index: Some(1),
+                    relationship: None,
+                },
+                magnitude_service_contracts::ResolvedComponent {
+                    path: shard2_path,
+                    role: ComponentRole::Shard,
+                    shard_index: Some(2),
+                    relationship: None,
+                },
+            ],
+            model,
+        };
+        let validated = super::validated_package_from_resolved(&resolved).expect("validated package");
+        assert_eq!(validated.package.properties.quantization, "IQ3_S - 3.4375 bpw");
+        assert_eq!(validated.package.properties.quantization_name, "3-bit");
+        assert_eq!(
+            validated.primary.as_ref().and_then(|p| p.quantization.as_deref()),
+            Some("IQ3_S - 3.4375 bpw")
+        );
+        assert_eq!(
+            crate::candidate_files::version_label(
+                std::path::Path::new("Swift-IQ3_S-00001-of-00002.gguf"),
+                validated.primary.as_ref().and_then(|p| p.quantization.as_deref()),
+            ),
+            "IQ3_S"
         );
     }
 }

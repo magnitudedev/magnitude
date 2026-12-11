@@ -21,16 +21,41 @@ pub fn inspect_head(draft: &Directory, target: &ModelDefinition) -> Result<Head,
         ));
     }
     let m = Metadata::new(draft, FAMILY_ID);
-    // The prediction package repeats its target's attention layout, which its
-    // own attention block does not read.
+    // The prediction package repeats its target's attention layout and per-layer
+    // embedding metadata, which its own prediction block does not read.
     m.ignore("full_attention_interval");
     m.ignore("attention.recurrent_layers");
-    if m.integer("nextn_predict_layers")? != 1
-        || m.integer("block_count")? != target.decoder.blocks.len() as u64 + 1
-        || m.optional_flag("nextn_shared_target_tensors")? != Some(true)
-    {
+    m.ignore_prefix("ple.");
+    m.ignore("embedding_length_per_layer_input");
+    if let Some(vocab_size) = m.optional_integer("vocab_size")? {
+        if vocab_size != target.decoder.vocabulary {
+            return Err(Error::mismatch(format!(
+                "prediction head vocabulary size {vocab_size} differs from target {}",
+                target.decoder.vocabulary
+            )));
+        }
+    }
+    let predict_layers = m.integer("nextn_predict_layers")?;
+    if predict_layers != 1 {
+        return Err(Error::mismatch(format!(
+            "prediction package must declare one nextn prediction layer (found {predict_layers})"
+        )));
+    }
+    let expected_blocks = target.decoder.blocks.len() as u64 + 1;
+    let block_count = m.integer("block_count")?;
+    if block_count != expected_blocks {
+        return Err(Error::mismatch(format!(
+            "prediction package block_count {block_count} does not match target block count + 1 ({expected_blocks})"
+        )));
+    }
+    if m.optional_flag("nextn_shared_target_tensors")? == Some(false) {
         return Err(Error::mismatch(
-            "prediction package must contain one head sharing its target's token tables",
+            "prediction package declares unshared target tensors (nextn_shared_target_tensors = false)",
+        ));
+    }
+    if draft.tensor("token_embd.weight").is_some() || draft.tensor("output.weight").is_some() {
+        return Err(Error::mismatch(
+            "prediction package must share its target's token_embd.weight and output.weight tables",
         ));
     }
     let prefix = format!("blk.{}.", target.decoder.blocks.len());

@@ -905,7 +905,7 @@ describe("models list and show", () => {
       hardware: makeHardware(), drafters: { _tag:"Listed", candidates: makeDrafterCandidates() }, hidden: false,
     })
     expect(output).toContain(`Source        Hugging Face · ${TEST_REPOSITORY}`)
-    expect(output).toContain("Variant of    Qwen Test (hf:unsloth/Qwen-Test-GGUF/Qwen-Test-UD-Q4_K_XL.gguf)")
+    expect(output).toContain("Variant of    Qwen Test (qwen-test)")
     expect(output).toMatch(/^ {2}Drafter {7}Magnitude DFlash for Qwen Test$/m)
     expect(output).toMatch(/^DRAFTER\s+SIZE\s+VERDICT\s+NOTE\s+USE$/m)
     expect(output).toMatch(/\* Magnitude DFlash for Qwen Test/)
