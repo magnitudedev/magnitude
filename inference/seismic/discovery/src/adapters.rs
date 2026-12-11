@@ -57,6 +57,7 @@ pub(crate) fn adapters() -> Result<Vec<AdapterReport>, String> {
             luid: luid_bytes(description.AdapterLuid),
             dedicated: description.DedicatedVideoMemory as u64
                 + description.DedicatedSystemMemory as u64,
+            shared: description.SharedSystemMemory as u64,
         });
         index += 1;
     }

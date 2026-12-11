@@ -271,7 +271,12 @@ impl Devices {
                 .expect("an executor's device belongs to topology")
                 .memory();
             if memory == DeviceMemory::Own {
-                for path in topology.access_paths().iter().filter(|path| path.executor() == of && path.grant().is_some()) {
+                for path in topology.access_paths().iter().filter(|path| {
+                    path.executor() == of
+                        && path
+                            .grant()
+                            .is_some_and(|grant| grant.kind == seismic_topology::GrantKind::DeviceOpened)
+                }) {
                     grants.push((path.id(), free.clone().map(|value| Reported::new(value, ReportedBy::CudaFree))));
                 }
             }

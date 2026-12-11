@@ -155,6 +155,10 @@ pub enum ReportedBy {
     /// `DedicatedSystemMemory` together: the memory the OS does not manage
     /// that it reports as the adapter's.
     DxgiDedicatedMemory,
+    /// DXGI `DXGI_ADAPTER_DESC1::SharedSystemMemory`: WDDM's static ceiling
+    /// on non-local (shared GPU / system) host memory mappable by the adapter
+    /// (typically 50% of system RAM).
+    DxgiSharedSystemMemory,
     /// Linux DRM sysfs `mem_info_vram_total` (e.g. AMD `amdgpu` BIOS UMA
     /// carve-out excluded from `/proc/meminfo` `MemTotal`).
     LinuxDrmVramTotal,
@@ -162,6 +166,10 @@ pub enum ReportedBy {
     /// WDDM's per-process local video memory budget (and remaining headroom
     /// `Budget - CurrentUsage`) on Windows.
     DxgiLocalBudget,
+    /// DXGI `IDXGIAdapter3::QueryVideoMemoryInfo(DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL)`:
+    /// WDDM's per-process non-local (shared GPU / system) video memory budget
+    /// headroom (`Budget - CurrentUsage`) on Windows.
+    DxgiNonLocalBudget,
     /// The filesystem's size (`statvfs` blocks, `GetDiskFreeSpaceExW`
     /// total).
     FilesystemSize,
@@ -633,6 +641,10 @@ pub enum GrantKind {
     DeviceUnopened,
     /// Device's own dedicated memory, queried only through an opened executor (CUDA discrete).
     DeviceOpened,
+    /// Discrete GPU's driver-capped non-local / shared host-RAM aperture
+    /// (Windows WDDM `NON_LOCAL` shared GPU memory on CUDA/Vulkan, or Vulkan
+    /// discrete non-device-local GTT/shared heap).
+    DiscreteHostAperture,
 }
 
 /// A path's grant, and where its live status is read without an opened
@@ -784,6 +796,11 @@ pub enum GrantSource {
     /// (`IDXGIAdapter3::QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL)`),
     /// matched by the adapter's LUID.
     DxgiLocalBudget { luid: [u8; 8] },
+    /// Windows WDDM non-local (shared GPU / system) video memory budget less
+    /// current process usage
+    /// (`IDXGIAdapter3::QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL)`),
+    /// matched by the adapter's LUID.
+    DxgiNonLocalBudget { luid: [u8; 8] },
 }
 
 impl DeviceTopology {

@@ -241,6 +241,9 @@ pub struct AdapterReport {
     /// Memory the OS reports as dedicated to the adapter, which it does not
     /// manage.
     pub dedicated: u64,
+    /// Shared system memory WDDM permits the adapter to map
+    /// (`DXGI_ADAPTER_DESC1::SharedSystemMemory`), typically 50% of RAM.
+    pub shared: u64,
 }
 
 #[derive(Debug)]
@@ -658,6 +661,27 @@ pub fn build(revision: Revision, reports: &Reports) -> DeviceTopology {
                     .luid
                     .filter(|luid| reports.adapters.iter().any(|adapter| adapter.luid == *luid))
                     .map(|luid| GrantSource::DxgiLocalBudget { luid });
+                // On Windows WDDM (`cuda.luid` matched to a DXGI adapter with
+                // `SharedSystemMemory > 0`), bound the discrete `HostRam`
+                // access path (`Contract::Shared`/`Upload`/`Words`) by WDDM's
+                // static `SharedSystemMemory` ceiling and attach a live
+                // `GrantSource::DxgiNonLocalBudget` so static assessment, live
+                // preview, and runtime enforcement share the same non-local
+                // aperture ceiling. Non-WDDM CUDA (Linux, Windows TCC) stays
+                // ungranted.
+                let host = match cuda.luid.and_then(|luid| {
+                    shared_system_memory(&reports.adapters, Some(luid)).map(|shared| (luid, shared))
+                }) {
+                    Some((luid, shared)) => executor.granted(
+                        host_ram,
+                        Grant {
+                            bytes: Reported::new(shared, ReportedBy::DxgiSharedSystemMemory),
+                            kind: GrantKind::DiscreteHostAperture,
+                        },
+                        Some(GrantSource::DxgiNonLocalBudget { luid }),
+                    ),
+                    None => executor.ungranted(host_ram),
+                };
                 KindPaths::Own {
                     device: executor.granted(
                         own.expect("a CUDA device whose memory is its own has a store")
@@ -668,7 +692,7 @@ pub fn build(revision: Revision, reports: &Reports) -> DeviceTopology {
                         },
                         status,
                     ),
-                    host: executor.ungranted(host_ram),
+                    host,
                 }
             }
         };
@@ -789,6 +813,8 @@ pub fn build(revision: Revision, reports: &Reports) -> DeviceTopology {
             Decided::Own => None,
         };
         let mut local: HashMap<usize, OwnPath> = HashMap::new();
+        let mut host_heaps: HashMap<usize, OwnPath> = HashMap::new();
+        let dxgi_shared = shared_system_memory(&reports.adapters, vulkan.memory.luid);
         place_kinds(
             &mut executor,
             &vulkan.kinds,
@@ -805,6 +831,23 @@ pub fn build(revision: Revision, reports: &Reports) -> DeviceTopology {
                                 Grant {
                                     bytes: Reported::new(bytes, ReportedBy::VulkanHeap),
                                     kind: GrantKind::DeviceUnopened,
+                                },
+                                Some(GrantSource::VulkanHeaps {
+                                    uuid: vulkan.uuid,
+                                    heaps: vec![index],
+                                    before: 0,
+                                }),
+                            )
+                        })]
+                    }
+                    (None, KindMemory::Heap { index, device_local: false, bytes }) => {
+                        let cap = dxgi_shared.map_or(bytes, |shared| bytes.min(shared));
+                        vec![*host_heaps.entry(index).or_insert_with(|| {
+                            executor.granted(
+                                host_ram,
+                                Grant {
+                                    bytes: Reported::new(cap, ReportedBy::VulkanHeap),
+                                    kind: GrantKind::DiscreteHostAperture,
                                 },
                                 Some(GrantSource::VulkanHeaps {
                                     uuid: vulkan.uuid,
@@ -1049,6 +1092,17 @@ fn dedicated(adapters: &[AdapterReport], luid: Option<[u8; 8]>) -> Option<u64> {
         .iter()
         .find(|adapter| adapter.luid == luid)
         .map(|adapter| adapter.dedicated)
+        .filter(|bytes| *bytes > 0)
+}
+
+/// The shared system memory WDDM permits the adapter of `luid` to map
+/// (`DXGI_ADAPTER_DESC1::SharedSystemMemory`), when non-zero.
+fn shared_system_memory(adapters: &[AdapterReport], luid: Option<[u8; 8]>) -> Option<u64> {
+    let luid = luid?;
+    adapters
+        .iter()
+        .find(|adapter| adapter.luid == luid)
+        .map(|adapter| adapter.shared)
         .filter(|bytes| *bytes > 0)
 }
 

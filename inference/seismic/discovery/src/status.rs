@@ -204,6 +204,7 @@ fn grant_left(
             before,
         } => metal_left(*registry_id, *before, grant, natives),
         GrantSource::DxgiLocalBudget { luid } => dxgi_local_left(*luid),
+        GrantSource::DxgiNonLocalBudget { luid } => dxgi_non_local_left(*luid),
     }
 }
 
@@ -305,6 +306,23 @@ fn dxgi_local_left(_luid: [u8; 8]) -> Result<Reported<u64>, ObservationError> {
     ))
 }
 
+/// WDDM's live non-local (shared GPU / system) video memory headroom
+/// (`Budget - CurrentUsage`) for the adapter matching `luid`
+/// (`IDXGIAdapter3::QueryVideoMemoryInfo`).
+#[cfg(windows)]
+fn dxgi_non_local_left(luid: [u8; 8]) -> Result<Reported<u64>, ObservationError> {
+    let info = crate::adapters::non_local_video_memory(luid).map_err(ObservationError::Failed)?;
+    Ok(Reported::new(info.headroom(), ReportedBy::DxgiNonLocalBudget))
+}
+
+/// DXGI exists on Windows only, so no topology elsewhere holds a DXGI grant.
+#[cfg(not(windows))]
+fn dxgi_non_local_left(_luid: [u8; 8]) -> Result<Reported<u64>, ObservationError> {
+    Err(ObservationError::Unsupported(
+        "DXGI non-local video memory budget is Windows-only".into(),
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::{attributed, combine_grant_left, ObservationError};
@@ -332,6 +350,13 @@ mod tests {
         assert_eq!(
             combine_grant_left(None, Some(Ok(dxgi_tighter))),
             Some(Ok(dxgi_tighter))
+        );
+        // DXGI non-local (shared GPU memory) status readings come exclusively
+        // from Sample::grants (never combined with CUDA VRAM runtime free).
+        let dxgi_non_local = Reported::new(7 << 30, ReportedBy::DxgiNonLocalBudget);
+        assert_eq!(
+            combine_grant_left(None, Some(Ok(dxgi_non_local))),
+            Some(Ok(dxgi_non_local))
         );
     }
 

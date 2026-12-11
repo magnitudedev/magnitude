@@ -140,7 +140,10 @@ pub fn reported_by(by: ReportedBy) -> HardwareReportedBy {
         ReportedBy::VulkanHeapsBeyondDedicated => HardwareReportedBy::VulkanHeapsBeyondDedicated,
         ReportedBy::VulkanMaxAllocation => HardwareReportedBy::VulkanMaxAllocation,
         ReportedBy::CudaTotalBeyondDedicated => HardwareReportedBy::CudaTotalBeyondDedicated,
-        ReportedBy::DxgiDedicatedMemory | ReportedBy::LinuxDrmVramTotal => {
+        ReportedBy::DxgiDedicatedMemory
+        | ReportedBy::DxgiSharedSystemMemory
+        | ReportedBy::DxgiNonLocalBudget
+        | ReportedBy::LinuxDrmVramTotal => {
             HardwareReportedBy::DxgiDedicatedMemory
         }
         ReportedBy::FilesystemSize => HardwareReportedBy::FilesystemSize,
@@ -551,5 +554,19 @@ mod tests {
         .unwrap();
         let observed = provider.snapshot().await.unwrap();
         assert_eq!(observed.selected_executor.as_str(), "host-cpu");
+    }
+
+    /// New DXGI non-local reported-by variants map onto existing wire
+    /// `HardwareReportedBy` variants without breaking OpenAPI / wire schemas.
+    #[test]
+    fn reported_by_maps_wddm_non_local_variants_without_schema_breakage() {
+        assert_eq!(
+            reported_by(ReportedBy::DxgiSharedSystemMemory),
+            HardwareReportedBy::DxgiDedicatedMemory
+        );
+        assert_eq!(
+            reported_by(ReportedBy::DxgiNonLocalBudget),
+            HardwareReportedBy::DxgiDedicatedMemory
+        );
     }
 }

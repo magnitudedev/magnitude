@@ -15,7 +15,9 @@
 
 use super::{AssessmentFit, AssessmentFitVerdict, AssessmentMemoryCharge, ExecutionPlanDraft, PlannedDevice, StoreDemands};
 use crate::assessment::DomainFit;
-use crate::memory::headroom::{StoreHeadroomInput, StoreReservePolicy};
+use crate::memory::headroom::{
+    discrete_host_aperture, discrete_host_aperture_static, StoreHeadroomInput, StoreReservePolicy,
+};
 use crate::memory::ledger::{DeviceLedgers, DeviceReading};
 use crate::platform::{DomainRole, Fit, FitMode, SelectedDevice, is_unified_host};
 use crate::PlanError;
@@ -202,11 +204,19 @@ impl MemoryBudget {
                 .host
                 .as_ref()
                 .expect("invariant violated: split store demands require a host room reading");
+            let capacity = match discrete_host_aperture_static(topology, executor) {
+                Some(cap) => h.capacity().min(cap),
+                None => h.capacity(),
+            };
+            let mut available = h.pinned_room().min(capacity);
+            if let Some(live_aperture) = reading.host_aperture_room() {
+                available = available.min(live_aperture);
+            }
             Some(StoreBudget {
                 store: Some(host_ram),
                 role: DomainRole::Staging,
-                capacity: h.capacity(),
-                available: h.pinned_room(),
+                capacity,
+                available,
             })
         };
         let unified_host_ram = (unified_host && at.device.wired_limit().is_some()).then(|| {
@@ -544,12 +554,17 @@ impl MemoryBudget {
             None
         } else {
             let host_fit = host_fit_opt.expect("invariant violated: split topology has host_fit");
+            let host_aperture = discrete_host_aperture(topology, executor, status, mode);
+            let host_capacity = match host_aperture {
+                Some(aperture) => host_fit.capacity_bytes.min(aperture.static_usable),
+                None => host_fit.capacity_bytes,
+            };
             let host_available = match mode {
-                FitMode::Stable => host_fit.capacity_bytes,
+                FitMode::Stable => host_capacity,
                 FitMode::Live => {
                     let host_policy = StoreReservePolicy::host(
                         status.sample.host.reclaim_band,
-                        host_fit.capacity_bytes,
+                        host_capacity,
                     );
                     let host_imm = u64::try_from(
                         crate::memory::supply::Reading::host(&status.sample.host)
@@ -560,7 +575,7 @@ impl MemoryBudget {
                     host_policy
                         .compute(StoreHeadroomInput {
                             total: status.sample.host.total,
-                            capacity: host_fit.capacity_bytes,
+                            capacity: host_capacity,
                             budget: host_fit.headroom_bytes,
                             immediate_budget: host_imm,
                             others: status
@@ -568,7 +583,7 @@ impl MemoryBudget {
                                 .host
                                 .total
                                 .saturating_sub(host_fit.headroom_bytes),
-                            grant: None,
+                            grant: host_aperture.map(|aperture| aperture.live_usable),
                             unit: 0,
                             guarantee: 0,
                             cap: None,
@@ -576,12 +591,13 @@ impl MemoryBudget {
                             allow_critical_veto: false,
                         })
                         .pinned_budget
+                        .min(host_capacity)
                 }
             };
             Some(StoreBudget {
                 store: Some(host_ram),
                 role: DomainRole::Staging,
-                capacity: host_fit.capacity_bytes,
+                capacity: host_capacity,
                 available: host_available,
             })
         };
@@ -1347,6 +1363,7 @@ mod elastic_bank_budget_tests {
         let mut adapter = seismic::fixtures::lunar_lake_windows().adapters.remove(0);
         adapter.luid = luid;
         adapter.dedicated = 16 * GIB;
+        adapter.shared = 32 * GIB;
         reports.adapters.push(adapter);
         let topology = seismic::fixtures::topology(&reports);
         let cuda = topology
@@ -1919,5 +1936,191 @@ mod elastic_bank_budget_tests {
             matches!(demands, crate::planning::StoreDemands::Unified { .. }),
             "must classify StoreDemands as Unified, not Split"
         );
+    }
+
+    /// Windows WDDM `NON_LOCAL` (Shared GPU Memory) ceiling and single-owner
+    /// reserve (`wddm_non_local_reserve`) bound `MemoryBudget::stable`,
+    /// `MemoryBudget::live_status`, and `MemoryBudget::live_ledger` identically
+    /// for both CUDA and Vulkan discrete GPUs, while leaving Linux CUDA and
+    /// unified memory completely untouched.
+    #[test]
+    fn wddm_non_local_host_aperture_bounds_stable_live_status_and_live_ledger() {
+        use crate::memory::ledger::{DeviceGrant, DeviceLedgers, Ledgers, LoadShape, Sample};
+        use crate::memory::headroom::DiscreteCacheReservePolicy;
+        use std::sync::Arc;
+
+        const MIB: u64 = 1 << 20;
+        const GIB: u64 = 1 << 30;
+        let now = std::time::Instant::now();
+        let make_host = |total: u64, free: u64| seismic::HostSample {
+            at: now,
+            page_bytes: 4096,
+            total,
+            supply: seismic::Supply {
+                free_beyond_target: free as i64,
+                clean_cache: 0,
+                cold_reclaimable: 0,
+            },
+            reclaim_band: 0,
+            counted: seismic::Counted { at: now, lag: std::time::Duration::ZERO },
+            cold: seismic::ColdPages::default(),
+            evicted_anon: 0,
+            own_reclaimed: None,
+            wired: None,
+            harm: None,
+            pressure: None,
+            lag: seismic::Lag {
+                release: std::time::Duration::ZERO,
+                growth: std::time::Duration::ZERO,
+            },
+        };
+        let build_wddm = |vram: u64, ram: u64, shared: u64| {
+            let uuid = seismic::fixtures::rtx3090_uuid();
+            let luid = [0x40, 0x60, (ram / GIB) as u8, 0, 0, 0, 0, 0];
+            let mut reports =
+                seismic::fixtures::windows_host(ram, seismic::fixtures::STRIX_HALO_WINDOWS_OS);
+            let mut cuda = seismic::fixtures::rtx3090_cuda(uuid);
+            cuda.luid = Some(luid);
+            cuda.total = vram;
+            cuda.max_allocation = vram;
+            cuda.memory = seismic::fixtures::CudaMemory::Own {
+                usable: Ok(vram),
+            };
+            reports.cuda.push(cuda);
+            reports.vulkan.push(seismic::fixtures::vulkan(
+                uuid,
+                "NVIDIA GeForce RTX Discrete",
+                seismic::fixtures::RTX3090_VULKAN_DRIVER,
+                false,
+                &[(vram, true), (shared, false)],
+                seismic::fixtures::RTX4070_LAYOUT,
+                seismic::fixtures::NVIDIA_VULKAN_MAX_ALLOCATION,
+                Some(luid),
+            ));
+            reports.adapters.push(seismic::fixtures::AdapterReport {
+                luid,
+                dedicated: vram,
+                shared,
+            });
+            seismic::fixtures::topology(&reports)
+        };
+
+        // 1. Static ceilings across 16 GiB / 32 GiB / 64 GiB Windows WDDM systems (CUDA & Vulkan parity).
+        for (vram, ram, shared, expected_usable) in [
+            (8 * GIB, 16 * GIB, 8 * GIB, 7 * GIB + 512 * MIB),
+            (16 * GIB, 32 * GIB, 16 * GIB, 15 * GIB),
+            (16 * GIB, 64 * GIB, 32 * GIB, 31 * GIB),
+        ] {
+            let topo = build_wddm(vram, ram, shared);
+            for backend in [BackendName::Cuda, BackendName::Vulkan] {
+                let exec = topo.executors().iter().find(|e| e.backend() == backend).unwrap();
+                let dev_path = exec.paths(Contract::DeviceOnly)[0];
+                let shared_path = exec.paths(Contract::Shared)[0];
+                let status = seismic::Status {
+                    sample: seismic::Sample {
+                        taken: std::time::SystemTime::now(),
+                        host: make_host(ram, ram - 2 * GIB),
+                        volumes: Vec::new(),
+                        executors: vec![exec.id()],
+                        grants: vec![
+                            (dev_path, Ok(seismic::Reported::new(vram, seismic::ReportedBy::DxgiLocalBudget))),
+                            (shared_path, Ok(seismic::Reported::new(shared, seismic::ReportedBy::DxgiNonLocalBudget))),
+                        ],
+                    },
+                    runtime: seismic::RuntimeStatus::default(),
+                };
+                let stable = MemoryBudget::stable(&topo, exec, &status).unwrap();
+                let host = stable.host.expect("discrete GPU has split host budget");
+                assert_eq!(host.capacity, expected_usable, "{backend:?} {ram}B RAM stable capacity");
+                assert_eq!(host.available, expected_usable, "{backend:?} {ram}B RAM stable available");
+            }
+        }
+
+        // 2. FitMode::Live takes min(OS pinned supply, live WDDM NON_LOCAL usable).
+        let topo16 = build_wddm(8 * GIB, 16 * GIB, 8 * GIB);
+        let cuda16 = topo16.executors().iter().find(|e| e.backend() == BackendName::Cuda).unwrap();
+        let dev_path = cuda16.paths(Contract::DeviceOnly)[0];
+        let shared_path = cuda16.paths(Contract::Shared)[0];
+        let status_of = |free_ram: u64, live_non_local: u64| seismic::Status {
+            sample: seismic::Sample {
+                taken: std::time::SystemTime::now(),
+                host: make_host(16 * GIB, free_ram),
+                volumes: Vec::new(),
+                executors: vec![cuda16.id()],
+                grants: vec![
+                    (dev_path, Ok(seismic::Reported::new(7 * GIB, seismic::ReportedBy::DxgiLocalBudget))),
+                    (shared_path, Ok(seismic::Reported::new(live_non_local, seismic::ReportedBy::DxgiNonLocalBudget))),
+                ],
+            },
+            runtime: seismic::RuntimeStatus::default(),
+        };
+        // 2a. Idle RAM (12 GiB free) > WDDM NON_LOCAL (8 GiB - 512 MiB = 7.5 GiB) -> bounded by 7.5 GiB.
+        let live_idle = MemoryBudget::live_status(&topo16, cuda16, &status_of(12 * GIB, 8 * GIB)).unwrap();
+        assert_eq!(live_idle.host.unwrap().available, 7 * GIB + 512 * MIB);
+        // 2b. Busy RAM (5 GiB free) < WDDM NON_LOCAL (7.5 GiB) -> bounded by 5 GiB OS RAM.
+        let live_busy_ram = MemoryBudget::live_status(&topo16, cuda16, &status_of(5 * GIB, 8 * GIB)).unwrap();
+        assert_eq!(live_busy_ram.host.unwrap().available, 5 * GIB);
+        // 2c. Competing GPU app shrinks live WDDM NON_LOCAL to 6 GiB -> 6 GiB - 384 MiB = 5.625 GiB.
+        let live_gpu_pressure = MemoryBudget::live_status(&topo16, cuda16, &status_of(12 * GIB, 6 * GIB)).unwrap();
+        assert_eq!(live_gpu_pressure.host.unwrap().available, 6 * GIB - 384 * MIB);
+
+        // 3. MemoryBudget::live_ledger respects both static aperture cap and live host_aperture_room.
+        let scope = Ledgers::new();
+        let sample = Sample::scripted(scope.changes(), make_host(16 * GIB, 12 * GIB));
+        let (ledgers, reading) = DeviceLedgers::discrete_in(
+            &scope,
+            Arc::new(LoadShape { stores: Vec::new() }),
+        )
+        .read_granted(
+            &sample,
+            DeviceGrant::Own {
+                capacity: 8 * GIB,
+                free: 7 * GIB,
+                cache_reserve: 0,
+                reserve_policy: DiscreteCacheReservePolicy::WddmLocal,
+            },
+        );
+        let ledger_static = MemoryBudget::live_ledger(&topo16, cuda16, &reading, &ledgers, 0);
+        assert_eq!(ledger_static.host.unwrap().capacity, 7 * GIB + 512 * MIB);
+        assert_eq!(ledger_static.host.unwrap().available, 7 * GIB + 512 * MIB);
+        let tightened_reading = reading.with_host_aperture_room(5 * GIB + 256 * MIB);
+        let ledger_live = MemoryBudget::live_ledger(&topo16, cuda16, &tightened_reading, &ledgers, 0);
+        assert_eq!(ledger_live.host.unwrap().available, 5 * GIB + 256 * MIB);
+
+        // 4. Negative control: Linux CUDA discrete keeps full 16 GiB host RAM (ungranted).
+        let mut linux_reports = seismic::fixtures::linux_host(16 * GIB);
+        let mut linux_cuda_rep = seismic::fixtures::rtx3090_cuda(seismic::fixtures::rtx3090_uuid());
+        linux_cuda_rep.luid = None;
+        linux_cuda_rep.total = 8 * GIB;
+        linux_cuda_rep.max_allocation = 8 * GIB;
+        linux_cuda_rep.memory = seismic::fixtures::CudaMemory::Own { usable: Ok(8 * GIB) };
+        linux_reports.cuda.push(linux_cuda_rep);
+        let linux_topo = seismic::fixtures::topology(&linux_reports);
+        let linux_exec = linux_topo.executors().iter().find(|e| e.backend() == BackendName::Cuda).unwrap();
+        let linux_status = seismic::Status {
+            sample: seismic::Sample {
+                taken: std::time::SystemTime::now(),
+                host: make_host(16 * GIB, 12 * GIB),
+                volumes: Vec::new(),
+                executors: vec![linux_exec.id()],
+                grants: Vec::new(),
+            },
+            runtime: seismic::RuntimeStatus::default(),
+        };
+        let linux_stable = MemoryBudget::stable(&linux_topo, linux_exec, &linux_status).unwrap();
+        assert_eq!(linux_stable.host.unwrap().capacity, 16 * GIB);
+        assert_eq!(linux_stable.host.unwrap().available, 16 * GIB);
+
+        // 5. UI / hardware snapshot invariant: `Fit::store(host_ram)` and
+        //    `topology.host_ram().capacity()` still report full 16 GiB System RAM
+        //    even when the discrete GPU's `HostRam` access path carries an 8 GiB
+        //    WDDM `DiscreteHostAperture` grant!
+        let status16 = status_of(10 * GIB, 8 * GIB);
+        assert_eq!(topo16.host_ram().capacity().value, 16 * GIB);
+        let host_store_fit = Fit::new(&topo16, &status16)
+            .store(topo16.host_ram().id())
+            .expect("host store fit");
+        assert_eq!(host_store_fit.capacity_bytes, 16 * GIB);
+        assert_eq!(host_store_fit.headroom_bytes, 10 * GIB);
     }
 }

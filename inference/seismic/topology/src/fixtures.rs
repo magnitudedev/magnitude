@@ -16,8 +16,9 @@ use crate::model::{
     PhysicalIdentity, Reported, ReportedBy, Revision, StoreId, StoreKind, VolumeId,
 };
 use crate::processors::{HostNode, Processors};
+pub use crate::reports::{AdapterReport, CudaMemory};
 use crate::reports::{
-    build, AdapterReport, CpuReport, CudaMemory, CudaReport, MetalReport, Reports, VolumeReport,
+    build, CpuReport, CudaReport, MetalReport, Reports, VolumeReport,
     VulkanHeap, VulkanMemory, VulkanReport,
 };
 use crate::system::SystemIdentity;
@@ -678,6 +679,7 @@ pub fn strix_halo_windows() -> Reports {
     reports.adapters.push(AdapterReport {
         luid: STRIX_HALO_WINDOWS_LUID,
         dedicated: STRIX_HALO_WINDOWS_DEDICATED,
+        shared: STRIX_HALO_WINDOWS_HOST / 2,
     });
     reports.vulkan.push(vulkan(
         uuid(STRIX_HALO_WINDOWS_UUID),
@@ -703,6 +705,7 @@ pub fn radeon_780m_windows() -> Reports {
     reports.adapters.push(AdapterReport {
         luid: RADEON_780M_WINDOWS_LUID,
         dedicated: local,
+        shared: RADEON_780M_WINDOWS_OS_RAM / 2,
     });
     let vk = vulkan(
         uuid(RADEON_780M_WINDOWS_UUID),
@@ -756,6 +759,7 @@ pub fn lunar_lake_windows() -> Reports {
     reports.adapters.push(AdapterReport {
         luid: LUNAR_LAKE_WINDOWS_LUID,
         dedicated: LUNAR_LAKE_WINDOWS_DEDICATED,
+        shared: LUNAR_LAKE_WINDOWS_HOST / 2,
     });
     reports.vulkan.push(vulkan(
         uuid(LUNAR_LAKE_UUID),

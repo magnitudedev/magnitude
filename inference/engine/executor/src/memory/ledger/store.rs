@@ -155,7 +155,7 @@ impl UnreadLedgers {
         let at = self.0.device.sampled(std::time::Instant::now());
         let device = self.0.device.read(at, reading);
         let host = (!Arc::ptr_eq(&self.0.device.store, &self.0.host.store)).then(|| self.0.host.read(at, reading));
-        (self.0, DeviceReading { device, host })
+        (self.0, DeviceReading { device, host, host_aperture_room: None })
     }
 }
 
@@ -539,7 +539,9 @@ impl DeviceLedgers {
     /// after an unmonitored idle sleep.
     pub fn read_after(&self, device: &seismic::Device, sample: &Sample, after_idle: bool) -> DeviceReading {
         let grant = device_grant(device.topology(), device.info(), sample);
-        self.read_granted_after(sample, grant, after_idle)
+        let mut reading = self.read_granted_after(sample, grant, after_idle);
+        reading.host_aperture_room = device.host_tier_headroom().map(|room| room.available);
+        reading
     }
 
     /// [`Self::read`] of `sample` where the device's grant is `grant`: each
@@ -557,24 +559,31 @@ impl DeviceLedgers {
         let at = sample.at();
         match (Arc::ptr_eq(&self.device.store, &self.host.store), grant) {
             (true, DeviceGrant::Host) => {
-                DeviceReading { device: self.host.read_after(at, Reading::host(sample.host()), after_idle), host: None }
+                DeviceReading {
+                    device: self.host.read_after(at, Reading::host(sample.host()), after_idle),
+                    host: None,
+                    host_aperture_room: None,
+                }
             }
             (true, DeviceGrant::Wired { working_set, left }) => {
                 DeviceReading {
                     device: self.host.read_after(at, Reading::unified_with_left(sample.host(), working_set, left), after_idle),
                     host: None,
+                    host_aperture_room: None,
                 }
             }
             (true, DeviceGrant::HostLimit { limit, dedicated }) => {
                 DeviceReading {
                     device: self.host.read_after(at, Reading::host_limit(sample.host(), limit).with_dedicated(dedicated), after_idle),
                     host: None,
+                    host_aperture_room: None,
                 }
             }
             (true, DeviceGrant::HostBudget { capacity, left, dedicated }) => {
                 DeviceReading {
                     device: self.host.read_after(at, Reading::host_budget(sample.host(), capacity, left).with_dedicated(dedicated), after_idle),
                     host: None,
+                    host_aperture_room: None,
                 }
             }
             (false, DeviceGrant::Own { capacity, free, cache_reserve, reserve_policy }) => {
@@ -584,7 +593,7 @@ impl DeviceLedgers {
                     .with_cache_reserve(cache_reserve)
                     .with_reserve_policy(reserve_policy);
                 let device = self.device.read_after(at, reading, after_idle);
-                DeviceReading { device, host: Some(host) }
+                DeviceReading { device, host: Some(host), host_aperture_room: None }
             }
             #[cfg(test)]
             (false, DeviceGrant::Host)
@@ -593,7 +602,7 @@ impl DeviceLedgers {
             {
                 let device = self.device.read_after(at, Reading::host(sample.host()), after_idle);
                 let host = self.host.estimate();
-                DeviceReading { device, host: Some(host) }
+                DeviceReading { device, host: Some(host), host_aperture_room: None }
             }
             (unified, grant) => {
                 let stores = if unified { "one store" } else { "two stores" };
@@ -1078,6 +1087,11 @@ pub struct DeviceReading {
     pub(super) device: Estimate,
     /// Host RAM's, where it is a store apart from the device's.
     pub(super) host: Option<Estimate>,
+    /// Live driver-reported discrete host-tier aperture headroom from
+    /// `Device::host_tier_headroom()` (e.g. Windows WDDM `NON_LOCAL` budget
+    /// minus reserve and usage, or Vulkan non-device-local heap room), when
+    /// observed on an opened discrete device.
+    pub(super) host_aperture_room: Option<u64>,
 }
 
 impl DeviceReading {
@@ -1085,7 +1099,19 @@ impl DeviceReading {
     /// them from scripted readings.
     #[cfg(any(test, feature = "fixtures"))]
     pub fn of(device: Estimate, host: Option<Estimate>) -> Self {
-        Self { device, host }
+        Self { device, host, host_aperture_room: None }
+    }
+
+    /// Live discrete host-tier aperture headroom observed at this reading, if any.
+    pub fn host_aperture_room(&self) -> Option<u64> {
+        self.host_aperture_room
+    }
+
+    /// Attach a synthetic live discrete host-tier aperture room for unit tests.
+    #[cfg(test)]
+    pub fn with_host_aperture_room(mut self, room: u64) -> Self {
+        self.host_aperture_room = Some(room);
+        self
     }
 
     /// The estimates a load prices at this reading once `ledgers` hold
@@ -1526,6 +1552,12 @@ pub(crate) fn device_grant(
                 let (cache_reserve, reserve_policy) =
                     discrete_own_cache_reserve(executor, capacity, used);
                 DeviceGrant::Own { capacity, free, cache_reserve, reserve_policy }
+            }
+            seismic::GrantKind::DiscreteHostAperture => {
+                panic!(
+                    "invariant violated: {} DeviceOnly placement carries DiscreteHostAperture",
+                    executor.selector()
+                )
             }
         },
     }

@@ -1695,3 +1695,275 @@ fn vulkan_w7800_radv_deepseek41_and_glm5_next_prefill_arena_fits_allocation_limi
         );
     }
 }
+
+/// Issue #478 & WDDM NON_LOCAL assessment verification:
+/// Evaluates the self-contained 35B-A3B MoE geometry (`QWEN35_CONFIGURATIONS[3]`,
+/// 40 blocks, 256 experts, top-8) across IQ2_S, Q8_0, and Q4_K encodings on:
+/// - Case A (#478): Windows WDDM RTX 4060 Laptop (8 GiB VRAM, 16 GiB RAM, 8 GiB SharedSystemMemory)
+/// - Case B: Windows WDDM RTX 4080 Super (16 GiB VRAM, 32 GiB RAM, 16 GiB SharedSystemMemory)
+/// - Case C1 (negative control): Linux CUDA RTX 4060 (8 GiB VRAM, 16 GiB RAM, ungranted HostRam)
+/// - Case C2 (negative control): Windows WDDM RTX 4080 Super (16 GiB VRAM, 64 GiB RAM, 32 GiB SharedSystemMemory)
+#[test]
+fn wddm_non_local_ceiling_accurately_sizes_host_tier_disk_spill_and_decode_speed() {
+    use magnitude_artifacts::gguf::Encoding;
+    use seismic::measure::pricing::Pricing;
+
+    const GIB: u64 = 1 << 30;
+    const MIB: u64 = 1 << 20;
+
+    let build_qwen35b = |expert_enc: Encoding, other_enc: Encoding| {
+        let (def, mut manifest) =
+            super::fixtures::declared_model(&super::fixtures::QWEN35_CONFIGURATIONS[3]);
+        let mut offset = 0u64;
+        for t in &mut manifest.target.tensors {
+            if t.encoding != Encoding::F32 {
+                let enc = if t.name.contains("_exps") {
+                    expert_enc
+                } else {
+                    other_enc
+                };
+                t.encoding = enc;
+                t.nbytes = crate::source_element(enc, *t.shape.last().unwrap())
+                    .unwrap()
+                    .canonical_byte_len(&t.shape)
+                    .unwrap();
+            }
+            t.offset = offset;
+            offset += t.nbytes;
+        }
+        manifest.target.files[0].size = offset;
+        (def, manifest)
+    };
+
+    let build_cuda_topology = |vram_gib: u64, ram_gib: u64, wddm_shared_gib: Option<u64>| {
+        let uuid = seismic::fixtures::rtx3090_uuid();
+        let mut reports = if wddm_shared_gib.is_some() {
+            seismic::fixtures::windows_host(ram_gib * GIB, seismic::fixtures::STRIX_HALO_WINDOWS_OS)
+        } else {
+            seismic::fixtures::linux_host(ram_gib * GIB)
+        };
+        let mut cuda = seismic::fixtures::rtx3090_cuda(uuid);
+        cuda.total = vram_gib * GIB;
+        cuda.max_allocation = vram_gib * GIB;
+        // Realistic usable VRAM after CUDA driver/context reservation.
+        cuda.memory = seismic::fixtures::CudaMemory::Own {
+            usable: Ok(vram_gib * GIB - 256 * MIB),
+        };
+        if let Some(shared_gib) = wddm_shared_gib {
+            let luid = [0x40, 0x60, vram_gib as u8, ram_gib as u8, 0, 0, 0, 0];
+            cuda.luid = Some(luid);
+            reports.adapters.push(seismic::fixtures::AdapterReport {
+                luid,
+                dedicated: vram_gib * GIB,
+                shared: shared_gib * GIB,
+            });
+        } else {
+            cuda.luid = None;
+        }
+        reports.cuda.push(cuda);
+        seismic::fixtures::topology(&reports)
+    };
+
+    let release = ReleaseRate::of_machine(None);
+    let card_pricing = pricing("rtx3090", BackendName::Cuda).unwrap();
+    let costs = super::synthetic::costs();
+    let figures = super::synthetic::streamed_figures();
+
+    struct EvalRow {
+        host_budget: u64,
+        gpu_slots: u64,
+        host_slots: u64,
+        max_slots: u64,
+        device_bytes: u64,
+        host_bytes: u64,
+        disk_bytes: u64,
+        lookup_disk_bytes: u64,
+        tps_4k: f64,
+        tps_ctx: f64,
+    }
+
+    let evaluate = |label: &str,
+                    expert_enc: Encoding,
+                    other_enc: Encoding,
+                    context: u64,
+                    topology: &DeviceTopology|
+     -> EvalRow {
+        let (mut definition, manifest) = build_qwen35b(expert_enc, other_enc);
+        definition.decoder.context_limit = context.min(definition.decoder.context_limit);
+        let status = unopened(topology);
+        let executor = topology
+            .executors()
+            .iter()
+            .find(|e| e.backend() == BackendName::Cuda)
+            .unwrap();
+        let budget = MemoryBudget::stable(topology, executor, &status).unwrap();
+        let host_budget = budget.host.expect("discrete CUDA has split host store").available;
+        let device =
+            crate::platform::selected(topology, &status, &release, executor.clone(), card_pricing);
+        let limits = service(BackendName::Cuda, &definition);
+        let draft = plan(&definition, &manifest, &device, limits).unwrap();
+        let forms = draft
+            .floor_forms(&definition, None, |d| {
+                super::StructuralCharge::of(&definition, d)
+                    .map(|c| (c, ()))
+                    .map_err(|e| crate::PlanError::ResourcePlanning(format!("{e:?}")))
+            })
+            .unwrap();
+        let prepared = super::prepare_execution_assessment(definition.clone(), forms).unwrap();
+        let super::ExecutionAssessment::Fits(assessed) =
+            super::assess_execution_fit(&definition, &prepared, card_pricing, topology, &status)
+                .unwrap()
+        else {
+            panic!("{label}: expected fit");
+        };
+        let bank = assessed.streamed_bank().expect("expected streamed MoE bank");
+        let super::Priced::Measured(layers) = super::streamed_layers(bank, &costs, &figures) else {
+            panic!("{label}: synthetic figures must produce measured streamed layers");
+        };
+        let priced_figures = costs.figures(&prepared.all_censuses());
+        let step_pricing = Pricing {
+            figures: &priced_figures,
+            lookahead: true,
+        };
+        let tps_at = |depth: u32, held: &magnitude_cost_model::HeldSlots| -> f64 {
+            let compute = prepared
+                .target_census()
+                .each(|census| magnitude_cost_model::step_seconds(census, &step_pricing, 1, depth))
+                .unwrap();
+            1.0 / layers
+                .step_seconds(None, figures.read, held, 1.0, compute)
+                .total_seconds
+        };
+        let depth_4k = 4_096u32.min(assessed.fit_context_tokens);
+        let held_4k = prepared
+            .projected_held_slots_at_depth(
+                bank,
+                u64::from(depth_4k),
+                1,
+                device.graph_cost,
+                topology,
+                &status,
+            )
+            .unwrap()
+            .unwrap_or_else(|| bank.held_slots_runtime(bank.slots, bank.host_slots));
+        let held_ctx = bank.held_slots_runtime(bank.slots, bank.host_slots);
+        let tps_4k = tps_at(depth_4k, &held_4k);
+        let tps_ctx = tps_at(assessed.fit_context_tokens, &held_ctx);
+        let p = assessed.placement;
+        let total_w =
+            (p.device_bytes + p.host_bytes + p.disk_bytes + p.lookup_disk_bytes).max(1) as f64;
+        eprintln!(
+            "AFTER  | {label} | model={:.2} GB | ctx={} | host_budget={:.2} GiB | slots={}/{}/{} | GPU={:.1}% ({:.2} GB) RAM={:.1}% ({:.2} GB) Disk={:.1}% ({:.2} GB) | Est@4K={:.1} tok/s | Est@ctx={:.1} tok/s",
+            total_w / 1e9,
+            assessed.fit_context_tokens,
+            host_budget as f64 / GIB as f64,
+            bank.slots,
+            bank.host_slots,
+            bank.max_slots(),
+            100.0 * p.device_bytes as f64 / total_w,
+            p.device_bytes as f64 / 1e9,
+            100.0 * p.host_bytes as f64 / total_w,
+            p.host_bytes as f64 / 1e9,
+            100.0 * (p.disk_bytes + p.lookup_disk_bytes) as f64 / total_w,
+            (p.disk_bytes + p.lookup_disk_bytes) as f64 / 1e9,
+            tps_4k,
+            tps_ctx,
+        );
+        EvalRow {
+            host_budget,
+            gpu_slots: bank.slots,
+            host_slots: bank.host_slots,
+            max_slots: bank.max_slots(),
+            device_bytes: p.device_bytes,
+            host_bytes: p.host_bytes,
+            disk_bytes: p.disk_bytes,
+            lookup_disk_bytes: p.lookup_disk_bytes,
+            tps_4k,
+            tps_ctx,
+        }
+    };
+
+    // Case A (#478): Windows WDDM RTX 4060 Laptop 8 GiB VRAM + 16 GiB RAM (8 GiB shared -> 7.5 GiB usable)
+    let wddm_4060_16g = build_cuda_topology(8, 16, Some(8));
+    let case_a_256k = evaluate(
+        "CaseA_WDDM_4060_8G_16G_256K_IQ2S",
+        Encoding::Iq2S,
+        Encoding::Q4K,
+        262_144,
+        &wddm_4060_16g,
+    );
+    let case_a_32k = evaluate(
+        "CaseA_WDDM_4060_8G_16G_32K_IQ2S",
+        Encoding::Iq2S,
+        Encoding::Q4K,
+        32_768,
+        &wddm_4060_16g,
+    );
+    assert_eq!(case_a_256k.host_budget, 7 * GIB + 512 * MIB);
+    assert!(
+        case_a_256k.disk_bytes > 0 && case_a_256k.host_slots < case_a_256k.max_slots,
+        "Case A (256K): 16 GiB WDDM NON_LOCAL cap must force expert disk spill (got disk={} host_slots={}/{})",
+        case_a_256k.disk_bytes,
+        case_a_256k.host_slots,
+        case_a_256k.max_slots,
+    );
+    assert!(
+        case_a_32k.disk_bytes + case_a_32k.lookup_disk_bytes > 0
+            && case_a_32k.host_slots < case_a_32k.max_slots,
+        "Case A (32K): 16 GiB WDDM NON_LOCAL cap must reduce host_slots and spill lookup/cold bytes to disk (got disk={} lookup={} host_slots={}/{})",
+        case_a_32k.disk_bytes,
+        case_a_32k.lookup_disk_bytes,
+        case_a_32k.host_slots,
+        case_a_32k.max_slots,
+    );
+
+    // Case B: Windows WDDM RTX 4080 Super 16 GiB VRAM + 32 GiB RAM (16 GiB shared -> 15 GiB usable), Q8_0
+    let wddm_4080_32g = build_cuda_topology(16, 32, Some(16));
+    let case_b = evaluate(
+        "CaseB_WDDM_4080S_16G_32G_Q8",
+        Encoding::Q8_0,
+        Encoding::Q8_0,
+        262_144,
+        &wddm_4080_32g,
+    );
+    assert_eq!(case_b.host_budget, 15 * GIB);
+    assert!(
+        case_b.disk_bytes > 0 && case_b.host_slots < case_b.max_slots,
+        "Case B: 32 GiB WDDM NON_LOCAL cap (15 GiB) must spill Q8_0 experts to disk"
+    );
+
+    // Case C1 (negative control): Linux CUDA RTX 4060 8 GiB VRAM + 16 GiB RAM -> ungranted 16 GiB HostRam, 0 disk spill
+    let linux_4060_16g = build_cuda_topology(8, 16, None);
+    let case_c1 = evaluate(
+        "CaseC1_Linux_4060_8G_16G_256K_IQ2S",
+        Encoding::Iq2S,
+        Encoding::Q4K,
+        262_144,
+        &linux_4060_16g,
+    );
+    assert_eq!(case_c1.host_budget, 16 * GIB);
+    assert_eq!(case_c1.disk_bytes, 0, "Linux CUDA must not be nerfed by WDDM 50% cap");
+    assert!(
+        case_c1.tps_ctx > case_a_256k.tps_ctx,
+        "Linux 0% disk ({:.2} tok/s @ 256K) must exceed WDDM disk-spilled ({:.2} tok/s @ 256K)",
+        case_c1.tps_ctx,
+        case_a_256k.tps_ctx
+    );
+
+    // Case C2 (negative control): Windows WDDM RTX 4080 Super 16 GiB VRAM + 64 GiB RAM (32 GiB shared -> 31 GiB usable),
+    // ~20 GB Q4_K/NVFP4 fits cleanly inside VRAM + 31 GiB NON_LOCAL with 0 disk spill!
+    let wddm_4080_64g = build_cuda_topology(16, 64, Some(32));
+    let case_c2 = evaluate(
+        "CaseC2_WDDM_4080S_16G_64G_Q4K",
+        Encoding::Q4K,
+        Encoding::Q4K,
+        262_144,
+        &wddm_4080_64g,
+    );
+    assert_eq!(case_c2.host_budget, 31 * GIB);
+    assert_eq!(
+        case_c2.disk_bytes, 0,
+        "20 GB model on 16 GiB VRAM + 64 GiB RAM WDDM fits inside 31 GiB NON_LOCAL with 0 disk spill"
+    );
+    assert!(case_c2.device_bytes > 0 && case_c2.host_bytes > 0 && case_c2.gpu_slots > 0 && case_c2.tps_4k > 0.0);
+}

@@ -16,7 +16,11 @@
 //! - [`StoreReserveKind::Discrete`]: discrete GPU VRAM elastic-bank reserve
 //!   policy (`Fixed`, `WddmLocal`, `TtmSpill`).
 
-use seismic::{BackendName, Contract, DeviceTopology, Executor, GrantKind, HostSample, PressureLevel, StoreKind};
+use crate::platform::FitMode;
+use seismic::{
+    BackendName, Contract, DeviceTopology, Executor, GrantKind, HostSample, PressureLevel, Status,
+    StoreKind,
+};
 
 /// Derived immediate-supply scarcity threshold in bytes:
 ///
@@ -314,6 +318,108 @@ pub(crate) fn unified_gpu_bank_reserve(reclaim_band: u64, page_bytes: u64, total
             .max(unwired_uma_fallback_reserve(total))
             .min(total)
     }
+}
+
+/// Single-owner usable ceiling of a discrete GPU's driver-capped host-RAM
+/// aperture (`GrantKind::DiscreteHostAperture` on `Contract::Shared`), derived
+/// via [`seismic::discrete_host_aperture_usable`] so static assessment,
+/// device-free live preview, opened-device planning, and runtime
+/// `Device::host_tier_headroom()` agree on the exact same reserve and ceiling.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DiscreteHostAperture {
+    /// Structural static usable ceiling (`grant.bytes - reserve(grant.bytes)`).
+    pub static_usable: u64,
+    /// Live usable ceiling (`live_grant_left - reserve(live_grant_left)`),
+    /// bounded by `static_usable`.
+    pub live_usable: u64,
+}
+
+fn discrete_host_aperture_path<'a>(
+    topology: &'a DeviceTopology,
+    executor: &Executor,
+) -> Option<(&'a seismic::AccessPath, u64, u64, Option<u64>)> {
+    let host_ram = topology.host_ram().id();
+    let path = executor
+        .paths(Contract::Shared)
+        .iter()
+        .filter_map(|id| topology.access_path(*id))
+        .find(|path| {
+            path.store() == host_ram
+                && path
+                    .grant()
+                    .is_some_and(|grant| grant.kind == GrantKind::DiscreteHostAperture)
+        })?;
+    let raw_cap = path.grant()?.bytes.value;
+    let device_local_bytes: u64 = executor
+        .paths(Contract::DeviceOnly)
+        .iter()
+        .filter_map(|id| topology.access_path(*id))
+        .filter_map(|p| topology.store(p.store()))
+        .map(|s| s.capacity().value)
+        .sum();
+    let vulkan_least_object = (executor.backend() == BackendName::Vulkan)
+        .then(|| executor.limits().allocations().least);
+    Some((path, raw_cap, device_local_bytes, vulkan_least_object))
+}
+
+/// Static usable ceiling of `executor`'s discrete host-RAM aperture, or `None`
+/// when `executor` has no `DiscreteHostAperture` grant (e.g. Linux CUDA,
+/// discrete Metal, unified GPUs, or CPU).
+pub(crate) fn discrete_host_aperture_static(
+    topology: &DeviceTopology,
+    executor: &Executor,
+) -> Option<u64> {
+    let (_, raw_cap, device_local_bytes, vulkan_least_object) =
+        discrete_host_aperture_path(topology, executor)?;
+    Some(seismic::discrete_host_aperture_usable(
+        executor.is_wddm(),
+        raw_cap,
+        device_local_bytes,
+        vulkan_least_object,
+    ))
+}
+
+/// Static and live usable ceilings of `executor`'s discrete host-RAM aperture
+/// at `status` under `mode`, or `None` when `executor` has no
+/// `DiscreteHostAperture` grant.
+pub(crate) fn discrete_host_aperture(
+    topology: &DeviceTopology,
+    executor: &Executor,
+    status: &Status,
+    mode: FitMode,
+) -> Option<DiscreteHostAperture> {
+    let (path, raw_cap, device_local_bytes, vulkan_least_object) =
+        discrete_host_aperture_path(topology, executor)?;
+    let static_usable = seismic::discrete_host_aperture_usable(
+        executor.is_wddm(),
+        raw_cap,
+        device_local_bytes,
+        vulkan_least_object,
+    );
+    let live_usable = match mode {
+        FitMode::Stable => static_usable,
+        FitMode::Live => {
+            let raw_live = if status.sample.executors.contains(&executor.id()) {
+                status
+                    .grant_left(path)
+                    .and_then(Result::ok)
+                    .map_or(raw_cap, |reported| reported.value.min(raw_cap))
+            } else {
+                raw_cap
+            };
+            seismic::discrete_host_aperture_usable(
+                executor.is_wddm(),
+                raw_live,
+                device_local_bytes,
+                vulkan_least_object,
+            )
+            .min(static_usable)
+        }
+    };
+    Some(DiscreteHostAperture {
+        static_usable,
+        live_usable,
+    })
 }
 
 /// Structural and OS reserve policy profile of one store, derived once from

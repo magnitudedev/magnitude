@@ -9,6 +9,7 @@
 //! topology measures nothing. Its executor identities key what
 //! `seismic-measure` measures.
 
+mod aperture;
 #[cfg(any(test, feature = "fixtures"))]
 pub mod fixtures;
 mod kind;
@@ -23,6 +24,11 @@ mod system;
 #[cfg(test)]
 mod tests;
 
+pub use aperture::{
+    discrete_host_aperture_reserve, discrete_host_aperture_usable,
+    vulkan_non_device_local_submit_reserve, wddm_non_local_headroom, wddm_non_local_reserve,
+    wddm_non_local_room,
+};
 pub use kind::{HostReads, Kind, KindMemory, KindReport, NativeKind, Reach};
 pub use model::{
     resolve, AccessPath, AccessPathId, AllocationLimit, Availability, CacheSize, DeviceMemory,

@@ -1463,17 +1463,7 @@ pub fn wddm_non_local_room(
     current_usage: u64,
     tracked_registered: u64,
 ) -> Option<(u64, u64)> {
-    if budget == 0 {
-        return None;
-    }
-    const MIB: u64 = 1 << 20;
-    let reserve = (budget / 16).clamp(256 * MIB, 1024 * MIB).min(budget);
-    let effective_usage = current_usage.max(tracked_registered);
-    let limit = budget.saturating_sub(reserve);
-    Some((
-        limit.saturating_sub(effective_usage),
-        effective_usage.saturating_sub(limit),
-    ))
+    seismic_topology::wddm_non_local_room(budget, current_usage, tracked_registered)
 }
 
 pub fn wddm_non_local_headroom(
@@ -1481,7 +1471,7 @@ pub fn wddm_non_local_headroom(
     current_usage: u64,
     tracked_registered: u64,
 ) -> Option<u64> {
-    wddm_non_local_room(budget, current_usage, tracked_registered).map(|(available, _)| available)
+    seismic_topology::wddm_non_local_headroom(budget, current_usage, tracked_registered)
 }
 
 fn transfer_error(

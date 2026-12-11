@@ -42,9 +42,6 @@ const MINIMUM_ALIGNMENT: u64 = 16;
 /// individual `VkDeviceMemory` + `vkMapMemory` + BDA objects that exhaust
 /// WDDM/driver per-process handle limits or Linux `vm.max_map_count`.
 const TARGET_MEMORY_OBJECTS: u64 = 4096;
-/// Minimum non-device-local headroom reserved for driver command buffers,
-/// indirect buffers, and descriptor pools during `vkQueueSubmit2`.
-const COMMAND_SUBMIT_HEADROOM_MIN: u64 = 16 << 20;
 
 /// The stores of the embedder's ledger a device's memory lies in, which it
 /// is opened with: each memory type's (kind's), and host RAM's, which
@@ -422,6 +419,9 @@ pub(crate) struct Memory {
     /// The non-device-local heap that discrete `Contract::Shared` host-tier
     /// pool blocks allocate from, when distinct from `device_heaps`.
     host_tier_heap: Option<u32>,
+    /// Whether this physical device runs under Windows WDDM (`DeviceInfo::luid`
+    /// is present on a non-CPU device).
+    is_wddm: bool,
     block_cap: u64,
     max_allocation: u64,
     /// Whether `VK_EXT_memory_priority` is enabled on the logical device.
@@ -730,6 +730,7 @@ impl Memory {
             families,
             device_heaps: info.allocation.device_heaps.clone(),
             host_tier_heap,
+            is_wddm: info.device_type != crate::DeviceType::Cpu && info.luid.is_some(),
             block_cap,
             max_allocation: info.limits.max_allocation_bytes,
             memory_priority: info.memory_priority,
@@ -1345,19 +1346,20 @@ impl Memory {
             .map(|room| room.available)
     }
 
-    fn non_device_local_submit_reserve(&self) -> u64 {
-        let device_local_bytes: u64 = self
-            .layout
+    fn device_local_bytes(&self) -> u64 {
+        self.layout
             .heaps
             .iter()
             .filter(|h| h.device_local)
             .map(|h| h.bytes)
-            .sum();
-        let staging_unit = crate::device::staging_bytes_for_device(device_local_bytes, None);
-        let staging_bound = staging_unit.saturating_mul(2);
-        let upload_bound = self.least_object.max(staging_unit);
-        let command_bound = staging_unit.max(COMMAND_SUBMIT_HEADROOM_MIN);
-        submit_reserve_bytes(staging_bound, upload_bound, command_bound)
+            .sum()
+    }
+
+    fn non_device_local_submit_reserve(&self) -> u64 {
+        seismic_topology::vulkan_non_device_local_submit_reserve(
+            self.device_local_bytes(),
+            self.least_object,
+        )
     }
 
     fn non_device_local_room_at(
@@ -1385,11 +1387,40 @@ impl Memory {
     /// Live headroom `(available, excess)` for host-tier pool blocks on a
     /// discrete device's non-device-local (GTT / WDDM shared) heap, or `None`
     /// when the device has no separate non-device-local host-tier heap.
+    ///
+    /// Uses the single-owner [`seismic_topology::discrete_host_aperture_reserve`]
+    /// so Windows WDDM Vulkan reserves the exact same WDDM non-local headroom
+    /// as WDDM CUDA and `MemoryBudget`, while Linux discrete Vulkan reserves
+    /// `vulkan_non_device_local_submit_reserve`.
     pub(crate) fn host_tier_room(&self) -> Option<(u64, u64)> {
         let heap = self.host_tier_heap?;
+        let heap_index = heap as usize;
+        if self.layout.heaps[heap_index].device_local {
+            return None;
+        }
         let budgets = crate::device::heap_budgets(&self.instance, self.physical);
-        self.non_device_local_room(heap, &budgets)
-            .map(|room| (room.available, room.excess))
+        let reported = budgets[heap_index];
+        let heap_size = self.layout.heaps[heap_index].bytes;
+        let effective_budget = if reported.budget > 0 {
+            reported.budget.min(heap_size)
+        } else {
+            heap_size
+        };
+        let tracked = self.heap_blocks[heap_index].load(Ordering::SeqCst);
+        let reserve = seismic_topology::discrete_host_aperture_reserve(
+            self.is_wddm,
+            effective_budget,
+            self.device_local_bytes(),
+            Some(self.least_object),
+        );
+        let room = non_device_local_room(
+            heap_size,
+            reported.budget,
+            reported.usage,
+            tracked,
+            reserve,
+        );
+        Some((room.available, room.excess))
     }
 
     /// Whether `heap` is a non-device-local heap distinct from `device_heaps`
@@ -1709,6 +1740,7 @@ struct NonDeviceLocalRoom {
 /// submission objects: double-buffered staging, upload slab, and bounded
 /// command-buffer / descriptor-pool margin (never double-counting already
 /// allocated driver memory that is already inside `heapUsage` or on VRAM).
+#[cfg(test)]
 fn submit_reserve_bytes(staging_bytes: u64, upload_bytes: u64, command_bytes: u64) -> u64 {
     staging_bytes
         .saturating_add(upload_bytes)
