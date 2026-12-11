@@ -1,5 +1,6 @@
 import { Schema } from "effect"
 import { Millis, optional, tagged, versioned } from "./codec"
+import { ChatImage } from "./attachments"
 import { MessageId } from "./identifier"
 import { ServingModelId } from "./serving-usage"
 
@@ -89,6 +90,8 @@ export const MessageSent = tagged("message_sent", {
   ...envelope,
   messageId: MessageId,
   text: Schema.String,
+  /** The images the message carried, in the order it showed them. Absent for a message without one. */
+  images: optional(Schema.Array(ChatImage)),
 })
 export type MessageSent = typeof MessageSent.Type
 
