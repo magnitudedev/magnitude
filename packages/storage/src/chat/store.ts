@@ -11,7 +11,7 @@ export class ChatStoreUnavailable extends Data.TaggedError("ChatStoreUnavailable
 }> {}
 
 /** The schema version of the chat store's format, the file's `user_version` (see `store-live.ts`). */
-export const chatStoreVersion = 1
+export const chatStoreVersion = 2
 
 /** A SQLite file's schema version and tables, other than SQLite's own. */
 export interface SqliteFormat {
