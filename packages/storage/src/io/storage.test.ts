@@ -4,7 +4,7 @@ import { join } from "node:path"
 import * as FileSystem from "@effect/platform/FileSystem"
 import { SystemError } from "@effect/platform/Error"
 import { BunFileSystem, BunPath } from "@effect/platform-bun"
-import { Deferred, Effect, Fiber, Layer } from "effect"
+import { Deferred, Effect, Fiber, Layer, Logger } from "effect"
 import { afterEach, beforeEach, describe, expect, test } from "vitest"
 
 import { makeStorageIo } from "./storage"
@@ -82,6 +82,51 @@ describe("recoverable JSONL storage", () => {
 
     expect(exit._tag).toBe("Failure")
     expect(await readFile(filePath, "utf-8")).toBe('{"type":"committed"}\n')
+  })
+
+  test("reports a discarded corrupt record as an error, because a record is lost", async () => {
+    const filePath = join(tmpDir, "events.jsonl")
+    await writeFile(filePath, '{"type":"kept"}\n{"type":', "utf-8")
+    const logged: Array<{ readonly level: string; readonly message: string }> = []
+    const capture = Logger.make(({ logLevel, message }) => {
+      logged.push({ level: logLevel.label, message: String(message) })
+    })
+
+    const kept = await Effect.runPromise(
+      Effect.gen(function* () {
+        const io = yield* makeStorageIo()
+        return yield* io.recoverableJsonLines<{ readonly type: string }>(filePath).readAndRepair
+      }).pipe(
+        Effect.provide(Layer.mergeAll(BunFileSystem.layer, BunPath.layer, Logger.replace(Logger.defaultLogger, capture)))
+      )
+    )
+
+    expect(kept).toEqual([{ type: "kept" }])
+    expect(await readFile(filePath, "utf-8")).toBe('{"type":"kept"}\n')
+    expect(logged.map((entry) => entry.level)).toEqual(["ERROR"])
+    expect(logged[0]?.message).toContain("Discarded a corrupt final JSONL record")
+  })
+
+  test("repairs a record that is only missing its newline as a warning, because nothing is lost", async () => {
+    const filePath = join(tmpDir, "events.jsonl")
+    await writeFile(filePath, '{"type":"kept"}', "utf-8")
+    const logged: Array<{ readonly level: string; readonly message: string }> = []
+    const capture = Logger.make(({ logLevel, message }) => {
+      logged.push({ level: logLevel.label, message: String(message) })
+    })
+
+    const kept = await Effect.runPromise(
+      Effect.gen(function* () {
+        const io = yield* makeStorageIo()
+        return yield* io.recoverableJsonLines<{ readonly type: string }>(filePath).readAndRepair
+      }).pipe(
+        Effect.provide(Layer.mergeAll(BunFileSystem.layer, BunPath.layer, Logger.replace(Logger.defaultLogger, capture)))
+      )
+    )
+
+    expect(kept).toEqual([{ type: "kept" }])
+    expect(await readFile(filePath, "utf-8")).toBe('{"type":"kept"}\n')
+    expect(logged.map((entry) => entry.level)).toEqual(["WARN"])
   })
 
   test("rolls back a partially written append after a filesystem error", async () => {
