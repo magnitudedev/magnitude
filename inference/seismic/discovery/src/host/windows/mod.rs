@@ -77,6 +77,12 @@ pub(crate) trait Sys {
     /// (`seismic_threads::quota`, their one owner: `available_parallelism`,
     /// its affinity under a cgroup's CPU quota, or one).
     fn parallelism(&self) -> NonZeroUsize;
+    /// Additional virtual commit bytes Windows' active growable pagefiles can
+    /// expand by beyond their current on-disk sizes (from `PagingFiles` /
+    /// `ExistingPageFiles`, `FindFirstFileW`, and `GetDiskFreeSpaceExW`); zero
+    /// when pagefiles are disabled, fixed-size, at their ceiling, or
+    /// disk-constrained.
+    fn pagefile_expansion_room(&self, total_phys: u64) -> u64;
 }
 
 /// The running OS's readings.
@@ -478,6 +484,10 @@ impl Sys for LiveSys {
     fn parallelism(&self) -> NonZeroUsize {
         seismic_threads::quota()
     }
+
+    fn pagefile_expansion_room(&self, total_phys: u64) -> u64 {
+        memory::live_pagefile_expansion_room(total_phys)
+    }
 }
 
 /// A PDH call's `status`: `Some(())` on `ERROR_SUCCESS` (`0`), `None` for any
@@ -566,5 +576,5 @@ mod tests;
 /// No cross-sample history is latched on Windows.
 pub(crate) fn reset_sample_history() {}
 
-pub(crate) use memory::sample;
+pub(crate) use memory::{commit_headroom, sample};
 pub(crate) use topology::{device_drm_memory, device_node, firmware, pin, place_process, processors};

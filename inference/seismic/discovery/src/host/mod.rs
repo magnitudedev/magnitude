@@ -123,6 +123,14 @@ pub fn host_sample() -> HostSample {
     sample(&LiveSys)
 }
 
+/// Remaining host virtual commit headroom above the OS safety floor (or above
+/// zero inside an isolated job-object commit limit) on platforms where GPU
+/// VRAM allocations consume host virtual commit 1:1 (Windows WDDM); `None` on
+/// Linux and macOS.
+pub fn host_commit_headroom() -> Option<u64> {
+    platform::commit_headroom(&LiveSys)
+}
+
 /// Clear any process-local sample history (such as macOS's latched file-cache floor)
 /// so the next [`host_sample`] starts fresh, matching a newly spawned worker process.
 pub fn reset_host_sample_history() {

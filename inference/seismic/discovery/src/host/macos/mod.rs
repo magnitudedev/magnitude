@@ -324,5 +324,9 @@ mod topology;
 #[cfg(test)]
 mod tests;
 
+pub(crate) fn commit_headroom(_sys: &impl Sys) -> Option<u64> {
+    None
+}
+
 pub(crate) use memory::{reset_sample_history, sample};
 pub(crate) use topology::{device_drm_memory, device_node, firmware, pin, place_process, processors};

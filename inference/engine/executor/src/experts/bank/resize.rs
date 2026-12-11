@@ -1545,16 +1545,27 @@ impl ExpertBank {
                     let Some(live) = device.device_local_headroom() else {
                         return true;
                     };
-                    let headroom = estimate.live_wddm_bank_headroom(
+                    let vram_headroom = estimate.live_wddm_bank_headroom(
                         live.budget,
                         live.left,
                         self_reserved_unbacked,
+                    );
+                    let commit_headroom = seismic::host_commit_headroom();
+                    let prefill_commit_reserve = prefill_idle_host_bytes
+                        .saturating_add(prefill_idle_class_bytes);
+                    let headroom = wddm_local_commit_bounded_headroom(
+                        vram_headroom,
+                        commit_headroom,
+                        prefill_commit_reserve,
                     );
                     let fits = headroom >= delta;
                     if !fits {
                         tracing::warn!(
                             "WDDM local bank growth stopped before slot {at} of {to}: live WDDM headroom \
-                             ({headroom} bytes; live_budget={} bytes, live_left={} bytes, \
+                             ({headroom} bytes; vram_headroom={vram_headroom} bytes, \
+                             host_commit_headroom={commit_headroom:?} bytes, \
+                             prefill_commit_reserve={prefill_commit_reserve} bytes, \
+                             live_budget={} bytes, live_left={} bytes, \
                              wddm_reserve={} bytes, guarantee={} bytes) cannot back {delta} more bytes",
                             live.budget,
                             live.left,
@@ -2317,6 +2328,21 @@ impl CacheReclaimer for BankReclaimer {
     }
 }
 
+/// Effective WDDM discrete VRAM growth headroom, bounded by both live DXGI
+/// local headroom and live Windows host virtual-commit headroom (preserving
+/// `prefill_commit_reserve`, i.e. both host and VRAM prefill reserves since
+/// WDDM backs every `cuMemAlloc` 1:1 in Windows virtual commit charge).
+fn wddm_local_commit_bounded_headroom(
+    vram_headroom: u64,
+    host_commit_headroom: Option<u64>,
+    prefill_commit_reserve: u64,
+) -> u64 {
+    match host_commit_headroom {
+        Some(commit) => vram_headroom.min(commit.saturating_sub(prefill_commit_reserve)),
+        None => vram_headroom,
+    }
+}
+
 #[cfg(test)]
 mod rise_gate_tests {
     use super::RiseGate;
@@ -2663,5 +2689,36 @@ mod rise_gate_tests {
         assert_eq!(state.enter_reclaiming().err().as_deref(), Some("test fault"));
         state.finish_reclaiming();
         assert!(matches!(state, TierResize::Broken(ref msg) if msg == "test fault"));
+    }
+
+    #[test]
+    fn wddm_local_commit_guard_caps_only_when_hard_commit_tight() {
+        use super::wddm_local_commit_bounded_headroom;
+        const GIB: u64 = 1 << 30;
+        const MIB: u64 = 1 << 20;
+
+        // Non-Windows (`None`) leaves VRAM headroom untouched.
+        assert_eq!(wddm_local_commit_bounded_headroom(20 * GIB, None, 337 * MIB), 20 * GIB);
+
+        // Expandable Windows pagefile (`commit_headroom = 80 GiB >> 20 GiB VRAM`):
+        // VRAM headroom binds cleanly with zero loss.
+        assert_eq!(
+            wddm_local_commit_bounded_headroom(20 * GIB, Some(80 * GIB), 337 * MIB),
+            20 * GIB
+        );
+
+        // Hard/fixed/disabled Windows pagefile (`commit_headroom = 4 GiB`):
+        // stops elastic WDDM `cuMemAlloc` before consuming `prefill_host_reserve`
+        // or pushing `HostRam` into `FloorShort`.
+        assert_eq!(
+            wddm_local_commit_bounded_headroom(20 * GIB, Some(4 * GIB), 337 * MIB),
+            4 * GIB - 337 * MIB
+        );
+
+        // Commit headroom at or below `prefill_host_reserve` stops immediately at 0.
+        assert_eq!(
+            wddm_local_commit_bounded_headroom(20 * GIB, Some(200 * MIB), 337 * MIB),
+            0
+        );
     }
 }

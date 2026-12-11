@@ -549,6 +549,10 @@ mod topology;
 #[cfg(test)]
 mod tests;
 
+pub(crate) fn commit_headroom(_sys: &impl Sys) -> Option<u64> {
+    None
+}
+
 pub(crate) use limits::diagnostics;
 pub(crate) use memory::{reset_sample_history, sample};
 pub(crate) use topology::{
