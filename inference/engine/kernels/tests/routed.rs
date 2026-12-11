@@ -4138,6 +4138,473 @@ fn metal_routed_experts_tile_m_128_nvfp4_matches_tile_m_32() {
     }
 }
 
+/// Under bounded-window prompt streaming (`E = window_slots < X = widest`),
+/// `routed_group` groups choices over all `X` experts in the layer so
+/// `routed::write_ordinals` assigns ordinals up to `min(X, B) - 1`, even though
+/// each window binds a `[E, ...]` scratch tier (`E < X`). Both `routed_experts`
+/// (`iq3s` gate/up + `iq4xs` down, `PACK = 1`) and `routed_experts_up` (`q8g32s`
+/// up/down, `PACK = 1, DOWN_PACK = 1`) must size `tables` by `min(max(E, X), B)`
+/// so later windows' coefficient tables never overwrite adjacent `NativeGraph`
+/// workspace buffers (`product`), matching unwindowed resident execution bit for bit.
+#[test]
+fn metal_windowed_routed_experts_packed_tables_match_unwindowed() {
+    let Some(device) = seismic_native_tests::devices(&[seismic::BackendName::Metal]).into_iter().next() else {
+        return;
+    };
+    let charges = seismic::Charges::tally(&device);
+    let (h, x_total, e_window, r_bank, k, f, tile, rows) =
+        (256usize, 32usize, 5usize, 3usize, 4usize, 128usize, 32usize, 64usize);
+    let blocks = group_blocks((rows * k) as u64, x_total as u64, tile as u64);
+
+    // Deterministically cover all `x_total = 32` experts so `ordinal` reaches `31 >> E = 5`.
+    let routes_vals: Vec<i32> = (0..rows * k).map(|i| ((i * 7 + i / k * 3) % x_total) as i32).collect();
+    let normalized_vals: Vec<f32> = (0..rows * h)
+        .map(|i| (((i.wrapping_mul(41).wrapping_add(17)) % 127) as f32) * 0.02 - 1.25)
+        .collect();
+    let routes = i32_tensor(&device, &[rows as u64, k as u64], &routes_vals);
+    let normalized = bf16_tensor(&device, &[rows as u64, h as u64], &normalized_vals);
+    let grouped_rows = i32_tensor(&device, &[1], &[rows as i32]);
+    let first = first_row(&device);
+    let no_scale = f32_tensor(&device, &[0], &[]);
+    let limit = no_limit(&device);
+    let cd = no_chunk_div(&device);
+    let rht_off = i32_tensor(&device, &[0, 0], &[]);
+
+    let rg_kernel =
+        routed_group::native_for_device(&device, &default_group_specialization(&device, x_total as u64, k as u64))
+            .unwrap();
+    let fill = |shape: &[u64]| i32_tensor(&device, shape, &vec![-9; shape.iter().product::<u64>() as usize]);
+    let (mut counts, mut order, mut inverse, mut table, mut used) = (
+        fill(&[x_total as u64]),
+        fill(&[blocks, tile as u64]),
+        fill(&[rows as u64, k as u64]),
+        fill(&[blocks]),
+        fill(&[1]),
+    );
+    rg_kernel
+        .call(
+            &charges,
+            routed_group::Args {
+                first: &first,
+                rows: &grouped_rows,
+                routes: &routes,
+                counts: &mut counts,
+                order: &mut order,
+                inverse: &mut inverse,
+                blocks: &mut table,
+                used: &mut used,
+            },
+        )
+        .unwrap();
+    let positions = read_i32(&inverse);
+    let extract = |raw: &[f32]| -> Vec<u32> {
+        positions
+            .iter()
+            .flat_map(|&pos| {
+                let p = pos as usize;
+                raw[p * h..(p + 1) * h].iter().map(|v| v.to_bits())
+            })
+            .collect()
+    };
+
+    let step_q = 19u64;
+    let step_t = i32_tensor(
+        &device,
+        &[constants::STEP_WORDS],
+        &streaming_words::step_words(step_q),
+    );
+    let cold_windows = (x_total - r_bank).div_ceil(e_window);
+    let window_map = |w: usize, slice_start: usize, win_start: usize, win_end: usize| {
+        let mut map_rows = vec![(-1i32, 0u64, 0u64); x_total];
+        if w == 0 {
+            for (b, item) in map_rows.iter_mut().enumerate().take(r_bank) {
+                *item = (b as i32, step_q, step_q + 1);
+            }
+        }
+        for (e, item) in map_rows.iter_mut().enumerate().take(win_end).skip(win_start) {
+            *item = (-2 - (e - slice_start) as i32, step_q, step_q + 1);
+        }
+        i32_tensor(
+            &device,
+            &[x_total as u64, constants::MAP_WORDS],
+            &streaming_words::map_words(&map_rows),
+        )
+    };
+
+    let m32 = [("TILE_M", 32), ("TILE_N", 64)];
+
+    // 1. `routed_experts` (`iq3s` gate/up + `iq4xs` down, `PACK = 1` / `INT8 = 1` expansion).
+    {
+        let (full_gate, _) = packed_weight(&device, "iq3s", &[x_total as u64, f as u64, h as u64], 911);
+        let (full_up, _) = packed_weight(&device, "iq3s", &[x_total as u64, f as u64, h as u64], 912);
+        let (full_down, _) = packed_weight(&device, "iq4xs", &[x_total as u64, h as u64, f as u64], 913);
+        let experts = grouped_projection(
+            routed_experts::native_entry_with(routed_experts::Elements {
+                A: seismic::Element::bf16(),
+                EGW: full_gate.element(),
+                EUW: full_up.element(),
+                EDW: full_down.element(),
+            }),
+            vec![("H", h as u64), ("F", f as u64), ("T", tile as u64), ("GS", 0), ("US", 0), ("LB", 0)],
+            0,
+        );
+        let mut forms = vec![GroupedForm {
+            params: vec![("TALL", 1), ("PACK", 1), ("DOWN_TALL", 0), ("DOWN_PACK", 0)],
+            quantized: true,
+        }];
+        if device.forms_tensor_operations() {
+            forms.push(GroupedForm {
+                params: vec![("TALL", 1), ("INT8", 1), ("DOWN_TALL", 0), ("DOWN_INT8", 0)],
+                quantized: true,
+            });
+        }
+        for form in &forms {
+            if !experts.admits(&device, Grouped { mapping: &m32, form }) {
+                continue;
+            }
+            let kernel = experts.kernel(&device, Grouped { mapping: &m32, form });
+            let resident_bits = extract(&read_bf16(
+                &kernel
+                    .call(
+                        &charges,
+                        routed_experts::Args {
+                            first: &first,
+                            rows: &grouped_rows,
+                            normalized: &normalized,
+                            order: &order,
+                            blocks: &table,
+                            used: &used,
+                            expert_gate: &full_gate,
+                            expert_up: &full_up,
+                            expert_down: &full_down,
+                            map: &absent_map(&device),
+                            step: &absent_step(&device),
+                            records_gate: &full_gate,
+                            records_up: &full_up,
+                            records_down: &full_down,
+                            gate_scale: &no_scale,
+                            up_scale: &no_scale,
+                            activation: 0,
+                            glu_limit: &limit,
+                            chunk_div: &cd,
+                        },
+                    )
+                    .unwrap()
+                    .value,
+            ));
+
+            let mut graph = device.native_graph();
+            let first_p = graph.port(seismic::Element::i32(), &[1]).unwrap();
+            let rows_p = graph.port(seismic::Element::i32(), &[1]).unwrap();
+            let routes_p = graph.port(seismic::Element::i32(), &[rows as u64, k as u64]).unwrap();
+            let norm_p = graph.port(seismic::Element::bf16(), &[rows as u64, h as u64]).unwrap();
+            let mut counts_p = graph.port(seismic::Element::i32(), &[x_total as u64]).unwrap();
+            let mut inverse_p = graph.port(seismic::Element::i32(), &[rows as u64, k as u64]).unwrap();
+            let eg_p = graph.port(full_gate.element(), &[e_window as u64, f as u64, h as u64]).unwrap();
+            let eu_p = graph.port(full_up.element(), &[e_window as u64, f as u64, h as u64]).unwrap();
+            let ed_p = graph.port(full_down.element(), &[e_window as u64, h as u64, f as u64]).unwrap();
+            let rg_p = graph.port(full_gate.element(), &[r_bank as u64, f as u64, h as u64]).unwrap();
+            let ru_p = graph.port(full_up.element(), &[r_bank as u64, f as u64, h as u64]).unwrap();
+            let rd_p = graph.port(full_down.element(), &[r_bank as u64, h as u64, f as u64]).unwrap();
+            let map_p = graph.port(seismic::Element::i32(), &[x_total as u64, constants::MAP_WORDS]).unwrap();
+            let step_p = graph.port(seismic::Element::i32(), &[constants::STEP_WORDS]).unwrap();
+            let scale_p = graph.port(seismic::Element::f32(), &[0]).unwrap();
+            let limit_p = graph.port(seismic::Element::i32(), &[0, 0]).unwrap();
+            let cd_p = graph.port(seismic::Element::i32(), &[0, 1]).unwrap();
+            let out_p = graph.port(seismic::Element::bf16(), &[blocks, tile as u64, h as u64]).unwrap();
+
+            let gdims = [
+                ("M", rows as u64),
+                ("E", x_total as u64),
+                ("K", k as u64),
+                ("B", blocks),
+                ("T", tile as u64),
+            ];
+            let mut order_l = graph.local_for(&rg_kernel, "order", &gdims).unwrap();
+            let mut blocks_l = graph.local_for(&rg_kernel, "blocks", &gdims).unwrap();
+            let mut used_l = graph.local_for(&rg_kernel, "used", &gdims).unwrap();
+            graph
+                .enqueue(
+                    &rg_kernel,
+                    routed_group::WorkflowArgs {
+                        first: first_p.tensor().into(),
+                        rows: rows_p.tensor().into(),
+                        routes: routes_p.tensor().into(),
+                        counts: counts_p.tensor_mut().into(),
+                        order: order_l.tensor_mut().into(),
+                        inverse: inverse_p.tensor_mut().into(),
+                        blocks: blocks_l.tensor_mut().into(),
+                        used: used_l.tensor_mut().into(),
+                    },
+                )
+                .unwrap();
+            let exp_val = graph
+                .enqueue(
+                    &kernel,
+                    routed_experts::WorkflowArgs {
+                        first: first_p.tensor().into(),
+                        rows: rows_p.tensor().into(),
+                        normalized: norm_p.tensor().into(),
+                        order: order_l.tensor().into(),
+                        blocks: blocks_l.tensor().into(),
+                        used: used_l.tensor().into(),
+                        expert_gate: eg_p.tensor().into(),
+                        expert_up: eu_p.tensor().into(),
+                        expert_down: ed_p.tensor().into(),
+                        map: map_p.tensor().into(),
+                        step: step_p.tensor().into(),
+                        records_gate: rg_p.tensor().into(),
+                        records_up: ru_p.tensor().into(),
+                        records_down: rd_p.tensor().into(),
+                        activation: 0i32.into(),
+                        gate_scale: scale_p.tensor().into(),
+                        up_scale: scale_p.tensor().into(),
+                        glu_limit: limit_p.tensor().into(),
+                        chunk_div: cd_p.tensor().into(),
+                    },
+                )
+                .unwrap()
+                .value;
+            graph.store(&exp_val, &out_p).unwrap();
+            let plan = graph.seal().unwrap();
+            let mut slot = plan.new_slot(&charges).unwrap();
+            let out_tensor = seismic::Tensor::zeros(
+                &charges,
+                seismic::Element::bf16(),
+                &[blocks, tile as u64, h as u64],
+            )
+            .unwrap();
+            let rec_g = full_gate.slice_leading(0, r_bank as u64).unwrap();
+            let rec_u = full_up.slice_leading(0, r_bank as u64).unwrap();
+            let rec_d = full_down.slice_leading(0, r_bank as u64).unwrap();
+
+            for w in 0..cold_windows {
+                let win_start = r_bank + w * e_window;
+                let win_end = (win_start + e_window).min(x_total);
+                let slice_start = win_start.min(x_total - e_window);
+                let tier_g = full_gate.slice_leading(slice_start as u64, (slice_start + e_window) as u64).unwrap();
+                let tier_u = full_up.slice_leading(slice_start as u64, (slice_start + e_window) as u64).unwrap();
+                let tier_d = full_down.slice_leading(slice_start as u64, (slice_start + e_window) as u64).unwrap();
+                let map_t = window_map(w, slice_start, win_start, win_end);
+
+                let mut bindings = plan.bindings();
+                bindings.set(&charges, &first_p, &first).unwrap();
+                bindings.set(&charges, &rows_p, &grouped_rows).unwrap();
+                bindings.set(&charges, &routes_p, &routes).unwrap();
+                bindings.set(&charges, &norm_p, &normalized).unwrap();
+                bindings.set(&charges, &counts_p, &counts).unwrap();
+                bindings.set(&charges, &inverse_p, &inverse).unwrap();
+                bindings.set(&charges, &eg_p, &tier_g).unwrap();
+                bindings.set(&charges, &eu_p, &tier_u).unwrap();
+                bindings.set(&charges, &ed_p, &tier_d).unwrap();
+                bindings.set(&charges, &rg_p, &rec_g).unwrap();
+                bindings.set(&charges, &ru_p, &rec_u).unwrap();
+                bindings.set(&charges, &rd_p, &rec_d).unwrap();
+                bindings.set(&charges, &map_p, &map_t).unwrap();
+                bindings.set(&charges, &step_p, &step_t).unwrap();
+                bindings.set(&charges, &scale_p, &no_scale).unwrap();
+                bindings.set(&charges, &limit_p, &limit).unwrap();
+                bindings.set(&charges, &cd_p, &cd).unwrap();
+                bindings.set(&charges, &out_p, &out_tensor).unwrap();
+
+                let (_, completion) = slot
+                    .attach(bindings, plan.new_outputs(&charges).unwrap())
+                    .unwrap()
+                    .submit()
+                    .unwrap();
+                completion.wait().unwrap();
+            }
+            let windowed_bits = extract(&read_bf16(&out_tensor));
+            assert_eq!(
+                windowed_bits, resident_bits,
+                "windowed routed_experts {:?} with E={e_window} < X={x_total} must match unwindowed bit for bit",
+                form.params
+            );
+        }
+    }
+
+    // 2. `routed_experts_up` (`q8g32s` up/down, `PACK = 1, DOWN_PACK = 1`).
+    {
+        let (full_up, _) = packed_weight(&device, "q8g32s", &[x_total as u64, f as u64, h as u64], 921);
+        let (full_down, _) = packed_weight(&device, "q8g32s", &[x_total as u64, h as u64, f as u64], 922);
+        let experts_up = grouped_projection(
+            routed_experts_up::native_entry_with(routed_experts_up::Elements {
+                A: seismic::Element::bf16(),
+                EUW: full_up.element(),
+                EDW: full_down.element(),
+            }),
+            vec![("H", h as u64), ("F", f as u64), ("T", tile as u64), ("US", 0), ("RHT", 0)],
+            0,
+        );
+        let mut forms = vec![GroupedForm {
+            params: vec![("TALL", 1), ("PACK", 1), ("DOWN_TALL", 1), ("DOWN_PACK", 1)],
+            quantized: true,
+        }];
+        if device.forms_tensor_operations() {
+            forms.push(GroupedForm {
+                params: vec![("TALL", 1), ("INT8", 1), ("DOWN_TALL", 1), ("DOWN_INT8", 1)],
+                quantized: true,
+            });
+        }
+        let m32_128 = [("TILE_M", 32), ("TILE_N", 128)];
+        for form in &forms {
+            if !experts_up.admits(&device, Grouped { mapping: &m32_128, form }) {
+                continue;
+            }
+            let kernel = experts_up.kernel(&device, Grouped { mapping: &m32_128, form });
+            let resident_bits = extract(&read_bf16(
+                &kernel
+                    .call(
+                        &charges,
+                        routed_experts_up::Args {
+                            first: &first,
+                            rows: &grouped_rows,
+                            normalized: &normalized,
+                            order: &order,
+                            blocks: &table,
+                            used: &used,
+                            expert_up: &full_up,
+                            expert_down: &full_down,
+                            map: &absent_map(&device),
+                            step: &absent_step(&device),
+                            records_up: &full_up,
+                            records_down: &full_down,
+                            up_scale: &no_scale,
+                            activation: 0,
+                            chunk_div: &cd,
+                            rht: &rht_off,
+                            rht_seed: 0,
+                            rht_layer: 0,
+                        },
+                    )
+                    .unwrap()
+                    .value,
+            ));
+
+            let mut graph = device.native_graph();
+            let first_p = graph.port(seismic::Element::i32(), &[1]).unwrap();
+            let rows_p = graph.port(seismic::Element::i32(), &[1]).unwrap();
+            let routes_p = graph.port(seismic::Element::i32(), &[rows as u64, k as u64]).unwrap();
+            let norm_p = graph.port(seismic::Element::bf16(), &[rows as u64, h as u64]).unwrap();
+            let mut counts_p = graph.port(seismic::Element::i32(), &[x_total as u64]).unwrap();
+            let mut inverse_p = graph.port(seismic::Element::i32(), &[rows as u64, k as u64]).unwrap();
+            let eu_p = graph.port(full_up.element(), &[e_window as u64, f as u64, h as u64]).unwrap();
+            let ed_p = graph.port(full_down.element(), &[e_window as u64, h as u64, f as u64]).unwrap();
+            let ru_p = graph.port(full_up.element(), &[r_bank as u64, f as u64, h as u64]).unwrap();
+            let rd_p = graph.port(full_down.element(), &[r_bank as u64, h as u64, f as u64]).unwrap();
+            let map_p = graph.port(seismic::Element::i32(), &[x_total as u64, constants::MAP_WORDS]).unwrap();
+            let step_p = graph.port(seismic::Element::i32(), &[constants::STEP_WORDS]).unwrap();
+            let scale_p = graph.port(seismic::Element::f32(), &[0]).unwrap();
+            let cd_p = graph.port(seismic::Element::i32(), &[0, 1]).unwrap();
+            let rht_p = graph.port(seismic::Element::i32(), &[0, 0]).unwrap();
+            let out_p = graph.port(seismic::Element::bf16(), &[blocks, tile as u64, h as u64]).unwrap();
+
+            let gdims = [
+                ("M", rows as u64),
+                ("E", x_total as u64),
+                ("K", k as u64),
+                ("B", blocks),
+                ("T", tile as u64),
+            ];
+            let mut order_l = graph.local_for(&rg_kernel, "order", &gdims).unwrap();
+            let mut blocks_l = graph.local_for(&rg_kernel, "blocks", &gdims).unwrap();
+            let mut used_l = graph.local_for(&rg_kernel, "used", &gdims).unwrap();
+            graph
+                .enqueue(
+                    &rg_kernel,
+                    routed_group::WorkflowArgs {
+                        first: first_p.tensor().into(),
+                        rows: rows_p.tensor().into(),
+                        routes: routes_p.tensor().into(),
+                        counts: counts_p.tensor_mut().into(),
+                        order: order_l.tensor_mut().into(),
+                        inverse: inverse_p.tensor_mut().into(),
+                        blocks: blocks_l.tensor_mut().into(),
+                        used: used_l.tensor_mut().into(),
+                    },
+                )
+                .unwrap();
+            let exp_val = graph
+                .enqueue(
+                    &kernel,
+                    routed_experts_up::WorkflowArgs {
+                        first: first_p.tensor().into(),
+                        rows: rows_p.tensor().into(),
+                        normalized: norm_p.tensor().into(),
+                        order: order_l.tensor().into(),
+                        blocks: blocks_l.tensor().into(),
+                        used: used_l.tensor().into(),
+                        expert_up: eu_p.tensor().into(),
+                        expert_down: ed_p.tensor().into(),
+                        map: map_p.tensor().into(),
+                        step: step_p.tensor().into(),
+                        records_up: ru_p.tensor().into(),
+                        records_down: rd_p.tensor().into(),
+                        up_scale: scale_p.tensor().into(),
+                        activation: 0i32.into(),
+                        chunk_div: cd_p.tensor().into(),
+                        rht: rht_p.tensor().into(),
+                        rht_seed: 0u64.into(),
+                        rht_layer: 0u32.into(),
+                    },
+                )
+                .unwrap()
+                .value;
+            graph.store(&exp_val, &out_p).unwrap();
+            let plan = graph.seal().unwrap();
+            let mut slot = plan.new_slot(&charges).unwrap();
+            let out_tensor = seismic::Tensor::zeros(
+                &charges,
+                seismic::Element::bf16(),
+                &[blocks, tile as u64, h as u64],
+            )
+            .unwrap();
+            let rec_u = full_up.slice_leading(0, r_bank as u64).unwrap();
+            let rec_d = full_down.slice_leading(0, r_bank as u64).unwrap();
+
+            for w in 0..cold_windows {
+                let win_start = r_bank + w * e_window;
+                let win_end = (win_start + e_window).min(x_total);
+                let slice_start = win_start.min(x_total - e_window);
+                let tier_u = full_up.slice_leading(slice_start as u64, (slice_start + e_window) as u64).unwrap();
+                let tier_d = full_down.slice_leading(slice_start as u64, (slice_start + e_window) as u64).unwrap();
+                let map_t = window_map(w, slice_start, win_start, win_end);
+
+                let mut bindings = plan.bindings();
+                bindings.set(&charges, &first_p, &first).unwrap();
+                bindings.set(&charges, &rows_p, &grouped_rows).unwrap();
+                bindings.set(&charges, &routes_p, &routes).unwrap();
+                bindings.set(&charges, &norm_p, &normalized).unwrap();
+                bindings.set(&charges, &counts_p, &counts).unwrap();
+                bindings.set(&charges, &inverse_p, &inverse).unwrap();
+                bindings.set(&charges, &eu_p, &tier_u).unwrap();
+                bindings.set(&charges, &ed_p, &tier_d).unwrap();
+                bindings.set(&charges, &ru_p, &rec_u).unwrap();
+                bindings.set(&charges, &rd_p, &rec_d).unwrap();
+                bindings.set(&charges, &map_p, &map_t).unwrap();
+                bindings.set(&charges, &step_p, &step_t).unwrap();
+                bindings.set(&charges, &scale_p, &no_scale).unwrap();
+                bindings.set(&charges, &cd_p, &cd).unwrap();
+                bindings.set(&charges, &rht_p, &rht_off).unwrap();
+                bindings.set(&charges, &out_p, &out_tensor).unwrap();
+
+                let (_, completion) = slot
+                    .attach(bindings, plan.new_outputs(&charges).unwrap())
+                    .unwrap()
+                    .submit()
+                    .unwrap();
+                completion.wait().unwrap();
+            }
+            let windowed_bits = extract(&read_bf16(&out_tensor));
+            assert_eq!(
+                windowed_bits, resident_bits,
+                "windowed routed_experts_up {:?} with E={e_window} < X={x_total} must match unwindowed bit for bit",
+                form.params
+            );
+        }
+    }
+}
+
 #[test]
 fn native_routed_experts_match_reference_with_nvfp4_experts() {
     for device in seismic_native_tests::every_device() {
