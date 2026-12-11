@@ -2,6 +2,7 @@ import { DateTime, Effect, Either, HashMap, Option } from "effect"
 import type { ProjectionReader, ProjectionReadError, Transaction } from "@magnitudedev/event-engine"
 import {
   ChatBusy,
+  type ChatImageUpload,
   type ChatMessagePayload,
   ChatNotFound,
   type ChatRetryPayload,
@@ -88,11 +89,19 @@ const startUse = (states: States, input: ChatMessagePayload): Use =>
     ? "replayed"
     : "in_use"
 
+/**
+ * The images a payload carries. A payload that went through its schema holds an `Option`; one built
+ * in memory without the field holds nothing, which is the same as naming none.
+ */
+const uploadsOf = (uploads: ChatMessagePayload["uploads"] | undefined): Option.Option<readonly ChatImageUpload[]> =>
+  uploads === undefined ? Option.none() : Option.isOption(uploads) ? uploads : Option.some(uploads)
+
 const messageSent = (input: ChatMessagePayload, time: DateTime.Utc): MessageSent => ({
   _tag: "message_sent",
   time,
   messageId: input.messageId,
   text: input.text,
+  images: Option.filter(uploadsOf(input.uploads), (uploads) => uploads.length > 0),
 })
 
 const responseStarted = (
