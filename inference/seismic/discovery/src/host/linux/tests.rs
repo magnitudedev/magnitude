@@ -1,5 +1,5 @@
 use super::super::{ColdPages, Limit, PressureLevel, ProcessLimitKind};
-use super::limits::{diagnostics, limits, memlock, own_cgroup};
+use super::limits::{diagnostics, limits, own_cgroup};
 use super::memory::{host_total, sample};
 use super::*;
 use seismic_topology::ReportedBy;
@@ -512,48 +512,6 @@ fn rlimit_as_is_a_limit_against_vmsize() {
     );
     machine.address_space_limit = None;
     assert!(limits(&*machine).is_empty());
-}
-
-/// Issue #418: `RLIMIT_MEMLOCK` reports finite page-locked limits with
-/// `VmLck + VmPin` accounting, respects `CAP_IPC_LOCK` (`CapEff` bit 14)
-/// bypass, returns `None` when unlimited, and emits a host diagnostic when
-/// finite below `MemTotal`.
-#[test]
-fn rlimit_memlock_probes_limit_usage_cap_ipc_lock_and_diagnostic() {
-    let mut machine = Machine::new("rlimit-memlock");
-    machine.file("/proc/meminfo", MEMINFO);
-
-    // Unlimited (`None`): no memlock bound and no diagnostic.
-    assert_eq!(memlock(&*machine), None);
-    assert!(diagnostics(&*machine).is_empty());
-
-    // Finite soft limit without `CAP_IPC_LOCK` (e.g. Docker default `CapEff`
-    // `00000000a80405fb` has bit 14 clear): accounts `VmLck + VmPin`.
-    machine.memlock_limit = Some(4 * GB);
-    machine.file(
-        "/proc/self/status",
-        "VmLck:\t 524288 kB\nVmPin:\t 262144 kB\nCapEff:\t00000000a80405fb\n",
-    );
-    let m = memlock(&*machine).expect("finite RLIMIT_MEMLOCK without CAP_IPC_LOCK");
-    assert_eq!(m.limit_bytes, 4 * GB);
-    assert_eq!(m.used_bytes, (512 + 256) * (1 << 20));
-    assert_eq!(m.headroom(), 4 * GB - (768 << 20));
-    assert_eq!(m.room(GB), (3 * GB, 0));
-    assert_eq!(m.room(5 * GB), (0, GB));
-    let diags = diagnostics(&*machine);
-    assert!(
-        diags.iter().any(|d| d.message.starts_with("RLIMIT_MEMLOCK active:")),
-        "expected RLIMIT_MEMLOCK diagnostic, got {diags:?}"
-    );
-
-    // With `CAP_IPC_LOCK` (`1 << 14 = 0x4000`) set in `CapEff`: kernel bypasses
-    // `RLIMIT_MEMLOCK`, so `memlock()` returns `None` and no diagnostic fires.
-    machine.file(
-        "/proc/self/status",
-        "VmLck:\t 524288 kB\nCapEff:\t00000000a80445fb\n",
-    );
-    assert_eq!(memlock(&*machine), None, "CAP_IPC_LOCK bypasses RLIMIT_MEMLOCK");
-    assert!(diagnostics(&*machine).is_empty());
 }
 
 /// `cpuset.mems` allowing a strict subset of the nodes with memory limits

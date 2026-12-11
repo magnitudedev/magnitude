@@ -469,12 +469,12 @@ pub fn device_block_packing(backend: BackendName) -> Option<DeviceBlockPacking> 
 }
 mod slab;
 pub use seismic_discovery::{
-    device_node, discover_processors, host_sample, memlock_limit, pin, place_process,
-    reset_host_sample_history, volume_available, volume_identity, ColdPages, Core, Counted,
-    DiscoveryError, FormFactor, HardwareIdentity, Harm, HostNode, HostSample, Inventory, Lag,
-    MemlockLimit, MemoryNode, ObservationError, OwnReclaimed, PciLocation, PressureEvents,
-    PressureLevel, PressureWaker, ProcessPlacement, Processors, RuntimeStatus, Sample, Status,
-    Supply, SystemIdentity, Wake, WiredFigures, WiredLimit,
+    device_node, discover_processors, host_sample, pin, place_process, reset_host_sample_history,
+    volume_available, volume_identity, ColdPages, Core, Counted, DiscoveryError, FormFactor,
+    HardwareIdentity, Harm, HostNode, HostSample, Inventory, Lag, MemoryNode, ObservationError,
+    OwnReclaimed, PciLocation, PressureEvents, PressureLevel, PressureWaker, ProcessPlacement,
+    Processors, RuntimeStatus, Sample, Status, Supply, SystemIdentity, Wake, WiredFigures,
+    WiredLimit,
 };
 pub use seismic_lang::forms::MetalPacking;
 /// The threads this process may run at once (`seismic-threads`): its share

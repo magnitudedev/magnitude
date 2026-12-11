@@ -2131,4 +2131,114 @@ mod elastic_bank_budget_tests {
         assert_eq!(host_store_fit.capacity_bytes, 16 * GIB);
         assert_eq!(host_store_fit.headroom_bytes, 10 * GIB);
     }
+
+    /// Issue #511: Linux discrete Vulkan (e.g. RADV RX 7900 XTX with 24 GiB VRAM,
+    /// 62 GiB RAM, and a ~31 GiB GTT host-visible heap) exposes its full GTT
+    /// aperture minus `vulkan_non_device_local_submit_reserve` across `stable`,
+    /// `live_status`, and `live_ledger` (never clamped to POSIX `RLIMIT_MEMLOCK`
+    /// 8 MiB).
+    #[test]
+    fn linux_discrete_vulkan_gtt_host_aperture_preserves_full_gtt_room() {
+        use crate::memory::headroom::DiscreteCacheReservePolicy;
+        use crate::memory::ledger::{DeviceGrant, DeviceLedgers, Ledgers, LoadShape, Sample};
+        use std::sync::Arc;
+
+        const GIB: u64 = 1 << 30;
+        let vram = 24 * GIB;
+        let ram = 62 * GIB;
+        let gtt = 31 * GIB;
+        let now = std::time::Instant::now();
+        let make_host = |total: u64, free: u64| seismic::HostSample {
+            at: now,
+            page_bytes: 4096,
+            total,
+            supply: seismic::Supply {
+                free_beyond_target: free as i64,
+                clean_cache: 0,
+                cold_reclaimable: 0,
+            },
+            reclaim_band: 0,
+            counted: seismic::Counted { at: now, lag: std::time::Duration::ZERO },
+            cold: seismic::ColdPages::default(),
+            evicted_anon: 0,
+            own_reclaimed: None,
+            wired: None,
+            harm: None,
+            pressure: None,
+            lag: seismic::Lag {
+                release: std::time::Duration::ZERO,
+                growth: std::time::Duration::ZERO,
+            },
+        };
+
+        let mut reports = seismic::fixtures::linux_host(ram);
+        reports.vulkan.push(seismic::fixtures::vulkan(
+            seismic::fixtures::rtx3090_uuid(),
+            "AMD Radeon RX 7900 XTX (RADV NAVI31)",
+            "Mesa 25.0 RADV",
+            false,
+            &[(vram, true), (gtt, false)],
+            seismic::fixtures::RTX4070_LAYOUT,
+            seismic::fixtures::NVIDIA_VULKAN_MAX_ALLOCATION,
+            None,
+        ));
+        let topo = seismic::fixtures::topology(&reports);
+        let vk = topo
+            .executors()
+            .iter()
+            .find(|e| e.backend() == BackendName::Vulkan)
+            .expect("discrete Linux Vulkan executor");
+        assert!(!vk.is_wddm());
+        let expected_usable = seismic::discrete_host_aperture_usable(
+            false,
+            gtt,
+            vram,
+            Some(vk.limits().allocations().least),
+        );
+        // Reserve is only ~96 MiB (4 * 24 MiB staging/upload/cmd headroom), so usable > 30.8 GiB.
+        assert!(expected_usable > 30 * GIB, "expected >30 GiB GTT usable, got {expected_usable}");
+
+        let dev_path = vk.paths(Contract::DeviceOnly)[0];
+        let shared_path = vk.paths(Contract::Shared)[0];
+        let status = seismic::Status {
+            sample: seismic::Sample {
+                taken: std::time::SystemTime::now(),
+                host: make_host(ram, 48 * GIB),
+                volumes: Vec::new(),
+                executors: vec![vk.id()],
+                grants: vec![
+                    (dev_path, Ok(seismic::Reported::new(23 * GIB, seismic::ReportedBy::VulkanHeapBudget))),
+                    (shared_path, Ok(seismic::Reported::new(gtt, seismic::ReportedBy::VulkanHeapBudget))),
+                ],
+            },
+            runtime: seismic::RuntimeStatus::default(),
+        };
+
+        let stable = MemoryBudget::stable(&topo, vk, &status).unwrap();
+        assert_eq!(stable.host.unwrap().capacity, expected_usable);
+        assert_eq!(stable.host.unwrap().available, expected_usable);
+
+        let live_status = MemoryBudget::live_status(&topo, vk, &status).unwrap();
+        assert_eq!(live_status.host.unwrap().available, expected_usable);
+
+        let scope = Ledgers::new();
+        let sample = Sample::scripted(scope.changes(), make_host(ram, 48 * GIB));
+        let (ledgers, reading) = DeviceLedgers::discrete_in(
+            &scope,
+            Arc::new(LoadShape { stores: Vec::new() }),
+        )
+        .read_granted(
+            &sample,
+            DeviceGrant::Own {
+                capacity: vram,
+                free: 23 * GIB,
+                cache_reserve: 0,
+                reserve_policy: DiscreteCacheReservePolicy::TtmSpill,
+            },
+        );
+        let reading = reading.with_host_aperture_room(expected_usable);
+        let live_ledger = MemoryBudget::live_ledger(&topo, vk, &reading, &ledgers, 0);
+        assert_eq!(live_ledger.host.unwrap().capacity, expected_usable);
+        assert_eq!(live_ledger.host.unwrap().available, expected_usable);
+    }
 }
