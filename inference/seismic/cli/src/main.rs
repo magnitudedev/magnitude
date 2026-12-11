@@ -5,6 +5,8 @@
 //! public `seismic` API; exposing plan-space, solver, frozen-plan, or native
 //! schedule internals here would recreate the public escape hatch W9 removes.
 
+mod inspect;
+
 use seismic_lang::checked::{CheckedModule, SourceSet};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -12,9 +14,13 @@ use std::process::ExitCode;
 const USAGE: &str = "usage:
   seismic check [--no-std] <file|dir>...
   seismic entries [--no-std] <file|dir>...
+  seismic inspect [--no-std] <file|dir>... --entry <name> [--profile <path.json> | --backend <cuda|metal|vulkan|cpu>] [--dims K=V,...] [--elems K=V,...] [--batch-m <N>] [--exact] [--admit-i8] [--json]
+  seismic inspect dump-profile [--backend <cuda|metal|vulkan|cpu>] [-o <path.json>]
+  seismic inspect diff <before.json> <after.json>
 
 `check` parses and semantically checks one closed module.
-`entries` prints the generated-binding surface of that checked module.";
+`entries` prints the generated-binding surface of that checked module.
+`inspect` runs the production 4-layer compiler and prints a local X-ray report or JSON diff.";
 
 fn main() -> ExitCode {
     seismic_threads::main("seismic", start)
@@ -29,6 +35,16 @@ fn start() -> ExitCode {
     if matches!(command.as_str(), "help" | "--help" | "-h") {
         println!("{USAGE}");
         return ExitCode::SUCCESS;
+    }
+
+    if command == "inspect" {
+        return match inspect::run(arguments.collect()) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("{error}");
+                ExitCode::from(1)
+            }
+        };
     }
 
     let mut include_std = true;

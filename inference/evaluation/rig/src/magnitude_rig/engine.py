@@ -277,11 +277,31 @@ def tree_key(source: sources.Source) -> str:
     return hashlib.sha256(json.dumps([source.key, identity.commit, identity.dirty_digest]).encode()).hexdigest()[:16]
 
 
-def build_key(work: Work, side: Side) -> str:
-    """What `side`'s build is, as the hosts measure builds' sizes: its steps' commands, which
-    name their targets and profiles (tokens unfilled, so the key is every host's)."""
-    steps = [list(step.argv) for step in build_steps(work, side)]
-    return hashlib.sha256(json.dumps(steps).encode()).hexdigest()[:16]
+def _compiler_env(env: dict[str, str] | None) -> list[list[str]]:
+    """Compiler-affecting environment entries from a host's `remote.env`, canonicalized."""
+    if not env:
+        return []
+    return sorted(
+        [name, value]
+        for name, value in env.items()
+        if name == "RUSTFLAGS" or name.startswith(("CARGO_", "SEISMIC_"))
+    )
+
+
+def build_key(work: Work, side: Side, remote_env: dict[str, str] | None = None) -> str:
+    """What `side`'s build is, as the hosts measure builds' sizes and reuse build outputs: its
+    steps' commands and canonicalized `step.env` (tokens unfilled), plus any compiler-affecting
+    `remote.env` (`RUSTFLAGS`, `CARGO_*`, `SEISMIC_*`), so a build-env change never silently
+    reuses a stale binary."""
+    steps = [
+        {
+            "argv": list(step.argv),
+            "env": sorted([name, value] for name, value in step.env),
+        }
+        for step in build_steps(work, side)
+    ]
+    payload = {"steps": steps, "remote_env": _compiler_env(remote_env)}
+    return hashlib.sha256(json.dumps(payload, separators=(",", ":")).encode()).hexdigest()[:16]
 
 
 @dataclass(frozen=True)
@@ -316,13 +336,14 @@ def platform(remote: Remote) -> tuple[str, str]:
     return remote.system, remote.machine
 
 
-def fallbacks(statuses: list[tuple[Work, dict]]) -> dict[str, int]:
+def fallbacks(statuses: list[tuple[Work, dict]] | list[tuple[Work, dict, dict[str, str] | None]]) -> dict[str, int]:
     """Each build's bytes for a host that has measured none, from hosts of its platform
     (`platform`): the largest size of that build any of them measured, else the largest of any
     build, else nothing measured, 0."""
-    keys = {build_key(work, side) for work, _ in statuses for side in work.sides}
-    anything = max((status["largest"] for _, status in statuses), default=0)
-    measured = lambda key: [status["measured"][key]["size"] for _, status in statuses
+    entries = [(entry[0], entry[1], entry[2] if len(entry) == 3 else None) for entry in statuses]
+    keys = {build_key(work, side, remote_env) for work, _, remote_env in entries for side in work.sides}
+    anything = max((status["largest"] for _, status, _ in entries), default=0)
+    measured = lambda key: [status["measured"][key]["size"] for _, status, _ in entries
                             if "size" in status["measured"].get(key, {})]
     return {key: max(measured(key), default=anything) for key in keys}
 
@@ -331,7 +352,7 @@ def platform_fallbacks(probed: list[tuple[Remote, dict, Work]]) -> dict[tuple[st
     """`fallbacks` for each platform among the probed hosts (each its remote, status and work),
     from its own hosts alone: another platform builds other targets, so its sizes say nothing."""
     platforms = {platform(remote) for remote, _, _ in probed}
-    return {found: fallbacks([(work, status) for remote, status, work in probed if platform(remote) == found])
+    return {found: fallbacks([(work, status, getattr(remote, "env", None)) for remote, status, work in probed if platform(remote) == found])
             for found in platforms}
 
 
@@ -396,7 +417,8 @@ def _candidates(request: Request, names: tuple, run_id: str) -> tuple[list[Candi
         except Refused as refused:
             return None, f"{config.alias}: {refused}", False
         try:
-            sides = [(side.source.key, tree_key(side.source), build_key(work, side)) for side in work.sides]
+            remote_env = getattr(remote, "env", None)
+            sides = [(side.source.key, tree_key(side.source), build_key(work, side, remote_env)) for side in work.sides]
             status = host_status(remote, sides, run_id)
         except HostError as error:
             _connected.pop(config, None)
@@ -422,10 +444,11 @@ def _candidates(request: Request, names: tuple, run_id: str) -> tuple[list[Candi
 
     def candidate(remote: Remote, status: dict, work: Work) -> Candidate:
         own = known[platform(remote)]
-        need = sum(own[build_key(work, side)] if measured is None else measured
+        remote_env = getattr(remote, "env", None)
+        need = sum(own[build_key(work, side, remote_env)] if measured is None else measured
                    for side, measured in zip(work.sides, status["needs"], strict=True))
         others = [found for found, _ in alike(remote) if found is not status]
-        builds = tuple(build_seconds(status, index, build_key(work, side), side.source.identity.commit, others)
+        builds = tuple(build_seconds(status, index, build_key(work, side, remote_env), side.source.identity.commit, others)
                        for index, side in enumerate(work.sides))
         return Candidate(remote, status, work, own, room_wait(status["room"], need), builds)
 
@@ -779,7 +802,7 @@ def _prepare(plan: Plan, side: Side) -> None:
     until the side's build ends (its jobs end, for a side that keeps it), the install hold only
     for the install."""
     remote = plan.remote
-    build = build_key(plan.work, side)
+    build = build_key(plan.work, side, getattr(remote, "env", None))
     plan.add("checkout", side=side.label, source=side.source.key, tree=tree_key(side.source), build=build,
              output=f"{tree_key(side.source)}-{build}", fallback=plan.fallbacks[build],
              commit=side.source.identity.commit, seconds=plan.builds[plan.work.sides.index(side)])

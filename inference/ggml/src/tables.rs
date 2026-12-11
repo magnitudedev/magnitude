@@ -3421,6 +3421,10 @@ impl GridPoints {
         }
     }
 
+    pub const fn is_empty(self) -> bool {
+        self.len() == 0
+    }
+
     /// Point `index`, its lanes in bytes 0.. of the value.
     pub const fn point(self, index: usize) -> u64 {
         match self {

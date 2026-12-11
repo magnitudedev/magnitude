@@ -4,6 +4,7 @@
 
 use serde::{Deserialize, Serialize};
 
+pub mod reference;
 pub mod tables;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]

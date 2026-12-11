@@ -63,6 +63,7 @@ cache, each compared with the first.
 import argparse
 import dataclasses
 import json
+import math
 from pathlib import Path
 
 from .. import templates
@@ -71,6 +72,9 @@ from . import Answer, Instrument, JobResult, Pairing, Plan, environment, harness
 from .assess import priced
 
 REFERENCES = "{venv}/bin/magnitude-references"
+# Plain `mrig kl` without `--yardstick-perturbed` or `--report-only` fails on catastrophic
+# divergence (mean KL >= CATASTROPHIC_MEAN_KL, non-finite KL, zero positions, or top1_agreement == 0).
+CATASTROPHIC_MEAN_KL = 1.0
 BUILDS = (
     harness.BUILD,
     environment("references", "--package", "magnitude-references"),
@@ -96,9 +100,11 @@ REPEATS = (
     "vocabulary = json.load(open(run + '/logits.json'))['vocabulary']\n"
     "rows = lambda path: numpy.memmap(path, dtype='f4', mode='r').reshape(-1, vocabulary)\n"
     "a = rows(run + '/logits.f32')\n"
+    "assert len(a) > 0, 'repeats: empty logits'\n"
     "for index in range(1, passes):\n"
     "    path = f'{run}/logits-{index}.f32'\n"
     "    b = rows(path)\n"
+    "    assert a.shape == b.shape, f'repeats: pass {index} shape mismatch: {a.shape} vs {b.shape}'\n"
     "    differs = numpy.flatnonzero(numpy.any(a != b, axis=1))\n"
     "    moved = numpy.flatnonzero(numpy.argmax(a, axis=1) != numpy.argmax(b, axis=1))\n"
     "    margins = [float(numpy.diff(numpy.sort(a[row])[-2:])[0]) for row in moved]\n"
@@ -123,6 +129,7 @@ COMPARE = (
     "header = json.load(open(os.path.join(base, 'logits.json')))\n"
     "rows = lambda run: numpy.memmap(os.path.join(run, 'logits.f32'), dtype='<f4', mode='r').reshape(-1, header['vocabulary'])\n"
     "a, b = rows(base), rows(candidate)\n"
+    "assert len(a) == len(b) > 0, f'compare: row count mismatch or empty logits: base={len(a)}, candidate={len(b)}'\n"
     "differing, unfinished, largest, kl, agree = [], {'base': [], 'candidate': []}, 0.0, [], 0\n"
     "logsoftmax = lambda x: x - (numpy.log(numpy.exp(x - x.max(axis=1, keepdims=True)).sum(axis=1, keepdims=True)) + x.max(axis=1, keepdims=True))\n"
     "for start in range(0, len(a), 64):\n"
@@ -182,6 +189,9 @@ def configure(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--repeat", type=int, metavar="PASSES",
                         help="under one --weight-cap: whether PASSES passes on one load, one row a step, give the "
                              "same logits, the file left in the page cache: where they part, and the margin there")
+    parser.add_argument("--report-only", action="store_true",
+                        help="report KL against the reference without failing on catastrophic divergence "
+                             "(plain kl without --yardstick-perturbed otherwise fails on top-1 agreement == 0 or huge KL)")
 
 
 def _selecting(arguments) -> tuple[str, ...]:
@@ -489,7 +499,10 @@ def answer(arguments, results: dict[str, JobResult]) -> Answer:
                                             *((f"draw {seed}", draw) for seed, draw in
                                               zip(arguments.yardstick_perturbed or (), obtained["draws"]))))), True)
     if arguments.repeat:
-        return Answer(tuple(results["repeats"].output()), True)
+        lines = tuple(results["repeats"].output())
+        records = [json.loads(line) for line in lines if line.strip()]
+        ok = bool(records) and all(record.get("differing", 1) == 0 for record in records)
+        return Answer(lines, ok)
     if arguments.weight_cap:
         return _streamed(arguments, results)
     if arguments.selection is not None:
@@ -502,6 +515,25 @@ def answer(arguments, results: dict[str, JobResult]) -> Answer:
         _line("vs reference", summary["build"]),
     ]
     if arguments.yardstick_perturbed is None:
+        if getattr(arguments, "report_only", False):
+            return Answer(tuple(lines), True)
+        build = summary["build"]
+        reasons = []
+        positions = build.get("positions", 0)
+        mean_kl = build.get("mean_kl")
+        top1 = build.get("top1_agreement")
+        if positions <= 0:
+            reasons.append(f"positions={positions}")
+        if mean_kl is None or not math.isfinite(mean_kl) or mean_kl >= CATASTROPHIC_MEAN_KL:
+            reasons.append(f"mean_kl={mean_kl}")
+        if top1 is None or not math.isfinite(top1) or top1 <= 0.0:
+            reasons.append(f"top1_agreement={top1}")
+        if reasons:
+            lines.append(
+                f"catastrophic divergence ({', '.join(reasons)}): pass --report-only to ignore, "
+                "or --yardstick-perturbed to judge against the storage-resolution bar"
+            )
+            return Answer(tuple(lines), False)
         return Answer(tuple(lines), True)
     resolution = summary["resolution"]
     return Answer((*lines, *_resolution(resolution, arguments.yardstick_perturbed)), resolution["within"])
