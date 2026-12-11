@@ -10,6 +10,7 @@ import {
 import { Cause, DateTime, Effect, Option, Schema } from "effect"
 import {
   chatMessages,
+  type ChatImage,
   generateSessionId,
   type InferenceModel,
   liveResponse,
@@ -37,8 +38,10 @@ import {
 } from "@magnitudedev/client-common"
 import {
   ArrowUpIcon,
+  PaperclipIcon,
   PlusIcon,
   SquareIcon,
+  XIcon,
   CircleNotchIcon,
 } from "@phosphor-icons/react"
 import { Button } from "./ui/button"
@@ -55,6 +58,7 @@ import { chatModelsPending, useChatModels } from "./chat/served-models"
 import { ChatSkeleton, ChatTranscriptSkeleton, ModelPickerSkeleton } from "./chat/skeletons"
 import { submitBlocked } from "./chat/submit-blocked"
 import { MESSAGE_CHARS, PASTE_TOO_LONG, noticeAfterEdit, pasteTooLong } from "./chat/paste"
+import { imageFilesFrom, uploadImages } from "./chat/image-uploads"
 import { useNavigate } from "../session"
 import type { ServiceObservation } from "../service-view"
 
@@ -161,6 +165,7 @@ function ChatView({
   const pending = startState.waiting || sendState.waiting || retryState.waiting
   const active = Option.getOrUndefined(runningResponse(messages))
   const input = useRef<HTMLTextAreaElement>(null)
+  const imagePicker = useRef<HTMLInputElement>(null)
   const scroller = useRef<HTMLDivElement>(null)
   /** A new chat with this model, its draft `text`: empty, or the message a chat that outgrew its context couldn't answer. */
   const startNewChat = (text = "") => {
@@ -169,6 +174,7 @@ function ChatView({
     // The new chat keeps this model and starts from its settings.
     setNewDraft({
       text,
+      uploads: [],
       settings: { model: effectiveSettings.model },
       submitted: null,
     })
@@ -204,6 +210,8 @@ function ChatView({
   // The one rule for what may be submitted, which the send button and Enter share: a chosen,
   // served model, valid settings, nothing running or being sent, a chat that still exists, and for
   // a new message, its text.
+  /** The images the next message carries, scaled by the composer. */
+  const uploads = draft.uploads
   const submittable = (replaces?: MessageId) =>
     Option.filter(
       request,
@@ -213,9 +221,24 @@ function ChatView({
         settingsValid &&
         model !== undefined &&
         !(id && !chat) &&
-        (replaces !== undefined || composerText.trim() !== "")
+        (replaces !== undefined || composerText.trim() !== "" || uploads.length > 0)
     )
   const canSend = Option.isSome(submittable())
+  /** Whether the chosen model reads images: a text-only model is sent no attach affordance it would refuse. */
+  const imageCapable = model !== undefined && (model.architecture?.input_modalities?.includes("image") ?? false)
+  const addUploads = async (files: readonly File[]) => {
+    const latest = registry.get(draftAtom)
+    try {
+      setDraft({ ...latest, uploads: await uploadImages(latest.uploads, files), submitted: null })
+      setNotice(null)
+    } catch (error) {
+      setNotice(error instanceof Error ? error.message : "That image could not be added.")
+    }
+  }
+  const removeUpload = (index: number) => {
+    const latest = registry.get(draftAtom)
+    setDraft({ ...latest, uploads: latest.uploads.filter((_, at) => at !== index), submitted: null })
+  }
   const submit = async (replaces?: MessageId) => {
     const ready = submittable(replaces)
     if (Option.isNone(ready)) {
@@ -235,7 +258,7 @@ function ChatView({
       let submitted: { readonly chatId: SessionId; readonly responseId: MessageId; readonly text: string }
       if (!id) {
         const payload = Effect.runSync(
-          chatSend(Effect.runSync(generateSessionId), text, ready.value)
+          chatSend(Effect.runSync(generateSessionId), text, ready.value, uploads)
         )
         await start(payload)
         submitted = payload
@@ -244,7 +267,7 @@ function ChatView({
         await retry(payload)
         submitted = { chatId: id, responseId: payload.responseId, text }
       } else {
-        const payload = Effect.runSync(chatSend(id, text, ready.value))
+        const payload = Effect.runSync(chatSend(id, text, ready.value, uploads))
         await send(payload)
         submitted = { chatId: id, responseId: payload.responseId, text }
       }
@@ -258,7 +281,7 @@ function ChatView({
       setDraft(next)
       if (!id) {
         registry.set(chatDraft(submitted.chatId), next)
-        setNewDraft({ ...latest, text: "", submitted: null })
+        setNewDraft({ ...latest, text: "", uploads: [], submitted: null })
         if (registry.get(selectedChat) === id) select(submitted.chatId)
       }
       input.current?.focus()
@@ -333,8 +356,22 @@ function ChatView({
                 {messages.map((message, index) =>
                   message._tag === "user" ? (
                     <div key={message.id} className="chat-hover-group ml-auto flex w-fit max-w-[88%] flex-col items-end gap-2">
-                      <div className="max-w-full whitespace-pre-wrap break-words rounded-2xl bg-slate-150 px-4 py-3 text-sm leading-6 dark:bg-slate-800">
-                        {message.text}
+                      <div className="flex max-w-full flex-col gap-2 rounded-2xl bg-slate-150 px-4 py-3 text-sm leading-6 dark:bg-slate-800">
+                        {imagesOf(message).length > 0 && (
+                          <div className="flex flex-wrap gap-2">
+                            {imagesOf(message).map((image, at) => (
+                              <img
+                                key={at}
+                                src={`data:${image.mediaType};base64,${image.data}`}
+                                alt={message.text.length > 0 ? message.text.slice(0, 120) : `Attached image ${at + 1}`}
+                                className="max-h-64 max-w-full rounded-lg object-contain"
+                              />
+                            ))}
+                          </div>
+                        )}
+                        {message.text.length > 0 && (
+                          <div className="whitespace-pre-wrap break-words">{message.text}</div>
+                        )}
                       </div>
                       <span className="chat-message-actions -mt-1">
                         {message.text.length > 0 && <CopyText text={message.text} label="Copy message" notify={setNotice} />}
@@ -388,8 +425,39 @@ function ChatView({
                 e.preventDefault()
                 void submit()
               }}
+              onDragOver={(e) => {
+                // A dragged file is a message's image; anything else keeps the browser's own behaviour.
+                if (e.dataTransfer.types.includes("Files")) e.preventDefault()
+              }}
+              onDrop={(e) => {
+                const files = Array.from(e.dataTransfer.files)
+                if (imageFilesFrom(files).length === 0) return
+                e.preventDefault()
+                void addUploads(files)
+              }}
               className="chat-composer rounded-xl border border-slate-300 bg-white p-3 transition-colors dark:border-slate-700 dark:bg-slate-850"
             >
+              {uploads.length > 0 && (
+                <div className="mb-2 flex flex-wrap gap-2">
+                  {uploads.map((upload, at) => (
+                    <div key={at} className="relative">
+                      <img
+                        src={`data:${upload.mediaType};base64,${upload.data}`}
+                        alt={`Attached image ${at + 1}`}
+                        className="size-16 rounded-lg border border-slate-200 object-cover dark:border-slate-700"
+                      />
+                      <button
+                        type="button"
+                        aria-label={`Remove image ${at + 1}`}
+                        onClick={() => removeUpload(at)}
+                        className="absolute -right-1.5 -top-1.5 rounded-full bg-slate-700 p-0.5 text-white hover:bg-slate-900 dark:bg-slate-600"
+                      >
+                        <XIcon size={10} weight="bold" />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
               <textarea
                 ref={input}
                 // A chat's view mounts whenever a chat is opened or started, so its composer starts focused.
@@ -404,6 +472,13 @@ function ChatView({
                   setNotice(noticeAfterEdit)
                 }}
                 onPaste={(e) => {
+                  // An image on the clipboard joins the message; text pastes into the field as it always has.
+                  const files = Array.from(e.clipboardData.files)
+                  if (imageFilesFrom(files).length > 0) {
+                    e.preventDefault()
+                    void addUploads(files)
+                    return
+                  }
                   // Pasting past the limit would keep only what fits, so the sent message would lose its end unnoticed.
                   const field = e.currentTarget
                   if (pasteTooLong(field.value, field.selectionStart, field.selectionEnd, e.clipboardData.getData("text/plain"))) {
@@ -427,6 +502,34 @@ function ChatView({
                 className="block max-h-48 min-h-14 w-full resize-none bg-transparent px-1 py-1 text-sm leading-6 outline-none dark:placeholder:text-slate-500"
               />
               <div className="mt-3 flex items-end justify-end gap-2">
+                {imageCapable && (
+                  <>
+                    <input
+                      ref={imagePicker}
+                      type="file"
+                      accept="image/png,image/jpeg,image/webp,image/gif"
+                      multiple
+                      aria-label="Attach images"
+                      className="hidden"
+                      onChange={(e) => {
+                        const files = Array.from(e.currentTarget.files ?? [])
+                        e.currentTarget.value = ""
+                        if (files.length > 0) void addUploads(files)
+                      }}
+                    />
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="icon"
+                      aria-label="Attach images"
+                      title="Attach images"
+                      disabled={pending}
+                      onClick={() => imagePicker.current?.click()}
+                    >
+                      <PaperclipIcon />
+                    </Button>
+                  </>
+                )}
                 {loadingConversation ? (
                   <ModelPickerSkeleton />
                 ) : (
@@ -474,6 +577,10 @@ function ChatView({
     </section>
   )
 }
+/** The images a message carried, in the order it showed them. */
+const imagesOf = (message: { readonly images: Option.Option<readonly ChatImage[]> }): readonly ChatImage[] =>
+  Option.getOrElse(message.images, (): readonly ChatImage[] => [])
+
 const unwatched = Atom.make({
   result: Result.initial<WatchedChat>(),
   fetchStatus: "idle" as const,
