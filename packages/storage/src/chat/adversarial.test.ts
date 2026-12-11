@@ -64,7 +64,7 @@ const raw = <A>(f: (db: Database) => A): A => {
 const at = (ms: number) => DateTime.unsafeMake(1_761_350_400_000 + ms)
 const newSession = () => Effect.runSync(generateSessionId)
 const newMessage = () => Effect.runSync(generateMessageId)
-const sent = (text: string, ms = 0): MessageSent => ({ _tag: "message_sent", time: at(ms), messageId: newMessage(), text })
+const sent = (text: string, ms = 0): MessageSent => ({ _tag: "message_sent", time: at(ms), messageId: newMessage(), text, images: Option.none() })
 const settings = {
   systemPrompt: "",
   temperature: Option.none(),
