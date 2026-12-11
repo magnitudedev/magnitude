@@ -166,3 +166,33 @@ export function filenameWithImageExtension(filename: string, mediaType: ImageMed
   if (dot <= 0) return `${filename}${ext}`
   return `${filename.slice(0, dot)}${ext}`
 }
+
+// An image a chat message carries. The composer scales and re-encodes one before sending it, so a
+// message's log stays small enough to replay: the bounds are command policy, and the stored shape
+// (`ChatImage`) constrains structure only.
+export const MAX_MESSAGE_IMAGE_BASE64_LENGTH = 2_000_000
+export const MAX_MESSAGE_IMAGES = 4
+
+const ChatImageFields = {
+  mediaType: ImageMediaType,
+  width: Schema.Number.pipe(Schema.int(), Schema.positive()),
+  height: Schema.Number.pipe(Schema.int(), Schema.positive()),
+  data: Schema.String,
+}
+
+/** An image as a message stores it: its type, the pixels it was scaled to, and its base64 bytes. */
+export const ChatImage = Schema.Struct(ChatImageFields)
+export type ChatImage = Schema.Schema.Type<typeof ChatImage>
+
+/** An image as a message is asked to carry it: the stored shape, bounded. */
+export const ChatImageUpload = Schema.Struct({
+  ...ChatImageFields,
+  data: Schema.String.pipe(Schema.maxLength(MAX_MESSAGE_IMAGE_BASE64_LENGTH)),
+})
+export type ChatImageUpload = Schema.Schema.Type<typeof ChatImageUpload>
+
+export const ChatImageUploads = Schema.Array(ChatImageUpload).pipe(Schema.maxItems(MAX_MESSAGE_IMAGES))
+export type ChatImageUploads = Schema.Schema.Type<typeof ChatImageUploads>
+
+/** The URL a message's image is sent to a model as: its bytes inline, so a request needs nothing else. */
+export const chatImageDataUrl = (image: ChatImage): string => `data:${image.mediaType};base64,${image.data}`
