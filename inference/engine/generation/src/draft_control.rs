@@ -3450,8 +3450,11 @@ impl DraftController {
         }
         let mut state = self.load.lock();
         if self.last_round_was_neural {
-            let round_s = self.last_round_draft_seconds + self.last_round_target_seconds;
-            if round_s > 0.0 && !tokens.is_empty() {
+            if self.last_round_draft_seconds > 0.0
+                && self.last_round_target_seconds > 0.0
+                && !tokens.is_empty()
+            {
+                let round_s = self.last_round_draft_seconds + self.last_round_target_seconds;
                 let round_tps = tokens.len() as f64 / round_s;
                 state.last_draft_rate_tps = if state.last_draft_rate_tps > 0.0 {
                     0.75 * state.last_draft_rate_tps + 0.25 * round_tps

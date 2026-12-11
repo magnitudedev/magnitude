@@ -1192,29 +1192,52 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
     /// close waiting for a gap, serves the group as it stands. Nothing is claimed
     /// while the measurement job's claim stands, nor while a step of the
     /// bank runs (it takes a group's places only between flights).
-    /// Maximum prompt row count (`> VERIFY_ROWS`) across forward operations in
-    /// `operations`, or `None` when no operation requires prefill.
-    fn max_prefill_rows(operations: &[Operation]) -> Option<u64> {
-        operations
+    /// Total target forward row count across `operations` when it exceeds
+    /// `VERIFY_ROWS` (the decode-only startup arena ceiling), or `None` when
+    /// every launched target graph fits in the decode floor arena.
+    ///
+    /// Target launches sum `op.row_count()` across all `Operation::Forward`
+    /// items in the batch, so concurrent multi-request batches (e.g. 4×
+    /// streaming requests totaling `> VERIFY_ROWS` rows even when each
+    /// individual request is `<= VERIFY_ROWS`) must size the elastic
+    /// `prefill_arena` to the summed batch rows rather than per-op `.max()`.
+    fn batch_prefill_rows(operations: &[Operation]) -> Option<u64> {
+        let total_rows = operations
             .iter()
             .filter_map(|op| match op {
-                Operation::Forward { .. } => {
-                    let rows = u64::try_from(op.row_count()).unwrap_or(u64::MAX);
-                    (rows > magnitude_kernels::constants::VERIFY_ROWS).then_some(rows)
-                }
+                Operation::Forward { .. } => Some(u64::try_from(op.row_count()).unwrap_or(u64::MAX)),
                 _ => None,
             })
-            .max()
+            .fold(0u64, u64::saturating_add);
+        (total_rows > magnitude_kernels::constants::VERIFY_ROWS).then_some(total_rows)
     }
 
     /// Whether `operations` requires a 1-place prompt prefill arena (`min_places == 1`).
-    fn operations_need_prefill_arena(&self, operations: &[Operation]) -> bool {
-        let Some(max_rows) = Self::max_prefill_rows(operations) else {
+    pub(super) fn operations_need_prefill_arena(&self, operations: &[Operation]) -> bool {
+        let Some(total_rows) = Self::batch_prefill_rows(operations) else {
             return false;
         };
         self.family
-            .group_demand_for(1, Some(max_rows))
+            .group_demand_for(1, Some(total_rows))
             .is_ok_and(|d| d.device > 0)
+    }
+
+    /// Whether the currently committed `group_class` already covers any
+    /// 1-place elastic prefill arena required by `operations`.
+    pub(super) fn committed_group_covers_prefill_arena(&self, operations: &[Operation]) -> bool {
+        let Some(total_rows) = Self::batch_prefill_rows(operations) else {
+            return true;
+        };
+        let needed = self.family.prefill_arena_bytes_for(1, Some(total_rows));
+        if needed > 0 {
+            self.group_class
+                .as_ref()
+                .is_some_and(|class| class.arena_bytes >= needed)
+        } else if self.operations_need_prefill_arena(operations) {
+            self.group_class.is_some()
+        } else {
+            true
+        }
     }
 
     /// Whether the currently held `IdleClass` (`CacheKind::GraphSlots`) is no
@@ -1222,14 +1245,14 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
     /// so evicting it during relief would only force an identical reallocation
     /// on retry.
     pub fn idle_class_required_by(&self, operations: &[Operation]) -> bool {
-        let max_rows = Self::max_prefill_rows(operations);
+        let total_rows = Self::batch_prefill_rows(operations);
         self.operations_need_prefill_arena(operations)
             && self
                 .idle_class
                 .held_places()
                 .is_some_and(|held| held.get() <= 1)
             && self.idle_class.held_arena_bytes()
-                <= self.family.prefill_arena_bytes_for(1, max_rows)
+                <= self.family.prefill_arena_bytes_for(1, total_rows)
     }
 
     /// Close any open prompt-group class (`group_class`) when no chain is
@@ -1309,10 +1332,29 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
     }
 
     pub(super) fn open_group(&mut self, bindings: &mut StateBindings, operations: &[Operation]) -> Result<(), DomainError> {
+        let batch_prefill_rows = Self::batch_prefill_rows(operations);
+        let needs_prefill_arena = self.operations_need_prefill_arena(operations);
+        let needed_1place_arena = batch_prefill_rows
+            .map_or(0, |rows| self.family.prefill_arena_bytes_for(1, Some(rows)));
         // A class whose close waited for a gap between flights serves this
-        // group as it stands.
-        if self.group_class.is_some() {
-            return Ok(());
+        // group as it stands ONLY when its held prefill arena already covers
+        // this batch's required workspace bytes; otherwise close and upgrade it.
+        if let Some(class) = &self.group_class {
+            if !needs_prefill_arena || class.arena_bytes >= needed_1place_arena {
+                return Ok(());
+            }
+            self.close_group()?;
+            if self.group_class.is_some() {
+                let need = self
+                    .family
+                    .group_demand_for(1, batch_prefill_rows)
+                    .map_or(needed_1place_arena, |d| d.device.max(needed_1place_arena));
+                return Err(DomainError::Capacity(CapacityError::new(
+                    ResourceKind::DeviceMemory,
+                    need,
+                    0,
+                )));
+            }
         }
         let bank_whole = self
             .family
@@ -1332,19 +1374,38 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         if bank_whole {
             capacity = 1;
         }
-        let needs_prefill_arena = self.operations_need_prefill_arena(operations);
         let (chunks, min_places) = match (operations, self.behind_within(operations, capacity)) {
             ([_], super::queue::Behind::Chain { chunks }) => (chunks.len() + 1, if needs_prefill_arena { 1 } else { 2 }),
             _ if needs_prefill_arena => (1, 1),
             _ => return Ok(()),
         };
+        let mandatory_need = if min_places == 1 {
+            self.family
+                .group_demand_for(1, batch_prefill_rows)
+                .map_or(needed_1place_arena, |d| d.device.max(needed_1place_arena))
+        } else {
+            0
+        };
         if self.measurement_claim.is_some() {
+            if min_places == 1 {
+                return Err(DomainError::Capacity(CapacityError::new(
+                    ResourceKind::DeviceMemory,
+                    mandatory_need,
+                    0,
+                )));
+            }
             return Ok(());
         }
         let Some(quiet) = self.quiet() else {
+            if min_places == 1 {
+                return Err(DomainError::Capacity(CapacityError::new(
+                    ResourceKind::DeviceMemory,
+                    mandatory_need,
+                    0,
+                )));
+            }
             return Ok(());
         };
-        let max_prefill_rows = Self::max_prefill_rows(operations);
         // A closed group's idle slots, which this group's class takes up
         // again, are kept in the change's keep phase, their allocation kept
         // (`IdleClass::reclaim`): the class's claims then hold only what it
@@ -1357,13 +1418,9 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         let result = changes.change(|keeping| {
             let Some((idle_places, idle_arena_bytes, mut idle)) = self.idle_class.reclaim(&keeping) else {
                 if min_places == 1 {
-                    let need = self
-                        .family
-                        .group_demand_for(1, max_prefill_rows)
-                        .map_or(0, |d| d.device);
                     return Err(DomainError::Capacity(CapacityError::new(
                         ResourceKind::DeviceMemory,
-                        need,
+                        mandatory_need,
                         0,
                     )));
                 }
@@ -1500,7 +1557,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         let limits = self.execution.policy().limits();
         let fronts = self.execution.load().chains_front();
         let split_host = self.resources.ledgers().has_separate_host();
-        let max_prefill_rows = Self::max_prefill_rows(operations);
+        let batch_prefill_rows = Self::batch_prefill_rows(operations);
         let mut reclaimed_device_on_capacity = false;
         let mut reclaimed_host_on_capacity = false;
         let mut parked_drafter = false;
@@ -1511,7 +1568,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         let outcome = 'try_places: {
             while places >= min_places {
                 let grown = std::num::NonZeroUsize::new(places).expect("a class of one place or more");
-                let row_cap = (places == 1).then_some(max_prefill_rows).flatten();
+                let row_cap = (places == 1).then_some(batch_prefill_rows).flatten();
                 let needed_arena_bytes = self.family.prefill_arena_bytes_for(places, row_cap);
                 let state_alloc = if places > 1 {
                     match self.min_chained_state_alloc_bytes(bindings, operations, places) {
@@ -3358,6 +3415,106 @@ mod group_demand_tests {
             domain.group_class.is_none(),
             "closing the last request must not leave CommittedKind::GroupClass leaked"
         );
+    }
+
+    /// Regression for 4× concurrent streaming workspace-arena crash after
+    /// `IdleClass` detach:
+    /// 1. `batch_prefill_rows` must sum `row_count()` across all `Forward`
+    ///    operations in the launch (not take per-op `.max()`), so 4 concurrent
+    ///    requests of 5 rows each (`20 > VERIFY_ROWS`) require the elastic
+    ///    prefill arena while 4 requests of 4 rows (`16 <= VERIFY_ROWS`) stay
+    ///    on the decode floor arena.
+    /// 2. `open_group()` must re-back `group_class` for such a batch after
+    ///    `IdleClass` detaches, upgrade an undersized held `group_class`, and
+    ///    never silently return `Ok(())` when `min_places == 1` and the bank
+    ///    is not in a quiet gap.
+    #[test]
+    fn concurrent_batch_prefill_rows_sum_and_open_group_enforces_arena() {
+        let make_forward = |id: u64, rows: usize| Operation::Forward {
+            request: RequestId(id),
+            kind: WorkKind::Prefill,
+            tokens: vec![TokenId(1); rows],
+            position: 0,
+            conditioning: None,
+            demand: Demand::NONE,
+            select: Vec::new(),
+            committed: rows,
+            prime: None,
+            front: Vec::new(),
+            chain: None,
+        };
+
+        // 4 concurrent requests × 4 rows = 16 <= VERIFY_ROWS (16): decode floor suffices.
+        let at_verify_ceiling: Vec<_> = (1..=4).map(|i| make_forward(i, 4)).collect();
+        assert_eq!(
+            ExecutorDomain::<super::super::NativeFamily>::batch_prefill_rows(&at_verify_ceiling),
+            None
+        );
+
+        // 4 concurrent requests × 5 rows = 20 > VERIFY_ROWS (16), even though each op <= 16.
+        let concurrent_over_verify: Vec<_> = (1..=4).map(|i| make_forward(i, 5)).collect();
+        assert_eq!(
+            ExecutorDomain::<super::super::NativeFamily>::batch_prefill_rows(&concurrent_over_verify),
+            Some(20)
+        );
+
+        // 1 request of 64 rows + 3 decode requests of 1 row = 67 (bucket 128, not 64).
+        let mixed_bucket = vec![
+            make_forward(1, 64),
+            make_forward(2, 1),
+            make_forward(3, 1),
+            make_forward(4, 1),
+        ];
+        assert_eq!(
+            ExecutorDomain::<super::super::NativeFamily>::batch_prefill_rows(&mixed_bucket),
+            Some(67)
+        );
+
+        // Verify `open_group` on a real fixture with elastic prefill arena:
+        // after detaching `IdleClass`, a 4×5 concurrent batch MUST open
+        // `group_class` and cover `committed_group_covers_prefill_arena`.
+        let mut definition = super::super::fixtures::tiny_definition();
+        definition.decoder.context_limit = 2048;
+        let (mut domain, mut bindings) = super::super::fixtures::fixture_with_state_block_granules(
+            definition,
+            super::super::fixtures::limits(512, 4, false),
+            crate::platform::DeviceRequest::Backend(seismic::BackendName::Cpu),
+            16,
+        );
+        for i in 1..=4 {
+            let req = RequestId(950 + i);
+            domain
+                .install_input(req, PreparedModelInput::continuation_only())
+                .unwrap();
+            let unchained = domain.unchained(&mut bindings).unwrap();
+            domain.open_state(unchained, req, None, 1).unwrap();
+        }
+        let batch: Vec<_> = (1..=4).map(|i| make_forward(950 + i, 5)).collect();
+        if domain.operations_need_prefill_arena(&batch) {
+            assert!(
+                !domain.committed_group_covers_prefill_arena(&batch),
+                "detached/empty group_class must not claim to cover prefill arena"
+            );
+            domain.open_group(&mut bindings, &batch).unwrap();
+            assert!(
+                domain.committed_group_covers_prefill_arena(&batch),
+                "open_group must commit group_class covering 4×5 concurrent batch"
+            );
+            // Close into IdleClass and detach it; next batch must re-open cleanly.
+            domain.close_unchained_group().unwrap();
+            domain.release_idle_class_now().unwrap();
+            assert!(domain.group_class.is_none());
+            assert_eq!(domain.idle_class.held_arena_bytes(), 0);
+            domain.open_group(&mut bindings, &batch).unwrap();
+            assert!(
+                domain.committed_group_covers_prefill_arena(&batch),
+                "open_group must re-back prefill arena after IdleClass detach"
+            );
+            domain.close_unchained_group().unwrap();
+        }
+        for i in 1..=4 {
+            domain.close(RequestId(950 + i)).unwrap();
+        }
     }
 }
 

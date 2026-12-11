@@ -2576,7 +2576,12 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                                     .plain_seconds
                                     .filter(|&s| s.is_finite() && s > 0.0)
                                     .unwrap_or(t_model_with);
-                                let t_plain_pred = t_plain_with * (t_model_without / t_model_with);
+                                // Growing the bank from `current_slots` to `s_without` can at most
+                                // eliminate the modeled streaming stall; floor at
+                                // `min(t_plain_with, t_model_without)` so a low-miss or prior-epoch
+                                // `plain_seconds` never predicts faster than resident compute.
+                                let t_plain_pred = (t_plain_with * (t_model_without / t_model_with))
+                                    .max(t_plain_with.min(t_model_without));
                                 let t_draft_tok = 1.0 / draft_tps;
                                 if t_plain_pred < t_draft_tok * COUNTERFACTUAL_MARGIN {
                                     if self.yield_drafter_for_bank(bindings)? {

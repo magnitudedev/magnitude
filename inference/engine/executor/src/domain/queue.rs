@@ -1115,7 +1115,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         {
             return Ok(None);
         }
-        Ok(match behind {
+        let queued = match behind {
             Behind::Nothing | Behind::Chain { .. } => None,
             // A launch's forwards chain all or none (`requirements`).
             Behind::Continuation { operations } if operations.iter().any(|operation| operation.chain().is_some()) => {
@@ -1134,7 +1134,13 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                     .map(|selected| (operations, TokenSource::Selected(selected)))
             }
             Behind::NextChunk { operations } => Some((operations, TokenSource::Host)),
-        })
+        };
+        // Never pipeline a step whose summed target forward rows require an
+        // elastic `prefill_arena` that is not already committed in `group_class`
+        // (e.g. concurrent multi-request batches crossing `VERIFY_ROWS` after
+        // `IdleClass` detached): break the pipeline for one flight boundary so
+        // `open_group` runs at a quiet gap and backs the required arena first.
+        Ok(queued.filter(|(queued_ops, _)| self.committed_group_covers_prefill_arena(queued_ops)))
     }
 
     #[cfg(test)]
