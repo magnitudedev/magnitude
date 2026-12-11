@@ -1,6 +1,7 @@
 import { Cause, Context, Data, DateTime, Effect, type Either, Equal, Layer, Option, Ref, Stream, SubscriptionRef } from "effect"
 import type { Closure, EngineClosed, Emit, EventSettlementError, ProjectionReader } from "@magnitudedev/event-engine"
 import {
+  type ChatImageUpload,
   Chat,
   type ChatBusy,
   type ChatMessage,
@@ -230,8 +231,13 @@ export const ChatServiceLive = Layer.scoped(
 
     const notFound = (chatId: SessionId) => () => new ChatNotFound({ chatId })
 
-    /** The model must be served for text, with the reasoning effort it supports. */
-    const validate = ({ model, reasoningEffort }: ChatMessagePayload | ChatRetryPayload) => Effect.gen(function* () {
+    /** Whether a message asks the model to read images. A retry asks again for the message it replaces, which was checked when it was sent. */
+    const asksForImages = (input: ChatMessagePayload | ChatRetryPayload) =>
+      "uploads" in input && Option.exists(Option.isOption(input.uploads) ? input.uploads : Option.fromNullable(input.uploads as readonly ChatImageUpload[] | undefined), (uploads) => uploads.length > 0)
+
+    /** The model must be served for text, and for images when the message carries them, with the reasoning effort it supports. */
+    const validate = (input: ChatMessagePayload | ChatRetryPayload) => Effect.gen(function* () {
+      const { model, reasoningEffort } = input
       const served = yield* inference.models
       const found = served.data.find((candidate) => candidate.id === model)
       if (
@@ -240,6 +246,9 @@ export const ChatServiceLive = Layer.scoped(
         !found.architecture.output_modalities.includes("text")
       ) {
         return yield* new InvalidChatRequest({ reason: "model_unavailable" })
+      }
+      if (asksForImages(input) && !found.architecture.input_modalities.includes("image")) {
+        return yield* new InvalidChatRequest({ reason: "images_unsupported" })
       }
       if (Option.isSome(reasoningEffort)) {
         const reasoning = Option.getOrNull(found.reasoning)
