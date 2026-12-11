@@ -388,6 +388,12 @@ pub fn fixture_over(
     fixture_over_with_state_block_granules(definition, manifest, limits, method, control, head, device_request, 1)
 }
 
+/// Request the CPU backend without exposing `seismic::BackendName` across the
+/// scheduler's crate boundary.
+pub fn cpu_device() -> platform::DeviceRequest {
+    platform::DeviceRequest::Backend(seismic::BackendName::Cpu)
+}
+
 /// [`fixture_of`] whose state pool packs at least `min_state_block_granules`
 /// granules into each block (reproducing GPU multi-granule pool blocks on any
 /// backend, including CPU).
@@ -1343,6 +1349,34 @@ pub fn read_device_with_pressure_reserve<F: ProgramFamily>(
         crate::memory::supply::Reading::device(total, total.saturating_sub(alloc), NO_LAG)
             .with_reserve_policy(crate::memory::supply::DiscreteCacheReservePolicy::TtmSpill),
     );
+}
+
+/// Claim and allocate `bytes` of pageable committed load memory on `domain`'s
+/// device ledger (for tests simulating competing committed occupancy without
+/// importing `seismic::memory::Wiring` across the scheduler boundary).
+pub fn take_committed_pageable<F: ProgramFamily>(
+    domain: &ExecutorDomain<F>,
+    bytes: u64,
+) -> crate::memory::ledger::Claim {
+    let ledger = domain.resources.ledgers().device();
+    let claim = ledger
+        .change(|keeping| {
+            ledger.claim_at(
+                &keeping.claims(),
+                None,
+                crate::memory::ledger::CommittedKind::Load,
+                bytes,
+            )
+        })
+        .expect("committed pageable filler fits budget");
+    ledger
+        .change(|_| {
+            claim
+                .entry()
+                .take(&claim.entry().change(), bytes, seismic::memory::Wiring::Pageable)
+        })
+        .expect("committed pageable filler allocates");
+    claim
 }
 
 /// Claim all free room on `domain`'s device ledger without triggering any

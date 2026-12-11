@@ -5061,7 +5061,16 @@ fn budget_environment(budget: u64) -> Arc<AssessmentEnvironment> {
         magnitude_engine::options::standard_service_limits(),
     )
     .expect("the CPU backend is selectable");
-    structure.status.sample.host.total = budget;
+    let host = &mut structure.status.sample.host;
+    host.total = budget;
+    host.reclaim_band = host.reclaim_band.min(budget);
+    // Keep the host sample invariant (`supply.total() <= total`) when capping
+    // `total` below the test host's physical RAM.
+    host.supply = seismic::Supply {
+        free_beyond_target: i64::try_from(budget).unwrap_or(i64::MAX),
+        clean_cache: 0,
+        cold_reclaimable: 0,
+    };
     let selected = &structure.selected;
     structure.selected = magnitude_executor::platform::selected(
         &structure.topology,

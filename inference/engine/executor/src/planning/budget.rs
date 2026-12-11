@@ -1346,9 +1346,10 @@ mod elastic_bank_budget_tests {
     /// VRAM capacity (`16 GiB`) while `MemoryBudget::live_status` tracks live
     /// dynamic `DxgiLocalBudget` (recovering when a low startup dip lifts) and
     /// bounds `for_elastic_bank()` via `DiscreteCacheReservePolicy::WddmLocal`;
-    /// Linux discrete CUDA leaves `for_elastic_bank()` unchanged.
+    /// Linux discrete CUDA applies `discrete_cuda_elastic_headroom` to
+    /// `for_elastic_bank()` while keeping full physical VRAM for resident plans.
     #[test]
-    fn memory_budget_for_elastic_bank_matches_wddm_policy_and_leaves_linux_cuda_full() {
+    fn memory_budget_for_elastic_bank_matches_wddm_and_linux_cuda_policies() {
         const MIB: u64 = 1 << 20;
         const GIB: u64 = 1 << 30;
         let luid = [0x40, 0x80, 0x16, 0x00, 0, 0, 0, 0];
@@ -1439,7 +1440,9 @@ mod elastic_bank_budget_tests {
             "elastic bank live budget applies WddmLocal reserve to live DXGI budget"
         );
 
-        // Linux discrete CUDA (`!is_wddm()`): `for_elastic_bank()` keeps full budget.
+        // Linux discrete CUDA (`!is_wddm()`, `DiscreteCacheReservePolicy::Fixed`):
+        // `for_elastic_bank()` applies `discrete_cuda_elastic_headroom` while
+        // `device.available` keeps full physical VRAM for resident plans.
         let linux_top = seismic::fixtures::recorded::rtx3090();
         let linux_cuda = linux_top
             .executors()
@@ -1458,7 +1461,12 @@ mod elastic_bank_budget_tests {
             runtime: seismic::RuntimeStatus::default(),
         };
         let linux_stable = MemoryBudget::stable(&linux_top, linux_cuda, &linux_status).expect("linux stable");
-        assert_eq!(linux_stable.for_elastic_bank().device.available, linux_stable.device.available);
+        assert_eq!(
+            linux_stable.for_elastic_bank().device.available,
+            linux_stable.device.available
+                - crate::memory::supply::discrete_cuda_elastic_headroom(linux_stable.device.available),
+            "Linux discrete CUDA elastic bank budget applies discrete_cuda_elastic_headroom"
+        );
     }
 
     /// Workstream 4.1 parity proof: `MemoryBudget::stable`, `MemoryBudget::live_status`,

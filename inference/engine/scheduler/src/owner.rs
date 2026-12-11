@@ -5628,7 +5628,7 @@ let Ok(residency) = service.make_resident(id, &mut record, generation, bindings)
         let (domain, bindings) = fixtures::fixture_with_state_block_granules(
             fixtures::tiny_definition(),
             fixtures::limits(2, 1, false),
-            magnitude_executor::platform::DeviceRequest::Backend(seismic::BackendName::Cpu),
+            fixtures::cpu_device(),
             1,
         );
         let mut owner = Owner::new(domain, bindings, limits(), Arc::new(NoWakes)).unwrap();
@@ -7452,23 +7452,7 @@ let Ok(residency) = service.make_resident(id, &mut record, generation, bindings)
         // `bank_free + prefix_bytes >= 2 * row` (evicting Prefix unlocks 4 slots).
         let leave_free = (row * 2).saturating_sub(prefix_bytes.min(row * 2) / 2);
         let filler_bytes = ledger.estimate().bank_free().saturating_sub(leave_free);
-        let filler = ledger
-            .change(|keeping| {
-                ledger.claim_at(
-                    &keeping.claims(),
-                    None,
-                    magnitude_executor::memory::ledger::CommittedKind::Load,
-                    filler_bytes,
-                )
-            })
-            .expect("filler fits bank_budget");
-        ledger
-            .change(|_| {
-                filler
-                    .entry()
-                    .take(&filler.entry().change(), filler_bytes, seismic::memory::Wiring::Pageable)
-            })
-            .expect("filler allocates");
+        let filler = fixtures::take_committed_pageable(&service.domain, filler_bytes);
         fixtures::read_device_with_pressure_reserve(&service.domain, total, start + Duration::from_millis(300));
 
         let prefix_val = service.prefix_value();
