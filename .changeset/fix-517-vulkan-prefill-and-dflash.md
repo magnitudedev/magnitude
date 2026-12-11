@@ -1,5 +1,0 @@
----
-"@magnitudedev/cli": patch
----
-
-Speed up non-matrix Vulkan prompt prefill and eliminate unnecessary DFlash prefill overhead on dense models: enable `K = 64` wide-K staging (100% B-load thread utilization, halved barriers), bank-conflict-free pair-striped 128-bit LDS loads with half-B register reuse and hazard-free split `.x`/`.y` FMA phases, and software-pipelined global loads in non-matrix Vulkan `gemm.glsl` (speeding up 4K Q6_K prompt prefill by ~1.33x on non-matrix AMD RADV with zero decode regression and bit-identical tokens); raise non-matrix Vulkan `attention_prefill` / `attention_prefill_k8v4` `ROUND_BUDGET` 4x to cut redundant round dispatches and recorded graph upload memory; extend Trigger A runtime drafter yield (`plain_streak >= 32`) to dense and whole-bank models so unprofitable drafters park/unload and skip prefill feature fusion and head KV injection until idle re-probe; and skip prefill drafter feature fusion and priming on non-reusable single-token (`max_tokens <= 1`) requests ([#517](https://github.com/magnitudedev/magnitude/issues/517)).
