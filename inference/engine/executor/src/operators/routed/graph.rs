@@ -1812,6 +1812,8 @@ fn unified_decode_general<'a, G: GraphDraft + 'a, W: PlannedWeights + ?Sized>(
         epsilon,
         Some(selection.norm.clone()),
     )?;
+    let split_hits = layer.can_split_hits();
+    let direct_tier = split_hits && layer.direct_tier();
     // Enqueue 4-CTA x 256-thread `routed_stage_host` in parallel with `DecodeHits`.
     layer.enqueue_stage_host(
         graph,
@@ -1827,7 +1829,7 @@ fn unified_decode_general<'a, G: GraphDraft + 'a, W: PlannedWeights + ?Sized>(
             up: &mut stacks.up,
             down: &mut stacks.down,
         },
-        false,
+        direct_tier,
         constants,
     )?;
     let experts_read = layer.numbers().records.clone();
@@ -1849,7 +1851,6 @@ fn unified_decode_general<'a, G: GraphDraft + 'a, W: PlannedWeights + ?Sized>(
         )?,
         None => input.clone(),
     };
-    let split_hits = layer.can_split_hits();
     if split_hits {
         let mut hits_expert_dims = expert_dims.clone();
         hits_expert_dims[2] = ("E", layer.numbers().stage_base.clone());
@@ -1947,7 +1948,8 @@ fn unified_decode_general<'a, G: GraphDraft + 'a, W: PlannedWeights + ?Sized>(
                 _ => Err("general routed experts and their kernel entries disagree".into()),
             }
         };
-        let hit_product = expand_part(graph, layer, &front_reads, &hits_expert_dims, true, 2)?;
+        let hits_late = if direct_tier { 3 } else { 2 };
+        let hit_product = expand_part(graph, layer, &front_reads, &hits_expert_dims, true, hits_late)?;
         let hit_product_rht = match rht_cfg {
             Some((rht_entry, seed, layer)) => Some(apply_rht_3d(
                 graph,
@@ -1994,69 +1996,90 @@ fn unified_decode_general<'a, G: GraphDraft + 'a, W: PlannedWeights + ?Sized>(
                 tier_down: (&front_reads.tier.down).into(),
                 routing: routing.tensor().into(),
                 step: ports.step.tensor().into(),
-                mode: 1.into(),
+                mode: if direct_tier { 0 } else { 1 }.into(),
                 published: published.tensor_mut().into(),
             },
         )?;
-        // Stage 1 gate: opens immediately after Phase A (HostTier) CE DMA,
-        // BEFORE Phase B NVMe reads complete so `DecodeBack_Host` overlaps
-        // 100% with Phase B NVMe + PCIe H2D.
-        let land_gate = graph.timeline(seismic::timeline::Wait);
-        // DecodeBack_Host: Phase A HostTier misses only (`late == 3`, `mode == 2`,
-        // early-return on `-1` for Hits & Phase B choices).
-        let host_miss_product = expand_part(graph, layer, &back_reads, &expert_dims, false, 3)?;
-        let host_miss_rht = match rht_cfg {
-            Some((rht_entry, seed, layer)) => Some(apply_rht_3d(
-                graph,
-                rht_entry,
-                &host_miss_product,
-                rows,
-                &shape.selected,
-                &shape.intermediate,
-                seed,
-                layer,
-                magnitude_kernels::constants::RHT_ROLE_DOWN as u32,
-            )?),
-            None => None,
-        };
-        let host_miss_arg: seismic::WorkflowTensorRef<'_> = match &host_miss_rht {
-            Some(view) => view.into(),
-            None => (&host_miss_product).into(),
-        };
-        graph.enqueue(
-            project_entry,
-            &down_dimensions,
-            routed_down_project::WorkflowArgs {
-                product: host_miss_arg,
-                routes: routes.tensor().into(),
-                sources: (&back_reads.sources).into(),
-                expert_down: stacks.down.tensor().into(),
-                tier_down: (&back_reads.tier.down).into(),
-                routing: routing.tensor().into(),
-                step: ports.step.tensor().into(),
-                mode: 2.into(),
-                published: published.tensor_mut().into(),
-            },
-        )?;
-        // Wave 1 completion signal: proves `DecodeBack_Host` finished reading
-        // all Wave 1 VRAM slots so `DecodeReactor` can safely reclaim and reuse
-        // them for Wave 2 (`DecodeBack_File`) whenever a layer's misses exceed
-        // available VRAM slots.
-        let host_done = graph.timeline(seismic::timeline::Signal);
-        // Stage 2 gate: opens after Phase B (NVMe) / Wave 2 CE DMA completes.
-        let file_gate = graph.timeline(seismic::timeline::Wait);
-        layer.record_unified_decode(
-            front_sources,
-            front_sources_host,
-            back_sources,
-            file_sources,
-            ready_slot,
-            land_gate,
-            Some(host_done),
-            Some(file_gate),
-            true,
-            false,
-        );
+        if direct_tier {
+            layer.publish_site_unless_whole(graph, &ports.policy)?;
+            // Single-wave gate under `direct_tier`: `DecodeHits` (`late == 3`,
+            // `mode == 0`) already computed both VRAM hits (`>= 0`) and direct
+            // zero-copy HostTier misses (`<= -2`), so `DecodeReactor` lands
+            // only NVMe file misses (`-1`) into `file_sources`.
+            let land_gate = graph.timeline(seismic::timeline::Wait);
+            layer.record_unified_decode(
+                front_sources,
+                front_sources_host,
+                back_sources,
+                file_sources,
+                ready_slot,
+                land_gate,
+                None,
+                None,
+                false,
+                true,
+            );
+        } else {
+            // Stage 1 gate: opens immediately after Phase A (HostTier) CE DMA,
+            // BEFORE Phase B NVMe reads complete so `DecodeBack_Host` overlaps
+            // 100% with Phase B NVMe + PCIe H2D.
+            let land_gate = graph.timeline(seismic::timeline::Wait);
+            // DecodeBack_Host: Phase A HostTier misses only (`late == 3`, `mode == 2`,
+            // early-return on `-1` for Hits & Phase B choices).
+            let host_miss_product = expand_part(graph, layer, &back_reads, &expert_dims, false, 3)?;
+            let host_miss_rht = match rht_cfg {
+                Some((rht_entry, seed, layer)) => Some(apply_rht_3d(
+                    graph,
+                    rht_entry,
+                    &host_miss_product,
+                    rows,
+                    &shape.selected,
+                    &shape.intermediate,
+                    seed,
+                    layer,
+                    magnitude_kernels::constants::RHT_ROLE_DOWN as u32,
+                )?),
+                None => None,
+            };
+            let host_miss_arg: seismic::WorkflowTensorRef<'_> = match &host_miss_rht {
+                Some(view) => view.into(),
+                None => (&host_miss_product).into(),
+            };
+            graph.enqueue(
+                project_entry,
+                &down_dimensions,
+                routed_down_project::WorkflowArgs {
+                    product: host_miss_arg,
+                    routes: routes.tensor().into(),
+                    sources: (&back_reads.sources).into(),
+                    expert_down: stacks.down.tensor().into(),
+                    tier_down: (&back_reads.tier.down).into(),
+                    routing: routing.tensor().into(),
+                    step: ports.step.tensor().into(),
+                    mode: 2.into(),
+                    published: published.tensor_mut().into(),
+                },
+            )?;
+            // Wave 1 completion signal: proves `DecodeBack_Host` finished reading
+            // all Wave 1 VRAM slots so `DecodeReactor` can safely reclaim and reuse
+            // them for Wave 2 (`DecodeBack_File`) whenever a layer's misses exceed
+            // available VRAM slots.
+            let host_done = graph.timeline(seismic::timeline::Signal);
+            // Stage 2 gate: opens after Phase B (NVMe) / Wave 2 CE DMA completes.
+            let file_gate = graph.timeline(seismic::timeline::Wait);
+            layer.record_unified_decode(
+                front_sources,
+                front_sources_host,
+                back_sources,
+                file_sources,
+                ready_slot,
+                land_gate,
+                Some(host_done),
+                Some(file_gate),
+                true,
+                false,
+            );
+        }
         // DecodeBack_File: Phase B NVMe misses only (`late == 3`, `mode == 2`,
         // early-return in <3 us when `!file_pending` and all entries are `-1`).
         let file_miss_product = expand_part(graph, layer, &file_reads, &expert_dims, false, 3)?;
