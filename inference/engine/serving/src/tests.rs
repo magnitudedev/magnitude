@@ -3335,3 +3335,177 @@ async fn omitted_and_aliased_models_echo_resolved_canonical_id_across_protocols(
     assert_eq!(reply.status, StatusCode::NOT_FOUND, "{}", reply.body);
     assert!(reply.body.contains("Currently loaded:"), "{}", reply.body);
 }
+
+#[tokio::test]
+async fn shutdown_ends_committed_chat_stream_and_cancels_generation() {
+    let mut script = Script::text("first");
+    script.hang = true;
+    let source = Scripted::new(script);
+    let observed = source.observed.clone();
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let response = router(Serving::new(Arc::new(source)).with_shutdown(shutdown_rx))
+        .oneshot(
+            Request::post("/v1/chat/completions")
+                .header("content-type", "application/json")
+                .body(Body::from(minimal_request().to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut body = response.into_body();
+    body.frame().await.unwrap().unwrap();
+    shutdown_tx.send_replace(true);
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while body.frame().await.is_some() {}
+    })
+    .await
+    .expect("shutdown ends the chat SSE stream");
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while !observed.cancelled.load(Ordering::Acquire) {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("shutdown cancels the underlying chat generation");
+}
+
+#[tokio::test]
+async fn shutdown_ends_committed_responses_stream_and_cancels_generation() {
+    let mut script = Script::text("first");
+    script.hang = true;
+    let source = Scripted::new(script);
+    let observed = source.observed.clone();
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let response = router(Serving::new(Arc::new(source)).with_shutdown(shutdown_rx))
+        .oneshot(
+            Request::post("/v1/responses")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "model": "test-model",
+                        "input": "hi",
+                        "stream": true
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut body = response.into_body();
+    body.frame().await.unwrap().unwrap();
+    shutdown_tx.send_replace(true);
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while body.frame().await.is_some() {}
+    })
+    .await
+    .expect("shutdown ends the responses SSE stream");
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while !observed.cancelled.load(Ordering::Acquire) {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("shutdown cancels the underlying responses generation");
+}
+
+#[tokio::test]
+async fn shutdown_ends_committed_anthropic_stream_and_cancels_generation() {
+    let mut script = Script::text("first");
+    script.hang = true;
+    let source = Scripted::new(script);
+    let observed = source.observed.clone();
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let response = router(Serving::new(Arc::new(source)).with_shutdown(shutdown_rx))
+        .oneshot(
+            Request::post("/anthropic/v1/messages")
+                .header("content-type", "application/json")
+                .header(ANTHROPIC[0].0, ANTHROPIC[0].1)
+                .body(Body::from(
+                    json!({
+                        "model": "test-model",
+                        "max_tokens": 16,
+                        "messages": [{"role": "user", "content": "hi"}],
+                        "stream": true
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut body = response.into_body();
+    body.frame().await.unwrap().unwrap();
+    shutdown_tx.send_replace(true);
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while body.frame().await.is_some() {}
+    })
+    .await
+    .expect("shutdown ends the Anthropic SSE stream");
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while !observed.cancelled.load(Ordering::Acquire) {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("shutdown cancels the underlying Anthropic generation");
+}
+
+#[tokio::test]
+async fn shutdown_cancels_inflight_non_streaming_request_with_503() {
+    let mut script = Script::text("first");
+    script.hang = true;
+    let source = Scripted::new(script);
+    let observed = source.observed.clone();
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let serving_router = router(Serving::new(Arc::new(source)).with_shutdown(shutdown_rx));
+    let handle = tokio::spawn(async move {
+        serving_router
+            .oneshot(
+                Request::post("/v1/chat/completions")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "model": "test-model",
+                            "messages": [{"role": "user", "content": "hi"}],
+                            "stream": false
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+    });
+    tokio::time::timeout(Duration::from_secs(1), async {
+        loop {
+            let started = !observed.requests.lock().unwrap().is_empty();
+            if started {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("request should reach generation before shutdown");
+    shutdown_tx.send_replace(true);
+    let response = tokio::time::timeout(Duration::from_secs(1), handle)
+        .await
+        .expect("shutdown ends in-flight non-streaming request")
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(response.headers().get("retry-after").is_none());
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let body: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(body["error"]["code"], "server_shutting_down");
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while !observed.cancelled.load(Ordering::Acquire) {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("shutdown cancels the underlying generation");
+}
