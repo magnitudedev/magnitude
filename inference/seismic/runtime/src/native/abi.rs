@@ -236,11 +236,168 @@ pub(crate) fn runtime_parameters(implementation: &NativeImplementation) -> Vec<P
         .collect()
 }
 
-pub(crate) fn native_word_count(
-    schema: &CallSchema,
-    implementation: &NativeImplementation,
-) -> usize {
-    word_count(schema) + emitted_words(implementation) + runtime_parameters(implementation).len()
+/// Runtime scratch-buffer ABI metadata owned by a prepared kernel.
+#[derive(Clone, Debug)]
+pub(crate) struct PreparedScratch {
+    pub name: String,
+    pub bytes: seismic_lang::checked::NativeNatExpr,
+    pub sync: bool,
+    pub when: Option<seismic_lang::checked::NativeCondition>,
+    pub operand: Option<seismic_lang::checked::NativeOperand>,
+    pub emission: Option<u32>,
+}
+
+/// Runtime launch ABI metadata owned by a prepared kernel.
+#[derive(Clone, Debug)]
+pub(crate) struct PreparedLaunch {
+    pub kernel: String,
+    pub groups: [seismic_lang::checked::NativeNatExpr; 3],
+    pub grid: Option<LaunchGrid>,
+    pub group_extent: [seismic_lang::checked::NativeNatExpr; 3],
+    pub shared_bytes: seismic_lang::checked::NativeNatExpr,
+    pub when: Option<seismic_lang::checked::NativeCondition>,
+    pub resident: Option<seismic_lang::checked::ResidentLaunch>,
+    pub condition_count: usize,
+}
+
+/// Runtime ABI metadata for a [`super::NativePrepared`] kernel, populated
+/// directly from either a 4-layer [`crate::compile_bridge::FormedCompiledLogicalEntry`]
+/// or a legacy [`NativeImplementation`].
+#[derive(Clone, Debug)]
+pub(crate) struct PreparedAbi {
+    pub launches: Vec<PreparedLaunch>,
+    pub scratch: Vec<PreparedScratch>,
+    pub records: Vec<Vec<RecordPort>>,
+    pub repeat: Option<seismic_lang::checked::NativeRepeat>,
+    pub runtime_parameters: Vec<ParameterAddress>,
+    pub is_four_layer: bool,
+}
+
+impl PreparedAbi {
+    /// Populate directly from a 4-layer compiled entry without constructing a
+    /// synthetic [`NativeImplementation`].
+    pub(crate) fn from_formed(
+        formed: &crate::compile_bridge::FormedCompiledLogicalEntry,
+        declared_records: Vec<RecordPort>,
+    ) -> Self {
+        let scratch = formed
+            .compiled
+            .scratch_buffers
+            .iter()
+            .map(|(name, bytes)| PreparedScratch {
+                name: name.clone(),
+                bytes: bytes.clone(),
+                sync: false,
+                when: None,
+                operand: None,
+                emission: None,
+            })
+            .collect();
+        let launches: Vec<PreparedLaunch> = formed
+            .launches
+            .iter()
+            .map(|launch| {
+                let (groups, grid) = launch.dispatch.to_native_launch_grid();
+                PreparedLaunch {
+                    kernel: launch.symbol.clone(),
+                    groups,
+                    grid,
+                    group_extent: launch
+                        .block
+                        .map(|v| seismic_lang::checked::NativeNatExpr::Constant(u64::from(v))),
+                    shared_bytes: seismic_lang::checked::NativeNatExpr::Constant(u64::from(
+                        launch.dynamic_smem_bytes,
+                    )),
+                    when: None,
+                    resident: None,
+                    condition_count: 0,
+                }
+            })
+            .collect();
+        let records = vec![declared_records; launches.len()];
+        Self {
+            launches,
+            scratch,
+            records,
+            repeat: None,
+            runtime_parameters: Vec::new(),
+            is_four_layer: true,
+        }
+    }
+
+    /// Populate from a legacy [`NativeImplementation`].
+    pub(crate) fn from_legacy(implementation: &NativeImplementation) -> Self {
+        let scratch = implementation
+            .scratch
+            .iter()
+            .map(|s| PreparedScratch {
+                name: s.name.clone(),
+                bytes: s.bytes.clone(),
+                sync: s.sync,
+                when: s.when.clone(),
+                operand: s.operand.clone(),
+                emission: s.emission,
+            })
+            .collect();
+        let launches = implementation
+            .launches
+            .iter()
+            .map(|l| PreparedLaunch {
+                kernel: l.kernel.clone(),
+                groups: l.groups.clone(),
+                grid: l.grid.clone(),
+                group_extent: l.group_extent.clone(),
+                shared_bytes: l.shared_bytes.clone(),
+                when: l.when.clone(),
+                resident: l.resident.clone(),
+                condition_count: l.conditions.len(),
+            })
+            .collect();
+        let records = (0..implementation.launches.len())
+            .map(|ordinal| implementation.launch_records(ordinal).to_vec())
+            .collect();
+        Self {
+            launches,
+            scratch,
+            records,
+            repeat: implementation.repeat.clone(),
+            runtime_parameters: runtime_parameters(implementation),
+            is_four_layer: false,
+        }
+    }
+
+    pub(crate) fn launch_records(&self, launch: usize) -> &[RecordPort] {
+        self.records.get(launch).map(Vec::as_slice).unwrap_or(&[])
+    }
+
+    pub(crate) fn dispatch_order(&self, rounds: u64) -> impl Iterator<Item = usize> + '_ {
+        let (first, end) = self.repeat.as_ref().map_or((0, 0), |repeat| {
+            (repeat.first, repeat.first + repeat.launches)
+        });
+        (0..first)
+            .chain((0..rounds).flat_map(move |_| first..end))
+            .chain(end..self.launches.len())
+    }
+
+    pub(crate) fn dispatch_count(&self, rounds: u64, is_active: impl Fn(usize) -> bool) -> u64 {
+        let (first, end) = self.repeat.as_ref().map_or((0, 0), |repeat| {
+            (repeat.first, repeat.first + repeat.launches)
+        });
+        let before = (0..first).filter(|&i| is_active(i)).count() as u64;
+        let body = (first..end).filter(|&i| is_active(i)).count() as u64;
+        let after = (end..self.launches.len()).filter(|&i| is_active(i)).count() as u64;
+        before
+            .checked_add(
+                body.checked_mul(rounds)
+                    .expect("repeat launch count fits u64"),
+            )
+            .and_then(|n| n.checked_add(after))
+            .expect("dispatch launch count fits u64")
+    }
+}
+
+pub(crate) fn native_word_count(schema: &CallSchema, abi: &PreparedAbi) -> usize {
+    word_count(schema) + emitted_words(abi) + abi.runtime_parameters.len()
 }
 
 /// The words that tell a call whether it emits each operand its launches
@@ -248,47 +405,64 @@ pub(crate) fn native_word_count(
 /// order, after the schema's words. Nonzero only where a sealed graph pairs
 /// the operand with a consumer that reads it (`graph::operand_pairs`), so a
 /// standalone call, and a node nothing reads the operand of, emits none.
-pub(crate) fn emitted_words(implementation: &NativeImplementation) -> usize {
-    implementation.scratch.iter().filter(|scratch| emits(scratch)).count()
+pub(crate) fn emitted_words(abi: &PreparedAbi) -> usize {
+    abi.scratch.iter().filter(|scratch| emits_prepared(scratch)).count()
 }
 
 /// The word of buffer `scratch`'s emitted operand ([`emitted_words`]).
-pub(crate) fn emitted_word(schema: &CallSchema, implementation: &NativeImplementation, scratch: usize) -> usize {
-    assert!(emits(&implementation.scratch[scratch]), "buffer {scratch} holds no emitted operand");
-    word_count(schema) + implementation.scratch[..scratch].iter().filter(|scratch| emits(scratch)).count()
+pub(crate) fn emitted_word(schema: &CallSchema, abi: &PreparedAbi, scratch: usize) -> usize {
+    assert!(emits_prepared(&abi.scratch[scratch]), "buffer {scratch} holds no emitted operand");
+    word_count(schema)
+        + abi.scratch[..scratch]
+            .iter()
+            .filter(|scratch| emits_prepared(scratch))
+            .count()
 }
 
-fn emits(scratch: &seismic_lang::checked::NativeScratch) -> bool {
+fn emits_prepared(scratch: &PreparedScratch) -> bool {
     matches!(scratch.operand, Some(seismic_lang::checked::NativeOperand::Emitted { .. }))
+}
+
+fn legacy_emitted_words(implementation: &NativeImplementation) -> usize {
+    implementation
+        .scratch
+        .iter()
+        .filter(|scratch| {
+            matches!(
+                scratch.operand,
+                Some(seismic_lang::checked::NativeOperand::Emitted { .. })
+            )
+        })
+        .count()
 }
 
 /// Argument slots an implementation binds: its bound buffers ([`bound`]),
 /// the argument words and the scalar-result slots.
-pub(crate) fn buffer_slots(schema: &CallSchema, implementation: &NativeImplementation) -> usize {
-    bound(schema, implementation).iter().filter(|bound| **bound).count() + 2
+pub(crate) fn buffer_slots(schema: &CallSchema, abi: &PreparedAbi) -> usize {
+    bound(schema, abi).iter().filter(|bound| **bound).count() + 2
 }
 
 /// Whether each of the entry's buffers, in ABI order ([`buffer_writes`]),
 /// is bound in the kernel's argument table: every one but a host port,
 /// which the kernel never accesses. A host port is still one of the call's
 /// buffers, which its hazards order by ([`host_writes`]).
-pub(crate) fn bound(schema: &CallSchema, implementation: &NativeImplementation) -> Vec<bool> {
+pub(crate) fn bound(schema: &CallSchema, abi: &PreparedAbi) -> Vec<bool> {
     let parameters = schema.parameters().iter().filter_map(|parameter| match &parameter.kind {
         ParameterKind::Tensor { access, .. } => Some(!matches!(access, TensorAccess::Host { .. })),
         _ => None,
     });
-    let rest = buffer_writes(schema, implementation).len() - parameters.clone().count();
+    let rest = buffer_writes(schema, abi).len() - parameters.clone().count();
     parameters.chain(std::iter::repeat_n(true, rest)).collect()
 }
 
 /// Whether each of the entry's buffers, in ABI order ([`buffer_writes`]),
-/// is a record port of launch `launch` (`NativeImplementation::launch_records`), bound as
+/// is a record port of launch `launch` (`PreparedAbi::launch_records`), bound as
 /// the table of its view's records' device addresses: a tensor parameter,
 /// or a tensor result, which follow the tensor parameters.
-pub(crate) fn records(schema: &CallSchema, implementation: &NativeImplementation, launch: usize) -> Vec<bool> {
-    let mut records = vec![false; buffer_writes(schema, implementation).len()];
+pub(crate) fn records(schema: &CallSchema, abi: &PreparedAbi, launch: usize) -> Vec<bool> {
+    let mut records = vec![false; buffer_writes(schema, abi).len()];
     let tensor = |kind: &ResultKind| matches!(kind, ResultKind::Tensor { .. });
-    for port in implementation.launch_records(launch) {
+    for port in abi.launch_records(launch) {
         let buffer = match port {
             RecordPort::Parameter(name) => {
                 tensor_buffer(schema, name).expect("a checked record port is a tensor parameter")
@@ -341,22 +515,22 @@ pub(crate) fn tensor_buffer_name(schema: &CallSchema, buffer: usize) -> &str {
 /// scratch buffer, which follow every tensor parameter and result.
 pub(crate) fn grid_buffer(
     schema: &CallSchema,
-    implementation: &NativeImplementation,
+    abi: &PreparedAbi,
     grid: &LaunchGrid,
 ) -> usize {
     match grid {
         LaunchGrid::Parameter(name) => {
             tensor_buffer(schema, name).expect("a checked launch grid is a tensor parameter")
         }
-        LaunchGrid::Scratch(name) => scratch_buffer(schema, implementation, name),
+        LaunchGrid::Scratch(name) => scratch_buffer(schema, abi, name),
     }
 }
 
 /// The ABI buffer of scratch buffer `name`, which follows every tensor
 /// parameter and result.
-pub(crate) fn scratch_buffer(schema: &CallSchema, implementation: &NativeImplementation, name: &str) -> usize {
-    buffer_writes(schema, implementation).len() - implementation.scratch.len()
-        + implementation
+pub(crate) fn scratch_buffer(schema: &CallSchema, abi: &PreparedAbi, name: &str) -> usize {
+    buffer_writes(schema, abi).len() - abi.scratch.len()
+        + abi
             .scratch
             .iter()
             .position(|buffer| buffer.name == name)
@@ -366,7 +540,7 @@ pub(crate) fn scratch_buffer(schema: &CallSchema, implementation: &NativeImpleme
 /// Whether the entry writes each of its buffers, in ABI order: a tensor
 /// parameter as its access declares, then every tensor result and every
 /// scratch buffer.
-pub(crate) fn buffer_writes(schema: &CallSchema, implementation: &NativeImplementation) -> Vec<bool> {
+pub(crate) fn buffer_writes(schema: &CallSchema, abi: &PreparedAbi) -> Vec<bool> {
     let parameters = schema.parameters().iter().filter_map(|parameter| match &parameter.kind {
         ParameterKind::Tensor { access, .. } => Some(access.writer() == Some(Writer::Device)),
         _ => None,
@@ -376,7 +550,7 @@ pub(crate) fn buffer_writes(schema: &CallSchema, implementation: &NativeImplemen
         .iter()
         .filter(|result| matches!(result.kind, ResultKind::Tensor { .. }))
         .map(|_| true);
-    let scratch = implementation.scratch.iter().map(|_| true);
+    let scratch = abi.scratch.iter().map(|_| true);
     parameters.chain(results).chain(scratch).collect()
 }
 
@@ -384,12 +558,12 @@ pub(crate) fn buffer_writes(schema: &CallSchema, implementation: &NativeImplemen
 /// launch (`&host mut`), in ABI order as [`buffer_writes`]. The device never
 /// writes such a buffer; a launch is ordered as though it did. (A `&host`
 /// port the host only reads is ordered as the read every bound buffer is.)
-pub(crate) fn host_writes(schema: &CallSchema, implementation: &NativeImplementation) -> Vec<bool> {
+pub(crate) fn host_writes(schema: &CallSchema, abi: &PreparedAbi) -> Vec<bool> {
     let parameters = schema.parameters().iter().filter_map(|parameter| match &parameter.kind {
         ParameterKind::Tensor { access, .. } => Some(access.writer() == Some(Writer::Host)),
         _ => None,
     });
-    let rest = buffer_writes(schema, implementation).len() - parameters.clone().count();
+    let rest = buffer_writes(schema, abi).len() - parameters.clone().count();
     parameters.chain(std::iter::repeat_n(false, rest)).collect()
 }
 
@@ -769,7 +943,7 @@ fn render_source_with(
                     .contains(&RecordPort::Parameter(parameter.name.clone()));
                 // A slab port's buffer is its slabs' address table, a record
                 // port's its records'.
-                let address_table = parameter.binding == seismic_lang::entry::PortBinding::Slab || record_port;
+                let address_table = parameter.binding.is_slab() || record_port;
                 let reach = parameter_reach(
                     representation_reach(*representation),
                     matches!(access, TensorAccess::Mutable),
@@ -914,7 +1088,7 @@ fn render_source_with(
             scalar_word += result.kind.class().scalar_words();
         }
     }
-    word += emitted_words(implementation);
+    word += legacy_emitted_words(implementation);
     let runtime_parameters = if forming.is_some() {
         runtime_parameters(implementation)
     } else {
@@ -950,7 +1124,7 @@ fn render_source_with(
     #[cfg(any(not(target_os = "macos"), test, feature = "coverage"))]
     if let Dialect::Vulkan(_) = dialect {
         prefix.push_str(&vulkan::tail(&bound));
-        debug_assert_eq!(word, word_count(schema) + emitted_words(implementation) + runtime_parameters.len());
+        debug_assert_eq!(word, word_count(schema) + legacy_emitted_words(implementation) + runtime_parameters.len());
         constant_macros(&mut prefix, asset);
         prefix.push_str(asset.text);
         prefix.push_str(vulkan::SUFFIX);
@@ -996,7 +1170,7 @@ fn render_source_with(
     if let (Dialect::Cuda(_), Some(_)) = (dialect, written) {
         prefix.push_str(WRITTEN_GRID_BLOCK);
     }
-    debug_assert_eq!(word, word_count(schema) + emitted_words(implementation) + runtime_parameters.len());
+    debug_assert_eq!(word, word_count(schema) + legacy_emitted_words(implementation) + runtime_parameters.len());
     constant_macros(&mut prefix, asset);
     if matches!(dialect, Dialect::Cuda(_)) {
         let tensors = schema.parameters().iter().filter_map(|parameter| match &parameter.kind {
@@ -1081,7 +1255,8 @@ fn written_grid_loop(
     let launch = &implementation.launches[ordinal];
     let grid = launch.grid.as_ref().expect("a written-grid launch");
     // The grid's argument: its buffer among the bound ones.
-    let argument = bound(schema, implementation)[..grid_buffer(schema, implementation, grid)]
+    let abi = PreparedAbi::from_legacy(implementation);
+    let argument = bound(schema, &abi)[..grid_buffer(schema, &abi, grid)]
         .iter()
         .filter(|bound| **bound)
         .count();
@@ -2206,16 +2381,17 @@ mod tests {
         let implementation = module
             .native_implementation(entry, BackendName::Metal)
             .unwrap();
+        let abi = PreparedAbi::from_legacy(implementation);
         assert_eq!(
-            buffer_writes(logical.schema(), implementation),
+            buffer_writes(logical.schema(), &abi),
             [false, false, true, true]
         );
         assert_eq!(
-            host_writes(logical.schema(), implementation),
+            host_writes(logical.schema(), &abi),
             [false, true, false, false]
         );
-        assert_eq!(bound(logical.schema(), implementation), [false, false, true, true]);
-        assert_eq!(buffer_slots(logical.schema(), implementation), 4);
+        assert_eq!(bound(logical.schema(), &abi), [false, false, true, true]);
+        assert_eq!(buffer_slots(logical.schema(), &abi), 4);
         let source = render_source(
             METAL,
             &logical,
@@ -2253,8 +2429,9 @@ mod tests {
             .default_specialization_without_device(&NativeSpecialization::new()).unwrap()
             .unwrap();
         let base = word_count(logical.schema());
+        let abi = PreparedAbi::from_legacy(implementation);
         assert_eq!(
-            native_word_count(logical.schema(), implementation),
+            native_word_count(logical.schema(), &abi),
             base + 3
         );
         let source = render_launch_source(

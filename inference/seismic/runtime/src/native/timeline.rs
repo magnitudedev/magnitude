@@ -49,7 +49,7 @@
 use crate::api::device::DeviceInner;
 use crate::api::TensorError;
 use crate::backends::OpenedKind;
-use seismic_compiler::errors::ExecutionError;
+use seismic_native_target::errors::ExecutionError;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::marker::PhantomData;
 use std::sync::{Arc, Condvar, Mutex, OnceLock};

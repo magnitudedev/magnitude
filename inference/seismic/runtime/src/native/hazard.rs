@@ -30,7 +30,7 @@
 use super::Dispatch;
 use super::DispatchList;
 use crate::api::tensor::{Records, SlabReach};
-use crate::driver::Allocation;
+use crate::storage::Allocation;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
 use std::ops::Range;
@@ -100,12 +100,12 @@ pub(crate) fn schedule_calls(
         dispatch_accesses(&dispatch, &reaches, &mut accesses);
         let repeat_first = dispatch
             .kernel
-            .implementation
+            .abi
             .repeat
             .as_ref()
             .filter(|_| dispatch.rounds > 1)
             .map(|repeat| repeat.first);
-        for ordinal in dispatch.kernel.implementation.dispatch_order(dispatch.rounds) {
+        for ordinal in dispatch.kernel.abi.dispatch_order(dispatch.rounds) {
             let Some(launch) = dispatch.launches[ordinal]
                 .filter(|launch| encoded[index][ordinal] && !launch.is_empty())
             else {
@@ -162,7 +162,7 @@ pub(crate) fn schedule(list: &impl DispatchList, repetitions: usize) -> Vec<Sche
             list.reaches(index, &mut reaches);
             accesses.clear();
             dispatch_accesses(&dispatch, &reaches, &mut accesses);
-            for ordinal in dispatch.kernel.implementation.dispatch_order(dispatch.rounds) {
+            for ordinal in dispatch.kernel.abi.dispatch_order(dispatch.rounds) {
                 if dispatch.launches[ordinal].is_none_or(|launch| launch.is_empty()) {
                     continue;
                 }
@@ -189,8 +189,8 @@ pub(crate) struct Schedule(pub(crate) Vec<Scheduled>);
 impl super::graph_replays::RecordedGraph for Schedule {
     /// One graph, of host data alone: Metal records no launch into device
     /// memory (`GraphCost::None`), so only the schedules' count is bounded.
-    fn census(&self) -> seismic_compiler::graph_cost::GraphCensus {
-        seismic_compiler::graph_cost::GraphCensus { graphs: 1, ..Default::default() }
+    fn census(&self) -> seismic_native_target::graph_cost::GraphCensus {
+        seismic_native_target::graph_cost::GraphCensus { graphs: 1, ..Default::default() }
     }
     fn idle(&self) -> Result<bool, crate::api::CallError> {
         Ok(true)
@@ -372,6 +372,10 @@ impl SlabReach {
         bytes: u64,
         reaches: &mut Vec<Reach>,
     ) {
+        if !self.aliased_groups.is_empty() {
+            self.extend(buffer, table, table_offset, offset, bytes, reaches);
+            return;
+        }
         use seismic_lang::registry::record_table_entry;
         let slots = self.slots(offset, bytes);
         reaches.push(Reach {
@@ -467,7 +471,7 @@ pub(crate) struct Access {
 }
 
 impl Access {
-    fn of(allocation: u64, offset: u64, bytes: u64, write: bool) -> Self {
+    pub(crate) fn of(allocation: u64, offset: u64, bytes: u64, write: bool) -> Self {
         Self {
             allocation,
             bytes: offset..offset.checked_add(bytes).expect("a reached range's end fits u64"),
@@ -485,12 +489,14 @@ impl Access {
 /// written side that share a byte ([`exclusive_pairs`]).
 ///
 /// [`exclusive_pairs`]: crate::api::tensor::exclusive_pairs
-pub(crate) fn dispatch_accesses(
-    dispatch: &Dispatch<'_>,
+/// Convert `reaches` of `kernel` into read/write [`Access`] entries, including
+/// any scalar-result slot write. Single owner shared by live dispatch analysis
+/// (`dispatch_accesses`) and static layout DAG topology hashing.
+pub(crate) fn kernel_accesses(
+    kernel: &super::NativePrepared,
     reaches: &[Reach],
     accesses: &mut Vec<Access>,
 ) {
-    let kernel = dispatch.kernel;
     accesses.extend(reaches.iter().map(|reach| {
         let write = kernel.writes(reach.buffer) && reach.through != Through::Table;
         Access::of(reach.allocation, reach.offset, reach.bytes, write)
@@ -498,6 +504,14 @@ pub(crate) fn dispatch_accesses(
     if let Some(scalars) = &kernel.scalars {
         accesses.push(Access::of(scalars.slots.identity(), 0, scalars.bytes(), true));
     }
+}
+
+pub(crate) fn dispatch_accesses(
+    dispatch: &Dispatch<'_>,
+    reaches: &[Reach],
+    accesses: &mut Vec<Access>,
+) {
+    kernel_accesses(dispatch.kernel, reaches, accesses);
 }
 
 /// Disjoint non-empty half-open byte intervals `[start, end)` mapped to their
@@ -524,6 +538,21 @@ impl IntervalLevels {
             best = Some(best.map_or(level, |b| b.max(level)));
         }
         best
+    }
+
+    /// True if any stored interval overlapping `range` holds `target`.
+    fn overlaps_value(&self, range: &Range<u64>, target: usize) -> bool {
+        if range.is_empty() || self.intervals.is_empty() {
+            return false;
+        }
+        if let Some((_, &(end, value))) = self.intervals.range(..range.start).next_back() {
+            if end > range.start && value == target {
+                return true;
+            }
+        }
+        self.intervals
+            .range(range.start..range.end)
+            .any(|(_, &(_, value))| value == target)
     }
 
     /// Append every stored value whose interval meets `range` into `into`.
@@ -712,6 +741,21 @@ struct IntervalNodes {
 }
 
 impl IntervalNodes {
+    /// True if any stored interval overlapping `range` contains `target`.
+    fn overlaps_node(&self, range: &Range<u64>, target: usize) -> bool {
+        if range.is_empty() || self.intervals.is_empty() {
+            return false;
+        }
+        if let Some((_, (end, nodes))) = self.intervals.range(..range.start).next_back() {
+            if *end > range.start && nodes.contains(&target) {
+                return true;
+            }
+        }
+        self.intervals
+            .range(range.start..range.end)
+            .any(|(_, (_, nodes))| nodes.contains(&target))
+    }
+
     /// Append every reader node index whose interval meets `range` into `into`.
     fn collect_overlap(&self, range: &Range<u64>, into: &mut Vec<usize>) {
         if range.is_empty() || self.intervals.is_empty() {
@@ -854,19 +898,43 @@ impl DagOrder {
     /// - WAW: depends on the latest writer of any overlapping byte range.
     /// - `alone`: depends on every current sink; clears prior reaches and
     ///   becomes the floor for subsequent launches without data predecessors.
+    /// Returns true iff `accesses` has at least one RAW dependency on `pred`
+    /// (`pred` wrote a byte range that `accesses` reads) AND zero WAR or WAW
+    /// hazards against `pred` (`accesses` does not write any byte range that
+    /// `pred` read or wrote). Must be called BEFORE `record_accesses`.
+    fn is_pure_raw_pdl_edge(&self, pred: usize, accesses: &[Access]) -> bool {
+        let mut has_raw = false;
+        for access in accesses {
+            let Some(allocated) = self.reached.get(&access.allocation) else {
+                continue;
+            };
+            if access.write {
+                if allocated.reads.overlaps_node(&access.bytes, pred)
+                    || allocated.writes.overlaps_value(&access.bytes, pred)
+                {
+                    return false;
+                }
+            } else if allocated.writes.overlaps_value(&access.bytes, pred) {
+                has_raw = true;
+            }
+        }
+        has_raw
+    }
+
     pub(crate) fn place_next(
         &mut self,
         node: usize,
         accesses: &[Access],
         alone: bool,
         after: &mut Vec<usize>,
-    ) {
+    ) -> bool {
         debug_assert_eq!(
             node,
             self.segment_base + self.ancestors.len(),
             "DagOrder nodes in a segment are placed sequentially"
         );
         after.clear();
+        let pure_raw_pdl;
         if alone {
             after.extend_from_slice(&self.sinks);
             after.sort_unstable();
@@ -874,19 +942,23 @@ impl DagOrder {
             self.floor = Some(node);
             self.sinks.clear();
             self.sinks.push(node);
+            pure_raw_pdl = false;
         } else {
             self.collect_hazard_after(accesses, self.floor, self.segment_base, after);
+            pure_raw_pdl = after.len() == 1 && self.is_pure_raw_pdl_edge(after[0], accesses);
             self.sinks.retain(|s| !after.contains(s));
             self.sinks.push(node);
             self.record_accesses(node, accesses);
         }
         self.push_ancestors(node, after);
+        pure_raw_pdl
     }
 
     /// Place `node` in a multi-lane DAG where RAW/WAR/WAW hazards are tracked
     /// globally across shared mutable allocations while `alone` barriers
     /// (`scope_floor` / `scope_sinks`) remain scoped strictly to the owning run
     /// so independent lanes never inherit false cross-lane barriers.
+    /// Returns whether `after` is a single pure RAW edge eligible for PDL.
     pub(crate) fn place_next_scoped(
         &mut self,
         node: usize,
@@ -896,7 +968,7 @@ impl DagOrder {
         scope_floor: &mut Option<usize>,
         scope_sinks: &mut Vec<usize>,
         after: &mut Vec<usize>,
-    ) {
+    ) -> bool {
         debug_assert_eq!(
             node,
             self.segment_base + self.ancestors.len(),
@@ -904,6 +976,7 @@ impl DagOrder {
         );
         after.clear();
         self.collect_hazard_after(accesses, None, scope_base, after);
+        let pure_raw_pdl;
         if alone {
             after.extend_from_slice(scope_sinks);
             self.sort_and_reduce_after(after);
@@ -912,6 +985,7 @@ impl DagOrder {
             scope_sinks.push(node);
             self.sinks.retain(|s| !after.contains(s));
             self.sinks.push(node);
+            pure_raw_pdl = false;
         } else {
             if let Some(floor) = *scope_floor {
                 if !after.iter().any(|&p| p >= scope_base) && !after.contains(&floor) {
@@ -919,6 +993,7 @@ impl DagOrder {
                     self.sort_and_reduce_after(after);
                 }
             }
+            pure_raw_pdl = after.len() == 1 && self.is_pure_raw_pdl_edge(after[0], accesses);
             scope_sinks.retain(|s| !after.contains(s));
             scope_sinks.push(node);
             self.sinks.retain(|s| !after.contains(s));
@@ -926,6 +1001,7 @@ impl DagOrder {
         }
         self.record_accesses(node, accesses);
         self.push_ancestors(node, after);
+        pure_raw_pdl
     }
 
     fn collect_hazard_after(
@@ -1866,5 +1942,86 @@ mod tests {
         // NEVER Lane B's nodes 2 or 3.
         dag.place_next_scoped(4, &[], false, 0, &mut floor_a, &mut sinks_a, &mut after);
         assert_eq!(after, vec![1]);
+    }
+
+    #[test]
+    fn dag_order_pdl_admits_pure_raw_and_rejects_war_and_waw() {
+        let mut dag = DagOrder::default();
+        let mut after = Vec::new();
+        let mut floor = None;
+        let mut sinks = Vec::new();
+
+        // Node 0: reads X (alloc 1), writes Y (alloc 2).
+        let pdl0 = dag.place_next_scoped(
+            0,
+            &[read(1, 0..64), write(2, 0..64)],
+            false,
+            0,
+            &mut floor,
+            &mut sinks,
+            &mut after,
+        );
+        assert!(!pdl0);
+
+        // Node 1: pure WAR on X (writes alloc 1) -> MUST reject PDL!
+        let pdl1 = dag.place_next_scoped(
+            1,
+            &[write(1, 0..64)],
+            false,
+            0,
+            &mut floor,
+            &mut sinks,
+            &mut after,
+        );
+        assert_eq!(after, vec![0]);
+        assert!(!pdl1, "WAR edge (pred reads X, succ writes X) must reject PDL");
+
+        // Node 2: pure RAW from Node 0 on Y (reads alloc 2, writes disjoint alloc 3) -> admits PDL!
+        let pdl2 = dag.place_next_scoped(
+            2,
+            &[read(2, 0..64), write(3, 0..64)],
+            false,
+            0,
+            &mut floor,
+            &mut sinks,
+            &mut after,
+        );
+        assert_eq!(after, vec![0]);
+        assert!(pdl2, "pure RAW edge with no WAR/WAW must admit PDL");
+
+        // Node 3: WAW on alloc 3 (writes alloc 3) -> MUST reject PDL!
+        let pdl3 = dag.place_next_scoped(
+            3,
+            &[write(3, 0..64)],
+            false,
+            0,
+            &mut floor,
+            &mut sinks,
+            &mut after,
+        );
+        assert_eq!(after, vec![2]);
+        assert!(!pdl3, "WAW edge must reject PDL");
+
+        // Node 4: writes alloc 4, reads alloc 5 -> Node 5 reads alloc 4 AND writes alloc 5 (RAW + WAR) -> MUST reject PDL!
+        let _ = dag.place_next_scoped(
+            4,
+            &[write(4, 0..64), read(5, 0..64)],
+            false,
+            0,
+            &mut floor,
+            &mut sinks,
+            &mut after,
+        );
+        let pdl5 = dag.place_next_scoped(
+            5,
+            &[read(4, 0..64), write(5, 0..64)],
+            false,
+            0,
+            &mut floor,
+            &mut sinks,
+            &mut after,
+        );
+        assert_eq!(after, vec![4]);
+        assert!(!pdl5, "mixed RAW + WAR edge must reject PDL");
     }
 }

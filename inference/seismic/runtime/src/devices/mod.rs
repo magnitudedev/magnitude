@@ -1,7 +1,7 @@
 //! Opened execution resources over the machine topology.
 mod catalog;
 pub use catalog::Devices;
-use seismic_compiler::errors::TargetError;
+use seismic_native_target::errors::TargetError;
 use seismic_topology::{BackendName, ExecutorId, ExecutorSelector};
 use std::fmt;
 

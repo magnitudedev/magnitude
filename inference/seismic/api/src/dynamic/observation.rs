@@ -1,6 +1,6 @@
 //! Concrete invocation checks own private reference and native snapshots.
 use super::*;
-use seismic_compiler::numerics::{
+use seismic_native_target::numerics::{
     compare_outcome, Comparison, ComparisonError, ObservedInput, ObservedInvocation,
     ObservedResult, ObservedTensor, ObservedValue,
 };
@@ -303,60 +303,4 @@ fn observe(v: &Value) -> Result<ObservedValue, Error> {
     })
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn dynamic_check_compares_failed_source_state_without_mutating_callers() {
-        let catalog = Devices::discover(&[]).unwrap();
-        let device = catalog.open_backend(BackendName::Cpu).unwrap();
-        let charges = crate::Charges::tally(&device);
-        let module=Module::source(
-            "fn probe(dst: &mut tensor[2] i32, divisor: i32):\n    dst[0] = 7\n    let unused = 42 / divisor\n    dst[1] = 9\n",
-            "dynamic-failed-outcome.seismic",false,None,
-        ).unwrap();
-        let kernel = module
-            .function("probe")
-            .unwrap()
-            .prepare(
-                &charges,
-                BTreeMap::new(),
-                PreparationOptions::feedback(
-                    PrecisionPolicy::Exact,
-                    seismic_compiler::feedback::FeedbackOptions {
-                        search_time: std::time::Duration::ZERO,
-                        ..Default::default()
-                    },
-                ),
-            )
-            .unwrap();
-        let original = [2i32, 3]
-            .into_iter()
-            .flat_map(i32::to_le_bytes)
-            .collect::<Vec<_>>();
-        let dst = Tensor::from_host(&charges, Element::dense(DType::I32), &[2], &original).unwrap();
-        let report = kernel
-            .check(
-                &[Value::Tensor(dst.clone()), Value::Scalar(Scalar::I32(0))],
-                PrecisionPolicy::Exact,
-                16 * 1024 * 1024,
-                10000,
-            )
-            .unwrap();
-        assert_eq!(report.status, "passed", "{}", report.diagnostic);
-        assert_eq!(dst.read().unwrap(), original);
-        let error = kernel
-            .call(&[Value::Tensor(dst.clone()), Value::Scalar(Scalar::I32(0))])
-            .err()
-            .unwrap();
-        assert_eq!(error.kind, "ExecutionError");
-        assert!(error.message.contains("integer division by zero"));
-        assert_eq!(
-            dst.read().unwrap(),
-            [7i32, 3]
-                .into_iter()
-                .flat_map(i32::to_le_bytes)
-                .collect::<Vec<_>>()
-        );
-    }
-}
+

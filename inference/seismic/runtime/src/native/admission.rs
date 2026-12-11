@@ -27,13 +27,15 @@ use serde::{Deserialize, Serialize};
 /// Single real-unit policy parameter: minimum fidelity margin (in bits)
 /// relative to half the model's storage-resolution fidelity (`0.5 * N(b_model)`).
 /// Equivalent to `ε <= 2^(-MARGIN_BITS) * sqrt(max(b_sto, BF16_ROUNDING_RMS))`.
-pub const MARGIN_BITS: f64 = 1.85;
+/// Owned canonically by `seismic_lang::precision::MARGIN_BITS_F64`.
+pub const MARGIN_BITS: f64 = seismic_lang::precision::MARGIN_BITS_F64;
 
 /// Fixed `DType::BF16` Gaussian relative RMS rounding noise (`0.21252 * 2^-7`).
 /// Floors `b_model` so finer storage (F16 activations/weights, F32 norms)
 /// preserves the same 1.130% floor while preventing F16 activations from
 /// collapsing the allowance for coarse weights or attention/norm operations.
-pub const BF16_ROUNDING_RMS: f64 = 1.660e-3;
+/// Owned canonically by `seismic_lang::precision::BF16_ROUNDING_RMS_F64`.
+pub const BF16_ROUNDING_RMS: f64 = seismic_lang::precision::BF16_ROUNDING_RMS_F64;
 
 /// What a unit's candidates are held to against its native default.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

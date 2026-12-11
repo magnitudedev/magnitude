@@ -146,6 +146,9 @@ pub struct ContractNodeShape {
     pub parks: bool,
     /// Per schema result: `Some(rank)` for a tensor result, `None` for scalar/index/range.
     pub result_ranks: &'static [Option<usize>],
+    /// Per tensor parameter: `true` iff the entry writes to that parameter
+    /// (`TensorAccess::writer().is_some()`), matching `schema_tensor_writes`.
+    pub writes: &'static [bool],
     /// Names of the native implementation's static dimensions.
     pub statics: &'static [&'static str],
     /// Sorted, deduplicated names of the entry's dynamic (non-static) dimensions
@@ -207,6 +210,57 @@ pub struct ScratchConfigs {
 /// `OUT_DIR/<module>.rs`. Evaluates admission, default tuning parameters, and
 /// per-call result/scratch/launch sizing as pure compiled Rust with no
 /// `.seismicbundle` decoding and no `HashMap` allocation.
+/// Pre-formation symbolic launch count estimate for `E` under the 4-layer
+/// compiler using default target properties (for sizing/assessment before a
+/// live device artifact is formed; not a live device formed-artifact census).
+pub fn estimate_logical_entry_launch_count<E: crate::Entry>(
+    backend: BackendName,
+    elements: &[(&str, Element)],
+    dims: &[(&str, u64)],
+) -> Result<u64, ContractError> {
+    let module = E::module().map_err(|_| ContractError::NoImplementation(backend))?;
+    let resolved = E::resolve(&module).map_err(|_| ContractError::NoImplementation(backend))?;
+    let bindings = elements.iter().fold(
+        seismic_lang::entry::ElementBindings::new(),
+        |bindings, (name, element)| bindings.bind(*name, element.id()),
+    );
+    let logical = module
+        .checked()
+        .entry(resolved.id(), &bindings)
+        .map_err(|_| ContractError::UnsupportedElements)?;
+    let batch_m = dims
+        .iter()
+        .find(|(name, _)| *name == "M" || *name == "O")
+        .and_then(|(_, value)| u32::try_from(*value).ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(1);
+    let info = module
+        .checked()
+        .entries()
+        .iter()
+        .find(|candidate| candidate.id == resolved.id())
+        .expect("resolved entry belongs to its module");
+    let mut statics = std::collections::BTreeMap::new();
+    for dim in &info.dimensions {
+        // Dynamic batch-row dimensions (`M`, `O`) drive `batch_m` above and must
+        // stay dynamic rather than being statically folded into `statics`, matching
+        // `Device::prepare_from_logical_entry` / `logical_statics`.
+        if dim == "M" || dim == "O" {
+            continue;
+        }
+        if let Some((_, value)) = dims.iter().find(|(name, _)| *name == dim.as_str()) {
+            statics.insert(dim.clone(), *value);
+        }
+    }
+    seismic_runtime::compile_bridge::estimate_logical_entry_launch_count(
+        backend,
+        &logical,
+        &statics,
+        batch_m,
+    )
+    .map_err(|_| ContractError::NoImplementation(backend))
+}
+
 pub trait EntryContract: crate::Entry {
     fn contract_admit(
         backend: BackendName,

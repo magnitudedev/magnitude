@@ -21,8 +21,8 @@ use super::{IssuedWork, NativeQueue};
 use crate::api::device::DeviceInner;
 use crate::backends::OpenedKind;
 use crate::completion::{Committed, DeviceCompletion, RouteSubmission};
-use crate::driver::{Allocation, DeviceQueue};
-use seismic_compiler::errors::ExecutionError;
+use crate::storage::{Allocation, DeviceQueue};
+use seismic_native_target::errors::ExecutionError;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
@@ -99,7 +99,7 @@ impl MoveStep<'_> {
 /// Non-Metal backends enqueue asynchronously and need no pre-acquired permit.
 pub(crate) struct MovePermit {
     #[cfg(target_os = "macos")]
-    host: Option<crate::driver::AllocationPermit>,
+    host: Option<crate::storage::AllocationPermit>,
 }
 
 /// Acquire any host write permit needed before locking `Slots::slabs` for

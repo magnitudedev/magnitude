@@ -71,7 +71,10 @@ use crate::artifacts::ArtifactKey;
 use crate::backends::{CpuOpened, CudaOpened, OpenedKind};
 use crate::completion::{Committed, DeviceCompletion, IssuedFailure};
 pub(crate) use crate::completion::RouteSubmission;
-use crate::driver::{collect_native_access, typed_buffer, write_zeros, Allocation};
+use crate::backends::cpu_buffer;
+#[cfg(target_os = "macos")]
+use crate::backends::metal_buffer;
+use crate::storage::{collect_native_access, write_zeros, Allocation};
 pub(crate) use crate::formation::FormationClass;
 use crate::formation::{Keyed, ProgramFormer};
 use seismic_native_target::Compile;
@@ -80,9 +83,9 @@ pub use graph_replays::GraphReplays;
 pub use point::{GraphPending, GraphPoint, GraphTiming, KernelPoint, Point, PointPending};
 pub use seismic_native_target::{LaunchProgram, ProgramStatistic, StatisticValue};
 pub use spans::NativeSpans;
-use seismic_compiler::errors::{ExecutionError, InvocationError, PreparationError};
-use seismic_compiler::graph_cost::{GraphCensus, LaunchGraphs};
-use seismic_compiler::prepared::{
+use seismic_native_target::errors::{ExecutionError, InvocationError, PreparationError};
+use seismic_native_target::graph_cost::{GraphCensus, LaunchGraphs};
+use seismic_native_target::invocation::{
     validate_invocation, ArgumentValue, DeviceIdentity, InvocationContract,
 };
 use seismic_lang::checked::{
@@ -627,6 +630,22 @@ impl GraphHold {
 pub(crate) struct LayoutGraph {
     pub(crate) form: Arc<[u64]>,
     pub(crate) plans: Vec<Arc<graph::NativeGraphPlan>>,
+    /// 256-bit digest of the exact recorded CUDA dependency graph
+    /// (predecessor lists + PDL eligibility + barrier resets) derived from
+    /// `plans` and `form` via the same single-owner `DagOrder` walker used by
+    /// `cuda::record`. Zeroed on non-CUDA backends where `form` is empty.
+    pub(crate) dep_topology: [u64; 4],
+}
+
+impl LayoutGraph {
+    pub(crate) fn new(form: Arc<[u64]>, plans: Vec<Arc<graph::NativeGraphPlan>>) -> Self {
+        let dep_topology = if form.is_empty() {
+            [0; 4]
+        } else {
+            cuda::layout_dep_topology_hash(&plans, &form)
+        };
+        Self { form, plans, dep_topology }
+    }
 }
 
 /// A family's [`LayoutGraph`]s, by plan identity (plans sharing a graph
@@ -899,6 +918,15 @@ impl ScratchNeed {
         }
     }
 
+    pub(crate) fn of_prepared(buffer: &abi::PreparedScratch, bytes: u64) -> Self {
+        Self {
+            bytes,
+            sync: buffer.sync,
+            operand: buffer.operand.as_ref().map(ScratchOperand::of),
+            emission: buffer.emission,
+        }
+    }
+
     /// Declared buffer `self` at the larger of `self.bytes` and
     /// `other.bytes`, where `other` is the same buffer at other classes.
     pub fn cover(self, other: Self) -> Self {
@@ -1000,6 +1028,10 @@ fn place_scratch(needs: &[ScratchNeed]) -> (Vec<u64>, ScratchRegions) {
 #[derive(Clone)]
 enum NativeRoute {
     Cpu(cpu::CpuRoute),
+    CompiledCpu {
+        opened: Arc<CpuOpened>,
+        launches: Vec<Arc<seismic_codegen::cpu::CompiledCpuKernel>>,
+    },
     #[cfg(target_os = "macos")]
     Metal {
         opened: Arc<MetalOpened>,
@@ -1017,6 +1049,28 @@ enum NativeRoute {
 }
 
 impl NativeRoute {
+    /// Deterministic fingerprint of this route's compiled launch family
+    /// (loaded module / `CUfunction` entry identities), independent of per-seal
+    /// `NativeGraphPlan::identity`.
+    pub(crate) fn regime_fingerprint(&self) -> u64 {
+        match self {
+            Self::Cpu(_) => 0,
+            Self::CompiledCpu { launches, .. } => {
+                let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+                for k in launches {
+                    h ^= Arc::as_ptr(k) as usize as u64;
+                    h = h.wrapping_mul(0x0000_0100_0000_01b3);
+                }
+                h
+            }
+            #[cfg(target_os = "macos")]
+            Self::Metal { launches, .. } => launches.regime_fingerprint(),
+            Self::Cuda { launches, .. } => launches.regime_fingerprint(),
+            #[cfg(not(target_os = "macos"))]
+            Self::Vulkan { launches, .. } => launches.regime_fingerprint(),
+        }
+    }
+
     /// The route as serving holds it: what its launches run and nothing
     /// formed beside them. A Metal launch keeps its own pipeline
     /// ([`Launches::alone`]); a CUDA or Vulkan module is one loaded image
@@ -1041,7 +1095,7 @@ impl NativeRoute {
 /// holds the compiles its launches run and no other of their texts. A
 /// launch no call within the specialization's ranges activates is not
 /// formed (`None`).
-struct Launches<P> {
+pub(crate) struct Launches<P> {
     launches: Vec<Option<(Arc<Compile<P>>, usize, ArtifactKey)>>,
 }
 
@@ -1054,6 +1108,30 @@ impl<P> Clone for Launches<P> {
 }
 
 impl<P> Launches<P> {
+    /// Form `sources` through `former` and place each launch at its entry:
+    /// `requests` names, by launch ordinal, the source and entry it runs
+    /// (`None` for a launch that is not formed).
+    pub(crate) fn form<T: Toolchain<Program = P> + Sync>(
+        former: &ProgramFormer<T>,
+        sources: &[ProgramSource],
+        requests: &[Option<(usize, ProgramEntry)>],
+    ) -> Result<Self, seismic_native_target::NativeCompilationError>
+    where
+        P: Send + Sync,
+    {
+        let formed = former.form(sources)?;
+        let launches = requests
+            .iter()
+            .map(|request| {
+                request.as_ref().map(|(source, entry)| {
+                    let (compile, position) = formed[*source].entry(entry);
+                    (compile.clone(), position, formed[*source].key().clone())
+                })
+            })
+            .collect();
+        Ok(Self { launches })
+    }
+
     /// The program and entry of active launch `ordinal`. A launch is active
     /// only for a call within the specialization's ranges
     /// ([`NativePrepared::launches`] refuses any other), and every launch
@@ -1067,10 +1145,37 @@ impl<P> Launches<P> {
 
     /// The program, entry ordinal and entry of launch `ordinal`, where it
     /// is formed.
-    fn formed(&self, ordinal: usize) -> Option<(&P, usize, &ProgramEntry)> {
+    pub(crate) fn formed(&self, ordinal: usize) -> Option<(&P, usize, &ProgramEntry)> {
         self.launches[ordinal]
             .as_ref()
             .map(|(compile, entry, _)| (compile.program(), *entry, &compile.entries()[*entry]))
+    }
+
+    /// Deterministic fingerprint of this launch family's compiled program/entry
+    /// identities (e.g. loaded CUDA `DirectModule` + `CUfunction` entry indices).
+    pub(crate) fn regime_fingerprint(&self) -> u64 {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for slot in &self.launches {
+            match slot {
+                Some((compile, entry, _)) => {
+                    h ^= (Arc::as_ptr(compile) as usize as u64) ^ 0x9e37_79b9_7f4a_7c15;
+                    h = h.wrapping_mul(0x0000_0100_0000_01b3);
+                    h ^= *entry as u64;
+                    h = h.wrapping_mul(0x0000_0100_0000_01b3);
+                }
+                None => {
+                    h ^= 0x517c_c1b7_2722_0a95;
+                    h = h.wrapping_mul(0x0000_0100_0000_01b3);
+                }
+            }
+        }
+        h
+    }
+
+    /// The content-addressed [`ArtifactKey`] of launch `ordinal`, where it is
+    /// formed.
+    pub(crate) fn key(&self, ordinal: usize) -> Option<&ArtifactKey> {
+        self.launches[ordinal].as_ref().map(|(_, _, key)| key)
     }
 
     /// What each launch's program uses, in ordinal order, as `T`, the
@@ -1088,7 +1193,7 @@ impl<P> Launches<P> {
 
     /// Each launch's program text address and entry, which with the
     /// toolchain identity determine the implementation's code.
-    fn identify(&self, digest: &mut Sha256) {
+    pub(crate) fn identify(&self, digest: &mut Sha256) {
         for launch in &self.launches {
             match launch {
                 Some((compile, entry, key)) => {
@@ -1158,7 +1263,7 @@ pub struct NativePrepared {
     parameters: seismic_lang::entry::ParameterShapes,
     handoff: NativeHandoffKey,
     invocation: InvocationContract,
-    implementation: NativeImplementation,
+    abi: abi::PreparedAbi,
     specialization: NativeSpecialization,
     /// Static dimensions: name, invocation symbol and fixed value.
     statics: Vec<(String, SymbolId, u64)>,
@@ -1192,7 +1297,69 @@ pub struct NativePrepared {
     /// publish no scalars, so only standalone calls write them.
     scalars: Option<ScalarSlots>,
     artifact: NativeArtifactIdentity,
+    /// Complete formed-execution identity digest covering compiled/authored
+    /// launch code + dispatch geometry (`DispatchGrid`/block/dynamic SMEM) +
+    /// protocol steps (`in_dispatch_wait`/host wait placement) + bind
+    /// obligations (`BindRequirement`s / record-port ABI).
+    execution_digest: String,
+    /// Immutable Lifetime-1 [`CompiledArtifact`] retained through
+    /// bind -> issue -> retire for kernels compiled via the 4-layer compiler.
+    /// `None` for hand-authored native implementations.
+    compiled_artifact: Option<Arc<seismic_schedule::CompiledArtifact>>,
+    /// Typed per-launch dispatch descriptors resolved from `compiled_artifact`
+    /// (preserving `DispatchGrid::Indirect` without collapsing to `[1, 1, 1]`).
+    /// Empty for hand-authored native implementations.
+    compiled_dispatches: Vec<crate::compile_bridge::NativeLaunchDispatch>,
+    /// Validated, launch-anchored host-device and split-phase page-prefetch
+    /// protocol plan lowered from `compiled_artifact`'s [`StepGraph`]. Empty
+    /// for hand-authored native implementations.
+    protocol_plan: crate::compile_bridge::CompiledStepProtocolPlan,
+    /// Schema-buffer ordinals (matching `abi::buffer_writes`, `buffers`, and
+    /// `node.sites`, including `TensorAccess::Host` ports) whose 4-layer
+    /// compiled code assumes 16-byte origin alignment
+    /// (`tensor_origin_aligned_16b`). Enforced fail-closed at runtime binding
+    /// time.
+    origin_aligned_16b_buffers: Vec<usize>,
+    /// Schema-buffer ordinals requiring canonical row-major contiguous strides
+    /// (`BindRequirement::ContiguousLayout`). Enforced fail-closed at runtime
+    /// binding time.
+    contiguous_layout_buffers: Vec<usize>,
+    /// Schema-buffer ordinals requiring decoded weights to fit in finite FP16
+    /// (`BindRequirement::DecodedWeightFitsF16`). Enforced fail-closed against
+    /// actual weight bytes (cached per allocation write generation).
+    decoded_weight_fits_f16_buffers: Vec<usize>,
+    /// Mandatory ring-slot physical view requirements (`BindRequirement::RingSlotLayout`)
+    /// enforced fail-closed in BOTH direct bind and graph bind.
+    ring_slot_layout_buffers: Vec<crate::compile_bridge::RingSlotBindRequirement>,
     route: NativeRoute,
+}
+
+impl crate::api::kernel::NativePreparedAny {
+    /// Immutable Lifetime-1 [`CompiledArtifact`](seismic_schedule::CompiledArtifact)
+    /// retained through bind -> issue -> retire when prepared via the 4-layer
+    /// compiler.
+    pub fn compiled_artifact(&self) -> Option<&seismic_schedule::CompiledArtifact> {
+        self.inner.compiled_artifact()
+    }
+
+    /// Shared handle to the retained [`CompiledArtifact`](seismic_schedule::CompiledArtifact),
+    /// when prepared via the 4-layer compiler.
+    pub fn compiled_artifact_arc(&self) -> Option<&Arc<seismic_schedule::CompiledArtifact>> {
+        self.inner.compiled_artifact_arc()
+    }
+
+    /// Typed per-launch dispatch descriptors resolved from the retained
+    /// [`CompiledArtifact`](seismic_schedule::CompiledArtifact).
+    pub fn launch_dispatches(&self) -> &[crate::compile_bridge::NativeLaunchDispatch] {
+        self.inner.launch_dispatches()
+    }
+
+    /// Validated host-device and split-phase page-prefetch protocol plan
+    /// lowered from the retained [`CompiledArtifact`](seismic_schedule::CompiledArtifact)'s
+    /// [`StepGraph`](seismic_schedule::StepGraph).
+    pub fn protocol_plan(&self) -> &crate::compile_bridge::CompiledStepProtocolPlan {
+        self.inner.protocol_plan()
+    }
 }
 
 /// The device words an entry's scalar results are written to
@@ -1905,7 +2072,7 @@ fn template_instance(kernel: &str, values: &[u64]) -> ProgramEntry {
 #[cfg(target_os = "macos")]
 pub(crate) fn metal_dialect(opened: &crate::backends::MetalOpened) -> abi::Dialect {
     abi::Dialect::Metal(abi::MetalFeatures::of(
-        opened.device_description().device_info().properties(),
+        opened.info().properties(),
     ))
 }
 
@@ -1913,7 +2080,7 @@ pub(crate) fn metal_dialect(opened: &crate::backends::MetalOpened) -> abi::Diale
 /// device macros.
 pub(crate) fn cuda_dialect(opened: &crate::backends::CudaOpened) -> abi::Dialect {
     abi::Dialect::Cuda(abi::CudaFeatures::of(
-        &opened.device_description().device_info().properties,
+        &opened.info().properties,
     ))
 }
 
@@ -2209,22 +2376,15 @@ fn launch_programs(
 /// Form `sources` and place each launch at its entry: `requests` names, by
 /// launch ordinal, the source and entry it runs (none for a launch that is
 /// not formed).
-fn form_launches<T: Toolchain>(
+fn form_launches<T: Toolchain + Sync>(
     former: &ProgramFormer<T>,
     sources: &[ProgramSource],
     requests: &[Option<(usize, ProgramEntry)>],
-) -> Result<Launches<T::Program>, PrepareError> {
-    let formed = former.form(sources).map_err(compilation)?;
-    let launches = requests
-        .iter()
-        .map(|request| {
-            request.as_ref().map(|(source, entry)| {
-                let (compile, position) = formed[*source].entry(entry);
-                (compile.clone(), position, formed[*source].key().clone())
-            })
-        })
-        .collect();
-    Ok(Launches { launches })
+) -> Result<Launches<T::Program>, PrepareError>
+where
+    T::Program: Send + Sync,
+{
+    Launches::form(former, sources, requests).map_err(compilation)
 }
 
 pub(crate) fn backend_name(kind: &OpenedKind) -> BackendName {
@@ -2246,7 +2406,7 @@ impl NativePrepared {
     /// nothing of the CPU backend, which forms no programs.
     pub fn launch_programs(&self) -> Vec<Option<seismic_native_target::LaunchProgram>> {
         match &self.route {
-            NativeRoute::Cpu(_) => Vec::new(),
+            NativeRoute::Cpu(_) | NativeRoute::CompiledCpu { .. } => Vec::new(),
             #[cfg(target_os = "macos")]
             NativeRoute::Metal { launches, .. } => launches.programs::<seismic_metal::toolchain::MetalToolchain>(),
             NativeRoute::Cuda { launches, .. } => launches.programs::<seismic_cuda::toolchain::CudaToolchain>(),
@@ -2507,7 +2667,8 @@ impl NativePrepared {
                 ResultKind::Range { .. } => NativeResult::Range,
             })
             .collect::<Vec<_>>();
-        let words = abi::native_word_count(schema, &implementation);
+        let abi = abi::PreparedAbi::from_legacy(&implementation);
+        let words = abi::native_word_count(schema, &abi);
         let scalar_words = abi::scalar_word_count(schema);
         let rendered = || {
             rendered_programs(
@@ -2546,7 +2707,7 @@ impl NativePrepared {
                 }
                 #[cfg(target_os = "macos")]
                 OpenedKind::Metal(opened) => {
-                    let slots = abi::buffer_slots(schema, &implementation);
+                    let slots = abi::buffer_slots(schema, &abi);
                     if slots > seismic_metal::DIRECT_BUFFER_SLOTS {
                         return Err(PrepareError::Preparation(
                             PreparationError::NativeBufferSlots {
@@ -2583,7 +2744,7 @@ impl NativePrepared {
                     let toolchain = format!(
                         "{};driver {}",
                         former.toolchain().identity().material,
-                        opened.device_description().device_info().driver_api.0
+                        opened.info().driver_api.0
                     );
                     (
                         NativeRoute::Cuda {
@@ -2648,13 +2809,13 @@ impl NativePrepared {
             })?;
             (route, artifact, scalars)
         };
-        let buffer_writes = abi::buffer_writes(logical.schema(), &implementation);
-        let host_writes = abi::host_writes(logical.schema(), &implementation);
-        let bound = abi::bound(logical.schema(), &implementation);
-        let records = (0..implementation.launches.len())
-            .map(|launch| abi::records(logical.schema(), &implementation, launch))
+        let buffer_writes = abi::buffer_writes(logical.schema(), &abi);
+        let host_writes = abi::host_writes(logical.schema(), &abi);
+        let bound = abi::bound(logical.schema(), &abi);
+        let records: Vec<Vec<bool>> = (0..abi.launches.len())
+            .map(|launch| abi::records(logical.schema(), &abi, launch))
             .collect();
-        let conditions = implementation
+        let conditions: Vec<Vec<(usize, u64, seismic_lang::checked::Encoded)>> = implementation
             .launches
             .iter()
             .map(|launch| {
@@ -2669,6 +2830,15 @@ impl NativePrepared {
                     .collect()
             })
             .collect();
+        let implementation = implementation.into_implementation();
+        let execution_digest = compute_authored_execution_digest(
+            &artifact.0,
+            &implementation.launches,
+            implementation.repeat.as_ref(),
+            &implementation.scratch,
+            &records,
+            &conditions,
+        );
         Ok(Arc::new(Self {
             name,
             device: device.kind.identity(),
@@ -2676,7 +2846,7 @@ impl NativePrepared {
             parameters: logical.parameter_shapes(),
             handoff,
             invocation,
-            implementation: implementation.into_implementation(),
+            abi,
             specialization,
             statics,
             canonical_parameters,
@@ -2689,12 +2859,354 @@ impl NativePrepared {
             results,
             scalars,
             artifact,
+            execution_digest,
+            compiled_artifact: None,
+            compiled_dispatches: Vec::new(),
+            protocol_plan: crate::compile_bridge::CompiledStepProtocolPlan::default(),
+            origin_aligned_16b_buffers: Vec::new(),
+            contiguous_layout_buffers: Vec::new(),
+            decoded_weight_fits_f16_buffers: Vec::new(),
+            ring_slot_layout_buffers: Vec::new(),
             route,
         }))
     }
 
-    pub(crate) fn implementation(&self) -> &NativeImplementation {
-        &self.implementation
+    /// Compile a checked [`LogicalEntry`] through the 4-layer compiler
+    /// (`compile_bridge::form_compiled_logical_entry`), form its backend
+    /// artifact through `device`'s [`ProgramFormer`], and assemble a
+    /// [`NativePrepared`] ready for [`NativeGraphDraft`](graph::NativeGraphDraft)
+    /// binding alongside its immutable [`CompiledArtifact`](seismic_schedule::CompiledArtifact).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn prepare_from_logical_entry(
+        device: &Arc<DeviceInner>,
+        module: &CheckedModule,
+        entry: EntryId,
+        logical: &LogicalEntry,
+        specialization: &NativeSpecialization,
+        admit: seismic_loop_ir::AdmitContract,
+        batch_m: u32,
+        options: &seismic_schedule::ScheduleProgramOptions,
+        lowering_ctx: &seismic_codegen::lower::LoweringContext,
+    ) -> Result<(Arc<Self>, seismic_schedule::CompiledArtifact), PrepareError> {
+        // Never scrape dimension values by parameter name ("M"/"N"/"K"/"D"/"HD"/"DH")
+        // from `specialization`: `try_lift_entry_with_statics` already substitutes
+        // every static dimension into each tensor's IR extents and loop bounds, and
+        // codegen derives structural vector/head dimensions directly from IR.
+        let mut effective_lowering_ctx = lowering_ctx.clone();
+        let declared_records =
+            Self::populate_declared_record_ports(device, logical, &mut effective_lowering_ctx);
+
+        let formed = crate::compile_bridge::form_compiled_logical_entry_with_statics(
+            device,
+            logical,
+            admit,
+            batch_m,
+            options,
+            &effective_lowering_ctx,
+            specialization.statics(),
+        )
+        .map_err(|err| preparation(err.to_string()))?;
+
+        Self::assemble_from_formed(
+            device,
+            module,
+            entry,
+            logical,
+            specialization,
+            declared_records,
+            formed,
+        )
+    }
+
+    pub(crate) fn populate_declared_record_ports(
+        device: &Arc<DeviceInner>,
+        logical: &LogicalEntry,
+        lowering_ctx: &mut seismic_codegen::lower::LoweringContext,
+    ) -> Vec<seismic_lang::checked::RecordPort> {
+        let streams_records = !matches!(device.kind, OpenedKind::Cpu(_));
+        let declared_records: Vec<seismic_lang::checked::RecordPort> = logical
+            .records()
+            .iter()
+            .filter(|port| {
+                streams_records || !matches!(port, seismic_lang::checked::RecordPort::Result(_))
+            })
+            .cloned()
+            .collect();
+        for port in &declared_records {
+            match port {
+                seismic_lang::checked::RecordPort::Parameter(name) => {
+                    lowering_ctx.abi.record_param_names.insert(name.clone());
+                }
+                seismic_lang::checked::RecordPort::Result(ordinal) => {
+                    lowering_ctx.abi.record_result_ordinals.insert(*ordinal);
+                }
+            }
+        }
+        declared_records
+    }
+
+    /// Form the exact retained candidate identified by `token` in `candidates`
+    /// without recompiling, after verifying domain binding (including declared
+    /// record-port ABI) and `satisfies_contract`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn prepare_from_selected_candidate(
+        device: &Arc<DeviceInner>,
+        module: &CheckedModule,
+        entry: EntryId,
+        logical: &LogicalEntry,
+        specialization: &NativeSpecialization,
+        candidates: &crate::compile_bridge::CompiledCandidateSet,
+        token: seismic_lang::precision::CandidateToken,
+        batch_m: u32,
+    ) -> Result<(Arc<Self>, seismic_schedule::CompiledArtifact), PrepareError> {
+        candidates
+            .verify_domain_for_device(device, logical, batch_m, specialization.statics())
+            .map_err(|err| preparation(err.to_string()))?;
+        let Some(selected) = candidates.resolve(&token) else {
+            return Err(preparation(format!(
+                "unknown candidate token {}",
+                token.id()
+            )));
+        };
+        let mut expected_ctx = selected.lowering_ctx.clone();
+        expected_ctx.abi.record_param_names.clear();
+        expected_ctx.abi.record_result_ordinals.clear();
+        let declared_records =
+            Self::populate_declared_record_ports(device, logical, &mut expected_ctx);
+        let entry_name = logical.program().family(logical.program().root()).name();
+        candidates
+            .verify_abi_digest(
+                crate::compile_bridge::digest_candidate_abi(&expected_ctx.abi),
+                entry_name,
+            )
+            .map_err(|err| preparation(err.to_string()))?;
+
+        let formed = crate::compile_bridge::form_selected_candidate(
+            device,
+            logical,
+            candidates,
+            token,
+            batch_m,
+            specialization.statics(),
+        )
+        .map_err(|err| preparation(err.to_string()))?;
+
+        Self::assemble_from_formed(
+            device,
+            module,
+            entry,
+            logical,
+            specialization,
+            declared_records,
+            formed,
+        )
+    }
+
+    fn assemble_from_formed(
+        device: &Arc<DeviceInner>,
+        module: &CheckedModule,
+        entry: EntryId,
+        logical: &LogicalEntry,
+        specialization: &NativeSpecialization,
+        declared_records: Vec<seismic_lang::checked::RecordPort>,
+        formed: crate::compile_bridge::FormedCompiledLogicalEntry,
+    ) -> Result<(Arc<Self>, seismic_schedule::CompiledArtifact), PrepareError> {
+        let schema = logical.schema();
+        let statics: Vec<(String, seismic_lang::expr::SymbolId, u64)> = schema
+            .dimensions()
+            .iter()
+            .filter_map(|dim| {
+                specialization
+                    .static_value(&dim.name)
+                    .map(|value| (dim.name.clone(), dim.symbol, value))
+            })
+            .collect();
+        let abi = abi::PreparedAbi::from_formed(&formed, declared_records);
+
+        let words = abi::native_word_count(schema, &abi);
+        let scalar_words = abi::scalar_word_count(schema);
+        #[cfg(target_os = "macos")]
+        if matches!(device.kind, OpenedKind::Metal(_)) {
+            let slots = abi::buffer_slots(schema, &abi);
+            if slots > seismic_metal::DIRECT_BUFFER_SLOTS {
+                return Err(PrepareError::Preparation(
+                    PreparationError::NativeBufferSlots {
+                        entry: formed.compiled.entry_name.clone(),
+                        slots,
+                        limit: seismic_metal::DIRECT_BUFFER_SLOTS,
+                    },
+                ));
+            }
+            if words * 8 > seismic_metal::DIRECT_WORD_BYTES_LIMIT {
+                return Err(preparation(format!(
+                    "`{}` needs {} argument bytes, beyond Metal's setBytes limit",
+                    formed.compiled.entry_name,
+                    words * 8
+                )));
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = words;
+
+        let scalars = ScalarSlots::allocate(device, scalar_words).map_err(|error| {
+            PrepareError::Preparation(PreparationError::NativeScalarSlotAllocation(
+                error.to_string(),
+            ))
+        })?;
+
+        let results = schema
+            .results()
+            .iter()
+            .map(|result| match &result.kind {
+                ResultKind::Tensor {
+                    representation,
+                    axes,
+                } => NativeResult::Tensor {
+                    representation: *representation,
+                    axes: axes
+                        .iter()
+                        .map(|axis| logical.arena().compile_nat(*axis))
+                        .collect(),
+                },
+                ResultKind::Scalar(dtype) => NativeResult::Scalar(*dtype),
+                ResultKind::Index { .. } => NativeResult::Index,
+                ResultKind::Range { .. } => NativeResult::Range,
+            })
+            .collect::<Vec<_>>();
+
+        let entry_ordinal = module
+            .entries()
+            .iter()
+            .position(|candidate| candidate.id == entry)
+            .expect("entry belongs to its module");
+        let handoff = NativeHandoffKey {
+            subject: logical.program().subject().clone(),
+            entry: entry_ordinal,
+            specialization: specialization.clone(),
+            asset: Some(Arc::from(formed.artifact_identity.0.as_str())),
+            cpu_digest: None,
+        };
+
+        let buffer_writes = abi::buffer_writes(schema, &abi);
+        let host_writes = abi::host_writes(schema, &abi);
+        let bound = abi::bound(schema, &abi);
+        let records: Vec<Vec<bool>> = (0..abi.launches.len())
+            .map(|launch| abi::records(schema, &abi, launch))
+            .collect();
+        let conditions = vec![Vec::new(); abi.launches.len()];
+
+        let execution_digest = {
+            use sha2::Digest;
+            let mut h = sha2::Sha256::new();
+            h.update(b"native-formed-execution-v1\0");
+            h.update((formed.artifact_identity.0.len() as u64).to_le_bytes());
+            h.update(formed.artifact_identity.0.as_bytes());
+            crate::compile_bridge::hash_compiled_execution_semantics(&mut h, &formed.compiled);
+            crate::compile_bridge::hash_protocol_plan(&mut h, &formed.protocol_plan);
+            h.update((records.len() as u64).to_le_bytes());
+            for launch_rec in &records {
+                h.update((launch_rec.len() as u64).to_le_bytes());
+                for &is_rec in launch_rec {
+                    h.update([u8::from(is_rec)]);
+                }
+            }
+            crate::telemetry::hex(&h.finalize())
+        };
+
+        let route = match formed.route {
+            #[cfg(target_os = "macos")]
+            crate::compile_bridge::FormedCompiledRoute::Metal { opened, launches } => {
+                NativeRoute::Metal { opened, launches }
+            }
+            crate::compile_bridge::FormedCompiledRoute::Cuda { opened, launches } => {
+                NativeRoute::Cuda { opened, launches }
+            }
+            #[cfg(not(target_os = "macos"))]
+            crate::compile_bridge::FormedCompiledRoute::Vulkan { opened, launches } => {
+                NativeRoute::Vulkan { opened, launches }
+            }
+            crate::compile_bridge::FormedCompiledRoute::Cpu { opened, launches } => {
+                NativeRoute::CompiledCpu { opened, launches }
+            }
+        };
+
+        let compiled_artifact = Arc::clone(&formed.compiled_artifact);
+        let compiled_dispatches = formed
+            .launches
+            .iter()
+            .map(|launch| launch.dispatch.clone())
+            .collect();
+
+        // Owner 2 (Runtime Bind): merge mandatory `BindRequirement::RingSlotLayout`
+        // from the compiled entry with every `&await` (`PortBinding::Awaited`)
+        // tensor parameter so BOTH direct and graph bind discharge contiguity,
+        // 8-byte origin alignment, and minimum byte length on the bound view.
+        let mut ring_slot_map = std::collections::BTreeMap::new();
+        for &req in &formed.compiled.ring_slot_layout_requirements {
+            ring_slot_map.insert(req.ordinal, req);
+        }
+        let mut contiguous_layout_buffers = formed.compiled.contiguous_layout_ordinals.clone();
+        let mut schema_buf_ord = 0usize;
+        for param in logical.schema().parameters() {
+            if matches!(param.kind, ParameterKind::Tensor { .. }) {
+                if param.binding == seismic_lang::entry::PortBinding::Awaited {
+                    if !contiguous_layout_buffers.contains(&schema_buf_ord) {
+                        contiguous_layout_buffers.push(schema_buf_ord);
+                    }
+                    ring_slot_map
+                        .entry(schema_buf_ord)
+                        .and_modify(|cur| {
+                            cur.align_bytes = cur.align_bytes.max(8);
+                            cur.contiguous = true;
+                        })
+                        .or_insert(crate::compile_bridge::RingSlotBindRequirement {
+                            ordinal: schema_buf_ord,
+                            align_bytes: 8,
+                            contiguous: true,
+                            min_bytes: 0,
+                        });
+                }
+                schema_buf_ord += 1;
+            }
+        }
+        let ring_slot_layout_buffers: Vec<_> = ring_slot_map.into_values().collect();
+
+        let prepared = Arc::new(Self {
+            name: formed.compiled.entry_name.clone(),
+            device: device.kind.identity(),
+            public_device: device.clone(),
+            parameters: logical.parameter_shapes(),
+            handoff,
+            invocation: InvocationContract::compile_entry(logical),
+            abi,
+            specialization: specialization.clone(),
+            statics,
+            canonical_parameters: Vec::new(),
+            activation: None,
+            buffer_writes,
+            host_writes,
+            bound,
+            records,
+            conditions,
+            results,
+            scalars,
+            artifact: formed.artifact_identity,
+            execution_digest,
+            compiled_artifact: Some(Arc::clone(&compiled_artifact)),
+            compiled_dispatches,
+            protocol_plan: formed.protocol_plan,
+            origin_aligned_16b_buffers: formed.compiled.origin_aligned_16b_ordinals.clone(),
+            contiguous_layout_buffers,
+            decoded_weight_fits_f16_buffers: formed.compiled.decoded_weight_fits_f16_ordinals.clone(),
+            ring_slot_layout_buffers,
+            route,
+        });
+
+        Ok((prepared, (*compiled_artifact).clone()))
+    }
+
+    pub(crate) fn abi(&self) -> &abi::PreparedAbi {
+        &self.abi
     }
 
     /// The element bound to its activation parameter
@@ -2707,7 +3219,7 @@ impl NativePrepared {
     /// (`NativeLaunch::grid`): one binding no slab view may take.
     pub(crate) fn reads_grid(&self, ordinal: usize) -> bool {
         let name = &self.schema().parameters()[ordinal].name;
-        self.implementation.launches.iter().any(|launch| {
+        self.abi.launches.iter().any(|launch| {
             matches!(&launch.grid, Some(seismic_lang::checked::LaunchGrid::Parameter(grid)) if grid == name)
         })
     }
@@ -2715,7 +3227,7 @@ impl NativePrepared {
     /// Whether tensor parameter `ordinal` is a slab port (`&slab`), whose
     /// binding the kernel reads as a slab address table.
     pub(crate) fn addresses_slab(&self, ordinal: usize) -> bool {
-        self.schema().parameters()[ordinal].binding == seismic_lang::entry::PortBinding::Slab
+        self.schema().parameters()[ordinal].binding.is_slab()
     }
 
     /// Whether a launch writes buffer `buffer` (ABI order), or its host
@@ -2765,6 +3277,62 @@ impl NativePrepared {
     }
     pub(crate) fn artifact(&self) -> &NativeArtifactIdentity {
         &self.artifact
+    }
+    /// Complete formed-execution identity digest covering compiled/authored
+    /// launch code, dispatch geometry (`DispatchGrid`/block/dynamic SMEM),
+    /// protocol steps (`in_dispatch_wait`/host wait placement), and bind
+    /// obligations (`BindRequirement`s / record-port ABI).
+    pub(crate) fn artifact_execution_digest(&self) -> &str {
+        &self.execution_digest
+    }
+    /// Immutable Lifetime-1 [`CompiledArtifact`](seismic_schedule::CompiledArtifact)
+    /// retained through bind -> issue -> retire when prepared via the 4-layer
+    /// compiler.
+    pub fn compiled_artifact(&self) -> Option<&seismic_schedule::CompiledArtifact> {
+        self.compiled_artifact.as_deref()
+    }
+    /// Shared handle to the retained [`CompiledArtifact`](seismic_schedule::CompiledArtifact),
+    /// when prepared via the 4-layer compiler.
+    pub fn compiled_artifact_arc(&self) -> Option<&Arc<seismic_schedule::CompiledArtifact>> {
+        self.compiled_artifact.as_ref()
+    }
+    /// Typed per-launch dispatch descriptors resolved from the retained
+    /// [`CompiledArtifact`](seismic_schedule::CompiledArtifact).
+    pub fn launch_dispatches(&self) -> &[crate::compile_bridge::NativeLaunchDispatch] {
+        &self.compiled_dispatches
+    }
+    /// Validated host-device and split-phase page-prefetch protocol plan
+    /// lowered from the retained [`CompiledArtifact`](seismic_schedule::CompiledArtifact)'s
+    /// [`StepGraph`](seismic_schedule::StepGraph).
+    pub fn protocol_plan(&self) -> &crate::compile_bridge::CompiledStepProtocolPlan {
+        &self.protocol_plan
+    }
+    /// Whether this prepared kernel parks for a host answer, either via its
+    /// checked schema (`&awaited` port) or via a lowered `StepNode::HostWait`.
+    pub(crate) fn parks(&self) -> bool {
+        self.schema().parks() || self.protocol_plan.requires_host_park()
+    }
+    /// External ABI buffer ordinals requiring 16-byte runtime origin alignment
+    /// (`byte_offset % 16 == 0`) for 4-layer compiled kernels.
+    pub(crate) fn origin_aligned_16b_buffers(&self) -> &[usize] {
+        &self.origin_aligned_16b_buffers
+    }
+    /// External ABI buffer ordinals requiring canonical row-major contiguous
+    /// strides (`BindRequirement::ContiguousLayout`) for 4-layer compiled kernels.
+    pub(crate) fn contiguous_layout_buffers(&self) -> &[usize] {
+        &self.contiguous_layout_buffers
+    }
+    /// External ABI buffer ordinals requiring decoded weights to fit in finite
+    /// FP16 (`BindRequirement::DecodedWeightFitsF16`) for 4-layer compiled kernels.
+    pub(crate) fn decoded_weight_fits_f16_buffers(&self) -> &[usize] {
+        &self.decoded_weight_fits_f16_buffers
+    }
+    /// Mandatory ring-slot physical view requirements (`BindRequirement::RingSlotLayout`)
+    /// enforced at direct and graph bind.
+    pub(crate) fn ring_slot_layout_buffers(
+        &self,
+    ) -> &[crate::compile_bridge::RingSlotBindRequirement] {
+        &self.ring_slot_layout_buffers
     }
     pub(crate) fn schema(&self) -> &CallSchema {
         self.parameters.schema()
@@ -2977,8 +3545,8 @@ impl NativePrepared {
                 }));
             }
         }
-        let mut geometry = Vec::with_capacity(self.implementation.launches.len());
-        for (ordinal, launch) in self.implementation.launches.iter().enumerate() {
+        let mut geometry = Vec::with_capacity(self.abi.launches.len());
+        for (ordinal, launch) in self.abi.launches.iter().enumerate() {
             if !self.active_at(&launch.when, dimension, Some(ordinal))? {
                 geometry.push(None);
                 continue;
@@ -3002,7 +3570,7 @@ impl NativePrepared {
                     limit(format!("launch `{}` thread count overflows", launch.kernel))
                 })?;
             match &self.route {
-                NativeRoute::Cpu(_) => {}
+                NativeRoute::Cpu(_) | NativeRoute::CompiledCpu { .. } => {}
                 #[cfg(target_os = "macos")]
                 NativeRoute::Metal { opened, launches } => {
                     let pipeline = launches.pipeline(ordinal);
@@ -3013,7 +3581,7 @@ impl NativePrepared {
                             pipeline.max_threads_per_threadgroup()
                         )));
                     }
-                    let available = opened.device_description().limits().max_workgroup_bytes;
+                    let available = opened.max_workgroup_bytes();
                     let group_bytes = shared_bytes + pipeline.static_threadgroup_bytes();
                     if group_bytes > available {
                         return Err(limit(format!(
@@ -3034,7 +3602,7 @@ impl NativePrepared {
                     // threads on Apple7/M1), while the barrier's bounded wait
                     // still catches any grid that is not co-resident.
                     if launch.resident.is_some() {
-                        let cores = opened.device_description().device_info().properties().units.get();
+                        let cores = opened.info().properties().units.get();
                         let resident = metal_resident_groups(
                             groups[0],
                             cores,
@@ -3045,7 +3613,7 @@ impl NativePrepared {
                         );
                         groups = [resident, 1, 1];
                     }
-                    let max_grid = opened.device_description().limits().max_grid;
+                    let max_grid = opened.max_grid();
                     if let Some(axis) = (0..3).find(|axis| groups[*axis] > max_grid[*axis]) {
                         return Err(limit(format!(
                             "launch `{}` requests {} threadgroups on axis {axis}; the device allows {}",
@@ -3062,7 +3630,7 @@ impl NativePrepared {
                             module.max_threads_per_block(function)
                         )));
                     }
-                    let available = opened.device_description().limits().max_workgroup_bytes;
+                    let available = opened.max_workgroup_bytes();
                     if shared_bytes + module.static_shared_bytes(function) > available {
                         return Err(limit(format!(
                             "launch `{}` needs {} shared bytes; the device allows {available}",
@@ -3077,7 +3645,7 @@ impl NativePrepared {
                         let resident = module
                             .active_blocks(opened.service(), function, participants, shared_bytes)
                             .map_err(CallError::Execution)?
-                            * opened.device_description().device_info().properties.units.get();
+                            * opened.info().properties.units.get();
                         if resident == 0 {
                             return Err(limit(format!(
                                 "launch `{}`: no multiprocessor holds one of its blocks",
@@ -3087,7 +3655,7 @@ impl NativePrepared {
                         let bound = groups.iter().product::<u64>();
                         groups = [bound.min(resident), 1, 1];
                     }
-                    let max_grid = opened.device_description().limits().max_grid;
+                    let max_grid = opened.max_grid();
                     if let Some(axis) = (0..3).find(|axis| groups[*axis] > max_grid[*axis]) {
                         return Err(limit(format!(
                             "launch `{}` requests {} blocks on axis {axis}; the device allows {}",
@@ -3111,11 +3679,11 @@ impl NativePrepared {
             let grid = launch
                 .grid
                 .as_ref()
-                .map(|grid| abi::grid_buffer(self.schema(), &self.implementation, grid));
+                .map(|grid| abi::grid_buffer(self.schema(), &self.abi, grid));
             let barrier = launch
                 .resident
                 .as_ref()
-                .map(|resident| abi::scratch_buffer(self.schema(), &self.implementation, &resident.barrier));
+                .map(|resident| abi::scratch_buffer(self.schema(), &self.abi, &resident.barrier));
             geometry.push(Some(LaunchGeometry {
                 groups,
                 grid,
@@ -3124,7 +3692,7 @@ impl NativePrepared {
                 shared_bytes,
             }));
         }
-        let rounds = match &self.implementation.repeat {
+        let rounds = match &self.abi.repeat {
             None => 1,
             Some(repeat) => self.evaluate_at(&repeat.count, dimension, None)?,
         };
@@ -3137,7 +3705,7 @@ impl NativePrepared {
         &self,
         values: &InvocationValues,
     ) -> Result<Vec<ScratchNeed>, CallError> {
-        self.implementation
+        self.abi
             .scratch
             .iter()
             .map(|scratch| {
@@ -3147,7 +3715,7 @@ impl NativePrepared {
                 } else {
                     MINIMUM_SCRATCH_BYTES
                 };
-                Ok(ScratchNeed::of(scratch, bytes))
+                Ok(ScratchNeed::of_prepared(scratch, bytes))
             })
             .collect()
     }
@@ -3200,14 +3768,14 @@ impl NativePrepared {
             .collect::<Result<Vec<_>, CallError>>()?;
         let words = native_words(
             self.schema(),
-            &self.implementation,
+            &self.abi,
             &self.specialization,
             arguments,
             &results,
             &values,
         )?;
         let forms = self
-            .implementation
+            .abi
             .scratch
             .iter()
             .map(|scratch| match &scratch.operand {
@@ -3391,7 +3959,12 @@ impl NativePrepared {
         if let Some(arena) = arena.as_deref() {
             arena.charges.of_device(&self.public_device);
         }
-        validate_standalone_parking(self.schema(), self.public_device.info().backend(), parking)?;
+        validate_standalone_protocol_parking(
+            self.parks(),
+            self.protocol_plan.has_internal_protocol_boundaries(),
+            self.public_device.info().backend(),
+            parking,
+        )?;
         for (parameter, tensor) in self.schema().parameters().iter().zip(args.tensors()) {
             if let (ParameterKind::Tensor { access, .. }, Some(tensor)) = (&parameter.kind, tensor)
             {
@@ -3562,6 +4135,140 @@ impl NativePrepared {
             }
             representations.push(representation_name(tensor.representation()));
         }
+        // Fail closed if any runtime binding violates a 16-byte origin-alignment
+        // assumption made during 4-layer codegen (`tensor_origin_aligned_16b`).
+        // `origin_aligned_16b_buffers` stores canonical schema-buffer ordinals
+        // matching `buffers` and `tensors` (including `TensorAccess::Host` ports).
+        for &ord in &self.origin_aligned_16b_buffers {
+            if let Some((_, byte_offset, byte_len)) = buffers.get(ord) {
+                if *byte_len > 0 && *byte_offset % 16 != 0 {
+                    return Err(CallError::Execution(ExecutionError::SubmissionFailed(
+                        format!(
+                            "4-layer compiled kernel `{}` requires 16-byte origin alignment on buffer ordinal {ord}, got byte_offset={byte_offset}",
+                            self.name
+                        ),
+                    )));
+                }
+            }
+            if record_ports.get(ord).copied().unwrap_or(false) {
+                if let Some(&(_, tensor)) = tensors.get(ord) {
+                    if tensor.byte_len() > 0 && tensor.byte_offset() % 16 != 0 {
+                        return Err(CallError::Execution(ExecutionError::SubmissionFailed(
+                            format!(
+                                "4-layer compiled kernel `{}` requires 16-byte origin alignment on record buffer ordinal {ord}, got byte_offset={}",
+                                self.name,
+                                tensor.byte_offset()
+                            ),
+                        )));
+                    }
+                }
+            }
+        }
+        // Fail closed if any runtime binding violates a contiguous-layout
+        // requirement (`BindRequirement::ContiguousLayout`, e.g. flattened
+        // rank-3 contractions).
+        for &ord in &self.contiguous_layout_buffers {
+            if let Some(&(_, tensor)) = tensors.get(ord) {
+                if !tensor.is_contiguous() {
+                    return Err(CallError::Execution(ExecutionError::SubmissionFailed(
+                        format!(
+                            "4-layer compiled kernel `{}` requires contiguous row-major layout on buffer ordinal {ord}, got extents={:?} strides={:?}",
+                            self.name,
+                            tensor.extents(),
+                            tensor.strides(),
+                        ),
+                    )));
+                }
+            }
+        }
+        // Fail closed if any runtime binding violates a ring-slot physical view
+        // requirement (`BindRequirement::RingSlotLayout`: contiguous layout,
+        // 8-byte origin alignment, and minimum record byte length).
+        for req in &self.ring_slot_layout_buffers {
+            if let Some(&(_, tensor)) = tensors.get(req.ordinal) {
+                if req.contiguous && !tensor.is_contiguous() {
+                    return Err(CallError::Execution(ExecutionError::SubmissionFailed(
+                        format!(
+                            "4-layer compiled kernel `{}` requires contiguous ring-slot layout on buffer ordinal {}, got extents={:?} strides={:?}",
+                            self.name,
+                            req.ordinal,
+                            tensor.extents(),
+                            tensor.strides(),
+                        ),
+                    )));
+                }
+                let align = u64::from(req.align_bytes.max(8));
+                if tensor.byte_offset() % align != 0 {
+                    return Err(CallError::Execution(ExecutionError::SubmissionFailed(
+                        format!(
+                            "4-layer compiled kernel `{}` requires {align}-byte aligned ring-slot origin on buffer ordinal {}, got byte_offset={}",
+                            self.name,
+                            req.ordinal,
+                            tensor.byte_offset(),
+                        ),
+                    )));
+                }
+                let byte_len = tensor.byte_len() as u64;
+                let is_schema_empty = byte_len == 0 && tensor.extents().contains(&0);
+                if !is_schema_empty && byte_len < req.min_bytes {
+                    return Err(CallError::Execution(ExecutionError::SubmissionFailed(
+                        format!(
+                            "4-layer compiled kernel `{}` requires at least {} bytes for ring-slot buffer ordinal {}, got {} bytes",
+                            self.name,
+                            req.min_bytes,
+                            req.ordinal,
+                            byte_len,
+                        ),
+                    )));
+                }
+            }
+        }
+        // Fail closed if any runtime binding violates a DecodedWeightFitsF16
+        // requirement (`BindRequirement::DecodedWeightFitsF16`, e.g. F16-only
+        // quantized WMMA on Q8_0 whose block scales could overflow FP16).
+        // Retain the returned proofs on `NativeBoundCall` until submission
+        // ordering records the device read fence so no concurrent writer can
+        // mutate verified bytes ahead of launch.
+        let mut f16_ords = self.decoded_weight_fits_f16_buffers.clone();
+        f16_ords.sort_by_key(|&ord| {
+            tensors
+                .get(ord)
+                .map_or(u64::MAX, |(_, t)| t.allocation().identity())
+        });
+        let mut decoded_f16_proofs = Vec::with_capacity(f16_ords.len());
+        for ord in f16_ords {
+            let Some(&(_, tensor)) = tensors.get(ord) else {
+                return Err(CallError::Execution(ExecutionError::SubmissionFailed(
+                    format!(
+                        "4-layer compiled kernel `{}` requires DecodedWeightFitsF16 on missing buffer ordinal {ord}",
+                        self.name,
+                    ),
+                )));
+            };
+            let mutated_in_call = tensor.bound_allocations().any(|a| {
+                access
+                    .iter()
+                    .any(|(aa, w)| *w && a.shares_access_with(aa))
+                    || results
+                        .iter()
+                        .any(|r| r.bound_allocations().any(|ra| a.shares_access_with(&ra)))
+            });
+            if mutated_in_call {
+                return Err(CallError::Execution(ExecutionError::SubmissionFailed(
+                    format!(
+                        "4-layer compiled kernel `{}` cannot certify DecodedWeightFitsF16 on buffer ordinal {ord}: weight view is mutated by the same call",
+                        self.name,
+                    ),
+                )));
+            }
+            let proof = tensor.verify_decoded_weight_fits_f16().map_err(|err| {
+                CallError::Execution(ExecutionError::SubmissionFailed(format!(
+                    "4-layer compiled kernel `{}` failed DecodedWeightFitsF16 on buffer ordinal {ord}: {err}",
+                    self.name,
+                )))
+            })?;
+            decoded_f16_proofs.push(proof);
+        }
         // Each launch condition's word is one the host reads as the call is
         // encoded (through `condition_allocation()`, so mirrored device views
         // read their paired host mirror): refused here unless the host
@@ -3608,6 +4315,7 @@ impl NativePrepared {
             launches: shape.launches,
             access,
             binding_leases,
+            decoded_f16_proofs,
         })
     }
 
@@ -3771,11 +4479,22 @@ pub(crate) enum Parking {
 /// park: an awaited entry whose answers may still come is called standalone
 /// only where the device's kernels park themselves; one already answered
 /// waits for nothing, on every backend. A graph binds its parks explicitly.
-fn validate_standalone_parking(schema: &CallSchema, backend: BackendName, parking: Parking) -> Result<(), CallError> {
-    if schema.parks() && parking == Parking::Unanswered && !backend.parks_in_kernels() {
+fn validate_standalone_protocol_parking(
+    parks: bool,
+    has_internal_protocol_boundaries: bool,
+    backend: BackendName,
+    parking: Parking,
+) -> Result<(), CallError> {
+    if parking == Parking::Unanswered
+        && ((parks && !backend.parks_in_kernels()) || has_internal_protocol_boundaries)
+    {
         return Err(CallError::Workflow(crate::api::WorkflowError::ParkRequiresGraph));
     }
     Ok(())
+}
+
+fn validate_standalone_parking(schema: &CallSchema, backend: BackendName, parking: Parking) -> Result<(), CallError> {
+    validate_standalone_protocol_parking(schema.parks(), false, backend, parking)
 }
 
 fn representation_name(representation: RepresentationId) -> &'static str {
@@ -3812,6 +4531,9 @@ struct NativeBoundCall {
     /// fences ([`Self::release_views`]), which order any release after the
     /// work.
     binding_leases: Vec<Arc<TensorInner>>,
+    /// Host read proofs for mutable `DecodedWeightFitsF16` weights, held until
+    /// submission ordering records the device read fence (`release_views`).
+    decoded_f16_proofs: Vec<crate::storage::DecodedWeightF16Proof>,
 }
 
 impl NativeBoundCall {
@@ -3837,6 +4559,7 @@ impl NativeBoundCall {
     /// its caller owns the output tensors).
     fn release_views(&mut self) {
         self.binding_leases = Vec::new();
+        self.decoded_f16_proofs = Vec::new();
         self.results = Vec::new();
     }
 }
@@ -3894,7 +4617,20 @@ impl StandaloneCalls<'_> {
                 .iter()
                 .flat_map(|call| call.access.iter().cloned()),
         );
-        submit(self, &access, self.kernel.clone(), repetitions, observed, NativeQueue::Compute)
+        let f16_proofs: Vec<&crate::storage::DecodedWeightF16Proof> = self
+            .calls
+            .iter()
+            .flat_map(|call| call.decoded_f16_proofs.iter())
+            .collect();
+        submit_with_f16_proofs(
+            self,
+            &access,
+            self.kernel.clone(),
+            repetitions,
+            observed,
+            NativeQueue::Compute,
+            &f16_proofs,
+        )
     }
 }
 
@@ -4237,7 +4973,32 @@ pub(crate) fn submit(
     observed: bool,
     queue: NativeQueue,
 ) -> Result<NativeSubmission, CallError> {
-    submit_after_transfers(list, access, retained, graph_replays::BindingLease::new(), repetitions, observed, queue, &[])
+    submit_with_f16_proofs(list, access, retained, repetitions, observed, queue, &[])
+}
+
+pub(crate) fn submit_with_f16_proofs(
+    list: &impl DispatchList,
+    access: &[(Arc<Allocation>, bool)],
+    retained: Arc<dyn std::any::Any + Send + Sync>,
+    repetitions: usize,
+    observed: bool,
+    queue: NativeQueue,
+    f16_proofs: &[&crate::storage::DecodedWeightF16Proof],
+) -> Result<NativeSubmission, CallError> {
+    submit_after_transfers_inner(
+        list,
+        access,
+        retained,
+        graph_replays::BindingLease::new(),
+        repetitions,
+        observed,
+        queue,
+        &[],
+        &[],
+        f16_proofs,
+        false,
+    )
+    .map(|(sub, _)| sub)
 }
 
 pub(crate) struct LeadingCopy {
@@ -4258,8 +5019,20 @@ pub(crate) fn submit_after_transfers(
     queue: NativeQueue,
     after_transfers: &[transfer::TransferSync],
 ) -> Result<NativeSubmission, CallError> {
-    submit_after_transfers_inner(list, access, retained, lease, repetitions, observed, queue, after_transfers, &[], false)
-        .map(|(sub, _)| sub)
+    submit_after_transfers_inner(
+        list,
+        access,
+        retained,
+        lease,
+        repetitions,
+        observed,
+        queue,
+        after_transfers,
+        &[],
+        &[],
+        false,
+    )
+    .map(|(sub, _)| sub)
 }
 
 pub(crate) fn submit_after_transfers_with_copies(
@@ -4272,9 +5045,22 @@ pub(crate) fn submit_after_transfers_with_copies(
     queue: NativeQueue,
     after_transfers: &[transfer::TransferSync],
     leading_copies: &[LeadingCopy],
+    f16_proofs: &[&crate::storage::DecodedWeightF16Proof],
 ) -> Result<NativeSubmission, CallError> {
-    submit_after_transfers_inner(list, access, retained, lease, repetitions, observed, queue, after_transfers, leading_copies, false)
-        .map(|(sub, _)| sub)
+    submit_after_transfers_inner(
+        list,
+        access,
+        retained,
+        lease,
+        repetitions,
+        observed,
+        queue,
+        after_transfers,
+        leading_copies,
+        f16_proofs,
+        false,
+    )
+    .map(|(sub, _)| sub)
 }
 
 fn submit_signaled_after_transfers_with_copies(
@@ -4287,11 +5073,25 @@ fn submit_signaled_after_transfers_with_copies(
     queue: NativeQueue,
     after_transfers: &[transfer::TransferSync],
     leading_copies: &[LeadingCopy],
+    f16_proofs: &[&crate::storage::DecodedWeightF16Proof],
 ) -> Result<(NativeSubmission, transfer::TransferSync), CallError> {
-    submit_after_transfers_inner(list, access, retained, lease, repetitions, observed, queue, after_transfers, leading_copies, true)
-        .map(|(sub, fence)| (sub, fence.expect("signal=true always produces a TransferSync")))
+    submit_after_transfers_inner(
+        list,
+        access,
+        retained,
+        lease,
+        repetitions,
+        observed,
+        queue,
+        after_transfers,
+        leading_copies,
+        f16_proofs,
+        true,
+    )
+    .map(|(sub, fence)| (sub, fence.expect("signal=true always produces a TransferSync")))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn submit_after_transfers_inner(
     list: &impl DispatchList,
     access: &[(Arc<Allocation>, bool)],
@@ -4302,10 +5102,29 @@ fn submit_after_transfers_inner(
     queue: NativeQueue,
     after_transfers: &[transfer::TransferSync],
     leading_copies: &[LeadingCopy],
+    f16_proofs: &[&crate::storage::DecodedWeightF16Proof],
     signal: bool,
 ) -> Result<(NativeSubmission, Option<transfer::TransferSync>), CallError> {
     if list.count() == 0 {
         return Err(CallError::Workflow(crate::api::WorkflowError::Empty));
+    }
+    // Fail closed if any certified DecodedWeightFitsF16 weight is also written
+    // within this submission (e.g. a batch pushing A certifying W then B writing W).
+    for proof in f16_proofs {
+        if let Some(alloc) = proof.allocation() {
+            if access
+                .iter()
+                .any(|(a, write)| *write && alloc.shares_access_with(a))
+                || leading_copies
+                    .iter()
+                    .any(|c| alloc.shares_access_with(&c.destination))
+            {
+                return Err(CallError::Execution(ExecutionError::SubmissionFailed(format!(
+                    "DecodedWeightFitsF16 failed closed: weight allocation {} is mutated within the same submission",
+                    alloc.identity()
+                ))));
+            }
+        }
     }
     // Acquire the complete binding lease BEFORE matching, updating, or issuing
     // any replay (declared before `issued` so unwind retires `issued` before
@@ -4352,6 +5171,12 @@ fn submit_after_transfers_inner(
         .order
         .lock()
         .expect("native submission order lock is never poisoned");
+    // Re-verify all mutable DecodedWeightFitsF16 proofs under canonical device
+    // permits + submission order so no concurrent writer could mutate verified
+    // bytes between verification and fence recording (`md6q9t #1`).
+    for proof in f16_proofs {
+        proof.assert_pinned().map_err(CallError::Execution)?;
+    }
     let queue = queue.on_compute(first.public_device.info().backend());
     // Each fence once: work touching several allocations another queue's
     // submission used waits for it once.
@@ -4418,7 +5243,7 @@ fn submit_after_transfers_inner(
         if !*write && allocation.storage().read_only() {
             continue;
         }
-        allocation.record_device_use(crate::driver::DeviceQueue::Native(queue), completion.clone(), *write);
+        allocation.record_device_use(crate::storage::DeviceQueue::Native(queue), completion.clone(), *write);
     }
     #[cfg(test)]
     if FAIL_AFTER_PUBLICATION.replace(false) {
@@ -4486,9 +5311,7 @@ pub fn submit_fill_copies(
                 if run.bytes == 0 {
                     continue;
                 }
-                let src_base = typed_buffer::<seismic_cpu::Cpu, seismic_cpu::Executor>(run.source.allocation())
-                    .data_pointer()
-                    .cast_const();
+                let src_base = cpu_buffer(run.source.allocation()).data_pointer();
                 let dst_base = run
                     .destination
                     .allocation()
@@ -4599,7 +5422,7 @@ fn submit_fill_copies_with(
     let route = issued.0.insert(route);
     let completion: Arc<dyn DeviceCompletion> = route.clone();
     for (allocation, write) in &access {
-        allocation.record_device_use(crate::driver::DeviceQueue::Native(queue), completion.clone(), *write);
+        allocation.record_device_use(crate::storage::DeviceQueue::Native(queue), completion.clone(), *write);
     }
     drop(permits);
     Ok(graph::NativeGraphCompletion::from_submission(NativeSubmission {
@@ -4669,7 +5492,7 @@ pub(super) fn submit_upload_mirror(
             if let Some(committed) = failure.committed {
                 let completion: Arc<dyn DeviceCompletion> = Arc::new(RouteSubmission::Committed(committed));
                 for (allocation, write) in &access {
-                    allocation.record_device_use(crate::driver::DeviceQueue::Native(queue), completion.clone(), *write);
+                    allocation.record_device_use(crate::storage::DeviceQueue::Native(queue), completion.clone(), *write);
                 }
             }
             return Err(match failure.error {
@@ -4695,7 +5518,7 @@ pub(super) fn submit_upload_mirror(
     });
     let completion: Arc<dyn DeviceCompletion> = route;
     for (allocation, write) in &access {
-        allocation.record_device_use(crate::driver::DeviceQueue::Native(queue), completion.clone(), *write);
+        allocation.record_device_use(crate::storage::DeviceQueue::Native(queue), completion.clone(), *write);
     }
     drop(permits);
     Ok(())
@@ -4790,7 +5613,7 @@ fn launch_labels(list: &impl DispatchList, repetitions: usize) -> Vec<trace::Tra
             let mut occurrences = vec![0; dispatch.launches.len()];
             for launch in dispatch
                 .kernel
-                .implementation
+                .abi
                 .dispatch_order(dispatch.rounds)
             {
                 labels.push(trace::TracedLaunch {
@@ -4847,14 +5670,13 @@ fn encode(first: &NativePrepared, work: &Encoding<'_, impl DispatchList>) -> Res
         "only CUDA runs native compute work on the fill queue"
     );
     match &first.route {
-        NativeRoute::Cpu(route) => {
-            let (outcome, interval, launches) = cpu::run(&route.opened, list, repetitions, timed.is_some());
+        NativeRoute::Cpu(cpu::CpuRoute { opened, .. })
+        | NativeRoute::CompiledCpu { opened, .. } => {
+            let (outcome, interval, launches) = cpu::run(opened, list, repetitions, timed.is_some());
             Ok(Committed::Cpu { outcome, interval, launches })
         }
         #[cfg(target_os = "macos")]
         NativeRoute::Metal { opened, .. } => {
-            type Metal = seismic_metal::Metal;
-            type Executor = seismic_metal::MetalExecutor;
             let mut batch = match timed {
                 Some((sink, _)) => {
                     seismic_metal::DirectBatch::timed(opened.service(), sink.metal_timestamps())
@@ -4912,7 +5734,7 @@ fn encode(first: &NativePrepared, work: &Encoding<'_, impl DispatchList>) -> Res
                 }
                 typed.clear();
                 typed.extend(buffers.iter().map(|(allocation, offset)| {
-                    (typed_buffer::<Metal, Executor>(allocation), *offset)
+                    (metal_buffer(allocation), *offset)
                 }));
                 // A grid's binding is its three words: a `&tensor[3] i32`
                 // binds with canonical strides and never as a slab
@@ -4928,7 +5750,7 @@ fn encode(first: &NativePrepared, work: &Encoding<'_, impl DispatchList>) -> Res
                         scalar_results: dispatch
                             .kernel
                             .scalar_slots()
-                            .map(|slots| (typed_buffer::<Metal, Executor>(slots), 0)),
+                            .map(|slots| (metal_buffer(slots), 0)),
                         threadgroups: launch.groups,
                         grid,
                         threads_per_threadgroup: launch.threads,
@@ -4946,7 +5768,7 @@ fn encode(first: &NativePrepared, work: &Encoding<'_, impl DispatchList>) -> Res
                             let dispatch = list.dispatch(index, &mut Vec::new());
                             for ordinal in dispatch
                                 .kernel
-                                .implementation
+                                .abi
                                 .dispatch_order(dispatch.rounds)
                             {
                                 launch(batch, index, ordinal)?;
@@ -5117,14 +5939,13 @@ fn evaluate_compiled(
 
 fn native_words(
     schema: &CallSchema,
-    implementation: &NativeImplementation,
+    abi: &abi::PreparedAbi,
     specialization: &NativeSpecialization,
     arguments: &[ArgumentValue],
     results: &[Option<NativeTensorSpec>],
     values: &InvocationValues,
 ) -> Result<Vec<u64>, CallError> {
-    let runtime = abi::runtime_parameters(implementation);
-    let mut words = Vec::with_capacity(abi::native_word_count(schema, implementation));
+    let mut words = Vec::with_capacity(abi::native_word_count(schema, abi));
     for dimension in schema.dimensions() {
         match values.get(dimension.symbol) {
             Some(SymbolValue::Nat(value)) => words.push(word(SymbolValue::Nat(value))?),
@@ -5163,8 +5984,8 @@ fn native_words(
     }
     // A call emits no operand until a sealed graph pairs it
     // (`abi::emitted_words`).
-    words.extend(std::iter::repeat_n(0, abi::emitted_words(implementation)));
-    for address in runtime {
+    words.extend(std::iter::repeat_n(0, abi::emitted_words(abi)));
+    for address in &abi.runtime_parameters {
         words.push(address.value(specialization));
     }
     Ok(words)
@@ -5197,6 +6018,70 @@ fn read_word(bytes: &[u8], word: usize) -> u64 {
             .try_into()
             .expect("native scalar word"),
     )
+}
+
+/// Canonical execution identity fingerprint for an authored native artifact.
+///
+/// Covers the compiled artifact payload, every execution-affecting field of each
+/// [`NativeLaunch`] (including dispatch activation `when` and co-residency
+/// `resident`), [`NativeRepeat`] rounds, [`NativeScratch`] declarations (including
+/// `when`, `operand`, and `emission`), record flags, and resolved host-word
+/// conditions so qualification receipts can never collide across distinct
+/// execution descriptors.
+fn compute_authored_execution_digest(
+    artifact: &str,
+    launches: &[seismic_lang::checked::NativeLaunch],
+    repeat: Option<&seismic_lang::checked::NativeRepeat>,
+    scratch: &[seismic_lang::checked::NativeScratch],
+    records: &[Vec<bool>],
+    conditions: &[Vec<(usize, u64, seismic_lang::checked::Encoded)>],
+) -> String {
+    use sha2::Digest;
+    let mut h = sha2::Sha256::new();
+    h.update(b"native-authored-execution-v3\0");
+    h.update((artifact.len() as u64).to_le_bytes());
+    h.update(artifact.as_bytes());
+    h.update((launches.len() as u64).to_le_bytes());
+    for launch in launches {
+        let repr = format!(
+            "{}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{}",
+            launch.kernel,
+            launch.when,
+            launch.resident,
+            launch.groups,
+            launch.grid,
+            launch.group_extent,
+            launch.shared_bytes,
+            launch.conditions,
+            launch.params,
+            launch.staging
+        );
+        h.update((repr.len() as u64).to_le_bytes());
+        h.update(repr.as_bytes());
+    }
+    let repeat_repr = format!("{repeat:?}");
+    h.update((repeat_repr.len() as u64).to_le_bytes());
+    h.update(repeat_repr.as_bytes());
+    h.update((scratch.len() as u64).to_le_bytes());
+    for s in scratch {
+        let repr = format!(
+            "{}|{:?}|{}|{:?}|{:?}|{:?}",
+            s.name, s.bytes, s.sync, s.when, s.operand, s.emission
+        );
+        h.update((repr.len() as u64).to_le_bytes());
+        h.update(repr.as_bytes());
+    }
+    h.update((records.len() as u64).to_le_bytes());
+    for launch_rec in records {
+        h.update((launch_rec.len() as u64).to_le_bytes());
+        for &is_rec in launch_rec {
+            h.update([u8::from(is_rec)]);
+        }
+    }
+    let cond_repr = format!("{conditions:?}");
+    h.update((cond_repr.len() as u64).to_le_bytes());
+    h.update(cond_repr.as_bytes());
+    crate::telemetry::hex(&h.finalize())
 }
 
 #[cfg(all(test, target_os = "macos"))]
@@ -5283,9 +6168,9 @@ mod tests {
         let NativeRoute::Metal { opened, launches } = &prepared.route else {
             unreachable!("a Metal device's route");
         };
-        let cores = opened.device_description().device_info().properties().units.get();
+        let cores = opened.info().properties().units.get();
         let pipeline = launches.pipeline(0);
-        let available = opened.device_description().limits().max_workgroup_bytes;
+        let available = opened.max_workgroup_bytes();
         let resident = metal_resident_groups(
             u64::MAX,
             cores,
@@ -5370,6 +6255,9 @@ mod tests {
 #[derive(Clone)]
 pub(crate) struct PlanRun {
     pub(crate) plan: u64,
+    /// Compiled launch-family / `CUfunction` regime fingerprint, shared by
+    /// independently sealed plans that invoke the same compiled kernels.
+    pub(crate) regime: u64,
     pub(crate) layout: u64,
     pub(crate) calls: Range<usize>,
     pub(crate) timelines: Vec<(usize, timeline::TimelineNode)>,
@@ -5484,6 +6372,7 @@ impl ReplayKeys<'_> {
     ) -> graph_replays::Shaped {
         graph_replays::Shaped {
             key: self.key(calls, form),
+            regime: self.run(calls).regime,
             launch_bound,
             word_bound,
             deps,
@@ -5916,7 +6805,7 @@ mod resident_grid_tests {
 mod graph_segments_tests {
     use super::timeline::TimelineNode;
     use super::{graph_segments, Dispatch, DispatchList, LayoutGraph, PlanRun};
-    use crate::driver::Allocation;
+    use crate::storage::Allocation;
     use std::sync::Arc;
 
     struct StubList {
@@ -5942,12 +6831,13 @@ mod graph_segments_tests {
     #[test]
     fn direct_fallback_splits_internal_timelines() {
         let list = StubList { count: 4 };
-        let graph = Arc::new(LayoutGraph { form: Arc::from([]), plans: Vec::new() });
+        let graph = Arc::new(LayoutGraph::new(Arc::from([]), Vec::new()));
 
         // A graphed CUDA run holding an internal Signal at boundary 2 stays unsplit
         // because the CUDA graph itself owns the word-write node.
         let graphed_run = PlanRun {
             plan: 1,
+            regime: 1,
             layout: 1,
             calls: 0..4,
             timelines: vec![(2, TimelineNode::Signal)],
@@ -5965,6 +6855,7 @@ mod graph_segments_tests {
         // at internal timeline boundaries and `cuda::issue` emits every signal/wait.
         let direct_run = PlanRun {
             plan: 1,
+            regime: 1,
             layout: 1,
             calls: 0..4,
             timelines: vec![(2, TimelineNode::Signal)],
@@ -6104,5 +6995,157 @@ mod graph_segments_tests {
         assert_eq!(hold.debited_census(), full);
         drop(second);
         assert_eq!(hold.debited_census(), GraphCensus::default());
+    }
+
+    #[test]
+    fn mftsy8_authored_execution_digest_distinguishes_launch_when_and_resident() {
+        use seismic_lang::checked::{
+            CmpOp, NativeCondition, NativeLaunch, NativeNatExpr, NativeRepeat, NativeScratch,
+            ResidentLaunch,
+        };
+
+        let one = [
+            NativeNatExpr::Constant(1),
+            NativeNatExpr::Constant(1),
+            NativeNatExpr::Constant(1),
+        ];
+        let base_launch = NativeLaunch {
+            kernel: "k_main".to_string(),
+            params: vec![],
+            reads: vec![],
+            alike: None,
+            staging: false,
+            when: None,
+            groups: one.clone(),
+            grid: None,
+            conditions: vec![],
+            group_extent: one,
+            shared_bytes: NativeNatExpr::Constant(0),
+            resident: None,
+        };
+
+        let mut when_launch = base_launch.clone();
+        when_launch.when = Some(NativeCondition::Compare {
+            comparison: CmpOp::Eq,
+            left: NativeNatExpr::Constant(1),
+            right: NativeNatExpr::Constant(1),
+        });
+
+        let mut resident_launch = base_launch.clone();
+        resident_launch.resident = Some(ResidentLaunch {
+            barrier: "sync_bar".to_string(),
+        });
+
+        let repeat_1 = NativeRepeat {
+            first: 0,
+            launches: 1,
+            count: NativeNatExpr::Constant(1),
+        };
+        let repeat_2 = NativeRepeat {
+            first: 0,
+            launches: 1,
+            count: NativeNatExpr::Constant(2),
+        };
+
+        let scratch_always = NativeScratch {
+            name: "tmp".to_string(),
+            bytes: NativeNatExpr::Constant(64),
+            sync: false,
+            when: None,
+            operand: None,
+            emission: None,
+        };
+        let mut scratch_cond = scratch_always.clone();
+        scratch_cond.when = Some(NativeCondition::Compare {
+            comparison: CmpOp::Eq,
+            left: NativeNatExpr::Constant(1),
+            right: NativeNatExpr::Constant(1),
+        });
+
+        let artifact = "compiled-binary-payload";
+        let records = vec![vec![false]];
+        let conditions = vec![vec![]];
+
+        let d_base = super::compute_authored_execution_digest(
+            artifact,
+            std::slice::from_ref(&base_launch),
+            None,
+            &[],
+            &records,
+            &conditions,
+        );
+        let d_when = super::compute_authored_execution_digest(
+            artifact,
+            &[when_launch],
+            None,
+            &[],
+            &records,
+            &conditions,
+        );
+        let d_resident = super::compute_authored_execution_digest(
+            artifact,
+            &[resident_launch],
+            None,
+            &[],
+            &records,
+            &conditions,
+        );
+        let d_repeat_1 = super::compute_authored_execution_digest(
+            artifact,
+            std::slice::from_ref(&base_launch),
+            Some(&repeat_1),
+            &[],
+            &records,
+            &conditions,
+        );
+        let d_repeat_2 = super::compute_authored_execution_digest(
+            artifact,
+            std::slice::from_ref(&base_launch),
+            Some(&repeat_2),
+            &[],
+            &records,
+            &conditions,
+        );
+        let d_scratch_always = super::compute_authored_execution_digest(
+            artifact,
+            std::slice::from_ref(&base_launch),
+            None,
+            &[scratch_always],
+            &records,
+            &conditions,
+        );
+        let d_scratch_cond = super::compute_authored_execution_digest(
+            artifact,
+            &[base_launch],
+            None,
+            &[scratch_cond],
+            &records,
+            &conditions,
+        );
+
+        assert_ne!(
+            d_base, d_when,
+            "identical launch code with different `launch.when` must produce distinct execution_digest"
+        );
+        assert_ne!(
+            d_base, d_resident,
+            "identical launch code with different `launch.resident` must produce distinct execution_digest"
+        );
+        assert_ne!(
+            d_when, d_resident,
+            "distinct `launch.when` and `launch.resident` descriptors must produce distinct execution_digest"
+        );
+        assert_ne!(
+            d_base, d_repeat_1,
+            "repeat=None vs repeat=1 must produce distinct execution_digest"
+        );
+        assert_ne!(
+            d_repeat_1, d_repeat_2,
+            "repeat=1 vs repeat=2 must produce distinct execution_digest"
+        );
+        assert_ne!(
+            d_scratch_always, d_scratch_cond,
+            "distinct `scratch.when` predicates must produce distinct execution_digest"
+        );
     }
 }

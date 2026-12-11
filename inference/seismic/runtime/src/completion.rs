@@ -2,7 +2,7 @@
 //! and of the tensors it uses.
 
 use crate::api::CallError;
-use seismic_compiler::errors::ExecutionError;
+use seismic_native_target::errors::ExecutionError;
 
 /// Completion of submitted device work, as allocation fences observe it.
 /// The work ends complete or faulted, the device running none of it any

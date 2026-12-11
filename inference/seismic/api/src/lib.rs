@@ -12,27 +12,35 @@
 //! generated-code contract. Dynamic callers use [`dynamic`] without implementing
 //! the unsafe generated entry contract.
 
-pub use seismic_compiler::errors::{
+pub use seismic_codegen::lower::LoweringContext;
+pub use seismic_native_target::errors::{
     CheckedBundleError, ExecutionError, InvocationError, PreparationError, RefusalReading,
     TargetError,
 };
-pub use seismic_compiler::feedback::{
-    EvaluationMethod, FeedbackOptions, FeedbackReport, InvocationRange, InvocationScope,
-    PreparationOptions,
-};
+pub use seismic_loop_ir::AdmitContract;
+pub use seismic_schedule::{CompiledArtifact, ScheduleProgramOptions, TargetPhysics};
+pub use seismic_runtime::hardware_profile::HardwareProfile;
+pub use seismic_runtime::probes::NAMESPACE as PROBES_NAMESPACE;
 pub use seismic_lang::checked::{
     CmpOp, Encoded as LaunchEncoding, NativeCondition, NativeImplementation,
     NativeLaunch, NativeNatExpr, NativeParameter, NativeScratch, NativeSpecialization,
     NativeSpecializationError, DeviceBound, OnDevice, RecordPort,
 };
-pub use seismic_lang::precision::{Finite, Limit, PrecisionPolicy, SpecialPolicy, Tolerance};
+pub use seismic_lang::precision::{
+    CandidateCost, CandidateMenu, CandidateSummary, CandidateToken, DeclaredProvenance,
+    EmpiricalErrorObservation, FidelityMargin, Finite, Limit, MeasuredErrorSummary,
+    ObservableTarget, PrecisionBound, PrecisionContract, PrecisionPolicy, SelectionConstraints,
+    SpecialPolicy, Tolerance,
+};
+pub use seismic_runtime::compile_bridge::CompiledCandidateSet;
 pub use seismic_native_cpu::repack::ScaledCodeRows;
 pub use seismic_runtime::native::graph::DagNode;
+pub use seismic_runtime::compile_cache::FOUR_LAYER_COMPILER_BUILD_ID;
 pub use seismic_runtime::{BatchOpKind, DirectExternalOp};
 /// Numerical comparison helpers used by validation frontends, and the one
 /// selector of the backends a test runs on.
 pub mod testing {
-    pub use seismic_compiler::numerics::{compare_element, ElementComparison};
+    pub use seismic_native_target::numerics::{compare_element, ElementComparison};
     use super::{Availability, BackendName, DeviceTopology, Executor};
 
     /// The backend the test runner requests
@@ -345,7 +353,7 @@ pub mod native_cpu {
 }
 
 /// What recorded graphs are made of and what a device's hold for it.
-pub use seismic_compiler::graph_cost::{GraphBytes, GraphCensus, GraphCost, LaunchGraphs, LaunchedGraph};
+pub use seismic_native_target::graph_cost::{GraphBytes, GraphCensus, GraphCost, LaunchGraphs, LaunchedGraph};
 pub use seismic_lang::expr::{BigInt, BigUint};
 pub use seismic_lang::ids::StableEntryId;
 pub use seismic_lang::reference_math::conversion::exact_f64;
@@ -364,8 +372,9 @@ pub use seismic_runtime::api::{
 
 /// The largest block a dedicated device's allocator takes from its driver
 /// for an ordinary allocation (blocks grow from 64 MiB to it).
-pub use seismic_compiler::blocks::BLOCK_CAP_BYTES as DEVICE_BLOCK_CAP_BYTES;
+pub use seismic_native_target::blocks::BLOCK_CAP_BYTES as DEVICE_BLOCK_CAP_BYTES;
 pub mod contract;
+pub mod v2;
 pub use contract::{
     ContractError, ContractNodeShape, ContractScratchMeta, EntryContract, EntrySizing,
     NativeOperandNorm, OperandFormSpec, OperandRole, ScratchMeta, ScratchSpec, TensorParamSpec,
@@ -376,8 +385,9 @@ pub mod sizing {
     pub use seismic_lang::cpu::CPU_Q8_VALUES;
     pub use seismic_lang::ids::RepresentationId;
     pub use seismic_memory::placement::{
-        aligned, colour_ends, liveness_floor, padded, place, Buffer, CompiledPlacement, Placed,
-        Span,
+        aligned, colour_ends, liveness_floor, padded, place, place_dag, Buffer,
+        CompiledDagPlacement, CompiledPlacement, DagBuffer, DagBufferLife, DagTopology, Placed,
+        ReachBitset, Span,
     };
     pub use seismic_memory::BUFFER_ALIGNMENT;
     pub use seismic_runtime::api::kernel::{
@@ -403,7 +413,7 @@ pub use flight::{FlightCompletion, FlightRing};
 pub mod dim;
 pub use dim::{Argument, ArgumentWord, Dim, Reals, Table};
 
-pub use seismic_compiler::blocks::Packing as DeviceBlockPacking;
+pub use seismic_native_target::blocks::Packing as DeviceBlockPacking;
 
 /// A replay of `backend`'s device block allocator, the rule its blocks are
 /// placed by (`DeviceBlockPacking`), or `None` for a backend whose memory is
@@ -463,7 +473,7 @@ mod pool;
 pub use pool::{block_bytes, BlockSize, BlockSizing, NativeAllocations, Pool, PoolCharges, SizingError, WeakPool, BLOCK_ALIGNMENT};
 pub use slab::{SlabFill, SlabLayout, SlabRegion, SlabTensor};
 
-use seismic_compiler::prepared::ArgumentValue;
+use seismic_native_target::invocation::ArgumentValue;
 use seismic_lang::ids::RepresentationId;
 use std::fmt;
 use std::sync::Arc;
@@ -733,6 +743,24 @@ impl Device {
     pub fn properties(&self) -> &device::DeviceProperties {
         self.inner.properties()
     }
+    /// Empirically measured [`HardwareProfile`](seismic_runtime::hardware_profile::HardwareProfile)
+    /// for this opened device.
+    pub fn hardware_profile(&self) -> &seismic_runtime::hardware_profile::HardwareProfile {
+        self.inner.hardware_profile()
+    }
+    /// Authoritative [`TargetPhysics`] assembled from this device's measured
+    /// [`HardwareProfile`](seismic_runtime::hardware_profile::HardwareProfile).
+    pub fn target_physics(&self) -> &TargetPhysics {
+        self.inner.target_physics()
+    }
+    /// Read a cached [`HardwareProfile`](seismic_runtime::hardware_profile::HardwareProfile)
+    /// from the user artifact store without opening the device.
+    pub fn stored_hardware_profile(
+        identity: &seismic_topology::Identity,
+    ) -> Option<seismic_runtime::hardware_profile::HardwareProfile> {
+        let store = seismic_runtime::artifacts::ProgramStore::user();
+        seismic_runtime::hardware_profile::stored_hardware_profile(&*store, identity)
+    }
     /// Whether a Vulkan device forms the cooperative-matrix path, which a
     /// matrix program is empty without; `None` on every other backend.
     pub fn forms_matrix_path(&self) -> Option<bool> {
@@ -824,6 +852,20 @@ impl Device {
     pub fn staff(&self, workers: Option<Arc<Workers>>) {
         self.inner.staff(workers)
     }
+    /// The threads currently lent to this device for program formation, if
+    /// any.
+    pub fn workers(&self) -> Option<Arc<Workers>> {
+        self.inner.workers()
+    }
+    /// Narrow concurrent background artifact persistence on this device's
+    /// [`ProgramStore`] to at most `max_concurrent.max(1)` active workers
+    /// until the returned guard drops.
+    pub fn narrow_store_persistence(
+        &self,
+        max_concurrent: usize,
+    ) -> seismic_runtime::artifacts::PersistenceNarrow {
+        self.inner.narrow_store_persistence(max_concurrent)
+    }
     /// Drop cached program-store lookup entries held by this device's program
     /// formers once load-time kernel formation has completed.
     pub fn release_formation_cache(&self) {
@@ -834,10 +876,9 @@ impl Device {
     pub fn forms_tensor_operations(&self) -> bool {
         self.inner.forms_tensor_operations()
     }
-    /// Whether large compute-heavy prefill runs should bypass CUDA graph
-    /// replay and execute as direct stream launches (`sm_121` / GB10).
-    pub fn prefers_direct_prefill(&self) -> bool {
-        self.inner.prefers_direct_prefill()
+    /// Policy for submitting large multi-kernel step graphs on this device.
+    pub fn graph_replay_policy(&self) -> seismic_topology::GraphReplayPolicy {
+        self.inner.graph_replay_policy()
     }
     /// Whether this opened device exposes a distinct side queue for async
     /// transfers / fill DMA beside compute.
@@ -887,6 +928,143 @@ impl Device {
     /// properties, for certifying layouts sealed on this device.
     pub fn native_graph_metadata(&self) -> NativeGraphMetadata {
         NativeGraphMetadata::new_for_device(self.backend(), Some(*self.properties()))
+    }
+    /// Compile a checked [`seismic_lang::entry::LogicalEntry`] through the
+    /// 4-layer compiler (`seismic-loop-ir` -> `seismic-operand` ->
+    /// `seismic-schedule` -> `seismic-codegen`), form its backend artifact on
+    /// this device, and return the prepared kernel handle alongside its
+    /// [`CompiledArtifact`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare_from_logical_entry(
+        &self,
+        module: &seismic_lang::checked::CheckedModule,
+        entry: seismic_lang::ids::EntryId,
+        logical: &seismic_lang::entry::LogicalEntry,
+        specialization: &NativeSpecialization,
+        admit: AdmitContract,
+        batch_m: u32,
+        options: &ScheduleProgramOptions,
+        lowering_ctx: &LoweringContext,
+    ) -> Result<(seismic_runtime::api::kernel::NativePreparedAny, CompiledArtifact), LoadError> {
+        seismic_runtime::api::kernel::prepare_from_logical_entry_specialized(
+            &self.inner,
+            module,
+            entry,
+            logical,
+            specialization,
+            admit,
+            batch_m,
+            options,
+            lowering_ctx,
+        )
+        .map_err(LoadError::from_prepare)
+    }
+
+    /// Derive physics-accurate, schedule-coalesced runtime row ranges over
+    /// `served` (`lo..hi_excl`) for a checked [`seismic_lang::entry::LogicalEntry`]
+    /// on this device.
+    pub fn derive_entry_row_ranges(
+        &self,
+        logical: &seismic_lang::entry::LogicalEntry,
+        specialization: &NativeSpecialization,
+        admit: AdmitContract,
+        options: &ScheduleProgramOptions,
+        served: std::ops::Range<u64>,
+    ) -> Result<Vec<std::ops::Range<u64>>, LoadError> {
+        seismic_runtime::api::kernel::derive_entry_row_ranges(
+            &self.inner,
+            logical,
+            specialization,
+            admit,
+            options,
+            served,
+        )
+        .map_err(LoadError::from_prepare)
+    }
+
+    /// Compile and prepare a checked [`seismic_lang::entry::LogicalEntry`]
+    /// directly under a single-owner [`PrecisionContract`], selecting the
+    /// fastest qualified artifact inside `precision`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare_with_precision(
+        &self,
+        module: &seismic_lang::checked::CheckedModule,
+        entry: seismic_lang::ids::EntryId,
+        logical: &seismic_lang::entry::LogicalEntry,
+        specialization: &NativeSpecialization,
+        precision: &PrecisionContract,
+        batch_m: u32,
+        options: &ScheduleProgramOptions,
+        lowering_ctx: &LoweringContext,
+    ) -> Result<(seismic_runtime::api::kernel::NativePreparedAny, CompiledArtifact), LoadError> {
+        seismic_runtime::api::kernel::prepare_with_precision(
+            &self.inner,
+            module,
+            entry,
+            logical,
+            specialization,
+            precision,
+            batch_m,
+            options,
+            lowering_ctx,
+        )
+        .map_err(LoadError::from_prepare)
+    }
+
+    /// Enumerate artifact-bound precision candidates for `(module, entry, logical)`
+    /// on this device, injecting module-declared record ports identically to
+    /// [`Self::prepare_with_precision`] and returning an opaque [`CompiledCandidateSet`]
+    /// whose [`CandidateMenu`] has established-only dominance pruning applied.
+    #[allow(clippy::too_many_arguments)]
+    pub fn candidates(
+        &self,
+        module: &seismic_lang::checked::CheckedModule,
+        entry: seismic_lang::ids::EntryId,
+        logical: &seismic_lang::entry::LogicalEntry,
+        specialization: &NativeSpecialization,
+        precision: &PrecisionContract,
+        batch_m: u32,
+        options: &ScheduleProgramOptions,
+        lowering_ctx: &LoweringContext,
+    ) -> Result<CompiledCandidateSet, LoadError> {
+        seismic_runtime::api::kernel::candidates(
+            &self.inner,
+            module,
+            entry,
+            logical,
+            specialization,
+            precision,
+            batch_m,
+            options,
+            lowering_ctx,
+        )
+        .map_err(LoadError::from_prepare)
+    }
+
+    /// Bind the exact candidate identified by an opaque [`CandidateToken`] from
+    /// [`Self::candidates`] through the same `prepare` path.
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare_selected(
+        &self,
+        module: &seismic_lang::checked::CheckedModule,
+        entry: seismic_lang::ids::EntryId,
+        logical: &seismic_lang::entry::LogicalEntry,
+        specialization: &NativeSpecialization,
+        candidates: &CompiledCandidateSet,
+        token: CandidateToken,
+        batch_m: u32,
+    ) -> Result<(seismic_runtime::api::kernel::NativePreparedAny, CompiledArtifact), LoadError> {
+        seismic_runtime::api::kernel::prepare_selected(
+            &self.inner,
+            module,
+            entry,
+            logical,
+            specialization,
+            candidates,
+            token,
+            batch_m,
+        )
+        .map_err(LoadError::from_prepare)
     }
     /// Begin an exact graph using a certified Seismic placement.
     ///
@@ -1191,6 +1369,38 @@ impl Element {
         match &seismic_lang::registry::representation_info(self.0).kind {
             seismic_lang::registry::RepresentationKind::PackedRows(layout) => layout.tile_rows(),
             _ => 1,
+        }
+    }
+
+    /// Whether canonical storage of `extents` in this element has zero
+    /// unpopulated row, column-group, or inter-plane padding bytes, so a
+    /// full-extent write (`import_dense` / `repack_weight`) overwrites every
+    /// physical byte of the allocation.
+    pub fn has_zero_canonical_padding(&self, extents: &[u64]) -> bool {
+        match &seismic_lang::registry::representation_info(self.0).kind {
+            seismic_lang::registry::RepresentationKind::Dense(_) => true,
+            seismic_lang::registry::RepresentationKind::PackedRows(layout) => {
+                let Some(&k) = extents.last() else {
+                    return false;
+                };
+                let n = if extents.len() >= 2 {
+                    extents[extents.len() - 2]
+                } else {
+                    1
+                };
+                let tile_rows = layout.tile_rows();
+                let group_unit = u64::from(layout.packet.group)
+                    .saturating_mul(u64::from(layout.group_multiple));
+                if tile_rows == 0 || group_unit == 0 || n % tile_rows != 0 || k % group_unit != 0 {
+                    return false;
+                }
+                let Some(geom) = layout.geometry(k) else {
+                    return false;
+                };
+                let payload_bytes: u64 = geom.bytes_per_row.iter().copied().sum();
+                payload_bytes == geom.stride
+            }
+            _ => false,
         }
     }
     /// The host's repack of a tensor of `shape` from `source` into this
@@ -2397,7 +2607,7 @@ impl Tensor {
             tensors.into_iter().map(|tensor| &tensor.inner),
         )
     }
-    pub(crate) fn descriptor(&self) -> seismic_compiler::prepared::TensorDescriptor {
+    pub(crate) fn descriptor(&self) -> seismic_native_target::invocation::TensorDescriptor {
         self.inner.descriptor()
     }
     pub(crate) fn inner(&self) -> &Arc<seismic_runtime::api::tensor::TensorInner> {
@@ -2679,76 +2889,11 @@ pub unsafe trait Entry: 'static {
 /// parameters as an untuned one does not compile.
 pub trait Untuned: Entry {}
 
-/// A prepared kernel for one entry on one device under one precision
-/// policy. `call` validates, selects, allocates, and executes (§14.4).
-pub struct Kernel<E: Entry> {
-    inner: Arc<seismic_runtime::api::kernel::PreparedAny>,
-    marker: std::marker::PhantomData<E>,
-}
-
-/// Mutable feedback search state. Kernels returned by this preparation own
-/// their executable resources independently and are never changed by continuation.
-pub struct FeedbackPreparation<'device, E: Entry> {
-    inner: seismic_runtime::api::kernel::FeedbackPreparation<'device>,
-    marker: std::marker::PhantomData<E>,
-}
-
-impl<'device, E: Entry> FeedbackPreparation<'device, E> {
-    /// Start the search on `charges`' device, its trials allocated through
-    /// `charges`.
-    fn start(
-        charges: &'device Charges,
-        precision: PrecisionPolicy,
-        options: FeedbackOptions,
-        bindings: seismic_lang::entry::ElementBindings,
-    ) -> Result<(Self, Kernel<E>), LoadError> {
-        let module = E::module().map_err(LoadError::Bundle)?;
-        let entry = E::resolve(&module).map_err(LoadError::Bundle)?;
-        let (inner, kernel) = seismic_runtime::api::kernel::start_feedback(
-            module.checked(),
-            entry.id(),
-            bindings,
-            charges.inner(),
-            precision,
-            options,
-        )
-        .map_err(LoadError::from_prepare)?;
-        Ok((
-            Self {
-                inner,
-                marker: std::marker::PhantomData,
-            },
-            Kernel {
-                inner: Arc::new(kernel),
-                marker: std::marker::PhantomData,
-            },
-        ))
-    }
-
-    pub fn continue_for(
-        &mut self,
-        additional: std::time::Duration,
-    ) -> Result<Kernel<E>, LoadError> {
-        self.inner
-            .continue_for(additional)
-            .map(|inner| Kernel {
-                inner: Arc::new(inner),
-                marker: std::marker::PhantomData,
-            })
-            .map_err(LoadError::from_prepare)
-    }
-
-    pub fn report(&self) -> &FeedbackReport {
-        self.inner.report()
-    }
-}
-
 /// An explicitly selected, top-level native implementation of one entry.
-/// It has the same typed call contract as [`Kernel`]. It can be composed into
-/// a direct-native graph, but is not a portable workflow/compiler candidate.
+/// It can be composed into a direct-native graph.
 pub struct NativeKernel<E: Entry> {
     inner: Arc<seismic_runtime::api::kernel::NativePreparedAny>,
-    marker: std::marker::PhantomData<E>,
+    marker: std::marker::PhantomData<fn() -> E>,
 }
 
 /// Tensor-result native calls from any prepared entries on one device,
@@ -3598,6 +3743,55 @@ impl<E: Entry> BoundEntry<E> {
         specialization: &NativeSpecialization,
     ) -> Result<NativeKernel<E>, LoadError> {
         generated::prepare_native::<E>(device, specialization, &self.elements, self.cpu)
+    }
+
+    /// Compile and form this bound entry through the 4-layer compiler
+    /// ([`Device::prepare_from_logical_entry`]), returning a typed
+    /// [`NativeKernel<E>`] alongside its [`CompiledArtifact`].
+    ///
+    /// Fail-closed: returns an error on any instantiation, scheduling,
+    /// codegen, or backend formation failure; never falls back to authored
+    /// native implementations.
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare_from_logical_entry(
+        &self,
+        device: &Device,
+        specialization: &NativeSpecialization,
+        admit: AdmitContract,
+        batch_m: u32,
+        options: &ScheduleProgramOptions,
+        lowering_ctx: &LoweringContext,
+    ) -> Result<(NativeKernel<E>, CompiledArtifact), LoadError> {
+        generated::prepare_native_from_logical_entry::<E>(
+            device,
+            &self.elements,
+            specialization,
+            admit,
+            batch_m,
+            options,
+            lowering_ctx,
+        )
+    }
+
+    /// Derive physics-accurate, schedule-coalesced runtime row ranges over
+    /// `served` (`lo..hi_excl`) for this entry on `device` through the 4-layer
+    /// scheduler.
+    pub fn derive_row_ranges(
+        &self,
+        device: &Device,
+        specialization: &NativeSpecialization,
+        admit: AdmitContract,
+        options: &ScheduleProgramOptions,
+        served: std::ops::Range<u64>,
+    ) -> Result<Vec<std::ops::Range<u64>>, LoadError> {
+        generated::derive_native_entry_row_ranges::<E>(
+            device,
+            &self.elements,
+            specialization,
+            admit,
+            options,
+            served,
+        )
     }
 
     pub fn request(
@@ -5636,113 +5830,6 @@ impl NativeGraphCompletion {
     }
 }
 
-/// The only workflow phase that accepts nodes. It owns symbolic producer edges
-/// and no bound policy or live device resources.
-pub struct WorkflowDraft {
-    inner: seismic_runtime::api::kernel::WorkflowDraftAny,
-}
-
-/// A completely bound workflow. Selection, concrete output descriptors,
-/// hazards, lifetimes, and allocation requirements are fixed; no capacity or
-/// native resources have been acquired.
-pub struct BoundWorkflow {
-    inner: seismic_runtime::api::kernel::BoundWorkflowAny,
-}
-
-/// A graph-wide admitted workflow. It owns all reservations, allocations,
-/// persistent leases, and access permits required for submission.
-pub struct AdmittedWorkflow {
-    inner: seismic_runtime::api::kernel::AdmittedWorkflowAny,
-}
-
-/// Completion owner for a submitted workflow. It retains the native execution
-/// and all admitted resources until the first typed resolution completes it;
-/// later result groups resolve from the completed table without resubmission.
-pub struct WorkflowCompletion {
-    inner: seismic_runtime::api::kernel::WorkflowCompletionAny,
-}
-
-impl WorkflowDraft {
-    /// A planned workflow on `charges`' device, every allocation its runs
-    /// make charged to them; refused on a native-only backend.
-    pub fn new(charges: &Charges) -> Result<Self, WorkflowError> {
-        seismic_runtime::api::kernel::workflow(charges.inner()).map(|inner| Self { inner })
-    }
-
-    pub fn enqueue<E: Entry>(
-        &mut self,
-        kernel: &Kernel<E>,
-        args: E::WorkflowArgs<'_>,
-    ) -> Result<E::WorkflowResults, WorkflowError> {
-        let encoded = E::encode_workflow(args);
-        let pending =
-            seismic_runtime::api::kernel::enqueue(&mut self.inner, &kernel.inner, encoded)?;
-        Ok(E::decode_workflow(pending))
-    }
-
-    pub fn bind(self) -> Result<BoundWorkflow, CallError> {
-        seismic_runtime::api::kernel::bind_workflow(self.inner).map(|inner| BoundWorkflow { inner })
-    }
-}
-
-impl BoundWorkflow {
-    pub fn admit(self) -> Result<AdmittedWorkflow, CallError> {
-        seismic_runtime::api::kernel::admit_workflow(self.inner)
-            .map(|inner| AdmittedWorkflow { inner })
-    }
-}
-
-impl AdmittedWorkflow {
-    pub fn submit(self) -> Result<WorkflowCompletion, CallError> {
-        seismic_runtime::api::kernel::submit_workflow(self.inner)
-            .map(|inner| WorkflowCompletion { inner })
-    }
-}
-
-impl WorkflowCompletion {
-    pub fn resolve<E: Entry>(&self, outputs: E::WorkflowResults) -> Result<E::Results, CallError> {
-        let outputs = E::workflow_outputs(outputs);
-        let decoded = self.inner.resolve(outputs)?;
-        Ok(E::decode(decoded))
-    }
-}
-
-impl<E: Entry> Kernel<E> {
-    pub fn feedback_report(&self) -> Option<&FeedbackReport> {
-        self.inner.feedback_report()
-    }
-
-    /// Prepare on `charges`' device, a feedback preparation's trials
-    /// allocated through `charges`.
-    fn prepare(
-        charges: &Charges,
-        options: PreparationOptions,
-        bindings: seismic_lang::entry::ElementBindings,
-    ) -> Result<Self, LoadError> {
-        let module = E::module().map_err(LoadError::Bundle)?;
-        let entry = E::resolve(&module).map_err(LoadError::Bundle)?;
-        seismic_runtime::api::kernel::prepare(
-            module.checked(),
-            entry.id(),
-            bindings,
-            charges.inner(),
-            options,
-        )
-        .map(|inner| Self {
-            inner: Arc::new(inner),
-            marker: std::marker::PhantomData,
-        })
-        .map_err(LoadError::from_prepare)
-    }
-
-    /// A call, every allocation it makes charged to `charges`.
-    pub fn call(&self, charges: &Charges, args: E::Args<'_>) -> Result<E::Results, CallError> {
-        let encoded = E::encode(args);
-        let decoded = seismic_runtime::api::kernel::call(&self.inner, charges.inner(), encoded)?;
-        Ok(E::decode(decoded))
-    }
-}
-
 impl<E: Entry> NativeKernel<E> {
     /// The device storage this prepared specialization holds: its
     /// scalar-result slots ([`Entry::NATIVE_SCALAR_RESULT_BYTES`]).
@@ -5804,6 +5891,14 @@ impl<E: Entry> NativeKernel<E> {
     /// and toolchain.
     pub fn artifact(&self) -> &NativeArtifactIdentity {
         self.inner.artifact()
+    }
+
+    /// Complete formed-execution identity digest covering compiled launch code,
+    /// dispatch geometry (`DispatchGrid`/block/dynamic SMEM), protocol steps
+    /// (`in_dispatch_wait`/host wait placement), and bind obligations
+    /// (`BindRequirement`s / record-port ABI).
+    pub fn artifact_execution_digest(&self) -> &str {
+        self.inner.artifact_execution_digest()
     }
 
     /// What each launch's program uses, in ordinal order: its threads and
@@ -5902,21 +5997,6 @@ impl<E: Entry> fmt::Debug for NativeKernel<E> {
     }
 }
 
-impl<E: Entry> Clone for Kernel<E> {
-    fn clone(&self) -> Self {
-        Self {
-            inner: self.inner.clone(),
-            marker: std::marker::PhantomData,
-        }
-    }
-}
-
-impl<E: Entry> fmt::Debug for Kernel<E> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Kernel").field("entry", &E::NAME).finish()
-    }
-}
-
 /// Helpers generated code composes. Not for hand-written use.
 #[doc(hidden)]
 pub mod generated {
@@ -5985,21 +6065,8 @@ pub mod generated {
     /// never observe or fabricate compiler entry identifiers.
     pub struct EntryToken(seismic_lang::ids::EntryId);
 
-    pub use seismic_compiler::feedback::InvocationParameter;
-    pub use seismic_lang::expr::SymbolValue;
 
-    pub fn invocation_scope<E: Entry>() -> Result<InvocationScope, CheckedBundleError> {
-        let module = E::module()?;
-        let entry = E::resolve(&module)?;
-        let stable = module
-            .checked()
-            .entries()
-            .iter()
-            .find(|candidate| candidate.id == entry.id())
-            .expect("resolved entry belongs to module")
-            .stable;
-        Ok(InvocationScope::for_entry(stable))
-    }
+    pub use seismic_lang::expr::SymbolValue;
 
     impl EntryToken {
         pub(super) fn id(&self) -> seismic_lang::ids::EntryId {
@@ -6366,35 +6433,6 @@ pub mod generated {
         value.inner
     }
 
-    /// Prepare `E` on `charges`' device, a feedback preparation's trials
-    /// allocated through `charges`.
-    pub fn prepare<E: Entry>(
-        charges: &Charges,
-        options: PreparationOptions,
-        elements: &[(&str, Element)],
-    ) -> Result<Kernel<E>, LoadError> {
-        let bindings = elements.iter().fold(
-            seismic_lang::entry::ElementBindings::new(),
-            |bindings, (name, element)| bindings.bind(name, element.id()),
-        );
-        Kernel::prepare(charges, options, bindings)
-    }
-
-    /// Start a feedback preparation of `E` on `charges`' device, its trials
-    /// allocated through `charges`.
-    pub fn start_feedback<'device, E: Entry>(
-        charges: &'device Charges,
-        precision: PrecisionPolicy,
-        options: FeedbackOptions,
-        elements: &[(&str, Element)],
-    ) -> Result<(FeedbackPreparation<'device, E>, Kernel<E>), LoadError> {
-        let bindings = elements.iter().fold(
-            seismic_lang::entry::ElementBindings::new(),
-            |bindings, (name, element)| bindings.bind(name, element.id()),
-        );
-        FeedbackPreparation::start(charges, precision, options, bindings)
-    }
-
     fn element_bindings(elements: &[(&str, Element)]) -> seismic_lang::entry::ElementBindings {
         elements.iter().fold(
             seismic_lang::entry::ElementBindings::new(),
@@ -6428,6 +6466,60 @@ pub mod generated {
             element_bindings(elements),
             cpu,
         )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare_native_from_logical_entry<E: Entry>(
+        device: &Device,
+        elements: &[(&str, Element)],
+        specialization: &NativeSpecialization,
+        admit: super::AdmitContract,
+        batch_m: u32,
+        options: &super::ScheduleProgramOptions,
+        lowering_ctx: &super::LoweringContext,
+    ) -> Result<(NativeKernel<E>, super::CompiledArtifact), LoadError> {
+        let module = E::module().map_err(LoadError::Bundle)?;
+        let entry = E::resolve(&module).map_err(LoadError::Bundle)?;
+        let bindings = element_bindings(elements);
+        let logical = module
+            .checked()
+            .entry(entry.id(), &bindings)
+            .map_err(|err| LoadError::Source(super::SourceLoadError::from_internal(err)))?;
+        let (inner, artifact) = device.prepare_from_logical_entry(
+            module.checked(),
+            entry.id(),
+            &logical,
+            specialization,
+            admit,
+            batch_m,
+            options,
+            lowering_ctx,
+        )?;
+        Ok((
+            NativeKernel {
+                inner: Arc::new(inner),
+                marker: std::marker::PhantomData,
+            },
+            artifact,
+        ))
+    }
+
+    pub fn derive_native_entry_row_ranges<E: Entry>(
+        device: &Device,
+        elements: &[(&str, Element)],
+        specialization: &NativeSpecialization,
+        admit: super::AdmitContract,
+        options: &super::ScheduleProgramOptions,
+        served: std::ops::Range<u64>,
+    ) -> Result<Vec<std::ops::Range<u64>>, LoadError> {
+        let module = E::module().map_err(LoadError::Bundle)?;
+        let entry = E::resolve(&module).map_err(LoadError::Bundle)?;
+        let bindings = element_bindings(elements);
+        let logical = module
+            .checked()
+            .entry(entry.id(), &bindings)
+            .map_err(|err| LoadError::Source(super::SourceLoadError::from_internal(err)))?;
+        device.derive_entry_row_ranges(&logical, specialization, admit, options, served)
     }
 
     /// Whether preparation on a `backend` device takes `specialization` at
@@ -7119,7 +7211,7 @@ pub mod dynamic;
 
 /// Numerical policy values shared by every host language.
 pub mod precision {
-    pub use seismic_compiler::numerics::PolicyIdentity;
+    pub use seismic_native_target::numerics::PolicyIdentity;
     pub use seismic_lang::precision::*;
 }
 

@@ -57,6 +57,14 @@ pub fn probe_misses() -> u64 {
     misses
 }
 
+pub(crate) fn record_probe_run() {
+    JOB_PROBES_RUN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub(crate) fn record_probe_miss() {
+    PROBE_MISSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// Carry each probe result kept in `directory`, one file per key as a
 /// store keeps them, that the user's store lacks into it, synced: how many
 /// were carried, once every one is on disk; why not, where the user's store

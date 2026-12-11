@@ -89,20 +89,32 @@ pub(crate) enum FormationClass {
     Compiled,
 }
 
-/// `call` on a thread of the former's ([`seismic_threads::run`]) while the
+/// `call` on a thread with [`seismic_threads::STACK_BYTES`] of stack while the
 /// caller waits. A call hands its program to the platform's compiler (NVRTC,
 /// or a Vulkan or Metal driver's shader compiler), whose recursion depth
 /// follows the program and the driver, neither of which the caller chose,
-/// so no toolchain call runs on its caller's stack, whoever started that
-/// thread. A thread is started for each call, which costs microseconds
-/// beside a compile or a platform load, and the callers that wait bound how
-/// many run at once.
+/// so no toolchain call runs on an arbitrarily-sized caller stack. When the
+/// caller is already a `seismic-worker` (or `seismic-compile`) thread — which
+/// `seismic_threads` already spawned with [`seismic_threads::STACK_BYTES`] —
+/// run `call` directly without spawning a nested OS thread.
 fn on_compiler_stack<R: Send>(call: impl FnOnce() -> R + Send) -> R {
-    seismic_threads::run(COMPILER_THREAD, call)
+    if matches!(
+        std::thread::current().name(),
+        Some(WORKER_THREAD | COMPILER_THREAD)
+    ) {
+        call()
+    } else {
+        seismic_threads::run(COMPILER_THREAD, call)
+    }
 }
 
-/// The name of every thread a toolchain call runs on.
+/// The name of every thread a toolchain call spawns when its caller is not
+/// already on a `seismic-worker` or compiler stack.
 const COMPILER_THREAD: &str = "seismic-compile";
+
+/// The name of worker pool threads (`seismic_native_target::workers`), which
+/// already carry [`seismic_threads::STACK_BYTES`].
+const WORKER_THREAD: &str = "seismic-worker";
 
 pub(crate) struct ProgramFormer<T: Toolchain> {
     /// Shared with the stores its compiles leave ([`ProgramFormer::compile_stored`]).
@@ -916,6 +928,58 @@ mod tests {
         assert_eq!(compiles(&second), 0);
         let threads = second.toolchain().threads.lock().unwrap().clone();
         assert_eq!(threads, [Some(COMPILER_THREAD.to_owned())]);
+    }
+
+    /// Worker pool threads (`seismic-worker`) already carry `STACK_BYTES`, so
+    /// `on_compiler_stack` runs `compile` and `load` directly on the worker
+    /// without spawning a nested `seismic-compile` OS thread.
+    #[test]
+    fn worker_threads_run_toolchain_calls_without_nested_compiler_thread() {
+        let store = Arc::new(Held::default());
+        let workers = Arc::new(Workers::new(2));
+        let first = former(Some(store.clone()));
+        first.staff(Some(workers.clone()));
+        // Pass >= 2 sources so `ProgramFormer::form` dispatches via `workers`.
+        first
+            .form(&[source("a", &["ka"]), source("b", &["kb"])])
+            .unwrap();
+        assert_eq!(compiles(&first), 2);
+        // `workers.each` runs work across `seismic-worker` threads and the
+        // calling thread: worker-thread calls must execute directly on
+        // `seismic-worker` (zero nested `seismic-compile` spawn), while calls
+        // on the non-worker test thread still isolate onto `seismic-compile`.
+        let threads = first.toolchain().threads.lock().unwrap().clone();
+        assert_eq!(threads.len(), 2);
+        assert!(
+            threads.contains(&Some(WORKER_THREAD.to_owned())),
+            "expected at least one compile to run directly on {WORKER_THREAD}, got {threads:?}"
+        );
+        assert!(
+            threads
+                .iter()
+                .all(|t| matches!(t.as_deref(), Some(WORKER_THREAD | COMPILER_THREAD))),
+            "unexpected compile thread names: {threads:?}"
+        );
+        drop(first);
+
+        let second = former(Some(store));
+        second.staff(Some(workers));
+        second
+            .form(&[source("a", &["ka"]), source("b", &["kb"])])
+            .unwrap();
+        assert_eq!(compiles(&second), 0);
+        let threads = second.toolchain().threads.lock().unwrap().clone();
+        assert_eq!(threads.len(), 2);
+        assert!(
+            threads.contains(&Some(WORKER_THREAD.to_owned())),
+            "expected at least one load to run directly on {WORKER_THREAD}, got {threads:?}"
+        );
+        assert!(
+            threads
+                .iter()
+                .all(|t| matches!(t.as_deref(), Some(WORKER_THREAD | COMPILER_THREAD))),
+            "unexpected load thread names: {threads:?}"
+        );
     }
 
     /// A rebuild of the backend's formation code, with the material the

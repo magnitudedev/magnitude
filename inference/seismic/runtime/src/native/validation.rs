@@ -619,7 +619,7 @@ impl Validator {
 mod tests {
     use super::Exclusion;
     use crate::api::{CallError, TensorError};
-    use seismic_compiler::errors::ExecutionError;
+    use seismic_native_target::errors::ExecutionError;
 
     /// Capacity refusals during validation or observation map to
     /// `Exclusion::Refused` (allowing eviction + retry) rather than fatal

@@ -3,8 +3,8 @@
 //! measures. Nothing here compares or judges.
 use super::tune::{Exclusion, WrittenRows};
 use crate::api::kernel::{DecodedValue, EncodedArgs};
-use seismic_compiler::numerics::{input_subject, result_subject};
-use seismic_compiler::prepared::ArgumentValue;
+use seismic_native_target::numerics::{input_subject, result_subject};
+use seismic_native_target::invocation::ArgumentValue;
 use seismic_lang::{
     entry::LogicalEntry,
     ids::RepresentationId,

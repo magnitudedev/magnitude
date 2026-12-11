@@ -47,9 +47,9 @@ use super::{graph_segments, DispatchList, EncodeFailure, Encoding, NativeRoute, 
 use crate::completion::Committed;
 use crate::api::CallError;
 use crate::backends::vulkan_buffer;
-use crate::driver::Allocation;
-use seismic_compiler::errors::ExecutionError;
-use seismic_compiler::graph_cost::GraphCensus;
+use crate::storage::Allocation;
+use seismic_native_target::errors::ExecutionError;
+use seismic_native_target::graph_cost::GraphCensus;
 use seismic_vulkan::direct::{
     DirectBatch, DirectGraph, DirectGraphBuilder, DirectLaunch, DirectSubmission, Gate, HostTimeline, LaunchKind, Reached,
     Measured, Timed, TimelineAnchor, Timing, Unmeasured,
@@ -260,9 +260,12 @@ impl VulkanReplays {
 /// `measured` says whether every launch had a measured time when the parts
 /// were formed.
 impl super::graph_replays::RecordedGraph for Divided {
-    /// None before its first replay records it (`Divided::refresh`).
+    /// Exact scheduled census even while `graph` is lazily uninstantiated
+    /// (`Divided::refresh`), so `Replays::record` accounts and evicts for it
+    /// before `DirectGraphBuilder::instantiate` and `fit_after_replay` never
+    /// observes a post-hoc census jump.
     fn census(&self) -> GraphCensus {
-        self.graph.as_ref().map_or(GraphCensus::default(), DirectGraph::census)
+        self.graph.as_ref().map_or(self.scheduled_census, DirectGraph::census)
     }
     fn idle(&self) -> Result<bool, CallError> {
         Ok(true)
@@ -276,6 +279,9 @@ impl super::graph_replays::RecordedGraph for Divided {
 
 struct Divided {
     launches: Vec<LaunchKind>,
+    /// Exact [`GraphCensus`] of the scheduled launches, matching
+    /// [`DirectGraph::census`] once instantiated.
+    scheduled_census: GraphCensus,
     /// ASAP hazard-level schedule of the segment's launches (in recorded order).
     schedule: Vec<LevelLaunch>,
     /// The marks the graph holds, each the scheduled launch it precedes, in order.
@@ -464,12 +470,24 @@ pub(super) fn encode(
         let marks_in: Vec<usize> = keys.marks(&graphed[index]).collect();
         let (schedule, marks) = hazard::schedule_calls(list, graphed[index].clone(), &encoded, &marks_in);
         let mut launches = Vec::with_capacity(schedule.len());
+        let mut launch_census = GraphCensus::default();
         each_scheduled_launch(list, graphed[index].start, &schedule, |launch, _| {
             launches.push(launch.kind());
+            let arg_bytes = seismic_native_target::graph_cost::argument_bytes(
+                seismic_lang::registry::BackendName::Vulkan,
+                launch.buffers.len() as u64,
+                launch.words.len() as u64,
+            );
+            launch_census = launch_census
+                .plus(GraphCensus::launch(arg_bytes))
+                .ok_or_else(|| ExecutionError::SubmissionFailed("a graph's launch census overflows".into()))?;
             Ok(())
         })?;
+        let scheduled_census = GraphCensus::graph(launch_census)
+            .ok_or_else(|| CallError::Execution(ExecutionError::SubmissionFailed("a graph's census overflows".into())))?;
         Ok(Divided {
             launches,
+            scheduled_census,
             schedule,
             marks,
             parts: Vec::new(),
@@ -598,6 +616,9 @@ impl Divided {
             self.measured = measured;
             return Ok(false);
         }
+        // Release any prior recorded graph before allocating the replacement so
+        // its command buffers and argument chunks return to the device pool first.
+        let again = self.graph.take().is_some();
         let (ends, located) = located(&ranges, &self.marks);
         let mut builder = DirectGraphBuilder::new(device).map_err(CallError::Execution)?;
         let mut index = 0usize;
@@ -614,6 +635,11 @@ impl Divided {
             builder.segment().map_err(CallError::Execution)?;
         }
         let graph = builder.instantiate().map_err(CallError::Execution)?;
+        debug_assert_eq!(
+            graph.census(),
+            self.scheduled_census,
+            "Divided::scheduled_census must match DirectGraph::census exactly"
+        );
         // Recorded from this replay's launches: it binds their storage and live
         // indirect-grid `vk::Buffer` handles.
         self.stale = false;
@@ -629,7 +655,7 @@ impl Divided {
             })
             .collect();
         self.measured = measured;
-        let again = self.graph.replace(graph).is_some();
+        self.graph = Some(graph);
         Ok(again)
     }
 }
@@ -1834,7 +1860,7 @@ fn each_launch(
             .kernel
             .scalar_slots()
             .map(|slots| (vulkan_buffer(slots), 0));
-        for ordinal in dispatch.kernel.implementation.dispatch_order(dispatch.rounds) {
+        for ordinal in dispatch.kernel.abi.dispatch_order(dispatch.rounds) {
             let launch = encoded_launch(dispatch.launches[ordinal], encoded, index, ordinal).map(|launch| {
                 let (module, function) = launches.launch(ordinal);
                 DirectLaunch {
@@ -1912,7 +1938,7 @@ fn bindings(
                 vulkan_buffer(slots).address(),
             ]);
         }
-        for ordinal in dispatch.kernel.implementation.dispatch_order(dispatch.rounds) {
+        for ordinal in dispatch.kernel.abi.dispatch_order(dispatch.rounds) {
             if let Some(grid) =
                 encoded_launch(dispatch.launches[ordinal], encoded, index, ordinal).and_then(|launch| launch.grid)
             {
@@ -2128,5 +2154,29 @@ mod tests {
             .err()
             .expect("non-Vulkan sync must be rejected");
         assert!(err.to_string().contains("not backed by a Vulkan timeline semaphore"));
+    }
+
+    #[test]
+    fn divided_reports_scheduled_census_before_instantiation() {
+        use super::super::graph_replays::RecordedGraph;
+
+        let scheduled = GraphCensus::graph(
+            GraphCensus::launch(64)
+                .plus(GraphCensus::launch(128))
+                .unwrap(),
+        )
+        .unwrap();
+        let divided = Divided {
+            launches: Vec::new(),
+            scheduled_census: scheduled,
+            schedule: Vec::new(),
+            marks: Vec::new(),
+            parts: Vec::new(),
+            graph: None,
+            measured: false,
+            stale: false,
+            indirect_deps: Vec::new(),
+        };
+        assert_eq!(divided.census(), scheduled);
     }
 }

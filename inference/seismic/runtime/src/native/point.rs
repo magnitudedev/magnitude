@@ -35,7 +35,7 @@ use super::{
 use crate::api::device::DeviceInner;
 use crate::api::kernel::{EncodedArgs, EncodedOutputs};
 use crate::api::tensor::TensorInner;
-use crate::driver::Allocation;
+use crate::storage::Allocation;
 use seismic_lang::registry::BackendName;
 use seismic_measure::{Gauge, Pending, Work};
 use seismic_topology::PhysicalIdentity;

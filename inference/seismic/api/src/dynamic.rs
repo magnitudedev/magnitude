@@ -192,10 +192,10 @@ impl Function {
         &self.info().element_parameters
     }
     pub fn numerical_subjects(&self) -> Vec<String> {
-        seismic_compiler::numerics::subject_names(self.info())
+        seismic_native_target::numerics::subject_names(self.info())
     }
     fn validate_policy(&self, policy: &PrecisionPolicy) -> Result<(), Error> {
-        seismic_compiler::numerics::validate_policy_subjects(self.info(), policy)
+        seismic_native_target::numerics::validate_policy_subjects(self.info(), policy)
             .map_err(|e| Error::new("ValueError", e))
     }
     pub fn dimensions(&self) -> &[String] {
@@ -222,31 +222,6 @@ impl Function {
             .fold(seismic_lang::entry::ElementBindings::new(), |b, (n, e)| {
                 b.bind(n, e.id())
             }))
-    }
-    /// The entry prepared on `charges`' device, its calls allocating
-    /// through `charges`.
-    pub fn prepare(
-        &self,
-        charges: &super::Charges,
-        elements: BTreeMap<String, Element>,
-        options: PreparationOptions,
-    ) -> Result<Kernel, Error> {
-        self.validate_policy(&options.precision)?;
-        let start = Instant::now();
-        let prepared = runtime::prepare(
-            &self.module.checked,
-            self.info().id,
-            self.bindings(&elements)?,
-            charges.inner(),
-            options,
-        )?;
-        Ok(Kernel {
-            function: self.clone(),
-            charges: charges.share(),
-            elements,
-            inner: KernelKind::Ordinary(Arc::new(prepared)),
-            preparation_seconds: start.elapsed().as_secs_f64(),
-        })
     }
     /// Form the entry's native implementation for `device`'s backend under
     /// `specialization`. Only Metal and CUDA are reachable here: CPU native
@@ -492,7 +467,6 @@ pub enum Value {
     Scalar(Scalar),
 }
 enum KernelKind {
-    Ordinary(Arc<runtime::PreparedAny>),
     Native(Arc<runtime::NativePreparedAny>),
 }
 pub struct Kernel {
@@ -505,7 +479,7 @@ pub struct Kernel {
 }
 enum CallOutcome {
     Terminated(
-        seismic_lang::failure::SourceTermination<Value, seismic_compiler::errors::CheckFailure>,
+        seismic_lang::failure::SourceTermination<Value, seismic_native_target::errors::CheckFailure>,
     ),
     ResourceLimit(Error),
 }
@@ -542,7 +516,7 @@ impl Kernel {
     fn call_outcome_limited(
         &self,
         args: &[Value],
-        allocation_limit: Option<u64>,
+        _allocation_limit: Option<u64>,
     ) -> Result<CallOutcome, Error> {
         if args.len() != self.function.parameters().len() {
             return Err(Error::new("TypeError", "wrong argument count"));
@@ -564,52 +538,6 @@ impl Kernel {
             })?;
         }
         let result = match &self.inner {
-            KernelKind::Ordinary(kernel) => {
-                let mut draft = runtime::workflow(self.charges.inner())
-                    .map_err(|e| Error::from(CallError::Workflow(e)))?;
-                let mut workflow_args = runtime::EncodedWorkflowArgs::new();
-                for v in args {
-                    workflow_encode(v, &mut workflow_args)?;
-                }
-                runtime::enqueue(&mut draft, kernel, workflow_args)
-                    .map_err(|e| Error::from(CallError::Workflow(e)))?;
-                let bound = runtime::bind_workflow(draft)?
-                    .with_allocation_limit(allocation_limit.unwrap_or(u64::MAX));
-                let admitted = match runtime::admit_workflow(bound) {
-                    Ok(admitted) => admitted,
-                    Err(e) if is_allocation_capacity(&e) => {
-                        return Ok(CallOutcome::ResourceLimit(Error::from(e)));
-                    }
-                    Err(e) => return Err(Error::from(e)),
-                };
-                for t in &moves {
-                    t.commit();
-                }
-                let completion = match runtime::submit_workflow(admitted) {
-                    Ok(completion) => completion,
-                    Err(e) if is_allocation_capacity(&e) => {
-                        return Ok(CallOutcome::ResourceLimit(Error::from(e)));
-                    }
-                    Err(e) => return Err(Error::from(e)),
-                };
-                match completion.outcome() {
-                    Ok(seismic_lang::failure::SourceTermination::Returned(mut groups)) => {
-                        assert_eq!(
-                            groups.len(),
-                            1,
-                            "one dynamic invocation has one result group"
-                        );
-                        seismic_lang::failure::SourceTermination::Returned(groups.pop().unwrap())
-                    }
-                    Ok(seismic_lang::failure::SourceTermination::Failed(failure)) => {
-                        seismic_lang::failure::SourceTermination::Failed(failure)
-                    }
-                    Err(e) if is_allocation_capacity(&e) => {
-                        return Ok(CallOutcome::ResourceLimit(Error::from(e)));
-                    }
-                    Err(e) => return Err(Error::from(e)),
-                }
-            }
             KernelKind::Native(kernel) => {
                 let output = match runtime::call_native_with_commit(
                     kernel,
@@ -782,105 +710,6 @@ fn decode(
     })
 }
 
-// Own the charges (and their device) before borrowing the preparation
-// context. The generated cell drops the campaign first and never invents a
-// static device lifetime. The campaign's trials, and the kernels it
-// publishes, allocate through the owned charges.
-type Campaign<'a> = runtime::FeedbackPreparation<'a>;
-self_cell::self_cell! {
-    struct OwnedCampaign {
-        owner: super::Charges,
-        #[not_covariant]
-        dependent: Campaign,
-    }
-}
-pub struct FeedbackSession {
-    campaign: OwnedCampaign,
-    function: Function,
-    elements: BTreeMap<String, Element>,
-}
-impl Function {
-    pub fn start_feedback(
-        &self,
-        charges: &super::Charges,
-        elements: BTreeMap<String, Element>,
-        options: PreparationOptions,
-    ) -> Result<(FeedbackSession, Kernel), Error> {
-        self.validate_policy(&options.precision)?;
-        let EvaluationMethod::Feedback(feedback) = options.evaluation else {
-            return Err(Error::new(
-                "ValueError",
-                "start_feedback requires Feedback options",
-            ));
-        };
-        let bindings = self.bindings(&elements)?;
-        let start = Instant::now();
-        let mut initial = None;
-        let campaign = OwnedCampaign::try_new(charges.share(), |owner| {
-            let (session, kernel) = runtime::start_feedback(
-                &self.module.checked,
-                self.info().id,
-                bindings,
-                owner.inner(),
-                options.precision,
-                feedback,
-            )?;
-            initial = Some(kernel);
-            Ok::<_, runtime::PrepareError>(session)
-        })?;
-        let kernel = Kernel {
-            function: self.clone(),
-            charges: charges.share(),
-            elements: elements.clone(),
-            inner: KernelKind::Ordinary(Arc::new(
-                initial.expect("successful feedback publishes kernel"),
-            )),
-            preparation_seconds: start.elapsed().as_secs_f64(),
-        };
-        Ok((
-            FeedbackSession {
-                campaign,
-                function: self.clone(),
-                elements,
-            },
-            kernel,
-        ))
-    }
-}
-impl FeedbackSession {
-    pub fn continue_for(&mut self, duration: std::time::Duration) -> Result<Kernel, Error> {
-        let start = Instant::now();
-        let inner = self
-            .campaign
-            .with_dependent_mut(|_, s| s.continue_for(duration))?;
-        Ok(Kernel {
-            function: self.function.clone(),
-            charges: self.campaign.borrow_owner().share(),
-            elements: self.elements.clone(),
-            inner: KernelKind::Ordinary(Arc::new(inner)),
-            preparation_seconds: start.elapsed().as_secs_f64(),
-        })
-    }
-    pub fn report(&self) -> FeedbackReport {
-        self.campaign.with_dependent(|_, s| s.report().clone())
-    }
-}
-
-mod workflow;
-pub use workflow::{Pending, Workflow, WorkflowValue};
-
-#[derive(Clone, Copy)]
-pub enum ScopeKind {
-    Dimension,
-    Scalar,
-    RangeStart,
-    RangeEnd,
-}
-#[derive(Clone)]
-pub struct Scope {
-    entry: seismic_lang::ids::StableEntryId,
-    inner: InvocationScope,
-}
 impl Function {
     pub fn scope_parameters(&self) -> Vec<(String, SignatureType)> {
         use seismic_lang::checked::ParameterSummaryKind as P;
@@ -898,89 +727,6 @@ impl Function {
             })
             .collect()
     }
-    pub fn scope(
-        &self,
-        constraints: Vec<(ScopeKind, String, Scalar, Scalar)>,
-    ) -> Result<Scope, Error> {
-        use seismic_compiler::feedback::InvocationParameter as P;
-        use seismic_lang::checked::ParameterSummaryKind as K;
-        use seismic_lang::expr::SymbolValue as S;
-        let mut scope = InvocationScope::for_entry(self.info().stable);
-        for (kind, name, lower, upper) in constraints {
-            let (parameter, ty) = match kind {
-                ScopeKind::Dimension => {
-                    let i = self
-                        .dimensions()
-                        .iter()
-                        .position(|n| n == &name)
-                        .ok_or_else(|| {
-                            Error::new("ValueError", format!("unknown dimension {name}"))
-                        })?;
-                    (P::Dimension(i as u32), SignatureType::Index)
-                }
-                _ => {
-                    let (i, p) = self
-                        .info()
-                        .parameters
-                        .iter()
-                        .enumerate()
-                        .find(|(_, p)| parameter_path(p) == name)
-                        .ok_or_else(|| {
-                            Error::new("ValueError", format!("unknown parameter {name}"))
-                        })?;
-                    match (kind, &p.kind) {
-                        (ScopeKind::Scalar, K::Scalar(d)) => {
-                            (P::Scalar(i as u32), SignatureType::Scalar(*d))
-                        }
-                        (ScopeKind::Scalar, K::Index) => {
-                            (P::Scalar(i as u32), SignatureType::Index)
-                        }
-                        (ScopeKind::RangeStart, K::Range) => {
-                            (P::RangeStart(i as u32), SignatureType::Index)
-                        }
-                        (ScopeKind::RangeEnd, K::Range) => {
-                            (P::RangeEnd(i as u32), SignatureType::Index)
-                        }
-                        _ => return Err(Error::new("TypeError", "scope parameter kind mismatch")),
-                    }
-                }
-            };
-            if !lower.matches(&ty) || !upper.matches(&ty) {
-                return Err(Error::new("TypeError", "scope endpoint type mismatch"));
-            }
-            if !lower.ordered_interval(&upper) {
-                return Err(Error::new(
-                    "ValueError",
-                    "scope interval is inverted or nonfinite",
-                ));
-            }
-            let symbol = |v: &Scalar| -> Result<S, Error> {
-                if let Scalar::Index(n) = v {
-                    return Ok(S::Nat(n.clone()));
-                }
-                Ok(v.symbol())
-            };
-            scope.constrain(parameter, symbol(&lower)?, symbol(&upper)?);
-        }
-        Ok(Scope {
-            entry: self.info().stable,
-            inner: scope,
-        })
-    }
-    pub fn apply_scope(
-        &self,
-        options: &mut PreparationOptions,
-        scope: &Scope,
-    ) -> Result<(), Error> {
-        if scope.entry != self.info().stable {
-            return Err(Error::new("ValueError", "scope belongs to another entry"));
-        }
-        let EvaluationMethod::Feedback(feedback) = &mut options.evaluation else {
-            return Err(Error::new("ValueError", "scope requires feedback"));
-        };
-        feedback.optimize_for = Some(scope.inner.clone());
-        Ok(())
-    }
 }
 fn parameter_path(p: &seismic_lang::checked::ParameterSummary) -> String {
     let mut name = p.name.clone();
@@ -990,34 +736,6 @@ fn parameter_path(p: &seismic_lang::checked::ParameterSummary) -> String {
     name
 }
 impl Scalar {
-    fn ordered_interval(&self, upper: &Self) -> bool {
-        match (self, upper) {
-            (Self::Index(a), Self::Index(b)) => a <= b,
-            (Self::I32(a), Self::I32(b)) => a <= b,
-            (Self::U32(a), Self::U32(b)) => a <= b,
-            (Self::U64(a), Self::U64(b)) => a <= b,
-            (Self::Bool(a), Self::Bool(b)) => a <= b,
-            (Self::F32(a), Self::F32(b)) => {
-                let (a, b) = (f32::from_bits(*a), f32::from_bits(*b));
-                a.is_finite() && b.is_finite() && a <= b
-            }
-            (Self::F16(a), Self::F16(b)) => {
-                let (a, b) = (
-                    seismic_lang::registry::f16_to_f32(*a),
-                    seismic_lang::registry::f16_to_f32(*b),
-                );
-                a.is_finite() && b.is_finite() && a <= b
-            }
-            (Self::BF16(a), Self::BF16(b)) => {
-                let (a, b) = (
-                    f32::from_bits((*a as u32) << 16),
-                    f32::from_bits((*b as u32) << 16),
-                );
-                a.is_finite() && b.is_finite() && a <= b
-            }
-            _ => false,
-        }
-    }
     fn symbol(&self) -> seismic_lang::expr::SymbolValue {
         use seismic_lang::expr::SymbolValue as S;
         match self.clone() {
@@ -1040,40 +758,6 @@ pub use observation::CheckReport;
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn scope_rejects_inverted_u64_interval_above_f64_precision() {
-        let module = Module::source(
-            "fn id(x: u64) -> u64:\n    return x\n",
-            "scope_u64.seismic",
-            false,
-            None,
-        )
-        .unwrap();
-        let function = module.function("id").unwrap();
-        let lo = (1u64 << 53) + 2;
-        let hi = (1u64 << 53) + 1;
-        let Err(err) = function.scope(vec![(
-            ScopeKind::Scalar,
-            "x".to_owned(),
-            Scalar::U64(lo),
-            Scalar::U64(hi),
-        )]) else {
-            panic!("inverted u64 interval above 2^53 must be rejected");
-        };
-        assert_eq!(err.kind, "ValueError");
-        assert!(
-            function
-                .scope(vec![(
-                    ScopeKind::Scalar,
-                    "x".to_owned(),
-                    Scalar::U64(hi),
-                    Scalar::U64(lo),
-                )])
-                .is_ok(),
-            "ordered u64 interval above 2^53 must be accepted"
-        );
-    }
 
     #[test]
     fn storage_drop_removes_entry_without_clobbering_reused_id() {

@@ -27,7 +27,7 @@
 //!
 //! A record table over a view's records is device storage made through the
 //! charges it is formed through, named where it is formed
-//! (`crate::driver::Allocation::view_table`), as every other allocation
+//! (`crate::storage::Allocation::view_table`), as every other allocation
 //! through them is: to their entry, in the kind they are confined to. An
 //! allocation holds no entry of its own for tables formed later.
 //!
@@ -41,7 +41,7 @@ pub use seismic_memory::{
     AllocationFailure, HostBlock, NoBlockingAllocationGuard, PageSize, assert_blocking_allocation_allowed,
     enter_no_blocking_allocation,
 };
-use seismic_compiler::errors::ExecutionError;
+use seismic_native_target::errors::ExecutionError;
 use seismic_native_target::process::{ProcessFootprint, ProcessId};
 use seismic_topology::{AccessPathId, Contract, DeviceTopology, Executor, PhysicalIdentity, StoreId, StoreIdentity};
 use std::collections::BTreeMap;
@@ -477,8 +477,8 @@ impl Charges {
         contract: Contract,
         bytes: u64,
         alignment: u64,
-        access: Option<Arc<crate::driver::AccessGroup>>,
-    ) -> Result<Arc<crate::driver::Allocation>, ExecutionError> {
+        access: Option<Arc<crate::storage::AccessGroup>>,
+    ) -> Result<Arc<crate::storage::Allocation>, ExecutionError> {
         self.device.allocate_contract(self.of(contract, bytes)?, bytes, alignment, access)
     }
 
@@ -487,19 +487,19 @@ impl Charges {
         &self,
         bytes: u64,
         alignment: u64,
-        access: Option<Arc<crate::driver::AccessGroup>>,
-    ) -> Result<Arc<crate::driver::Allocation>, ExecutionError> {
+        access: Option<Arc<crate::storage::AccessGroup>>,
+    ) -> Result<Arc<crate::storage::Allocation>, ExecutionError> {
         self.allocate_contract(Contract::DeviceOnly, bytes, alignment, access)
     }
 
     /// Device storage through these, in a hazard domain of its own.
-    pub(crate) fn allocate(&self, bytes: u64, alignment: u64) -> Result<Arc<crate::driver::Allocation>, ExecutionError> {
+    pub(crate) fn allocate(&self, bytes: u64, alignment: u64) -> Result<Arc<crate::storage::Allocation>, ExecutionError> {
         self.allocate_in(bytes, alignment, None)
     }
 
     /// Device storage through these that reads zero, backed
     /// ([`crate::backends::OpenedKind::zeroed`]).
-    pub(crate) fn allocate_zeroed(&self, bytes: u64, alignment: u64) -> Result<Arc<crate::driver::Allocation>, ExecutionError> {
+    pub(crate) fn allocate_zeroed(&self, bytes: u64, alignment: u64) -> Result<Arc<crate::storage::Allocation>, ExecutionError> {
         self.device.kind.zeroed(self.allocate(bytes, alignment)?, bytes)
     }
 
@@ -510,7 +510,7 @@ impl Charges {
         contract: Contract,
         bytes: u64,
         alignment: u64,
-    ) -> Result<Arc<crate::driver::Allocation>, ExecutionError> {
+    ) -> Result<Arc<crate::storage::Allocation>, ExecutionError> {
         self.allocate_contract(contract, bytes, alignment, None)
     }
 
@@ -520,7 +520,7 @@ impl Charges {
         contract: Contract,
         bytes: u64,
         alignment: u64,
-    ) -> Result<Arc<crate::driver::Allocation>, ExecutionError> {
+    ) -> Result<Arc<crate::storage::Allocation>, ExecutionError> {
         self.device.kind.zeroed(self.allocate_mapped(contract, bytes, alignment)?, bytes)
     }
 }

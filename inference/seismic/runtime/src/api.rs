@@ -2,7 +2,7 @@
 //! private closed sum; callers see devices, tensor descriptors and prepared
 //! kernels, never compiler plans or raw buffers.
 
-use seismic_compiler::errors::{ExecutionError, InvocationError};
+use seismic_native_target::errors::{ExecutionError, InvocationError};
 use seismic_lang::registry::BackendName;
 use std::fmt;
 
@@ -728,7 +728,7 @@ impl From<ExecutionError> for TensorError {
 
 pub mod device {
     use crate::backends::OpenedKind;
-    use crate::driver::Allocation;
+    use crate::storage::Allocation;
     use seismic_topology::{Contract, DeviceTopology, Executor, StoreId, StoreIdentity};
     use std::sync::Arc;
 
@@ -749,6 +749,10 @@ pub mod device {
         /// The device's properties, described once by its backend when it
         /// opened.
         pub(crate) properties: seismic_lang::device::DeviceProperties,
+        /// Empirically measured hardware rates (cached per `(Identity, HARDWARE_PROBE_REV)`).
+        pub(crate) hardware_profile: crate::hardware_profile::HardwareProfile,
+        /// Authoritative physics profile assembled from `hardware_profile` + hardware geometry.
+        pub(crate) physics: seismic_schedule::TargetPhysics,
         /// Forms this device's native programs.
         pub(crate) programs: crate::backends::DevicePrograms,
         /// The active submission trace, if any (`native::trace`).
@@ -761,7 +765,7 @@ pub mod device {
         pub(crate) native: crate::native::NativeState,
         /// What the device's recorded graphs hold for their census,
         /// measured on opening where the driver takes it.
-        pub(crate) graph_cost: seismic_compiler::graph_cost::GraphCost,
+        pub(crate) graph_cost: seismic_native_target::graph_cost::GraphCost,
         /// Kernels tuning chose and formed, handed to the serving
         /// preparation of the same specialization so nothing is formed twice
         /// (`NativePrepared::hand_off`). Taken on first use.
@@ -844,6 +848,16 @@ pub mod device {
         pub fn properties(&self) -> &seismic_lang::device::DeviceProperties {
             &self.properties
         }
+        /// Empirically measured [`HardwareProfile`](crate::hardware_profile::HardwareProfile)
+        /// for this opened device.
+        pub fn hardware_profile(&self) -> &crate::hardware_profile::HardwareProfile {
+            &self.hardware_profile
+        }
+        /// Authoritative [`TargetPhysics`](seismic_schedule::TargetPhysics) assembled
+        /// from this device's measured `HardwareProfile` and hardware geometry.
+        pub fn target_physics(&self) -> &seismic_schedule::TargetPhysics {
+            &self.physics
+        }
         /// Whether a Vulkan device has cooperative matrices to form
         /// (`FormationTarget::matrix_hardware`, whether or not the
         /// projection GEMMs choose the path), which a matrix program is
@@ -873,14 +887,14 @@ pub mod device {
             self: &Arc<Self>,
             launches_per_graph: u64,
             graphs: u64,
-        ) -> Result<crate::native::GraphHold, seismic_compiler::errors::ExecutionError> {
+        ) -> Result<crate::native::GraphHold, seismic_native_target::errors::ExecutionError> {
             crate::native::GraphHold::whole_step(self, launches_per_graph, graphs)
         }
         /// Reserve an exact private [`GraphCensus`] in this device's graph ledger.
         pub fn hold_whole_step_census(
             self: &Arc<Self>,
-            census: seismic_compiler::graph_cost::GraphCensus,
-        ) -> Result<crate::native::GraphHold, seismic_compiler::errors::ExecutionError> {
+            census: seismic_native_target::graph_cost::GraphCensus,
+        ) -> Result<crate::native::GraphHold, seismic_native_target::errors::ExecutionError> {
             crate::native::GraphHold::whole_step_census(self, census)
         }
         /// Cumulative host wall time (seconds) spent recording/instantiating
@@ -890,11 +904,11 @@ pub mod device {
         }
         /// What the graphs the device keeps may be made of: what every
         /// live graph slot's runs may record.
-        pub fn graph_budget(&self) -> seismic_compiler::graph_cost::GraphCensus {
+        pub fn graph_budget(&self) -> seismic_native_target::graph_cost::GraphCensus {
             self.native.graph_budget()
         }
         /// What the device's recorded graphs hold for their census.
-        pub fn graph_cost(&self) -> seismic_compiler::graph_cost::GraphCost {
+        pub fn graph_cost(&self) -> seismic_native_target::graph_cost::GraphCost {
             self.graph_cost
         }
         /// Device bytes currently charged to the driver's retained graph pool
@@ -973,6 +987,20 @@ pub mod device {
         pub fn staff(&self, workers: Option<Arc<seismic_native_target::workers::Workers>>) {
             self.programs.staff(workers);
         }
+        /// The threads currently lent to this device for program formation, if
+        /// any.
+        pub fn workers(&self) -> Option<Arc<seismic_native_target::workers::Workers>> {
+            self.programs.workers()
+        }
+        /// Narrow concurrent background artifact persistence on this device's
+        /// [`ProgramStore`] to at most `max_concurrent.max(1)` active workers
+        /// until the returned guard drops.
+        pub fn narrow_store_persistence(
+            &self,
+            max_concurrent: usize,
+        ) -> crate::artifacts::PersistenceNarrow {
+            self.artifacts.narrow_persistence(max_concurrent)
+        }
         /// Drop cached program-store lookup entries held by this device's
         /// program formers once load-time formation has completed.
         pub fn release_formation_cache(&self) {
@@ -984,12 +1012,11 @@ pub mod device {
         pub fn forms_tensor_operations(&self) -> bool {
             self.info().forms_tensor_operations()
         }
-        /// Whether large compute-heavy prefill runs should bypass CUDA graph
-        /// replay and execute as direct stream launches (`sm_121` / GB10).
-        pub fn prefers_direct_prefill(&self) -> bool {
+        /// Policy for submitting large multi-kernel step graphs on this device.
+        pub fn graph_replay_policy(&self) -> seismic_topology::GraphReplayPolicy {
             match &self.kind {
-                OpenedKind::Cuda(opened) => opened.service().prefers_direct_prefill(),
-                _ => false,
+                OpenedKind::Cuda(opened) => opened.service().graph_replay_policy(),
+                _ => seismic_topology::GraphReplayPolicy::AlwaysGraphed,
             }
         }
         pub(crate) fn supports_representation(
@@ -1122,12 +1149,12 @@ pub mod tensor {
         device::DeviceInner, HostRegion, RegionError, SharedWordError, TensorError,
         ViewChargeError,
     };
-    use crate::driver::Allocation;
+    use crate::storage::Allocation;
     use crate::memory::Charges;
     use crate::pool::{SlabHold, Slots};
     use crate::layout;
-    use seismic_compiler::errors::ExecutionError;
-    use seismic_compiler::prepared::TensorDescriptor;
+    use seismic_native_target::errors::ExecutionError;
+    use seismic_native_target::invocation::TensorDescriptor;
     use seismic_lang::ids::RepresentationId;
     use seismic_lang::registry::{representation_info, RepresentationKind};
     use seismic_topology::Contract;
@@ -1135,6 +1162,23 @@ pub mod tensor {
         atomic::{fence, AtomicU32, AtomicU64, Ordering},
         Arc, Mutex, OnceLock, Weak,
     };
+
+    mod sealed_atomic_word {
+        pub trait Sealed {}
+    }
+
+    /// Certified host-shared atomic word types (`AtomicU32`, `AtomicU64`) whose
+    /// layout matches their underlying integer and for which any initialized
+    /// byte pattern is valid (`mvrdbs #1`).
+    ///
+    /// # Safety
+    /// Implementors must be lock-free atomic integer wrappers with no invalid
+    /// bit patterns and alignment equal to their width.
+    unsafe trait SharedAtomicWord: sealed_atomic_word::Sealed {}
+    impl sealed_atomic_word::Sealed for AtomicU32 {}
+    impl sealed_atomic_word::Sealed for AtomicU64 {}
+    unsafe impl SharedAtomicWord for AtomicU32 {}
+    unsafe impl SharedAtomicWord for AtomicU64 {}
 
     /// A non-owning observation of one physical tensor allocation. It keeps
     /// no storage alive and reads the same charge as the device ledger.
@@ -1346,6 +1390,10 @@ pub mod tensor {
         /// Distinct `Allocation::access_identity()` values of any lent slab
         /// lenders in this view's store (empty when no slabs are lent).
         pub(crate) lender_groups: Box<[usize]>,
+        /// Distinct `Allocation::access_identity()` values of any external
+        /// aliased backings (`SlabStore::alias_buffer_from`) in this view's
+        /// store (empty when no slots are aliased).
+        pub(crate) aliased_groups: Box<[usize]>,
         /// Globally unique logical allocation identity for this view's
         /// `(Slots, region)` (`Slots::region_identity`), used to summarize
         /// pool-backed slabs in O(1) reaches instead of O(slabs).
@@ -1375,6 +1423,7 @@ pub mod tensor {
             slot_count: usize,
             backed: Vec<(usize, (u64, u64, u64))>,
             lender_groups: Box<[usize]>,
+            aliased_groups: Box<[usize]>,
             logical_allocation: u64,
             first_slot: usize,
             lent_region: Option<(u64, u64, u64)>,
@@ -1385,6 +1434,7 @@ pub mod tensor {
                 slot_count,
                 backed,
                 lender_groups,
+                aliased_groups,
                 logical_allocation,
                 first_slot,
                 lent_region,
@@ -1426,6 +1476,7 @@ pub mod tensor {
                 slab_bytes,
                 slot_count,
                 backed,
+                Box::new([]),
                 Box::new([]),
                 logical_allocation,
                 first_slot,
@@ -1696,6 +1747,17 @@ pub mod tensor {
                         groups.dedup();
                         groups.into_boxed_slice()
                     };
+                    let aliased_groups = {
+                        let mut groups: Vec<usize> = self
+                            .slots
+                            .aliased_backings()
+                            .into_iter()
+                            .map(|backing| backing.access_identity())
+                            .collect();
+                        groups.sort_unstable();
+                        groups.dedup();
+                        groups.into_boxed_slice()
+                    };
                     let lent_region = self.slots.lent_region(self.region).and_then(|(lender, start)| {
                         let lent_slots = self.slots.lent().saturating_sub(self.first).min(self.count);
                         let lent_bytes = lent_slots as u64 * self.slab_bytes;
@@ -1713,6 +1775,7 @@ pub mod tensor {
                         self.count,
                         self.slots.reach(self.region, self.first, self.count, self.slab_bytes),
                         lender_groups,
+                        aliased_groups,
                         self.slots.region_identity(self.region),
                         self.first,
                         lent_region,
@@ -1862,14 +1925,19 @@ pub mod tensor {
 
         /// The allocations device work bound to this view reaches, each in
         /// its own hazard domain: its own (a slab view's table, which every
-        /// pooled slab of its store shares a domain with), and a slab
-        /// view's lent slabs' storage.
+        /// pooled slab of its store shares a domain with), a slab view's lent
+        /// slabs' storage, and any external aliased backings.
         pub(crate) fn bound_allocations(&self) -> impl Iterator<Item = Arc<Allocation>> + '_ {
-            let lenders = match &self.backing {
-                TensorBacking::Plain { .. } | TensorBacking::Upload { .. } => None,
-                TensorBacking::Slabs { view, .. } => Some(view.slots.lenders().cloned()),
+            let (lenders, aliased) = match &self.backing {
+                TensorBacking::Plain { .. } | TensorBacking::Upload { .. } => (None, Vec::new()),
+                TensorBacking::Slabs { view, .. } => (
+                    Some(view.slots.lenders().cloned()),
+                    view.slots.aliased_backings(),
+                ),
             };
-            std::iter::once(self.allocation.clone()).chain(lenders.into_iter().flatten())
+            std::iter::once(self.allocation.clone())
+                .chain(lenders.into_iter().flatten())
+                .chain(aliased)
         }
 
         /// Whether the tensor is a slab view: its binding is an address table,
@@ -2078,7 +2146,7 @@ pub mod tensor {
                             slabs.rows_per_slab,
                             slabs.rows_per_slab,
                             &self.extents[1..],
-                            crate::driver::fresh_allocation_identity(),
+                            crate::storage::fresh_allocation_identity(),
                         )?;
                         return whole.slice_leading(0, 0);
                     }
@@ -2090,7 +2158,7 @@ pub mod tensor {
                         slabs.rows_per_slab,
                         self.extents[0],
                         &self.extents[1..],
-                        crate::driver::fresh_allocation_identity(),
+                        crate::storage::fresh_allocation_identity(),
                     )
                 }
                 _ => Err(TensorError::SlabLayout(
@@ -2586,6 +2654,13 @@ pub mod tensor {
                     expected: self.byte_len,
                     actual: offset.saturating_add(bytes.len() as u64),
                 })?;
+            if bytes.is_empty() {
+                return Ok(());
+            }
+            self.allocation
+                .mark_host_pointer_exposed()
+                .map_err(TensorError::Execution)?;
+            self.allocation.bump_write_generation();
             self.allocation
                 .storage()
                 .write(self.byte_offset + offset, bytes)
@@ -2620,6 +2695,18 @@ pub mod tensor {
                 .map_err(TensorError::Execution)
         }
 
+        /// Internal host address of this view's first byte without exporting
+        /// untracked writable pointer authority (used by borrowed/tracked
+        /// atomic word operations like `load_acquire_u64` / `store_release_u64`).
+        fn host_address_internal(&self) -> Option<std::ptr::NonNull<u8>> {
+            if self.is_slab_view() {
+                return None;
+            }
+            let base = self.allocation.storage().host_address()?;
+            // In bounds: a backed view's bytes lie inside its allocation.
+            Some(unsafe { base.add(self.byte_offset as usize) })
+        }
+
         /// The host address of this view's first byte, where the host
         /// addresses its storage in place: a view of one host-addressed
         /// allocation (see [`Self::shared`]), not slabbed. Valid while the
@@ -2631,15 +2718,20 @@ pub mod tensor {
                 return None;
             }
             let base = self.allocation.storage().host_address()?;
+            self.allocation.mark_host_pointer_exposed().ok()?;
             // In bounds: a backed view's bytes lie inside its allocation.
             Some(unsafe { base.add(self.byte_offset as usize) })
         }
 
-        /// The word of atomic `A` at `offset` bytes into this view, which the
-        /// host addresses in place: a view of one host-addressed allocation
-        /// (see [`Self::shared`]), the word aligned to its width and inside
-        /// the view.
-        fn shared_word<A>(&self, offset: u64) -> Result<&A, TensorError> {
+        /// The word of certified atomic `A` (`AtomicU32` or `AtomicU64`) at
+        /// `offset` bytes into this view, which the host addresses in place: a
+        /// view of one host-addressed allocation (see [`Self::shared`]), the
+        /// word aligned to its width and inside the view.
+        ///
+        /// Private by construction (`mvrdbs #1`): no caller or test can obtain
+        /// an untracked `&AtomicU32` / `&AtomicU64` handle; every read/write
+        /// must go through the tracked methods below.
+        fn shared_word<A: SharedAtomicWord>(&self, offset: u64) -> Result<&A, TensorError> {
             let info = representation_info(self.representation);
             if matches!(info.kind, RepresentationKind::Dense(dtype) if dtype.is_float()) {
                 return Err(TensorError::FloatingSharedRead {
@@ -2654,17 +2746,33 @@ pub mod tensor {
                 }));
             }
             let base = self
-                .host_address()
+                .host_address_internal()
                 .ok_or(TensorError::SharedWord(SharedWordError::NotHostAddressed))?;
             // In bounds: the word lies inside the view.
             let address = unsafe { base.as_ptr().add(offset as usize) };
             if address as usize % std::mem::align_of::<A>() != 0 {
                 return Err(TensorError::SharedWord(SharedWordError::Unaligned { offset }));
             }
-            // Aligned and live while `self` holds the allocation; the host
-            // touches shared words only through atomics (`A` is one of
-            // `AtomicU32`, `AtomicU64`, whose layout is its integer's).
+            // SAFETY: Aligned, in-bounds, and live while `self` holds the
+            // allocation; `A: SharedAtomicWord` is sealed to `AtomicU32` and
+            // `AtomicU64`, whose layout is its integer's and valid for any
+            // initialized bit pattern.
             Ok(unsafe { &*address.cast::<A>() })
+        }
+
+        /// Simulate a concurrent device-side 64-bit store with tracked
+        /// `write_generation` accounting (without exposing a raw `&AtomicU64`
+        /// handle or marking the host pointer exposed).
+        #[cfg(test)]
+        pub(super) fn simulate_device_store_u64(&self, offset: u64, value: u64) -> Result<(), TensorError> {
+            if self.is_read_only() {
+                return Err(TensorError::HostRegion("mapped tensor is read-only".into()));
+            }
+            let word = self.shared_word::<AtomicU64>(offset)?;
+            word.store(value, Ordering::Release);
+            fence(Ordering::SeqCst);
+            self.allocation.bump_write_generation();
+            Ok(())
         }
 
         /// A 64-bit word's acquire load: one access, as [`Self::load_acquire`]
@@ -2680,8 +2788,13 @@ pub mod tensor {
             if self.is_read_only() {
                 return Err(TensorError::HostRegion("mapped tensor is read-only".into()));
             }
-            self.shared_word::<AtomicU64>(offset)?.store(value, Ordering::Release);
+            let word = self.shared_word::<AtomicU64>(offset)?;
+            self.allocation
+                .mark_host_pointer_exposed()
+                .map_err(TensorError::Execution)?;
+            word.store(value, Ordering::Release);
             fence(Ordering::SeqCst);
+            self.allocation.bump_write_generation();
             Ok(())
         }
 
@@ -2692,15 +2805,39 @@ pub mod tensor {
         pub fn update_release_u64(
             &self,
             offset: u64,
-            update: impl FnMut(u64) -> Option<u64>,
+            mut update: impl FnMut(u64) -> Option<u64>,
         ) -> Result<bool, TensorError> {
             if self.is_read_only() {
                 return Err(TensorError::HostRegion("mapped tensor is read-only".into()));
             }
-            let published =
-                self.shared_word::<AtomicU64>(offset)?.fetch_update(Ordering::Release, Ordering::Acquire, update).is_ok();
-            fence(Ordering::SeqCst);
-            Ok(published)
+            let word = self.shared_word::<AtomicU64>(offset)?;
+            let mut current = word.load(Ordering::Acquire);
+            loop {
+                let Some(next) = update(current) else {
+                    return Ok(false);
+                };
+                let exposure = self
+                    .allocation
+                    .begin_host_pointer_exposure()
+                    .map_err(TensorError::Execution)?;
+                match word.compare_exchange_weak(
+                    current,
+                    next,
+                    Ordering::Release,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => {
+                        fence(Ordering::SeqCst);
+                        exposure.commit();
+                        self.allocation.bump_write_generation();
+                        return Ok(true);
+                    }
+                    Err(observed) => {
+                        drop(exposure);
+                        current = observed;
+                    }
+                }
+            }
         }
 
         /// The cross-agent publication contract of host-shared words: the
@@ -2724,8 +2861,13 @@ pub mod tensor {
             if self.is_read_only() {
                 return Err(TensorError::HostRegion("mapped tensor is read-only".into()));
             }
-            self.shared_word::<AtomicU32>(offset)?.store(value, Ordering::Release);
+            let word = self.shared_word::<AtomicU32>(offset)?;
+            self.allocation
+                .mark_host_pointer_exposed()
+                .map_err(TensorError::Execution)?;
+            word.store(value, Ordering::Release);
             fence(Ordering::SeqCst);
+            self.allocation.bump_write_generation();
             Ok(())
         }
 
@@ -2881,7 +3023,7 @@ pub mod tensor {
             representation: RepresentationId,
             extents: &[u64],
             bytes: &[u8],
-            access: Option<Arc<crate::driver::AccessGroup>>,
+            access: Option<Arc<crate::storage::AccessGroup>>,
         ) -> Result<Self, TensorError> {
             let device = charges.device();
             if !device.supports_representation(representation) {
@@ -3038,7 +3180,7 @@ pub mod tensor {
         }
         pub(crate) fn read_with(
             &self,
-            access: &crate::driver::AllocationPermit,
+            access: &crate::storage::AllocationPermit,
         ) -> Result<Vec<u8>, TensorError> {
             let canonical = crate::layout::canonical(self.representation, &self.extents)?;
             let length = usize::try_from(canonical.byte_len).map_err(|_| {
@@ -3220,6 +3362,30 @@ pub mod tensor {
         }
         pub(crate) fn allocation(&self) -> &Arc<Allocation> {
             &self.allocation
+        }
+        /// Discharge [`seismic_operand::BindRequirement::DecodedWeightFitsF16`]
+        /// against this tensor view's actual weight bytes (fail-closed on slabbed
+        /// or non-contiguous views, cached per allocation write generation).
+        pub(crate) fn verify_decoded_weight_fits_f16(
+            &self,
+        ) -> Result<crate::storage::DecodedWeightF16Proof, ExecutionError> {
+            if self.is_slab_view() {
+                return Err(ExecutionError::SubmissionFailed(
+                    "DecodedWeightFitsF16 cannot verify a slabbed tensor view".to_owned(),
+                ));
+            }
+            if !self.is_contiguous() {
+                return Err(ExecutionError::SubmissionFailed(format!(
+                    "DecodedWeightFitsF16 requires contiguous layout, got extents={:?} strides={:?}",
+                    self.extents, self.strides
+                )));
+            }
+            self.allocation.verify_decoded_weight_fits_f16(
+                self.representation,
+                &self.extents,
+                self.byte_offset,
+                self.byte_len,
+            )
         }
         /// The allocation the tensor views: its identity and its backed
         /// bytes.
@@ -3874,8 +4040,8 @@ pub mod tensor {
 
 pub mod kernel {
     use super::{device::DeviceInner, tensor::TensorInner, CallError};
-    use seismic_compiler::errors::PreparationError;
-    use seismic_compiler::prepared::ArgumentValue;
+    use seismic_native_target::errors::PreparationError;
+    use seismic_native_target::invocation::ArgumentValue;
     use seismic_lang::checked::{CheckedModule, SourceError};
     use seismic_lang::entry::ElementBindings;
     use seismic_lang::ids::EntryId;
@@ -3903,11 +4069,17 @@ pub mod kernel {
         pub fn artifact(&self) -> &crate::native::NativeArtifactIdentity {
             self.inner.artifact()
         }
+        /// Complete formed-execution identity digest covering compiled launch
+        /// code, dispatch geometry, protocol steps, and bind obligations.
+        pub fn artifact_execution_digest(&self) -> &str {
+            self.inner.artifact_execution_digest()
+        }
         pub fn specialization(&self) -> &seismic_lang::checked::NativeSpecialization {
             self.inner.specialization()
         }
-        pub fn implementation(&self) -> &seismic_lang::checked::NativeImplementation {
-            self.inner.implementation()
+        /// Number of launches declared in this prepared kernel's runtime ABI.
+        pub fn launch_count(&self) -> usize {
+            self.inner.abi().launches.len()
         }
         /// What each launch's program uses, in ordinal order
         /// ([`crate::native::NativePrepared::launch_programs`]).
@@ -4075,8 +4247,25 @@ pub mod kernel {
     }
 
     #[doc(hidden)]
-    pub use crate::driver::workflow::ScalarValue as EncodedScalar;
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub enum EncodedScalar {
+        F32Bits(u32),
+        F16(u16),
+        BF16(u16),
+        I32(i32),
+        U32(u32),
+        U64(u64),
+        Bool(bool),
+        Index(seismic_lang::expr::BigUint),
+        Range {
+            start: seismic_lang::expr::BigUint,
+            end: seismic_lang::expr::BigUint,
+        },
+    }
     impl EncodedScalar {
+        pub fn from_f32(value: f32) -> Self {
+            Self::F32Bits(value.to_bits())
+        }
         /// The argument the engine takes in for this host scalar, as given: a NaN's bits are
         /// unobservable inside, and every scalar result leaves through `DecodedValue::scalar`.
         pub(crate) fn value(&self) -> ArgumentValue {
@@ -4245,7 +4434,7 @@ pub mod kernel {
 
     type WorkflowOutcome = seismic_lang::failure::SourceTermination<
         Vec<Vec<DecodedValue>>,
-        seismic_compiler::errors::CheckFailure,
+        seismic_native_target::errors::CheckFailure,
     >;
 
     type PendingCompletion = Box<dyn FnOnce() -> Result<WorkflowOutcome, super::CallError>>;
@@ -4340,7 +4529,7 @@ pub mod kernel {
                 seismic_lang::failure::SourceTermination::Returned(values) => values,
                 seismic_lang::failure::SourceTermination::Failed(failure) => {
                     return Err(super::CallError::Execution(
-                        seismic_compiler::errors::ExecutionError::DataCheckFailed(failure),
+                        seismic_native_target::errors::ExecutionError::DataCheckFailed(failure),
                     ));
                 }
             };
@@ -4392,151 +4581,6 @@ pub mod kernel {
         }
     }
 
-    pub struct PreparedAny {
-        pub(crate) inner: crate::backends::PreparedKind,
-    }
-
-    impl PreparedAny {
-        pub fn feedback_report(&self) -> Option<&seismic_compiler::feedback::FeedbackReport> {
-            self.inner.feedback_report()
-        }
-    }
-
-    pub struct WorkflowDraftAny {
-        inner: crate::backends::WorkflowDraftKind,
-    }
-
-    /// Workflow references and the first invocation are bound without acquiring
-    /// resources. Dependent invocations bind after producer results complete.
-    pub struct BoundWorkflowAny {
-        inner: crate::backends::BoundWorkflowKind,
-    }
-
-    impl BoundWorkflowAny {
-        /// Bounds actual newly acquired backing throughout this run, including
-        /// storage reached after producer completion or inside source control.
-        pub fn with_allocation_limit(mut self, bytes: u64) -> Self {
-            self.inner.set_allocation_limit(bytes);
-            self
-        }
-        /// Initial non-external reservation. Reached private allocations are charged during execution.
-        pub fn initial_allocation_bytes(&self) -> u64 {
-            self.inner.initial_allocation_bytes()
-        }
-    }
-
-    /// Initially admitted workflow. It owns initial capacity, allocations,
-    /// persistent leases, access permits, and a backend submission. Planned
-    /// private acquisitions may still fail after source execution begins.
-    pub struct AdmittedWorkflowAny {
-        inner: crate::backends::AdmittedWorkflowKind,
-    }
-
-    /// A workflow on `charges`' device, every allocation its runs make
-    /// charged to them.
-    pub fn workflow(charges: &crate::memory::Charges) -> Result<WorkflowDraftAny, super::WorkflowError> {
-        charges
-            .device()
-            .kind
-            .workflow(charges)
-            .map(|inner| WorkflowDraftAny { inner })
-    }
-
-    pub fn enqueue(
-        workflow: &mut WorkflowDraftAny,
-        kernel: &Arc<PreparedAny>,
-        args: EncodedWorkflowArgs,
-    ) -> Result<PendingWorkflowResults, super::WorkflowError> {
-        workflow.inner.enqueue(&kernel.inner, args)
-    }
-
-    pub fn bind_workflow(workflow: WorkflowDraftAny) -> Result<BoundWorkflowAny, CallError> {
-        workflow
-            .inner
-            .bind()
-            .map(|inner| BoundWorkflowAny { inner })
-    }
-
-    pub fn admit_workflow(workflow: BoundWorkflowAny) -> Result<AdmittedWorkflowAny, CallError> {
-        workflow
-            .inner
-            .admit()
-            .map(|inner| AdmittedWorkflowAny { inner })
-    }
-
-    pub fn submit_workflow(
-        workflow: AdmittedWorkflowAny,
-    ) -> Result<WorkflowCompletionAny, CallError> {
-        workflow.inner.submit()
-    }
-    pub struct FeedbackPreparation<'a> {
-        inner: crate::backends::FeedbackKind<'a>,
-    }
-    impl FeedbackPreparation<'_> {
-        pub fn continue_for(
-            &mut self,
-            additional: std::time::Duration,
-        ) -> Result<PreparedAny, PrepareError> {
-            self.inner
-                .continue_for(additional)
-                .map(|inner| PreparedAny { inner })
-        }
-        pub fn report(&self) -> &seismic_compiler::feedback::FeedbackReport {
-            self.inner.report()
-        }
-    }
-    /// Start a feedback preparation on `charges`' device, its trials'
-    /// inputs and runs allocated through `charges`.
-    pub fn start_feedback<'a>(
-        module: &CheckedModule,
-        entry: EntryId,
-        bindings: ElementBindings,
-        charges: &'a crate::memory::Charges,
-        precision: seismic_lang::precision::PrecisionPolicy,
-        options: seismic_compiler::feedback::FeedbackOptions,
-    ) -> Result<(FeedbackPreparation<'a>, PreparedAny), PrepareError> {
-        charges
-            .device()
-            .kind
-            .start_feedback(module, entry, bindings, charges, precision, options)
-            .map(|(inner, kernel)| (FeedbackPreparation { inner }, PreparedAny { inner: kernel }))
-    }
-
-    /// Prepare `entry` on `charges`' device, a feedback preparation's
-    /// trials allocated through `charges`.
-    pub fn prepare(
-        module: &CheckedModule,
-        entry: EntryId,
-        bindings: ElementBindings,
-        charges: &crate::memory::Charges,
-        options: seismic_compiler::feedback::PreparationOptions,
-    ) -> Result<PreparedAny, PrepareError> {
-        let logical = module
-            .entry(entry, &bindings)
-            .map_err(PrepareError::Source)?;
-        prepare_logical(logical, bindings, charges, options)
-    }
-
-    /// Prepare an already checked computation through the ordinary compiler,
-    /// cache and device-admission path. Bound numerical recipes enter its
-    /// logical identity; they do not add invocation arguments or another cache.
-    pub(crate) fn prepare_logical(
-        logical: seismic_lang::entry::LogicalEntry,
-        bindings: ElementBindings,
-        charges: &crate::memory::Charges,
-        options: seismic_compiler::feedback::PreparationOptions,
-    ) -> Result<PreparedAny, PrepareError> {
-        charges
-            .device()
-            .kind
-            .prepare(logical, bindings, charges, options)
-            .map(|inner| PreparedAny { inner })
-    }
-    /// A call of `kernel`, every allocation it makes charged to `charges`.
-    pub fn call(kernel: &Arc<PreparedAny>, charges: &crate::memory::Charges, args: EncodedArgs) -> Result<DecodedResults, CallError> {
-        kernel.inner.call(charges, args)
-    }
-
     pub fn prepare_native(
         module: &CheckedModule,
         entry: EntryId,
@@ -4547,6 +4591,209 @@ pub mod kernel {
     ) -> Result<NativePreparedAny, PrepareError> {
         crate::native::NativePrepared::prepare(device, module, entry, bindings, specialization, cpu)
             .map(|inner| NativePreparedAny { inner })
+    }
+
+    /// Compile a checked [`LogicalEntry`] through the 4-layer compiler, form
+    /// its backend artifact through `device`'s [`ProgramFormer`](crate::formation),
+    /// and return a [`NativePreparedAny`] ready for [`NativeGraphDraft`](crate::native::graph::NativeGraphDraft)
+    /// binding alongside its [`CompiledArtifact`](seismic_schedule::CompiledArtifact).
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare_from_logical_entry(
+        device: &Arc<DeviceInner>,
+        module: &CheckedModule,
+        entry: EntryId,
+        logical: &seismic_lang::entry::LogicalEntry,
+        admit: seismic_loop_ir::AdmitContract,
+        batch_m: u32,
+        options: &seismic_schedule::ScheduleProgramOptions,
+        lowering_ctx: &seismic_codegen::lower::LoweringContext,
+    ) -> Result<(NativePreparedAny, seismic_schedule::CompiledArtifact), PrepareError> {
+        prepare_from_logical_entry_specialized(
+            device,
+            module,
+            entry,
+            logical,
+            &seismic_lang::checked::NativeSpecialization::default(),
+            admit,
+            batch_m,
+            options,
+            lowering_ctx,
+        )
+    }
+
+    /// Like [`prepare_from_logical_entry`], propagating the caller's
+    /// [`NativeSpecialization`](seismic_lang::checked::NativeSpecialization)
+    /// into both the prepared kernel metadata and the lowering context.
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare_from_logical_entry_specialized(
+        device: &Arc<DeviceInner>,
+        module: &CheckedModule,
+        entry: EntryId,
+        logical: &seismic_lang::entry::LogicalEntry,
+        specialization: &seismic_lang::checked::NativeSpecialization,
+        admit: seismic_loop_ir::AdmitContract,
+        batch_m: u32,
+        options: &seismic_schedule::ScheduleProgramOptions,
+        lowering_ctx: &seismic_codegen::lower::LoweringContext,
+    ) -> Result<(NativePreparedAny, seismic_schedule::CompiledArtifact), PrepareError> {
+        crate::native::NativePrepared::prepare_from_logical_entry(
+            device,
+            module,
+            entry,
+            logical,
+            specialization,
+            admit,
+            batch_m,
+            options,
+            lowering_ctx,
+        )
+        .map(|(inner, artifact)| (NativePreparedAny { inner }, artifact))
+    }
+
+    /// Derive physics-accurate, schedule-coalesced runtime row ranges over
+    /// `served` (`lo..hi_excl`) for a checked [`LogicalEntry`](seismic_lang::entry::LogicalEntry)
+    /// on `device`.
+    pub fn derive_entry_row_ranges(
+        device: &Arc<DeviceInner>,
+        logical: &seismic_lang::entry::LogicalEntry,
+        specialization: &seismic_lang::checked::NativeSpecialization,
+        admit: seismic_loop_ir::AdmitContract,
+        options: &seismic_schedule::ScheduleProgramOptions,
+        served: std::ops::Range<u64>,
+    ) -> Result<Vec<std::ops::Range<u64>>, PrepareError> {
+        let Some(served_range) = seismic_schedule::ServedRowRange::from_half_open(served.clone())
+        else {
+            return Err(PrepareError::Preparation(
+                seismic_native_target::errors::PreparationError::NativeSpecialization(format!(
+                    "served row range must be non-empty: {served:?}"
+                )),
+            ));
+        };
+        let ranges = crate::compile_bridge::derive_entry_row_ranges(
+            device,
+            logical,
+            admit,
+            options,
+            specialization.statics(),
+            served_range,
+        )
+        .map_err(|err| {
+            PrepareError::Preparation(
+                seismic_native_target::errors::PreparationError::NativeSpecialization(err.to_string()),
+            )
+        })?;
+        Ok(ranges.into_iter().map(|r| r.to_half_open()).collect())
+    }
+
+    /// Prepare a checked [`LogicalEntry`](seismic_lang::entry::LogicalEntry)
+    /// directly under a single-owner [`PrecisionContract`](seismic_lang::precision::PrecisionContract),
+    /// routing through the single candidate-selection and admission path
+    /// ([`candidates`] -> lowest-cost candidate with `satisfies_contract == true`
+    /// -> [`prepare_selected`]), falling back to `Exact` whenever no fast lossy
+    /// candidate has established error within `precision`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare_with_precision(
+        device: &Arc<DeviceInner>,
+        module: &CheckedModule,
+        entry: EntryId,
+        logical: &seismic_lang::entry::LogicalEntry,
+        specialization: &seismic_lang::checked::NativeSpecialization,
+        precision: &seismic_lang::precision::PrecisionContract,
+        batch_m: u32,
+        options: &seismic_schedule::ScheduleProgramOptions,
+        lowering_ctx: &seismic_codegen::lower::LoweringContext,
+    ) -> Result<(NativePreparedAny, seismic_schedule::CompiledArtifact), PrepareError> {
+        let cand_set = candidates(
+            device,
+            module,
+            entry,
+            logical,
+            specialization,
+            precision,
+            batch_m,
+            options,
+            lowering_ctx,
+        )?;
+        let chosen = cand_set.fastest_admitted().ok_or_else(|| {
+            PrepareError::Preparation(PreparationError::NativeSpecialization(format!(
+                "no precision candidate satisfies contract {precision:?}"
+            )))
+        })?;
+        prepare_selected(
+            device,
+            module,
+            entry,
+            logical,
+            specialization,
+            &cand_set,
+            chosen.token,
+            batch_m,
+        )
+    }
+
+    /// Enumerate artifact-bound precision candidates for `(module, entry, logical)`
+    /// on `device`, injecting module-declared record ports identically to
+    /// `prepare_with_precision` and binding the resulting ABI digest into the
+    /// returned [`CompiledCandidateSet`](crate::compile_bridge::CompiledCandidateSet).
+    #[allow(clippy::too_many_arguments)]
+    pub fn candidates(
+        device: &Arc<DeviceInner>,
+        _module: &CheckedModule,
+        _entry: EntryId,
+        logical: &seismic_lang::entry::LogicalEntry,
+        specialization: &seismic_lang::checked::NativeSpecialization,
+        precision: &seismic_lang::precision::PrecisionContract,
+        batch_m: u32,
+        options: &seismic_schedule::ScheduleProgramOptions,
+        lowering_ctx: &seismic_codegen::lower::LoweringContext,
+    ) -> Result<crate::compile_bridge::CompiledCandidateSet, PrepareError> {
+        let mut effective_ctx = lowering_ctx.clone();
+        crate::native::NativePrepared::populate_declared_record_ports(
+            device,
+            logical,
+            &mut effective_ctx,
+        );
+        crate::compile_bridge::candidates_for_device(
+            device,
+            logical,
+            precision,
+            batch_m,
+            options,
+            &effective_ctx,
+            specialization.statics(),
+        )
+        .map_err(|err| {
+            PrepareError::Preparation(PreparationError::NativeSpecialization(err.to_string()))
+        })
+    }
+
+    /// Bind the exact retained candidate identified by an opaque
+    /// [`CandidateToken`](seismic_lang::precision::CandidateToken) from a
+    /// [`CompiledCandidateSet`](crate::compile_bridge::CompiledCandidateSet)
+    /// directly without recompiling, failing closed on domain mismatch or
+    /// `!satisfies_contract`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare_selected(
+        device: &Arc<DeviceInner>,
+        module: &CheckedModule,
+        entry: EntryId,
+        logical: &seismic_lang::entry::LogicalEntry,
+        specialization: &seismic_lang::checked::NativeSpecialization,
+        candidates: &crate::compile_bridge::CompiledCandidateSet,
+        token: seismic_lang::precision::CandidateToken,
+        batch_m: u32,
+    ) -> Result<(NativePreparedAny, seismic_schedule::CompiledArtifact), PrepareError> {
+        crate::native::NativePrepared::prepare_from_selected_candidate(
+            device,
+            module,
+            entry,
+            logical,
+            specialization,
+            candidates,
+            token,
+            batch_m,
+        )
+        .map(|(inner, artifact)| (NativePreparedAny { inner }, artifact))
     }
 
     pub fn call_native(
@@ -4649,7 +4896,7 @@ pub mod kernel {
         fn device_completion_failure_never_becomes_a_source_stop() {
             let completion = WorkflowCompletionAny::pending(3, || {
                 Err(super::super::CallError::Execution(
-                    seismic_compiler::errors::ExecutionError::DeviceLost(
+                    seismic_native_target::errors::ExecutionError::DeviceLost(
                         "fixture device failure".into(),
                     ),
                 ))
@@ -4657,13 +4904,13 @@ pub mod kernel {
             assert!(matches!(
                 completion.outcome(),
                 Err(super::super::CallError::Execution(
-                    seismic_compiler::errors::ExecutionError::DeviceLost(_),
+                    seismic_native_target::errors::ExecutionError::DeviceLost(_),
                 ))
             ));
             assert!(matches!(
                 completion.resolve(Vec::new()),
                 Err(super::super::CallError::Execution(
-                    seismic_compiler::errors::ExecutionError::DeviceLost(_),
+                    seismic_native_target::errors::ExecutionError::DeviceLost(_),
                 ))
             ));
         }
@@ -4918,6 +5165,82 @@ pub mod kernel {
             pool.wait_release_idle();
             assert_eq!(tally.held(), absent, "stale cached SlabReach must not keep freed pool blocks alive");
             assert_eq!(logical.extents(), &[16, 2]);
+        }
+
+        /// `ms9cv2 #6`: failed (out-of-bounds / unaligned) or no-op
+        /// (`bytes.is_empty()` / `update` returning `None`) shared/atomic write
+        /// calls must NOT call `mark_host_pointer_exposed()`, preserving
+        /// certification on the allocation.
+        #[test]
+        fn ms9cv2_6_failed_and_noop_shared_writes_preserve_certification() {
+            let catalog = crate::devices::Devices::discover(&[]).unwrap();
+            let id = catalog
+                .resolve(seismic_topology::ExecutorSelector::HostCpu)
+                .unwrap();
+            let device = catalog.open(id).unwrap();
+            let charges = crate::memory::Charges::tally(&device);
+            let u64_rep = seismic_lang::registry::dense(seismic_lang::types::DType::U64);
+            let tensor = TensorInner::shared(&charges, u64_rep, &[2]).unwrap();
+
+            // 1. Out-of-bounds `store_release_u64` fails without exposing.
+            assert!(tensor.store_release_u64(16, 42).is_err());
+            assert!(!tensor.allocation().is_host_pointer_exposed());
+
+            // 2. Unaligned `store_release_u64` fails without exposing.
+            assert!(tensor.store_release_u64(4, 42).is_err());
+            assert!(!tensor.allocation().is_host_pointer_exposed());
+
+            // 3. Out-of-bounds `store_release` (u32) fails without exposing.
+            assert!(tensor.store_release(16, 7).is_err());
+            assert!(!tensor.allocation().is_host_pointer_exposed());
+
+            // 4. Out-of-bounds `update_release_u64` fails without exposing.
+            assert!(tensor.update_release_u64(16, |_| Some(1)).is_err());
+            assert!(!tensor.allocation().is_host_pointer_exposed());
+
+            // 5. No-op `update_release_u64` (`None`) returns `Ok(false)` without exposing.
+            assert_eq!(tensor.update_release_u64(0, |_| None).unwrap(), false);
+            assert!(!tensor.allocation().is_host_pointer_exposed());
+
+            // 6. Empty `write_shared(&[])` returns `Ok(())` without exposing.
+            unsafe { tensor.write_shared(0, &[]) }.unwrap();
+            assert!(!tensor.allocation().is_host_pointer_exposed());
+
+            // 7. Out-of-bounds `write_shared` fails without exposing.
+            assert!(unsafe { tensor.write_shared(16, &[1]) }.is_err());
+            assert!(!tensor.allocation().is_host_pointer_exposed());
+
+            // 7b. `mz5tq3 #4` + `mvrdbs #1`: contended / spurious CAS failure
+            //     followed by `update` returning `None` must revert
+            //     `EXPORTING -> UNEXPOSED` and preserve certification, while
+            //     every write goes through tracked write-generation accounting.
+            let mut attempts = 0usize;
+            let cas_noop = tensor
+                .update_release_u64(0, |cur| {
+                    attempts += 1;
+                    if attempts == 1 {
+                        // Force `compare_exchange_weak` to fail with `Err(7)`
+                        // via tracked device-write simulation (no raw `&AtomicU64`).
+                        assert_eq!(cur, 0);
+                        tensor.simulate_device_store_u64(0, 7).unwrap();
+                        Some(42)
+                    } else {
+                        assert_eq!(cur, 7);
+                        None
+                    }
+                })
+                .unwrap();
+            assert!(!cas_noop);
+            assert_eq!(attempts, 2);
+            assert!(
+                !tensor.allocation().is_host_pointer_exposed(),
+                "mz5tq3 #4: failed CAS followed by None must preserve allocation certification"
+            );
+
+            // 8. An actual write DOES mark the allocation exposed.
+            assert_eq!(tensor.update_release_u64(0, |_| Some(99)).unwrap(), true);
+            assert!(tensor.allocation().is_host_pointer_exposed());
+            assert_eq!(tensor.load_acquire_u64(0).unwrap(), 99);
         }
     }
 }

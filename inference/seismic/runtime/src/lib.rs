@@ -54,17 +54,20 @@ pub use seismic_cuda::{BatchOpKind, DirectExternalOp};
 /// and the time their backing took by phase.
 pub use seismic_memory::{large_page_backing, LargePageBacking};
 pub mod artifacts;
+pub mod compile_bridge;
+pub mod compile_cache;
 pub mod devices;
+pub mod hardware_profile;
 
 mod backends;
 mod completion;
-mod driver;
-mod execution;
+mod storage;
 pub mod formation;
 mod layout;
 pub mod memory;
 pub mod native;
 pub mod pool;
 pub mod probes;
+pub mod v2;
 mod resources;
 mod telemetry;

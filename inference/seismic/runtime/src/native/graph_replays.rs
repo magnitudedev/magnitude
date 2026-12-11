@@ -23,7 +23,7 @@
 //! ([`Replays::fit_to`]).
 
 use crate::api::CallError;
-use seismic_compiler::graph_cost::{GraphCensus, GraphCost};
+use seismic_native_target::graph_cost::{GraphCensus, GraphCost};
 use std::any::Any;
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
@@ -179,6 +179,12 @@ impl<G> Default for Replays<G> {
 /// resource referenced by those bindings.
 pub(crate) struct Shaped {
     pub(crate) key: Vec<u64>,
+    /// Compiled launch-family / kernel-function regime identity (hash of the
+    /// loaded `CUfunction`/launch identities on CUDA, distinguishing compiled
+    /// `CUfunction` sets across `Decode{1}` vs `Verify{2..7}` vs `Verify{8..15}`
+    /// that share the same structural layout `key`, while letting equivalent
+    /// independently sealed plans share graph cache entries).
+    pub(crate) regime: u64,
     pub(crate) launch_bound: Vec<u64>,
     pub(crate) word_bound: Vec<u64>,
     pub(crate) deps: Vec<WeakDep>,
@@ -390,6 +396,7 @@ enum GraphBinding {
     /// queued so far ran, valid only while every weak dependency in `deps`
     /// remains live.
     Bound {
+        regime: u64,
         launch: Vec<u64>,
         word: Vec<u64>,
         deps: Vec<WeakDep>,
@@ -421,6 +428,13 @@ impl GraphBinding {
             self,
             Self::Bound { launch, .. } if self.is_live() && launch.as_slice() == launch_target
         )
+    }
+
+    fn matches_regime_or_unbound(&self, regime_target: u64) -> bool {
+        match self {
+            Self::Unbound => true,
+            Self::Bound { regime, .. } => !self.is_live() || *regime == regime_target,
+        }
     }
 }
 
@@ -553,13 +567,13 @@ impl<G: RecordedGraph> Replays<G> {
         mut record: impl FnMut(usize) -> Result<G, CallError>,
     ) -> Result<(Vec<u64>, TakenGraphs<'_, G>), CallError> {
         let mut entries = self.entries();
-        let taken = match Self::choose(&mut entries, graphs)? {
+        let taken = match Self::choose(&mut entries, graphs, budget)? {
             Chosen::Complete(taken) => taken,
             Chosen::Incomplete(_) => {
                 drop(entries);
                 prepare()?;
                 entries = self.entries();
-                match Self::choose(&mut entries, graphs)? {
+                match Self::choose(&mut entries, graphs, budget)? {
                     Chosen::Complete(taken) => taken,
                     Chosen::Incomplete(partial) => {
                         // The rest record a graph each, which every later run
@@ -572,7 +586,7 @@ impl<G: RecordedGraph> Replays<G> {
                             let identity = match partial[index] {
                                 Some(identity) => identity,
                                 None => {
-                                    let Shaped { key, launch_bound, word_bound, deps } = &graphs[index];
+                                    let Shaped { key, regime, launch_bound, word_bound, deps } = &graphs[index];
                                     let existing = if G::updates_in_flight() {
                                         by_key.get(key.as_slice()).copied()
                                     } else {
@@ -589,6 +603,7 @@ impl<G: RecordedGraph> Replays<G> {
                                             self.record_nanos.fetch_add(record_ns, std::sync::atomic::Ordering::Relaxed);
                                             let binding = if G::recorded_bound() {
                                                 GraphBinding::Bound {
+                                                    regime: *regime,
                                                     launch: launch_bound.clone(),
                                                     word: word_bound.clone(),
                                                     deps: deps.clone(),
@@ -640,16 +655,16 @@ impl<G: RecordedGraph> Replays<G> {
         mut record: impl FnMut(usize) -> Result<G, CallError>,
     ) -> Result<(Vec<Option<u64>>, TakenGraphs<'_, G>), CallError> {
         let mut entries = self.entries();
-        let taken: Vec<Option<u64>> = match Self::choose(&mut entries, graphs)? {
+        let taken: Vec<Option<u64>> = match Self::choose(&mut entries, graphs, budget)? {
             Chosen::Complete(taken) => taken.into_iter().map(Some).collect(),
             Chosen::Incomplete(partial) => {
-                if !Self::needs_recording(&entries, graphs, &partial) {
+                if !Self::needs_recording(&entries, graphs, &partial)? {
                     partial
                 } else {
                     drop(entries);
                     prepare()?;
                     entries = self.entries();
-                    match Self::choose(&mut entries, graphs)? {
+                    match Self::choose(&mut entries, graphs, budget)? {
                         Chosen::Complete(taken) => taken.into_iter().map(Some).collect(),
                         Chosen::Incomplete(partial) => {
                             let mut resolved: Vec<Option<u64>> = Vec::with_capacity(graphs.len());
@@ -661,7 +676,7 @@ impl<G: RecordedGraph> Replays<G> {
                                     Some(identity) => Some(identity),
                                     None if capacity_exhausted => None,
                                     None => {
-                                        let Shaped { key, launch_bound, word_bound, deps } = &graphs[index];
+                                        let Shaped { key, regime, launch_bound, word_bound, deps } = &graphs[index];
                                         let existing = if G::updates_in_flight() {
                                             by_key.get(key.as_slice()).copied()
                                         } else {
@@ -672,50 +687,66 @@ impl<G: RecordedGraph> Replays<G> {
                                         if let Some(identity) = existing {
                                             Some(identity)
                                         } else {
-                                            let recorded = match record(index) {
-                                                Ok(graph) => Some(graph),
-                                                Err(ref error) if is_capacity_refusal(error) => {
-                                                    let keep: Vec<u64> = resolved
-                                                        .iter()
-                                                        .chain(partial.iter().skip(index))
-                                                        .flatten()
-                                                        .copied()
-                                                        .collect();
-                                                    let incoming = incoming_census(index);
-                                                    let target_weight =
-                                                        graph_eviction_weight(cost, incoming).max(1);
-                                                    let mut recovered = None;
-                                                    loop {
-                                                        let released = Self::release_for_weight(
-                                                            &mut entries,
-                                                            &keep,
-                                                            cost,
-                                                            target_weight,
-                                                        );
-                                                        if released.is_empty() {
-                                                            break;
-                                                        }
-                                                        Self::defer_or_drop(&mut entries, released);
-                                                        match record(index) {
-                                                            Ok(graph) => {
-                                                                recovered = Some(graph);
+                                            let keep: Vec<u64> = resolved
+                                                .iter()
+                                                .chain(partial.iter().skip(index))
+                                                .flatten()
+                                                .copied()
+                                                .collect();
+                                            let incoming = incoming_census(index);
+                                            Self::drain_idle_drops(&mut entries);
+                                            let (released, held) = Self::release_beyond(
+                                                &mut entries,
+                                                &keep,
+                                                incoming,
+                                                budget,
+                                            );
+                                            Self::defer_or_drop(&mut entries, released);
+                                            let recorded = if !held.within(budget) {
+                                                // Pinned or already-taken graphs fill `budget`;
+                                                // fall back to direct launch for this segment
+                                                // rather than exceeding `budget`.
+                                                None
+                                            } else {
+                                                match record(index) {
+                                                    Ok(graph) => Some(graph),
+                                                    Err(ref error) if is_capacity_refusal(error) => {
+                                                        let target_weight =
+                                                            graph_eviction_weight(cost, incoming).max(1);
+                                                        let mut recovered = None;
+                                                        loop {
+                                                            let released = Self::release_for_weight(
+                                                                &mut entries,
+                                                                &keep,
+                                                                cost,
+                                                                target_weight,
+                                                            );
+                                                            if released.is_empty() {
                                                                 break;
                                                             }
-                                                            Err(ref err) if is_capacity_refusal(err) => continue,
-                                                            Err(err) => return Err(err),
+                                                            Self::defer_or_drop(&mut entries, released);
+                                                            match record(index) {
+                                                                Ok(graph) => {
+                                                                    recovered = Some(graph);
+                                                                    break;
+                                                                }
+                                                                Err(ref err) if is_capacity_refusal(err) => continue,
+                                                                Err(err) => return Err(err),
+                                                            }
                                                         }
+                                                        if recovered.is_none() {
+                                                            capacity_exhausted = true;
+                                                        }
+                                                        recovered
                                                     }
-                                                    if recovered.is_none() {
-                                                        capacity_exhausted = true;
-                                                    }
-                                                    recovered
+                                                    Err(error) => return Err(error),
                                                 }
-                                                Err(error) => return Err(error),
                                             };
                                             match recorded {
                                                 Some(graph) => {
                                                     let binding = if G::recorded_bound() {
                                                         GraphBinding::Bound {
+                                                            regime: *regime,
                                                             launch: launch_bound.clone(),
                                                             word: word_bound.clone(),
                                                             deps: deps.clone(),
@@ -807,24 +838,34 @@ impl<G: RecordedGraph> Replays<G> {
     /// new graph (either its shape has no graph yet, or every existing graph
     /// of its shape is already taken by another run of this submission) rather
     /// than merely waiting on an untaken in-flight graph.
-    fn needs_recording(entries: &ReplayEntries<G>, graphs: &[Shaped], partial: &[Option<u64>]) -> bool {
+    fn needs_recording(
+        entries: &ReplayEntries<G>,
+        graphs: &[Shaped],
+        partial: &[Option<u64>],
+    ) -> Result<bool, CallError> {
         let taken_ids: HashSet<u64> = partial.iter().flatten().copied().collect();
         for (index, slot) in partial.iter().enumerate() {
             if slot.is_some() {
                 continue;
             }
             let Some(replay) = entries.graphs.get(graphs[index].key.as_slice()) else {
-                return true;
+                return Ok(true);
             };
-            let has_untaken_in_flight = replay
-                .graphs
-                .iter()
-                .any(|instance| !taken_ids.contains(&instance.identity));
+            let mut has_untaken_in_flight = false;
+            for instance in replay.graphs.iter() {
+                if !taken_ids.contains(&instance.identity)
+                    && instance.bound.matches_regime_or_unbound(graphs[index].regime)
+                    && (instance.checked_out > 0 || !instance.graph.idle()?)
+                {
+                    has_untaken_in_flight = true;
+                    break;
+                }
+            }
             if !has_untaken_in_flight {
-                return true;
+                return Ok(true);
             }
         }
-        false
+        Ok(false)
     }
 
     /// Single-lock lookup and use for an unbound, host-only graph (a Metal
@@ -868,6 +909,7 @@ impl<G: RecordedGraph> Replays<G> {
                 identity,
                 graph,
                 bound: GraphBinding::Bound {
+                    regime: 0,
                     launch: Vec::new(),
                     word: Vec::new(),
                     deps: Vec::new(),
@@ -903,9 +945,9 @@ impl<G: RecordedGraph> Replays<G> {
         flights: &Arc<std::sync::atomic::AtomicUsize>,
         budget: GraphCensus,
         retained: &Arc<dyn Any + Send + Sync>,
-        prepare: impl FnOnce() -> Result<(), seismic_compiler::errors::ExecutionError>,
-        mut record: impl FnMut() -> Result<G, seismic_compiler::errors::ExecutionError>,
-    ) -> Result<(), seismic_compiler::errors::ExecutionError> {
+        prepare: impl FnOnce() -> Result<(), seismic_native_target::errors::ExecutionError>,
+        mut record: impl FnMut() -> Result<G, seismic_native_target::errors::ExecutionError>,
+    ) -> Result<(), seismic_native_target::errors::ExecutionError> {
         let kept = |entries: &ReplayEntries<G>| entries.graphs.get(key).map_or(0, |replay| replay.graphs.len());
         let beside = |entries: &ReplayEntries<G>| entries.graphs.get(key).map_or(0, |replay| replay.pinned_beside(flights));
         let mut entries = self.entries();
@@ -971,13 +1013,22 @@ impl<G: RecordedGraph> Replays<G> {
     /// stamping each chosen graph as most recently used; returns
     /// [`Chosen::Incomplete`] where any run lacks a graph and must record one.
     ///
-    /// Matches in three tiers, each O(R) over `graphs`:
+    /// Matches in four tiers, each O(R) over `graphs`:
     /// 1. Exact match on `(launch_bound, word_bound)` -> zero updates.
     /// 2. Match on `launch_bound` alone among idle, untaken graphs -> only
     ///    timeline-word nodes are updated (`ReplayUpdate::WordsOnly`), skipping
     ///    kernel parameter rebinding.
-    /// 3. LRU fallback among remaining idle, untaken graphs.
-    fn choose(entries: &mut ReplayEntries<G>, graphs: &[Shaped]) -> Result<Chosen, CallError> {
+    /// 2.5. Match on `regime` (or unbound / retired binding) among idle,
+    ///    untaken graphs -> cheap parameter update with identical compiled
+    ///    functions, avoiding cross-regime graph thrashing.
+    /// 3. Cross-regime fallback: prefers recording a fresh graph when `budget`
+    ///    can accommodate it without stealing another live regime's cached
+    ///    graph; falls back to LRU stealing only when `budget` is exhausted.
+    fn choose(
+        entries: &mut ReplayEntries<G>,
+        graphs: &[Shaped],
+        budget: GraphCensus,
+    ) -> Result<Chosen, CallError> {
         entries.clock += 1;
         let clock = entries.clock;
         let mut taken: Vec<Option<u64>> = vec![None; graphs.len()];
@@ -1087,16 +1138,20 @@ impl<G: RecordedGraph> Replays<G> {
                     taken.into_iter().map(|id| id.expect("all runs matched")).collect(),
                 ));
             }
-            // Tier 3: LRU fallback among remaining idle, untaken graphs.
-            let mut tier3_assigned: HashMap<(&[u64], &[u64], &[u64]), Option<u64>> = HashMap::new();
+            // Tier 2.5: LRU match among idle, untaken graphs that are unbound,
+            // retired, or already bound to the same compiled `regime` (same
+            // `CUfunction` set), so same-regime parameter changes reuse graphs
+            // cheaply without stealing another regime's cached graph.
+            let mut tier25_assigned: HashMap<(&[u64], &[u64], &[u64]), Option<u64>> = HashMap::new();
             for index in 0..graphs.len() {
                 if taken[index].is_some() {
                     continue;
                 }
                 let key = graphs[index].key.as_slice();
+                let regime = graphs[index].regime;
                 let launch = graphs[index].launch_bound.as_slice();
                 let word = graphs[index].word_bound.as_slice();
-                let chosen = match tier3_assigned.get(&(key, launch, word)) {
+                let chosen = match tier25_assigned.get(&(key, launch, word)) {
                     Some(&cached) => cached,
                     None => {
                         let mut picked = None;
@@ -1105,6 +1160,7 @@ impl<G: RecordedGraph> Replays<G> {
                             for instance in replay.graphs.iter_mut() {
                                 if !taken_ids.contains(&instance.identity)
                                     && instance.checked_out == 0
+                                    && instance.bound.matches_regime_or_unbound(regime)
                                     && instance.graph.idle()?
                                     && free.as_ref().is_none_or(|best| instance.used < best.used)
                                 {
@@ -1117,6 +1173,91 @@ impl<G: RecordedGraph> Replays<G> {
                                 picked = Some(instance.identity);
                             }
                         }
+                        tier25_assigned.insert((key, launch, word), picked);
+                        picked
+                    }
+                };
+                if let Some(identity) = chosen {
+                    taken[index] = Some(identity);
+                    unmatched -= 1;
+                }
+            }
+            if unmatched == 0 {
+                return Ok(Chosen::Complete(
+                    taken.into_iter().map(|id| id.expect("all runs matched")).collect(),
+                ));
+            }
+            // Tier 3: remaining runs only have cross-regime idle graphs (if any).
+            // Prefer recording a fresh graph whenever `budget` has room so
+            // alternating regimes (e.g. `Decode{1}` <-> `Verify{2..8}`) do not
+            // thrash and mutate each other's `CUfunction`s; fall back to LRU
+            // stealing only when `budget` is exhausted.
+            let mut planned_incoming = GraphCensus::default();
+            let mut census_recomputed = false;
+            let mut tier3_assigned: HashMap<(&[u64], &[u64], &[u64]), Option<u64>> = HashMap::new();
+            for index in 0..graphs.len() {
+                if taken[index].is_some() {
+                    continue;
+                }
+                let key = graphs[index].key.as_slice();
+                let launch = graphs[index].launch_bound.as_slice();
+                let word = graphs[index].word_bound.as_slice();
+                let chosen = match tier3_assigned.get(&(key, launch, word)) {
+                    Some(&cached) => cached,
+                    None => {
+                        let shape_census = entries
+                            .graphs
+                            .get(key)
+                            .map(|replay| replay.graphs.first.graph.census());
+                        let can_record_within_budget = if let Some(incoming) = shape_census {
+                            let fits_now = entries
+                                .total_census
+                                .plus(planned_incoming)
+                                .and_then(|c| c.plus(incoming))
+                                .is_some_and(|c| c.within(budget));
+                            if fits_now {
+                                true
+                            } else if !census_recomputed {
+                                census_recomputed = true;
+                                entries
+                                    .recompute_census()
+                                    .plus(planned_incoming)
+                                    .and_then(|c| c.plus(incoming))
+                                    .is_some_and(|c| c.within(budget))
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        };
+                        let picked = if can_record_within_budget {
+                            if let Some(incoming) = shape_census {
+                                planned_incoming = planned_incoming
+                                    .plus(incoming)
+                                    .expect("planned incoming census fits u64");
+                            }
+                            None
+                        } else {
+                            let mut picked = None;
+                            if let Some(replay) = entries.graphs.get_mut(key) {
+                                let mut free: Option<&mut Instance<G>> = None;
+                                for instance in replay.graphs.iter_mut() {
+                                    if !taken_ids.contains(&instance.identity)
+                                        && instance.checked_out == 0
+                                        && instance.graph.idle()?
+                                        && free.as_ref().is_none_or(|best| instance.used < best.used)
+                                    {
+                                        free = Some(instance);
+                                    }
+                                }
+                                if let Some(instance) = free {
+                                    instance.used = clock;
+                                    taken_ids.insert(instance.identity);
+                                    picked = Some(instance.identity);
+                                }
+                            }
+                            picked
+                        };
                         tier3_assigned.insert((key, launch, word), picked);
                         picked
                     }
@@ -1216,6 +1357,7 @@ impl<G: RecordedGraph> Replays<G> {
                 shaped.deps.clone()
             };
             instance.bound = GraphBinding::Bound {
+                regime: shaped.regime,
                 launch: shaped.launch_bound.clone(),
                 word: shaped.word_bound.clone(),
                 deps,
@@ -1291,6 +1433,27 @@ impl<G: RecordedGraph> Replays<G> {
         Self::fit_with(entries, taken, GraphCensus::default(), budget);
     }
 
+    fn is_device_lost(error: &CallError) -> bool {
+        match error {
+            CallError::Execution(seismic_native_target::errors::ExecutionError::DeviceLost(_)) => true,
+            CallError::Unfenced { issue, fence } => {
+                matches!(
+                    fence,
+                    seismic_native_target::errors::ExecutionError::DeviceLost(_)
+                ) || Self::is_device_lost(issue)
+            }
+            _ => false,
+        }
+    }
+
+    fn is_reapable(graph: &G) -> bool {
+        match graph.idle() {
+            Ok(idle) => idle,
+            Err(ref error) if Self::is_device_lost(error) => true,
+            Err(_) => false,
+        }
+    }
+
     fn take_idle_drops(entries: &mut ReplayEntries<G>) -> Vec<Instance<G>> {
         if entries.pending_drop.is_empty() {
             return Vec::new();
@@ -1299,7 +1462,7 @@ impl<G: RecordedGraph> Replays<G> {
         let mut idx = 0;
         while idx < entries.pending_drop.len() {
             if G::updates_in_flight()
-                || entries.pending_drop[idx].graph.idle().unwrap_or(false)
+                || Self::is_reapable(&entries.pending_drop[idx].graph)
             {
                 ready.push(entries.pending_drop.swap_remove(idx));
             } else {
@@ -1319,7 +1482,7 @@ impl<G: RecordedGraph> Replays<G> {
         }
         let mut ready = Vec::new();
         for instance in released {
-            if instance.graph.idle().unwrap_or(false) {
+            if Self::is_reapable(&instance.graph) {
                 ready.push(instance);
             } else {
                 entries.pending_drop.push(instance);
@@ -1487,8 +1650,8 @@ fn is_capacity_refusal(error: &CallError) -> bool {
     matches!(
         error,
         CallError::Execution(
-            seismic_compiler::errors::ExecutionError::DeviceRefused { .. }
-                | seismic_compiler::errors::ExecutionError::AllocationCapacity { .. }
+            seismic_native_target::errors::ExecutionError::DeviceRefused { .. }
+                | seismic_native_target::errors::ExecutionError::AllocationCapacity { .. }
         )
     )
 }
@@ -1536,6 +1699,7 @@ mod tests {
     fn shaped(key: u64, bound: u64) -> Shaped {
         Shaped {
             key: vec![key],
+            regime: 0,
             launch_bound: vec![bound],
             word_bound: Vec::new(),
             deps: Vec::new(),
@@ -1545,6 +1709,7 @@ mod tests {
     fn shaped_with_word(key: u64, launch: u64, word_addr: u64, word_val: u64) -> Shaped {
         Shaped {
             key: vec![key],
+            regime: 0,
             launch_bound: vec![launch],
             word_bound: vec![word_addr, word_val],
             deps: Vec::new(),
@@ -1913,7 +2078,7 @@ mod tests {
 
     #[test]
     fn record_or_direct_evicts_and_falls_back_to_direct_on_capacity_refusal() {
-        use seismic_compiler::errors::{ExecutionError, RefusalReading};
+        use seismic_native_target::errors::{ExecutionError, RefusalReading};
 
         let replays = Replays::<Graph<false>>::default();
         let budget = GraphCensus { graphs: 8, launches: 32, arguments: 512, largest: 32 };
@@ -1995,7 +2160,7 @@ mod tests {
 
     #[test]
     fn record_or_direct_propagates_non_capacity_errors() {
-        use seismic_compiler::errors::ExecutionError;
+        use seismic_native_target::errors::ExecutionError;
 
         let replays = Replays::<Graph<false>>::default();
         let budget = GraphCensus { graphs: 4, launches: 16, arguments: 256, largest: 16 };
@@ -2167,7 +2332,7 @@ mod tests {
     /// combined byte cost covers the incoming graph, preserving hot decode graphs.
     #[test]
     fn record_or_direct_evicts_by_byte_cost_preserving_hot_graphs_on_capacity_refusal() {
-        use seismic_compiler::errors::{ExecutionError, RefusalReading};
+        use seismic_native_target::errors::{ExecutionError, RefusalReading};
 
         let replays = Replays::<Graph<false>>::default();
         let budget = GraphCensus { graphs: 16, launches: 256, arguments: 4096, largest: 32 };
@@ -2425,6 +2590,7 @@ mod tests {
         let dep_a = Arc::new(1u64);
         let run_a = Shaped {
             key: vec![42],
+            regime: 0,
             launch_bound: vec![0x1000],
             word_bound: Vec::new(),
             deps: vec![Arc::downgrade(&dep_a) as WeakDep],
@@ -2459,6 +2625,7 @@ mod tests {
         let dep_b = Arc::new(2u64);
         let run_b = Shaped {
             key: vec![42],
+            regime: 0,
             launch_bound: vec![0x1000],
             word_bound: Vec::new(),
             deps: vec![Arc::downgrade(&dep_b) as WeakDep],
@@ -2493,6 +2660,7 @@ mod tests {
         let vk_dep_a = Arc::new(10u64);
         let vk_run_a = Shaped {
             key: vec![7],
+            regime: 0,
             launch_bound: vec![0x2000],
             word_bound: Vec::new(),
             deps: vec![Arc::downgrade(&vk_dep_a) as WeakDep],
@@ -2507,6 +2675,7 @@ mod tests {
         let vk_dep_b = Arc::new(20u64);
         let vk_run_b = Shaped {
             key: vec![7],
+            regime: 0,
             launch_bound: vec![0x2000],
             word_bound: Vec::new(),
             deps: vec![Arc::downgrade(&vk_dep_b) as WeakDep],
@@ -2589,5 +2758,332 @@ mod tests {
         idle_flag.store(true, std::sync::atomic::Ordering::Relaxed);
         replays.fit_to(budget);
         assert_eq!(replays.entries.lock().unwrap().pending_drop.len(), 0);
+    }
+
+    /// Switching between two compiled regimes (e.g. `Decode{1}` <-> `Verify{8}`)
+    /// that share the same structural layout `key` must record a separate graph
+    /// for the second regime when budget allows, rather than stealing and
+    /// mutating the first regime's cached graph. Once both regimes are cached,
+    /// alternating between them hits Tier 1 with zero updates. When budget only
+    /// holds one graph, Tier 3 falls back to stealing without exceeding budget.
+    #[test]
+    fn regime_switch_within_budget_does_not_steal_or_mutate_first_regime() {
+        let dep = Arc::new(1u64);
+        let regime_decode = Shaped {
+            key: vec![77],
+            regime: 1,
+            launch_bound: vec![1, 0x1000],
+            word_bound: Vec::new(),
+            deps: vec![Arc::downgrade(&dep) as WeakDep],
+        };
+        let regime_verify = Shaped {
+            key: vec![77],
+            regime: 2,
+            launch_bound: vec![2, 0x2000],
+            word_bound: Vec::new(),
+            deps: vec![Arc::downgrade(&dep) as WeakDep],
+        };
+
+        // 1) Budget allows 2 graphs: switching regimes records a second graph
+        //    instead of stealing the first regime's graph.
+        let roomy_budget = GraphCensus { graphs: 2, launches: 8, arguments: 128, largest: 16 };
+        let replays = Replays::<CudaLikeGraph>::default();
+
+        let (ids_d1, guard_d1) = replays
+            .record_or_direct(
+                std::slice::from_ref(&regime_decode),
+                roomy_budget,
+                GraphCost::None,
+                |_| graph::<false>(4).census(),
+                &retained(),
+                || Ok(()),
+                |_| Ok(CudaLikeGraph(graph(4))),
+            )
+            .unwrap();
+        let id_decode = ids_d1[0].unwrap();
+        replays
+            .replay(&regime_decode, id_decode, |_, kind| {
+                assert_eq!(kind, ReplayUpdate::Launches);
+                Ok(())
+            }, |_| Ok(()))
+            .unwrap();
+        drop(guard_d1);
+        assert_eq!(replays.counts(), GraphReplays { recorded: 1, updated: 1 });
+
+        let (ids_v1, guard_v1) = replays
+            .record_or_direct(
+                std::slice::from_ref(&regime_verify),
+                roomy_budget,
+                GraphCost::None,
+                |_| graph::<false>(4).census(),
+                &retained(),
+                || Ok(()),
+                |_| Ok(CudaLikeGraph(graph(4))),
+            )
+            .unwrap();
+        let id_verify = ids_v1[0].unwrap();
+        assert_ne!(
+            id_decode, id_verify,
+            "second regime within budget must record its own graph instead of stealing the first"
+        );
+        replays
+            .replay(&regime_verify, id_verify, |_, kind| {
+                assert_eq!(kind, ReplayUpdate::Launches);
+                Ok(())
+            }, |_| Ok(()))
+            .unwrap();
+        drop(guard_v1);
+        assert_eq!(replays.counts(), GraphReplays { recorded: 2, updated: 2 });
+
+        // Alternating Decode <-> Verify now hits Tier 1 with zero updates and zero recordings.
+        for run in [&regime_decode, &regime_verify, &regime_decode, &regime_verify] {
+            let (ids, guard) = replays
+                .record_or_direct(
+                    std::slice::from_ref(run),
+                    roomy_budget,
+                    GraphCost::None,
+                    |_| graph::<false>(4).census(),
+                    &retained(),
+                    || panic!("both regimes are cached; must not drain"),
+                    |_| panic!("both regimes are cached; must not record"),
+                )
+                .unwrap();
+            let id = ids[0].unwrap();
+            replays
+                .replay(run, id, |_, _| panic!("Tier-1 hit must not update"), |_| Ok(()))
+                .unwrap();
+            drop(guard);
+        }
+        assert_eq!(replays.counts(), GraphReplays { recorded: 2, updated: 2 });
+
+        // 2) Tight budget (1 graph max): falls back to Tier-3 stealing without exceeding budget.
+        let tight_budget = GraphCensus { graphs: 1, launches: 4, arguments: 64, largest: 16 };
+        let tight = Replays::<CudaLikeGraph>::default();
+        let (ids_a, guard_a) = tight
+            .record_or_direct(
+                std::slice::from_ref(&regime_decode),
+                tight_budget,
+                GraphCost::None,
+                |_| graph::<false>(4).census(),
+                &retained(),
+                || Ok(()),
+                |_| Ok(CudaLikeGraph(graph(4))),
+            )
+            .unwrap();
+        tight
+            .replay(&regime_decode, ids_a[0].unwrap(), |_, _| Ok(()), |_| Ok(()))
+            .unwrap();
+        drop(guard_a);
+
+        let (ids_b, guard_b) = tight
+            .record_or_direct(
+                std::slice::from_ref(&regime_verify),
+                tight_budget,
+                GraphCost::None,
+                |_| graph::<false>(4).census(),
+                &retained(),
+                || panic!("tight budget must steal idle graph rather than record"),
+                |_| panic!("tight budget must steal idle graph rather than record"),
+            )
+            .unwrap();
+        assert_eq!(ids_b[0].unwrap(), ids_a[0].unwrap());
+        tight
+            .replay(&regime_verify, ids_b[0].unwrap(), |_, kind| {
+                assert_eq!(kind, ReplayUpdate::Launches);
+                Ok(())
+            }, |_| Ok(()))
+            .unwrap();
+        drop(guard_b);
+        assert_eq!(tight.counts(), GraphReplays { recorded: 1, updated: 2 });
+    }
+
+    #[test]
+    fn needs_recording_propagates_device_lost_and_drops_reap_faulted_graphs() {
+        use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+
+        // 0 = busy, 1 = idle, 2 = DeviceLost
+        struct FaultableGraph {
+            state: Arc<AtomicU8>,
+            dropped: Arc<AtomicUsize>,
+            census: GraphCensus,
+        }
+
+        impl Drop for FaultableGraph {
+            fn drop(&mut self) {
+                self.dropped.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        impl RecordedGraph for FaultableGraph {
+            fn census(&self) -> GraphCensus {
+                self.census
+            }
+            fn idle(&self) -> Result<bool, CallError> {
+                match self.state.load(Ordering::Acquire) {
+                    0 => Ok(false),
+                    1 => Ok(true),
+                    _ => Err(CallError::Execution(
+                        seismic_native_target::errors::ExecutionError::DeviceLost("device lost".into()),
+                    )),
+                }
+            }
+            fn updates_in_flight() -> bool {
+                false
+            }
+            fn recorded_bound() -> bool {
+                false
+            }
+        }
+
+        let census = GraphCensus { graphs: 1, launches: 2, arguments: 32, largest: 16 };
+        let budget = GraphCensus { graphs: 2, launches: 4, arguments: 64, largest: 16 };
+        let replays = Replays::<FaultableGraph>::default();
+        let state = Arc::new(AtomicU8::new(1));
+        let dropped = Arc::new(AtomicUsize::new(0));
+
+        let s1 = shaped(100, 1);
+        let (ids, guard) = replays
+            .record_or_direct(
+                std::slice::from_ref(&s1),
+                budget,
+                GraphCost::None,
+                |_| census,
+                &retained(),
+                || Ok(()),
+                |_| Ok(FaultableGraph {
+                    state: Arc::clone(&state),
+                    dropped: Arc::clone(&dropped),
+                    census,
+                }),
+            )
+            .unwrap();
+        replays.replay(&s1, ids[0].unwrap(), |_, _| Ok(()), |_| Ok(())).unwrap();
+        drop(guard);
+
+        // Mark graph busy -> eviction defers it into pending_drop.
+        state.store(0, Ordering::Release);
+        // While busy, a second unmatched run sees an untaken in-flight graph and falls back to direct.
+        let s2 = shaped(100, 2);
+        let (direct_ids, direct_guard) = replays
+            .record_or_direct(
+                std::slice::from_ref(&s2),
+                budget,
+                GraphCost::None,
+                |_| census,
+                &retained(),
+                || panic!("must not prepare when untaken in-flight graph exists"),
+                |_| panic!("must not record when untaken in-flight graph exists"),
+            )
+            .unwrap();
+        assert_eq!(direct_ids, vec![None]);
+        drop(direct_guard);
+
+        // Now flip to DeviceLost: needs_recording must propagate DeviceLost instead of swallowing it.
+        state.store(2, Ordering::Release);
+        let err = replays
+            .record_or_direct(
+                std::slice::from_ref(&s2),
+                budget,
+                GraphCost::None,
+                |_| census,
+                &retained(),
+                || Ok(()),
+                |_| unreachable!(),
+            )
+            .expect_err("DeviceLost from idle() must propagate out of record_or_direct");
+        assert!(matches!(
+            err,
+            CallError::Execution(seismic_native_target::errors::ExecutionError::DeviceLost(_))
+        ));
+
+        // Evict while DeviceLost: partition_ready_drops must reap immediately without leaking.
+        replays.fit_to(GraphCensus::default());
+        assert_eq!(dropped.load(Ordering::Relaxed), 1, "DeviceLost graph must be reaped immediately");
+        assert!(replays.entries().pending_drop.is_empty());
+
+        // Also test a graph initially deferred while busy, then DeviceLost -> take_idle_drops reaps it.
+        let state2 = Arc::new(AtomicU8::new(1));
+        let dropped2 = Arc::new(AtomicUsize::new(0));
+        let (ids2, guard2) = replays
+            .record(
+                std::slice::from_ref(&s1),
+                budget,
+                &retained(),
+                || Ok(()),
+                |_| Ok(FaultableGraph {
+                    state: Arc::clone(&state2),
+                    dropped: Arc::clone(&dropped2),
+                    census,
+                }),
+            )
+            .unwrap();
+        replays.replay(&s1, ids2[0], |_, _| Ok(()), |_| Ok(())).unwrap();
+        drop(guard2);
+        state2.store(0, Ordering::Release);
+        replays.fit_to(GraphCensus::default());
+        assert_eq!(dropped2.load(Ordering::Relaxed), 0, "busy graph deferred in pending_drop");
+        assert_eq!(replays.entries().pending_drop.len(), 1);
+
+        state2.store(2, Ordering::Release);
+        replays.fit_to(GraphCensus::default());
+        assert_eq!(dropped2.load(Ordering::Relaxed), 1, "DeviceLost deferred graph must be reaped");
+        assert!(replays.entries().pending_drop.is_empty());
+    }
+
+    #[test]
+    fn lazy_graph_with_upfront_scheduled_census_evicts_before_replay_and_fits() {
+        struct LazyGraph {
+            scheduled: GraphCensus,
+            instantiated: bool,
+        }
+
+        impl RecordedGraph for LazyGraph {
+            fn census(&self) -> GraphCensus {
+                self.scheduled
+            }
+            fn idle(&self) -> Result<bool, CallError> {
+                Ok(true)
+            }
+            fn updates_in_flight() -> bool {
+                true
+            }
+        }
+
+        let census = GraphCensus { graphs: 1, launches: 4, arguments: 64, largest: 16 };
+        let budget = census; // Fits exactly 1 graph.
+        let replays = Replays::<LazyGraph>::default();
+
+        let s_a = shaped(1, 10);
+        let (ids_a, guard_a) = replays
+            .record(std::slice::from_ref(&s_a), budget, &retained(), || Ok(()), |_| {
+                Ok(LazyGraph { scheduled: census, instantiated: false })
+            })
+            .unwrap();
+        replays
+            .replay(&s_a, ids_a[0], |_, _| Ok(()), |g| {
+                g.instantiated = true;
+                Ok(())
+            })
+            .unwrap();
+        replays.fit_after_replay(&ids_a, budget);
+        drop(guard_a);
+
+        // Recording a second shape must evict s_a during `record` even while s_b is uninstantiated,
+        // so `fit_after_replay` after lazy instantiation never panics.
+        let s_b = shaped(2, 20);
+        let (ids_b, guard_b) = replays
+            .record(std::slice::from_ref(&s_b), budget, &retained(), || Ok(()), |_| {
+                Ok(LazyGraph { scheduled: census, instantiated: false })
+            })
+            .unwrap();
+        assert_eq!(replays.entries().graphs.len(), 1, "old graph evicted before lazy instantiate");
+        replays
+            .replay(&s_b, ids_b[0], |_, _| Ok(()), |g| {
+                g.instantiated = true;
+                Ok(())
+            })
+            .unwrap();
+        replays.fit_after_replay(&ids_b, budget);
+        drop(guard_b);
     }
 }

@@ -16,8 +16,8 @@ use super::hazard::{Reach, Through};
 use super::point::{GraphPoint, GraphTiming};
 use super::spans::{NativeSpans, Stamp};
 use super::timeline::{
-    Parks, TimelineAction, TimelineHost, TimelineInner, TimelineNode, TimelineNodeKind, TimelineOperation,
-    TimelineRole, ValuedRole,
+    Gate, Park, Parks, Publish, Reached, Signal, TimelineAction, TimelineHost, TimelineInner,
+    TimelineNode, TimelineNodeKind, TimelineOperation, TimelineRole, ValuedRole, Wait,
 };
 use super::{
     charge_emissions, merge_access, CallLaunches, Dispatch, DispatchList, FormedAt, LaunchGeometry,
@@ -31,12 +31,12 @@ use crate::api::kernel::{
 };
 use crate::api::tensor::{exclusive_pairs, meet, Reaching, Records, TensorInner};
 use crate::api::{CallError, GraphBuffer, LayoutMismatch, TensorError, WorkflowError};
-use crate::driver::Allocation;
+use crate::storage::Allocation;
 use crate::layout;
 use crate::memory::Charges;
-use seismic_compiler::errors::{ExecutionError, InvocationError};
-use seismic_compiler::graph_cost::{argument_bytes, GraphCensus, LaunchGraphs, LaunchedGraph};
-use seismic_compiler::prepared::{ArgumentValue, DeviceIdentity, TensorDescriptor};
+use seismic_native_target::errors::{ExecutionError, InvocationError};
+use seismic_native_target::graph_cost::{argument_bytes, GraphCensus, LaunchGraphs, LaunchedGraph};
+use seismic_native_target::invocation::{ArgumentValue, DeviceIdentity, TensorDescriptor};
 use seismic_lang::checked::NativeImplementation;
 use seismic_lang::entry::{CallSchema, ParameterKind, ResultKind};
 use seismic_lang::ids::RepresentationId;
@@ -172,20 +172,41 @@ pub struct SealedNodeShape {
     /// Whether a call parks (`CallSchema::parks`), so a park node precedes
     /// it.
     parks: bool,
+    /// Per tensor parameter (in ABI order): whether the device or host writes
+    /// the bound buffer (`&mut tensor` or `&host mut tensor`).
+    writes: Vec<bool>,
+}
+
+/// Per tensor parameter of `schema` (in ABI order): whether the device or host
+/// writes the bound buffer (`access.writer().is_some()`), matching `hazard.rs`.
+fn schema_tensor_writes(schema: &CallSchema) -> Vec<bool> {
+    schema
+        .parameters()
+        .iter()
+        .filter_map(|parameter| match &parameter.kind {
+            ParameterKind::Tensor { access, .. } => Some(access.writer().is_some()),
+            _ => None,
+        })
+        .collect()
 }
 
 impl SealedNodeShape {
     pub fn of(schema: &CallSchema, implementation: &NativeImplementation) -> Self {
-        let arguments = super::abi::buffer_slots(schema, implementation) - 2;
-        let words = super::abi::native_word_count(schema, implementation);
-        let conditions = implementation.launches.iter().map(|l| l.conditions.len()).sum();
+        Self::of_abi(schema, &super::abi::PreparedAbi::from_legacy(implementation))
+    }
+
+    pub(crate) fn of_abi(schema: &CallSchema, abi: &super::abi::PreparedAbi) -> Self {
+        let arguments = super::abi::buffer_slots(schema, abi) - 2;
+        let words = super::abi::native_word_count(schema, abi);
+        let conditions = abi.launches.iter().map(|l| l.condition_count).sum();
         Self {
-            buffers: sealed_buffers(schema, implementation),
+            buffers: sealed_buffers(schema, abi),
             arguments,
             words,
-            launches: implementation.launches.len(),
+            launches: abi.launches.len(),
             conditions,
             parks: schema.parks(),
+            writes: schema_tensor_writes(schema),
         }
     }
 
@@ -198,8 +219,8 @@ impl SealedNodeShape {
 
 /// The buffers a sealed node places: its entry's tensor parameters (host
 /// ports included) and results and its declaration's scratch.
-fn sealed_buffers(schema: &CallSchema, implementation: &NativeImplementation) -> usize {
-    super::abi::buffer_writes(schema, implementation).len()
+fn sealed_buffers(schema: &CallSchema, abi: &super::abi::PreparedAbi) -> usize {
+    super::abi::buffer_writes(schema, abi).len()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -229,6 +250,52 @@ struct NodeDraft {
     args: EncodedWorkflowArgs,
     condition: Option<NodeCondition>,
     share: Option<(u32, WorkflowResultRef)>,
+    launch_range: Option<std::ops::Range<usize>>,
+}
+
+/// One timeline port wired from a 4-layer compiled node's
+/// [`CompiledStepProtocolPlan`](crate::compile_bridge::CompiledStepProtocolPlan).
+#[derive(Clone, Copy, Debug)]
+pub enum EnqueuedProtocolPort {
+    /// Device-to-host publication (`StepNode::HostPublish`). `port` is `None`
+    /// when `host_originated` is true at graph position 0 (the host itself is
+    /// the publisher, with no preceding device node to signal).
+    HostPublish {
+        step_node: seismic_schedule::StepNodeId,
+        before_launch: usize,
+        port: Option<NativeTimelinePort<Parks>>,
+    },
+    /// Host-answered park wait (`StepNode::HostWait` -> `TimelineNode::Park`).
+    HostWait {
+        step_node: seismic_schedule::StepNodeId,
+        before_launch: usize,
+        port: NativeTimelinePort<Parks>,
+    },
+    /// Split-phase page prefetch request (`StepNode::RequestPages` -> `TimelineNode::Signal`).
+    RequestPages {
+        step_node: seismic_schedule::StepNodeId,
+        before_launch: usize,
+        lookahead_depth: u32,
+        port: NativeTimelinePort<Reached>,
+    },
+    /// Split-phase page prefetch await (`StepNode::AwaitPages` -> `TimelineNode::Wait`).
+    AwaitPages {
+        step_node: seismic_schedule::StepNodeId,
+        before_launch: usize,
+        lookahead_depth: u32,
+        port: NativeTimelinePort<Gate>,
+    },
+}
+
+/// Results and wired protocol timeline ports returned by
+/// [`NativeGraphDraft::enqueue_with_protocol`].
+pub struct EnqueuedProtocolNode {
+    pub results: PendingWorkflowResults,
+    pub protocol_ports: Vec<EnqueuedProtocolPort>,
+    /// Park port placed for a kernel that parks via `schema.parks()` (e.g.
+    /// CUDA/Metal `in_dispatch_wait` where the `StepGraph` has no separate
+    /// `StepNode::HostWait`).
+    pub in_dispatch_park: Option<NativeTimelinePort<Parks>>,
 }
 
 /// A node condition (`NativeGraphDraft::enqueue_under`): the launch
@@ -851,15 +918,140 @@ impl NativeGraphDraft {
         self.enqueue_node(kernel, args, Some(condition))
     }
 
+    /// Enqueue a 4-layer compiled kernel together with every host-device and
+    /// split-phase page protocol step from its [`CompiledStepProtocolPlan`]
+    /// (`HostPublish`, `HostWait`, `RequestPages`, `AwaitPages`), automatically
+    /// wiring the corresponding `NativeGraph` timeline nodes (`Publish`, `Park`,
+    /// `Signal`, `Wait`) and splitting multi-phase `StepGraph`s cleanly across
+    /// internal protocol boundaries.
+    pub fn enqueue_with_protocol(
+        &mut self,
+        kernel: &Arc<NativePreparedAny>,
+        args: EncodedWorkflowArgs,
+    ) -> Result<EnqueuedProtocolNode, WorkflowError> {
+        use crate::compile_bridge::CompiledProtocolKind;
+
+        let plan = kernel.protocol_plan();
+        let mut protocol_ports = Vec::with_capacity(plan.steps.len());
+        let mut in_dispatch_park = None;
+
+        let emit_boundary = |draft: &mut Self,
+                             before_launch: usize,
+                             protocol_ports: &mut Vec<EnqueuedProtocolPort>|
+         -> bool {
+            let mut host_waits = Vec::new();
+            for step in plan.steps_at_boundary(before_launch) {
+                match &step.kind {
+                    CompiledProtocolKind::HostPublish(_) => {
+                        let port = (draft.nodes.len() > 0).then(|| draft.timeline(Publish));
+                        protocol_ports.push(EnqueuedProtocolPort::HostPublish {
+                            step_node: step.step_node,
+                            before_launch,
+                            port,
+                        });
+                    }
+                    CompiledProtocolKind::RequestPages(page) => {
+                        let port = draft.timeline(Signal);
+                        protocol_ports.push(EnqueuedProtocolPort::RequestPages {
+                            step_node: step.step_node,
+                            before_launch,
+                            lookahead_depth: page.lookahead_depth,
+                            port,
+                        });
+                    }
+                    CompiledProtocolKind::AwaitPages(page) => {
+                        let port = draft.timeline(Wait);
+                        protocol_ports.push(EnqueuedProtocolPort::AwaitPages {
+                            step_node: step.step_node,
+                            before_launch,
+                            lookahead_depth: page.lookahead_depth,
+                            port,
+                        });
+                    }
+                    CompiledProtocolKind::HostWait(_) => {
+                        host_waits.push(step.step_node);
+                    }
+                }
+            }
+            if host_waits.is_empty() {
+                false
+            } else {
+                // Place `Park` last before the node so `validate_park` sees
+                // `last_parks == true`.
+                let port = draft.timeline(Park);
+                for step_node in host_waits {
+                    protocol_ports.push(EnqueuedProtocolPort::HostWait {
+                        step_node,
+                        before_launch,
+                        port,
+                    });
+                }
+                true
+            }
+        };
+
+        let results = if plan.has_internal_protocol_boundaries() {
+            let mut last_results = None;
+            for (phase_idx, phase) in plan.phases.iter().enumerate() {
+                let has_wait = emit_boundary(self, phase.launch_range.start, &mut protocol_ports);
+                let phase_parks = has_wait
+                    || (phase_idx == 0 && kernel.inner.schema().parks() && !plan.has_host_wait());
+                if phase_parks && !has_wait {
+                    in_dispatch_park = Some(self.timeline(Park));
+                }
+                last_results = Some(self.enqueue_node_with_range(
+                    kernel,
+                    args.clone(),
+                    None,
+                    Some(phase.launch_range.clone()),
+                    phase_parks,
+                )?);
+            }
+            if plan.launch_count > 0 {
+                emit_boundary(self, plan.launch_count, &mut protocol_ports);
+            }
+            last_results.expect("multi-phase protocol plan has at least one phase")
+        } else {
+            let has_wait = emit_boundary(self, 0, &mut protocol_ports);
+            let node_parks = kernel.inner.parks();
+            if node_parks && !has_wait {
+                in_dispatch_park = Some(self.timeline(Park));
+            }
+            let res = self.enqueue_node_with_range(kernel, args, None, None, node_parks)?;
+            if plan.launch_count > 0 {
+                emit_boundary(self, plan.launch_count, &mut protocol_ports);
+            }
+            res
+        };
+
+        Ok(EnqueuedProtocolNode {
+            results,
+            protocol_ports,
+            in_dispatch_park,
+        })
+    }
+
     fn enqueue_node(
         &mut self,
         kernel: &Arc<NativePreparedAny>,
         args: EncodedWorkflowArgs,
         condition: Option<NodeCondition>,
     ) -> Result<PendingWorkflowResults, WorkflowError> {
+        let parks = kernel.inner.parks();
+        self.enqueue_node_with_range(kernel, args, condition, None, parks)
+    }
+
+    fn enqueue_node_with_range(
+        &mut self,
+        kernel: &Arc<NativePreparedAny>,
+        args: EncodedWorkflowArgs,
+        condition: Option<NodeCondition>,
+        launch_range: Option<std::ops::Range<usize>>,
+        parks: bool,
+    ) -> Result<PendingWorkflowResults, WorkflowError> {
         let node = u32::try_from(self.nodes.len()).expect("native graph node ordinal exhausted");
         validate_node_references(self.identity, self.ports.len(), node, &args)?;
-        validate_park(&self.timelines, self.nodes.len(), kernel.inner.schema().parks())?;
+        validate_park(&self.timelines, self.nodes.len(), parks)?;
         // The checked result count is supplied by the native handle; no
         // caller-authored result list is allowed here.
         let count = kernel.inner.result_count();
@@ -868,6 +1060,7 @@ impl NativeGraphDraft {
             args,
             condition,
             share: None,
+            launch_range,
         });
         Ok(PendingWorkflowResults::new(self.identity, node, count))
     }
@@ -1008,11 +1201,19 @@ impl NativeGraphDraft {
             node.kernel.inner.validate_graph_node(device_identity)?;
             let arguments =
                 describe_arguments(&node.args, &self.ports, &results, identity, device_identity)?;
-            let shape = node.kernel.inner.shape(&arguments)?;
+            let mut shape = node.kernel.inner.shape(&arguments)?;
+            if let Some(range) = node.launch_range {
+                for (ordinal, geom) in shape.launches.geometry.iter_mut().enumerate() {
+                    if !range.contains(&ordinal) {
+                        *geom = None;
+                    }
+                }
+            }
             results.push(shape.results.clone());
             planned.push(PlannedNode {
                 args: Arc::new(node.args),
                 scratch: shape.scratch.clone(),
+                writes: schema_tensor_writes(node.kernel.inner.schema()),
                 activation: node.kernel.inner.activation(),
                 condition: node
                     .condition
@@ -1075,16 +1276,16 @@ impl NativeGraphDraft {
         }
         for (producer, emitted, word) in emitting {
             let (kernel, _, shape) = &mut shaped[producer];
-            shape.words[super::abi::emitted_word(kernel.schema(), kernel.implementation(), emitted)] = word;
+            shape.words[super::abi::emitted_word(kernel.schema(), kernel.abi(), emitted)] = word;
         }
         let backend = super::backend_name(&self.device.kind);
         let launches = shaped
             .iter()
             .map(|(kernel, _, shape)| {
                 let active = kernel
-                    .implementation()
+                    .abi()
                     .dispatch_count(shape.launches.rounds, |i| shape.launches.geometry[i].is_some());
-                SealedNodeShape::of(kernel.schema(), kernel.implementation())
+                SealedNodeShape::of_abi(kernel.schema(), kernel.abi())
                     .launch_census(backend, active)
             })
             .try_fold(GraphCensus::default(), GraphCensus::plus)
@@ -1092,12 +1293,46 @@ impl NativeGraphDraft {
         let upload_mirror = self.device.mirrors_upload_to_device()
             && self.ports.iter().any(|port| port.owned_input);
         let recorded = recorded_census(backend, shaped.len(), launches, &self.timelines, &self.marks, upload_mirror);
+        let has_four_layer = shaped
+            .iter()
+            .any(|(kernel, _, _)| kernel.abi().is_four_layer);
+        let shared_layout = self.layout.as_deref().filter(|_| !has_four_layer);
         let storage = if let Some(layout) = &self.layout {
-            layout
-                .storage_for(&self.ports, &planned, &links, &results, &self.exports, &self.stores)
-                .map_err(CallError::Workflow)?
+            if has_four_layer {
+                layout
+                    .validate_non_scratch(&self.ports, &planned, &links, &results, &self.exports, &self.stores)
+                    .map_err(CallError::Workflow)?;
+                let mut storage = plan_storage(
+                    &self.ports,
+                    &planned,
+                    &links,
+                    &results,
+                    &self.exports,
+                    &self.stores,
+                    &self.timelines,
+                    &self.marks,
+                );
+                storage.scratch_bytes = storage.scratch_bytes.max(layout.storage.scratch_bytes);
+                storage.sync_bytes = storage.sync_bytes.max(layout.storage.sync_bytes);
+                storage.output_bytes = storage.output_bytes.max(layout.storage.output_bytes);
+                storage.upload_bytes = storage.upload_bytes.max(layout.storage.upload_bytes);
+                storage
+            } else {
+                layout
+                    .storage_for(&self.ports, &planned, &links, &results, &self.exports, &self.stores)
+                    .map_err(CallError::Workflow)?
+            }
         } else {
-            plan_storage(&self.ports, &planned, &links, &results, &self.exports, &self.stores)
+            plan_storage(
+                &self.ports,
+                &planned,
+                &links,
+                &results,
+                &self.exports,
+                &self.stores,
+                &self.timelines,
+                &self.marks,
+            )
         };
         let mut timeline_conditions = Vec::with_capacity(self.timeline_conditions.len());
         let mut port_uses = vec![PortUse::default(); self.ports.len()];
@@ -1152,7 +1387,7 @@ impl NativeGraphDraft {
             storage.port_placements,
             storage.placements,
         );
-        let topology = if let Some(layout) = &self.layout {
+        let topology = if let Some(layout) = shared_layout {
             let mut slot = layout.topology.lock().expect("layout topology lock");
             match &*slot {
                 Some(cached) => {
@@ -1172,9 +1407,17 @@ impl NativeGraphDraft {
         } else {
             Arc::new(candidate)
         };
+        let launch_regime = compute_launch_regime(
+            &flat.kernels,
+            &flat.launches,
+            &flat.launch_ends,
+            &flat.rounds,
+            &flat.port_byte_lens,
+        );
         self.device.native.register_plan_key(backend, shape.keyed(backend));
         Ok(NativeGraphPlan {
             identity,
+            launch_regime,
             shape,
             device: self.device,
             topology,
@@ -1380,11 +1623,11 @@ impl NativeGraphLayout {
         }
     }
 
-    /// The storage of an exact graph sealed into this layout: refused
-    /// unless its topology (its edges and carries among them, so each
-    /// carried buffer lies on the same port) is the layout's and every
-    /// buffer fits its capacity.
-    fn storage_for<N: AsRef<PlannedNode>, R: AsRef<[Option<NativeTensorSpec>]>>(
+    /// Validate the non-scratch topology and port/result capacities against
+    /// this layout. Shared by [`Self::storage_for`] and 4-layer graph sealing
+    /// where kernel-internal scratch buffers are planned directly from the
+    /// compiled kernels rather than legacy `.seismic` `native` metadata.
+    fn validate_non_scratch<N: AsRef<PlannedNode>, R: AsRef<[Option<NativeTensorSpec>]>>(
         &self,
         ports: &[PortSpec],
         nodes: &[N],
@@ -1392,7 +1635,7 @@ impl NativeGraphLayout {
         results: &[R],
         exports: &[WorkflowResultRef],
         stores: &[Store],
-    ) -> Result<StoragePlan, WorkflowError> {
+    ) -> Result<(), WorkflowError> {
         let topology = || WorkflowError::NativeGraphLayoutMismatch(LayoutMismatch::Topology);
         let exceeds = |buffer, bytes, capacity| {
             WorkflowError::NativeGraphLayoutMismatch(LayoutMismatch::Exceeds {
@@ -1437,6 +1680,31 @@ impl NativeGraphLayout {
                 }
             }
         }
+        Ok(())
+    }
+
+    /// The storage of an exact graph sealed into this layout: refused
+    /// unless its topology (its edges and carries among them, so each
+    /// carried buffer lies on the same port) is the layout's and every
+    /// buffer fits its capacity.
+    fn storage_for<N: AsRef<PlannedNode>, R: AsRef<[Option<NativeTensorSpec>]>>(
+        &self,
+        ports: &[PortSpec],
+        nodes: &[N],
+        links: &OperandLinks,
+        results: &[R],
+        exports: &[WorkflowResultRef],
+        stores: &[Store],
+    ) -> Result<StoragePlan, WorkflowError> {
+        self.validate_non_scratch(ports, nodes, links, results, exports, stores)?;
+        let topology = || WorkflowError::NativeGraphLayoutMismatch(LayoutMismatch::Topology);
+        let exceeds = |buffer, bytes, capacity| {
+            WorkflowError::NativeGraphLayoutMismatch(LayoutMismatch::Exceeds {
+                buffer,
+                bytes,
+                capacity,
+            })
+        };
         for (launch, (node, capacities)) in nodes.iter().zip(&self.scratch_capacity).enumerate() {
             let node = node.as_ref();
             if node.scratch.len() != capacities.len() {
@@ -1599,16 +1867,194 @@ pub(crate) struct PlanShape {
     pub(crate) structure: Vec<u64>,
 }
 
+/// Formed-skeleton edge/programmatic capability tag for one launch of `kernel`
+/// at `ordinal`, independent of whether `ordinal` is active in a specific plan's
+/// dispatch geometry.
+/// Bit 0: CUDA `DirectModule::programmatic()` (PDL edge vs non-PDL edge).
+/// Bit 1: resident/grid barrier declared on the formed launch (`resident.is_some()`).
+#[inline]
+fn formed_launch_edge_bits(kernel: &NativePrepared, ordinal: usize) -> u64 {
+    let programmatic = match &kernel.route {
+        NativeRoute::Cuda { launches, .. } => launches
+            .formed(ordinal)
+            .is_some_and(|(module, _, _)| module.programmatic()),
+        _ => false,
+    };
+    let has_barrier = kernel
+        .abi
+        .launches
+        .get(ordinal)
+        .is_some_and(|launch| launch.resident.is_some());
+    u64::from(programmatic) | (u64::from(has_barrier) << 1)
+}
+
+/// Edge/programmatic capability tag for one active launch of `route` at `ordinal`.
+/// Bit 0: CUDA `DirectModule::programmatic()` (PDL edge vs non-PDL edge).
+/// Bit 1: resident/grid barrier present (`geom.barrier.is_some()`).
+#[inline]
+fn launch_edge_bits(route: &NativeRoute, ordinal: usize, geom: &LaunchGeometry) -> u64 {
+    let programmatic = match route {
+        NativeRoute::Cuda { launches, .. } => launches
+            .formed(ordinal)
+            .is_some_and(|(module, _, _)| module.programmatic()),
+        _ => false,
+    };
+    u64::from(programmatic) | (u64::from(geom.barrier.is_some()) << 1)
+}
+
+/// Deterministic FNV-1a mix of a plan's launch regime from its per-node
+/// `(regime_fingerprint, launch_count, per-launch (active, edge_bits))`.
+///
+/// Intentionally excludes per-call runtime parameters (`groups`, `threads`,
+/// `shared_bytes`, `rounds`, `port_byte_lens`) because `DirectGraph::bind`
+/// updates those cheaply via `cuGraphExecKernelNodeSetParams`; keying `regime`
+/// on them causes every distinct prompt/KV length to bypass Tier 2.5 graph
+/// reuse and re-record a full set of CUDA graphs.
+#[cfg(test)]
+fn hash_launch_regime<'a>(
+    node_fingerprints: impl IntoIterator<Item = u64>,
+    node_launches: impl IntoIterator<Item = &'a [(Option<LaunchGeometry>, u64)]>,
+    _rounds: &[u64],
+    _port_byte_lens: &[u64],
+) -> u64 {
+    let mut launch_regime: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut mix = |word: u64| {
+        launch_regime ^= word;
+        launch_regime = launch_regime.wrapping_mul(0x0000_0100_0000_01b3);
+    };
+    let mut node_count = 0u64;
+    for fp in node_fingerprints {
+        mix(fp);
+        node_count += 1;
+    }
+    mix(node_count);
+    let mut total_launches = 0u64;
+    for launches in node_launches {
+        mix(launches.len() as u64);
+        total_launches += launches.len() as u64;
+        for &(geom, edge_bits) in launches {
+            match geom {
+                Some(_) => {
+                    mix(1);
+                    mix(edge_bits);
+                }
+                None => mix(0),
+            }
+        }
+    }
+    mix(total_launches);
+    launch_regime
+}
+
+fn compute_launch_regime(
+    kernels: &[Arc<NativePrepared>],
+    launches: &[Option<LaunchGeometry>],
+    launch_ends: &[u32],
+    _rounds: &[u64],
+    _port_byte_lens: &[u64],
+) -> u64 {
+    let mut launch_regime: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut mix = |word: u64| {
+        launch_regime ^= word;
+        launch_regime = launch_regime.wrapping_mul(0x0000_0100_0000_01b3);
+    };
+    for kernel in kernels {
+        mix(kernel.route.regime_fingerprint());
+    }
+    mix(kernels.len() as u64);
+    // Include compiled launch-family fingerprint, per-node & total launch
+    // counts, active launch mask, and edge/programmatic bits
+    // (`module.programmatic()` + `barrier`) so distinct compiled `CUfunction`
+    // regimes or PDL vs non-PDL launches never collide on a graph slot and
+    // never rebind mismatched edges (`direct.rs:1690`, `cuda.rs:1447`).
+    // Runtime geometry (`groups`, `threads`, `shared_bytes`), `rounds`, and
+    // `port_byte_lens` are intentionally omitted so repeat requests of varying
+    // prompt/KV lengths reuse cached graphs via `cuGraphExecKernelNodeSetParams`
+    // (`recorded=0`) instead of re-recording new CUDA graphs.
+    let mut total_launches = 0u64;
+    for (node_idx, kernel) in kernels.iter().enumerate() {
+        let start = if node_idx == 0 {
+            0
+        } else {
+            launch_ends[node_idx - 1] as usize
+        };
+        let end = launch_ends[node_idx] as usize;
+        let node_launches = &launches[start..end];
+        mix(node_launches.len() as u64);
+        total_launches += node_launches.len() as u64;
+        for (ordinal, launch) in node_launches.iter().enumerate() {
+            match launch {
+                Some(geom) => {
+                    mix(1);
+                    mix(launch_edge_bits(&kernel.route, ordinal, geom));
+                }
+                None => mix(0),
+            }
+        }
+    }
+    mix(total_launches);
+    launch_regime
+}
+
+/// Derive the CUDA graph-replay equivalence class ID from `base_layout` and
+/// every CUDA node's formed skeleton: per-node declared `launch_count` plus
+/// per-ordinal formed `edge_bits` (`module.programmatic()` and `resident.is_some()`),
+/// completely independent of which launches are active in any single plan's mask.
+///
+/// Plans sharing a `NativeGraphLayout` with identical formed skeletons map to
+/// the exact same ID even when their active launch masks differ — allowing
+/// `NativeGraphFamily::build` to keep them separate when budget allows and
+/// budget-merge them into a union graph when budget is tight (`mwvp53 #4`).
+/// Plans whose compiled launches differ in node count or PDL/barrier edge kind
+/// are separated by construction so `DirectGraph::bind` can never mismatch
+/// `formed.edge != current.launch.edge` (`direct.rs:1690`) or
+/// `node != graph.nodes()` (`cuda.rs:1447`).
+fn cuda_layout_shape_id<'a>(
+    base_layout: u64,
+    cuda_node_edges: impl IntoIterator<Item = &'a [u64]>,
+) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ base_layout;
+    let mut mix = |word: u64| {
+        h ^= word;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    };
+    let mut total_nodes = 0u64;
+    for node_edges in cuda_node_edges {
+        mix(node_edges.len() as u64);
+        total_nodes += 1;
+        for (ordinal, &edge_bits) in node_edges.iter().enumerate() {
+            mix(((ordinal as u64) << 8) | edge_bits | 0x80);
+        }
+    }
+    if total_nodes == 0 {
+        base_layout
+    } else {
+        mix(total_nodes);
+        h
+    }
+}
+
 impl PlanShape {
     fn of(identity: u64, layout: Option<&NativeGraphLayout>, executable: &Executable) -> Self {
         let mut structure = Vec::new();
+        let base_layout = layout.map_or(identity, |layout| layout.identity);
+        let mut cuda_node_edges: Vec<Vec<u64>> = Vec::new();
         for node in &executable.nodes {
             if let NativeRoute::Cuda { .. } = &node.kernel.route {
                 super::cuda::launch_structure(&node.launches.geometry, &mut structure);
+                let edges = (0..node.launches.geometry.len())
+                    .map(|ordinal| formed_launch_edge_bits(&node.kernel, ordinal))
+                    .collect();
+                cuda_node_edges.push(edges);
             }
         }
+        let effective_layout = if layout.is_some() {
+            cuda_layout_shape_id(base_layout, cuda_node_edges.iter().map(Vec::as_slice))
+        } else {
+            base_layout
+        };
         Self {
-            layout: layout.map_or(identity, |layout| layout.identity),
+            layout: effective_layout,
             identity,
             structure,
         }
@@ -2035,6 +2481,7 @@ impl NativeGraphMetadataDraft {
             planned: PlannedNode {
                 args: Arc::new(args),
                 scratch,
+                writes: shape.writes.clone(),
                 activation,
                 condition: None,
                 share: None,
@@ -2127,6 +2574,8 @@ impl NativeGraphMetadataDraft {
             &self.nodes,
             &self.exports,
             &self.stores,
+            &self.timelines,
+            &self.marks,
         );
         Ok(NativeGraphStorageBytes {
             workspace: storage.scratch_bytes,
@@ -2436,9 +2885,10 @@ impl ValidatedMetadataDraft {
             &results,
             &self.draft.exports,
             &self.draft.stores,
+            &self.draft.timelines,
+            &self.draft.marks,
             self.plan_heap,
             self.topology_heap,
-            self.draft.timelines.len(),
             recorded,
         ))
     }
@@ -2454,7 +2904,16 @@ impl ValidatedMetadataDraft {
         active_launches: Option<&[NodeLaunches]>,
     ) -> Result<NativeGraphStorageBytes, WorkflowError> {
         let (ports, nodes, results) = self.at_capacities(ports, results, scratch)?;
-        let storage = plan_storage(&ports, &nodes, &self.links, &results, &self.draft.exports, &self.draft.stores);
+        let storage = plan_storage(
+            &ports,
+            &nodes,
+            &self.links,
+            &results,
+            &self.draft.exports,
+            &self.draft.stores,
+            &self.draft.timelines,
+            &self.draft.marks,
+        );
         let recorded = match active_launches {
             Some(launches) => self.draft.recorded_for(launches),
             None => self.census,
@@ -2546,6 +3005,7 @@ impl ValidatedMetadataDraft {
             .map(|(node, scratch)| PlannedNode {
                 args: Arc::clone(&node.planned.args),
                 scratch,
+                writes: node.planned.writes.clone(),
                 activation: node.planned.activation,
                 condition: node.planned.condition,
                 share: node.planned.share,
@@ -2564,18 +3024,19 @@ fn make_layout(
     results: &[Vec<Option<NativeTensorSpec>>],
     exports: &[WorkflowResultRef],
     stores: &[Store],
+    timelines: &[(usize, TimelineNode)],
+    marks: &[usize],
     plan_heap: HostHeap,
     topology_heap: HostHeap,
-    timelines: usize,
     recorded: GraphCensus,
 ) -> NativeGraphLayout {
     NativeGraphLayout {
         identity: NEXT_NATIVE_GRAPH.fetch_add(1, Ordering::Relaxed),
         plan_heap,
         topology_heap,
-        timelines,
+        timelines: timelines.len(),
         recorded,
-        storage: plan_storage(ports, nodes, links, results, exports, stores),
+        storage: plan_storage(ports, nodes, links, results, exports, stores, timelines, marks),
         signature: storage_signature(ports, nodes, links, results, exports, stores),
         port_capacity: ports.iter().map(|port| port.byte_len).collect(),
         result_capacity: results
@@ -2954,6 +3415,9 @@ struct PlannedNode {
     args: Arc<EncodedWorkflowArgs>,
     /// Each of the node's call-private scratch buffers.
     scratch: Vec<ScratchNeed>,
+    /// Per tensor parameter (in ABI order): whether the device or host writes
+    /// the bound buffer (`&mut tensor` or `&host mut tensor`).
+    writes: Vec<bool>,
     /// The element its entry binds its activation to
     /// ([`super::OPERAND_ACTIVATION`]), where it has one: a pair's or a
     /// carry's ends bind one.
@@ -3553,18 +4017,18 @@ impl SealedNode {
     /// own ([`super::abi::tensor_buffer_name`]), a tensor result's ordinal
     /// among the entry's results, a scratch buffer's own.
     fn buffer_name(&self, buffer: usize) -> String {
-        let (schema, implementation) = (self.kernel.schema(), self.kernel.implementation());
+        let (schema, abi) = (self.kernel.schema(), self.kernel.abi());
         let parameters = schema
             .parameters()
             .iter()
             .filter(|parameter| matches!(parameter.kind, ParameterKind::Tensor { .. }))
             .count();
-        let scratch = self.sites.len() - implementation.scratch.len();
+        let scratch = self.sites.len() - abi.scratch.len();
         if buffer < parameters {
             return super::abi::tensor_buffer_name(schema, buffer).to_owned();
         }
         if buffer >= scratch {
-            return format!("scratch {}", implementation.scratch[buffer - scratch].name);
+            return format!("scratch {}", abi.scratch[buffer - scratch].name);
         }
         let (ordinal, _) = schema
             .results()
@@ -3628,7 +4092,7 @@ impl Executable {
     ) -> Result<(), WorkflowError> {
         let args = &planned.args;
         let schema = kernel.schema();
-        let buffers = sealed_buffers(schema, kernel.implementation());
+        let buffers = sealed_buffers(schema, kernel.abi());
         let record_ports = kernel.records(&shape.launches);
         let mut sites = Vec::with_capacity(buffers);
         let mut representations = Vec::with_capacity(buffers);
@@ -4027,6 +4491,7 @@ pub struct StorageNode<'a> {
     pub args: &'a EncodedWorkflowArgs,
     pub results: &'a [Option<u64>],
     pub scratch: &'a [ScratchNeed],
+    pub writes: &'a [bool],
     pub activation: Option<RepresentationId>,
     pub share: Option<(u32, WorkflowResultRef)>,
 }
@@ -4155,31 +4620,18 @@ impl BufferSource {
     }
 }
 
-struct StructuralInterval {
-    source: BufferSource,
-    start: usize,
-    end: usize,
-    exported: bool,
-}
-
-impl StructuralInterval {
-    fn scratch(&self) -> bool {
-        matches!(
-            self.source,
-            BufferSource::Scratch(..) | BufferSource::PairedScratch { .. }
-        )
-    }
-}
-
 /// Lifetime-only storage classification shared by [`CompiledStoragePlan`] and
 /// [`plan_storage_with_links`]. Every decision here depends strictly on graph
-/// topology, ports, exports, stores, shares, and operand links — never on
-/// slice byte lengths.
+/// topology, ports, exports, stores, shares, operand links, timelines, and
+/// marks — never on slice byte lengths.
 struct StorageTopology {
     upload_ports: Vec<usize>,
     sync_scratch: Vec<(usize, usize)>,
     carried_scratch: Vec<(usize, usize, u32)>,
-    intervals: Vec<StructuralInterval>,
+    output_sources: Vec<BufferSource>,
+    workspace_sources: Vec<BufferSource>,
+    dag: seismic_memory::placement::DagTopology,
+    workspace_lives: Vec<seismic_memory::placement::DagBufferLife>,
 }
 
 impl StorageTopology {
@@ -4189,7 +4641,12 @@ impl StorageTopology {
         links: &OperandLinks,
         exports: &[WorkflowResultRef],
         stores: &[(WorkflowResultRef, u32)],
+        timelines: &[(usize, TimelineNode)],
+        marks: &[usize],
     ) -> Self {
+        use seismic_memory::placement::{DagBufferLife, DagTopology};
+
+        let node_count = nodes.len();
         let stored = |node: usize, ordinal: usize| {
             stores
                 .iter()
@@ -4198,31 +4655,181 @@ impl StorageTopology {
                 })
                 .map(|&(_, port)| port as usize)
         };
-        let mut last_use = nodes
+        let sharers = |node: usize, ordinal: usize| {
+            nodes.iter().enumerate().filter_map(move |(sharer, planned)| {
+                planned
+                    .share
+                    .filter(|(_, primary)| {
+                        primary.node as usize == node && primary.result as usize == ordinal
+                    })
+                    .map(|_| sharer)
+            })
+        };
+
+        let mut edges: Vec<(usize, usize)> = Vec::new();
+        let mut barriers: Vec<usize> = Vec::with_capacity(timelines.len() + marks.len());
+        for &(pos, _) in timelines {
+            if pos > 0 && pos < node_count {
+                barriers.push(pos);
+            }
+        }
+        for &pos in marks {
+            if pos > 0 && pos < node_count {
+                barriers.push(pos);
+            }
+        }
+
+        let mut port_last_writer: Vec<Option<usize>> = vec![None; ports.len()];
+        let mut port_readers_since_write: Vec<Vec<usize>> = vec![Vec::new(); ports.len()];
+        let mut port_writers: Vec<Vec<usize>> = vec![Vec::new(); ports.len()];
+        let mut port_touches: Vec<Vec<usize>> = vec![Vec::new(); ports.len()];
+
+        let mut result_last_writer: Vec<Vec<usize>> = nodes
             .iter()
             .enumerate()
-            .map(|(node, spec)| vec![node * 2 + 1; spec.results.len()])
-            .collect::<Vec<_>>();
-        let mut port_first = vec![None; ports.len()];
-        let mut port_last = vec![0usize; ports.len()];
-        for (consumer, node) in nodes.iter().enumerate() {
+            .map(|(node, spec)| vec![node; spec.results.len()])
+            .collect();
+        let mut result_readers_since_write: Vec<Vec<Vec<usize>>> = nodes
+            .iter()
+            .map(|spec| vec![Vec::new(); spec.results.len()])
+            .collect();
+        let mut result_touches: Vec<Vec<Vec<usize>>> = nodes
+            .iter()
+            .enumerate()
+            .map(|(node, spec)| vec![vec![node]; spec.results.len()])
+            .collect();
+
+        let record_port_access = |ord: usize,
+                                  u: usize,
+                                  is_write: bool,
+                                  port_touches: &mut [Vec<usize>],
+                                  port_writers: &mut [Vec<usize>],
+                                  port_last_writer: &mut [Option<usize>],
+                                  port_readers_since_write: &mut [Vec<usize>],
+                                  edges: &mut Vec<(usize, usize)>| {
+            port_touches[ord].push(u);
+            if is_write {
+                port_writers[ord].push(u);
+                if let Some(w) = port_last_writer[ord] {
+                    if w != u {
+                        edges.push((w, u));
+                    }
+                }
+                for &r in &port_readers_since_write[ord] {
+                    if r != u {
+                        edges.push((r, u));
+                    }
+                }
+                port_readers_since_write[ord].clear();
+                port_last_writer[ord] = Some(u);
+            } else {
+                if let Some(w) = port_last_writer[ord] {
+                    if w != u {
+                        edges.push((w, u));
+                    }
+                }
+                port_readers_since_write[ord].push(u);
+            }
+        };
+
+        for (u, node) in nodes.iter().enumerate() {
+            let mut tensor_arg_idx = 0usize;
             for argument in node.args.arguments() {
+                let is_write = match argument {
+                    EncodedWorkflowArgument::Tensor(_) => {
+                        let w = node.writes.get(tensor_arg_idx).copied().unwrap_or(false);
+                        tensor_arg_idx += 1;
+                        w
+                    }
+                    _ => false,
+                };
                 if let Some(reference) = argument_reference(argument) {
                     if reference.node == INPUT_NODE {
-                        let ordinal = reference.result as usize;
-                        if ports[ordinal].local {
-                            port_first[ordinal].get_or_insert(consumer * 2);
-                            port_last[ordinal] = consumer * 2 + 1;
-                        }
+                        record_port_access(
+                            reference.result as usize,
+                            u,
+                            is_write,
+                            &mut port_touches,
+                            &mut port_writers,
+                            &mut port_last_writer,
+                            &mut port_readers_since_write,
+                            &mut edges,
+                        );
                     } else {
-                        last_use[reference.node as usize][reference.result as usize] =
-                            consumer * 2 + 1;
+                        let prod = reference.node as usize;
+                        let res_ord = reference.result as usize;
+                        result_touches[prod][res_ord].push(u);
+                        if is_write {
+                            let w = result_last_writer[prod][res_ord];
+                            if w != u {
+                                edges.push((w, u));
+                            }
+                            for &r in &result_readers_since_write[prod][res_ord] {
+                                if r != u {
+                                    edges.push((r, u));
+                                }
+                            }
+                            result_readers_since_write[prod][res_ord].clear();
+                            result_last_writer[prod][res_ord] = u;
+                        } else {
+                            let w = result_last_writer[prod][res_ord];
+                            if w != u {
+                                edges.push((w, u));
+                            }
+                            result_readers_since_write[prod][res_ord].push(u);
+                        }
+                        for sharer in sharers(prod, res_ord) {
+                            if sharer < u {
+                                edges.push((sharer, u));
+                            }
+                        }
                     }
                 }
             }
+
+            for &(result, port) in stores {
+                if result.node as usize == u {
+                    record_port_access(
+                        port as usize,
+                        u,
+                        true,
+                        &mut port_touches,
+                        &mut port_writers,
+                        &mut port_last_writer,
+                        &mut port_readers_since_write,
+                        &mut edges,
+                    );
+                }
+            }
+
+            for (ordinal, need) in node.scratch.iter().enumerate() {
+                if let Some(carried) = links.carried(u, ordinal) {
+                    let is_write = !matches!(need.operand, Some(ScratchOperand::Formed { .. }));
+                    record_port_access(
+                        carried.port as usize,
+                        u,
+                        is_write,
+                        &mut port_touches,
+                        &mut port_writers,
+                        &mut port_last_writer,
+                        &mut port_readers_since_write,
+                        &mut edges,
+                    );
+                }
+            }
         }
+
+        for pair in &links.pairs {
+            if pair.producer != pair.consumer {
+                edges.push((pair.producer, pair.consumer));
+            }
+        }
+
         let mut upload_ports = Vec::new();
-        let mut intervals = Vec::new();
+        let mut output_sources = Vec::new();
+        let mut workspace_sources = Vec::new();
+        let mut workspace_lives = Vec::new();
+
         for (ordinal, port) in ports.iter().enumerate() {
             if !port.local {
                 continue;
@@ -4234,36 +4841,35 @@ impl StorageTopology {
             let exported = exports
                 .iter()
                 .any(|item| item.node == INPUT_NODE && item.result as usize == ordinal);
-            intervals.push(StructuralInterval {
-                source: BufferSource::Port(ordinal),
-                start: if port.prewritten {
-                    0
+            if exported {
+                output_sources.push(BufferSource::Port(ordinal));
+            } else {
+                let mut touches = port_touches[ordinal].clone();
+                touches.sort_unstable();
+                touches.dedup();
+                let producers = if port.prewritten {
+                    Vec::new()
+                } else if !port_writers[ordinal].is_empty() {
+                    let mut writers = port_writers[ordinal].clone();
+                    writers.sort_unstable();
+                    writers.dedup();
+                    writers
                 } else {
-                    port_first[ordinal].unwrap_or(0)
-                },
-                end: port_last[ordinal],
-                exported,
-            });
+                    touches.clone()
+                };
+                workspace_sources.push(BufferSource::Port(ordinal));
+                workspace_lives.push(DagBufferLife {
+                    producers,
+                    last_touches: touches,
+                });
+            }
         }
-        // A result another shares (`NativeGraphDraft::share`) lives from the
-        // first of its writers to its last read and the last writer.
-        let sharers = |node: usize, ordinal: usize| {
-            nodes.iter().enumerate().filter_map(move |(sharer, planned)| {
-                planned
-                    .share
-                    .filter(|(_, primary)| {
-                        primary.node as usize == node && primary.result as usize == ordinal
-                    })
-                    .map(|_| sharer)
-            })
-        };
+
         for (node, spec) in nodes.iter().enumerate() {
             for (ordinal, &bytes) in spec.results.iter().enumerate() {
                 if bytes.is_none() {
                     continue;
                 }
-                // A stored result lives in its port's tensor, a shared one in
-                // the storage of the result it shares (below).
                 if stored(node, ordinal).is_some()
                     || spec
                         .share
@@ -4274,18 +4880,26 @@ impl StorageTopology {
                 let exported = exports
                     .iter()
                     .any(|item| item.node as usize == node && item.result as usize == ordinal);
-                let writers = std::iter::once(node).chain(sharers(node, ordinal));
-                let (first, last) = writers.fold((node, node), |(first, last), writer| {
-                    (first.min(writer), last.max(writer))
-                });
-                intervals.push(StructuralInterval {
-                    source: BufferSource::Result(node, ordinal),
-                    start: first * 2 + 1,
-                    end: last_use[node][ordinal].max(last * 2 + 1),
-                    exported,
-                });
+                if exported {
+                    output_sources.push(BufferSource::Result(node, ordinal));
+                } else {
+                    let mut producers: Vec<usize> =
+                        std::iter::once(node).chain(sharers(node, ordinal)).collect();
+                    let mut last_touches = result_touches[node][ordinal].clone();
+                    last_touches.extend_from_slice(&producers);
+                    producers.sort_unstable();
+                    producers.dedup();
+                    last_touches.sort_unstable();
+                    last_touches.dedup();
+                    workspace_sources.push(BufferSource::Result(node, ordinal));
+                    workspace_lives.push(DagBufferLife {
+                        producers,
+                        last_touches,
+                    });
+                }
             }
         }
+
         let mut sync_scratch = Vec::new();
         let mut carried_scratch = Vec::new();
         let pairs = &links.pairs;
@@ -4305,16 +4919,15 @@ impl StorageTopology {
                     .iter()
                     .find(|pair| pair.producer == node && pair.emitted == ordinal)
                 {
-                    intervals.push(StructuralInterval {
-                        source: BufferSource::PairedScratch {
-                            producer: node,
-                            emitted: ordinal,
-                            consumer: pair.consumer,
-                            formed: pair.formed,
-                        },
-                        start: node * 2,
-                        end: pair.consumer * 2 + 1,
-                        exported: false,
+                    workspace_sources.push(BufferSource::PairedScratch {
+                        producer: node,
+                        emitted: ordinal,
+                        consumer: pair.consumer,
+                        formed: pair.formed,
+                    });
+                    workspace_lives.push(DagBufferLife {
+                        producers: vec![node],
+                        last_touches: vec![node, pair.consumer],
                     });
                     continue;
                 }
@@ -4322,25 +4935,31 @@ impl StorageTopology {
                     sync_scratch.push((node, ordinal));
                     continue;
                 }
-                intervals.push(StructuralInterval {
-                    source: BufferSource::Scratch(node, ordinal),
-                    start: node * 2,
-                    end: node * 2 + 1,
-                    exported: false,
+                workspace_sources.push(BufferSource::Scratch(node, ordinal));
+                workspace_lives.push(DagBufferLife {
+                    producers: vec![node],
+                    last_touches: vec![node],
                 });
             }
         }
-        intervals.sort_by_key(|interval| interval.start);
+
         Self {
             upload_ports,
             sync_scratch,
             carried_scratch,
-            intervals,
+            output_sources,
+            workspace_sources,
+            dag: DagTopology {
+                node_count,
+                edges,
+                barriers,
+            },
+            workspace_lives,
         }
     }
 }
 
-/// Precompiled lifetime analysis and R_b placement structure for one graph
+/// Precompiled POIG lifetime analysis and placement structure for one graph
 /// topology, reusable across slices with varying tensor and scratch byte
 /// lengths ([`Self::storage_bytes`]).
 #[derive(Clone, Debug)]
@@ -4349,42 +4968,31 @@ pub struct CompiledStoragePlan {
     sync_scratch: Vec<(usize, usize)>,
     output_sources: Vec<BufferSource>,
     workspace_sources: Vec<BufferSource>,
-    placement: seismic_memory::placement::CompiledPlacement,
+    placement: seismic_memory::placement::CompiledDagPlacement,
 }
 
 impl CompiledStoragePlan {
-    /// Precompile lifetime analysis, region assignments, and R_b colouring
-    /// once from the graph's structural topology.
+    /// Precompile happens-before DAG reachability, region assignments, and POIG
+    /// `dead_before` bitsets once from the graph's structural topology.
     pub fn of(
         ports: &[StoragePort],
         nodes: &[StorageNode<'_>],
         links: &OperandLinks,
         exports: &[WorkflowResultRef],
         stores: &[(WorkflowResultRef, u32)],
+        timelines: &[(usize, TimelineNode)],
+        marks: &[usize],
     ) -> Self {
-        let topology = StorageTopology::of(ports, nodes, links, exports, stores);
-        let mut output_sources = Vec::new();
-        let mut workspace_sources = Vec::new();
-        let mut spans = Vec::new();
-        let mut scratch = Vec::new();
-        for interval in topology.intervals {
-            if interval.exported {
-                output_sources.push(interval.source);
-            } else {
-                scratch.push(interval.scratch());
-                spans.push(seismic_memory::placement::Span {
-                    start: interval.start,
-                    end: interval.end,
-                });
-                workspace_sources.push(interval.source);
-            }
-        }
-        let placement = seismic_memory::placement::CompiledPlacement::of(&spans, &scratch);
+        let topology = StorageTopology::of(ports, nodes, links, exports, stores, timelines, marks);
+        let placement = seismic_memory::placement::CompiledDagPlacement::of(
+            &topology.dag,
+            &topology.workspace_lives,
+        );
         Self {
             upload_ports: topology.upload_ports,
             sync_scratch: topology.sync_scratch,
-            output_sources,
-            workspace_sources,
+            output_sources: topology.output_sources,
+            workspace_sources: topology.workspace_sources,
             placement,
         }
     }
@@ -4524,7 +5132,7 @@ fn place(intervals: &[&Interval]) -> seismic_memory::placement::Placed {
 
 /// Place graph storage from plain descriptors with pre-resolved operand
 /// `links` (whose `charge_node_emissions` has already been applied to each
-/// node's `scratch`). Single owner of interval construction and R_b placement
+/// node's `scratch`). Single owner of POIG DAG construction and placement
 /// shared by `NativeGraph` and direct graph sizing.
 pub fn plan_storage_with_links(
     ports: &[StoragePort],
@@ -4532,8 +5140,10 @@ pub fn plan_storage_with_links(
     links: &OperandLinks,
     exports: &[WorkflowResultRef],
     stores: &[(WorkflowResultRef, u32)],
+    timelines: &[(usize, TimelineNode)],
+    marks: &[usize],
 ) -> PlannedStorage {
-    let topology = StorageTopology::of(ports, nodes, links, exports, stores);
+    let topology = StorageTopology::of(ports, nodes, links, exports, stores, timelines, marks);
 
     let mut upload_bytes = 0u64;
     let mut port_placements = vec![None; ports.len()];
@@ -4567,69 +5177,57 @@ pub fn plan_storage_with_links(
     let result_byte = |node: usize, ordinal: usize| nodes[node].results[ordinal];
     let scratch_byte = |node: usize, ordinal: usize| nodes[node].scratch[ordinal].bytes;
 
-    let mut workspace_buffers = Vec::new();
-    let mut workspace_spans = Vec::new();
-    let mut workspace_raw = Vec::new();
-    for interval in &topology.intervals {
-        if !interval.exported {
-            let bytes = interval.source.bytes(port_byte, result_byte, scratch_byte);
-            let span = seismic_memory::placement::Span {
-                start: interval.start,
-                end: interval.end,
-            };
-            workspace_spans.push(span);
-            workspace_raw.push(bytes);
-            workspace_buffers.push(seismic_memory::placement::Buffer {
-                span,
-                bytes,
-                scratch: interval.scratch(),
-            });
-        }
-    }
+    let workspace_raw: Vec<u64> = topology
+        .workspace_sources
+        .iter()
+        .map(|&source| source.bytes(port_byte, result_byte, scratch_byte))
+        .collect();
+    let workspace_padded: Vec<u64> = workspace_raw
+        .iter()
+        .map(|&bytes| seismic_memory::placement::padded(bytes))
+        .collect();
+    let compiled = seismic_memory::placement::CompiledDagPlacement::of(
+        &topology.dag,
+        &topology.workspace_lives,
+    );
     let seismic_memory::placement::Placed {
         offsets: scratch_offsets,
         bytes: scratch_bytes,
-    } = seismic_memory::placement::place(&workspace_buffers);
-    let scratch_floor_bytes =
-        seismic_memory::placement::liveness_floor(&workspace_spans, &workspace_raw);
+    } = compiled.place_padded(&workspace_padded);
+    let scratch_floor_bytes = compiled.liveness_floor(&workspace_raw);
 
-    let mut scratch_offsets = scratch_offsets.into_iter();
     let mut output_bytes = 0u64;
     let mut placements = nodes
         .iter()
         .map(|spec| vec![StoragePlacement::Scalar; spec.results.len()])
         .collect::<Vec<_>>();
-    for interval in &topology.intervals {
-        let placement = if interval.exported {
-            let bytes = interval.source.bytes(port_byte, result_byte, scratch_byte);
-            let offset = align_up(output_bytes, BUFFER_ALIGNMENT);
-            output_bytes = offset
-                .checked_add(bytes)
-                .expect("native graph output bytes overflow");
-            StoragePlacement::Export(offset)
-        } else {
-            StoragePlacement::Scratch(
-                scratch_offsets
-                    .next()
-                    .expect("every scratch interval is placed"),
-            )
-        };
-        match (interval.source, placement) {
-            (BufferSource::Port(ordinal), _) => port_placements[ordinal] = Some(placement),
-            (BufferSource::Result(node, ordinal), _) => placements[node][ordinal] = placement,
-            (
-                BufferSource::Scratch(node, ordinal)
-                | BufferSource::PairedScratch {
-                    producer: node,
-                    emitted: ordinal,
-                    ..
-                },
-                placement @ StoragePlacement::Scratch(_),
-            ) => {
-                node_scratch[node][ordinal] = Some(placement);
-            }
-            (BufferSource::Scratch(..) | BufferSource::PairedScratch { .. }, _) => {
+    for &source in &topology.output_sources {
+        let bytes = source.bytes(port_byte, result_byte, scratch_byte);
+        let offset = align_up(output_bytes, BUFFER_ALIGNMENT);
+        output_bytes = offset
+            .checked_add(bytes)
+            .expect("native graph output bytes overflow");
+        let placement = StoragePlacement::Export(offset);
+        match source {
+            BufferSource::Port(ordinal) => port_placements[ordinal] = Some(placement),
+            BufferSource::Result(node, ordinal) => placements[node][ordinal] = placement,
+            BufferSource::Scratch(..) | BufferSource::PairedScratch { .. } => {
                 unreachable!("node scratch is never exported")
+            }
+        }
+    }
+    for (&source, offset) in topology.workspace_sources.iter().zip(scratch_offsets) {
+        let placement = StoragePlacement::Scratch(offset);
+        match source {
+            BufferSource::Port(ordinal) => port_placements[ordinal] = Some(placement),
+            BufferSource::Result(node, ordinal) => placements[node][ordinal] = placement,
+            BufferSource::Scratch(node, ordinal)
+            | BufferSource::PairedScratch {
+                producer: node,
+                emitted: ordinal,
+                ..
+            } => {
+                node_scratch[node][ordinal] = Some(placement);
             }
         }
     }
@@ -4673,6 +5271,8 @@ pub fn plan_storage_sizes(
     carries: &[OperandCarrySpec],
     exports: &[WorkflowResultRef],
     stores: &[(WorkflowResultRef, u32)],
+    timelines: &[(usize, TimelineNode)],
+    marks: &[usize],
 ) -> Result<PlannedStorage, WorkflowError> {
     let operand_nodes: Vec<OperandNode<'_>> = nodes
         .iter()
@@ -4696,18 +5296,28 @@ pub fn plan_storage_sizes(
             ..*node
         })
         .collect();
-    Ok(plan_storage_with_links(ports, &charged_nodes, &links, exports, stores))
+    Ok(plan_storage_with_links(
+        ports,
+        &charged_nodes,
+        &links,
+        exports,
+        stores,
+        timelines,
+        marks,
+    ))
 }
 
 /// Place graph storage. Results, graph locals and node scratch share one
-/// arena by lifetime (a node's scratch is live across its inputs and
-/// results, so it never aliases them), placed by [`place`]; node `sync`
+/// arena by POIG happens-before lifetime (a node's scratch is live across its
+/// inputs and results, and horizontal siblings never alias), placed by
+/// [`seismic_memory::placement::CompiledDagPlacement`]; node `sync`
 /// scratch, which must be zero when a launch starts, gets the slot's own
 /// sync region, each buffer disjoint from every other; exports get their
 /// own arena; inputs the host writes go to a
 /// per-submission upload region so a later host write cannot race an
 /// earlier submission still reading them. Every buffer starts at a
 /// [`BUFFER_ALIGNMENT`] offset of its region.
+#[allow(clippy::too_many_arguments)]
 fn plan_storage<N: AsRef<PlannedNode>, R: AsRef<[Option<NativeTensorSpec>]>>(
     ports: &[PortSpec],
     nodes: &[N],
@@ -4715,6 +5325,8 @@ fn plan_storage<N: AsRef<PlannedNode>, R: AsRef<[Option<NativeTensorSpec>]>>(
     results: &[R],
     exports: &[WorkflowResultRef],
     stores: &[Store],
+    timelines: &[(usize, TimelineNode)],
+    marks: &[usize],
 ) -> StoragePlan {
     let storage_ports: Vec<StoragePort> = ports
         .iter()
@@ -4738,6 +5350,7 @@ fn plan_storage<N: AsRef<PlannedNode>, R: AsRef<[Option<NativeTensorSpec>]>>(
                 args: &node.args,
                 results,
                 scratch: &node.scratch,
+                writes: &node.writes,
                 activation: node.activation,
                 share: node.share,
             }
@@ -4753,6 +5366,8 @@ fn plan_storage<N: AsRef<PlannedNode>, R: AsRef<[Option<NativeTensorSpec>]>>(
         links,
         exports,
         &storage_stores,
+        timelines,
+        marks,
     );
     StoragePlan {
         port_placements: planned.port_placements,
@@ -5033,6 +5648,10 @@ impl SealedTopology {
 
 pub struct NativeGraphPlan {
     identity: u64,
+    /// Compiled launch-family / kernel-function regime fingerprint (independent
+    /// of per-seal `identity`) so equivalent independently sealed plans share
+    /// CUDA graph cache entries while differing `CUfunction` regimes isolate.
+    launch_regime: u64,
     device: Arc<DeviceInner>,
     topology: Arc<SealedTopology>,
     kernels: Box<[Arc<NativePrepared>]>,
@@ -5126,18 +5745,18 @@ impl NativeGraphPlan {
 
     fn buffer_name(&self, node_idx: usize, buffer: usize) -> String {
         let kernel = &self.kernels[node_idx];
-        let (schema, implementation) = (kernel.schema(), kernel.implementation());
+        let (schema, abi) = (kernel.schema(), kernel.abi());
         let parameters = schema
             .parameters()
             .iter()
             .filter(|parameter| matches!(parameter.kind, ParameterKind::Tensor { .. }))
             .count();
-        let scratch = self.topology.nodes[node_idx].sites.len() - implementation.scratch.len();
+        let scratch = self.topology.nodes[node_idx].sites.len() - abi.scratch.len();
         if buffer < parameters {
             return super::abi::tensor_buffer_name(schema, buffer).to_owned();
         }
         if buffer >= scratch {
-            return format!("scratch {}", implementation.scratch[buffer - scratch].name);
+            return format!("scratch {}", abi.scratch[buffer - scratch].name);
         }
         let (ordinal, _) = schema
             .results()
@@ -5149,10 +5768,28 @@ impl NativeGraphPlan {
         format!("result {ordinal}")
     }
 
+    /// The immutable Lifetime-1 [`CompiledArtifact`](seismic_schedule::CompiledArtifact)
+    /// retained by sealed node `node` when prepared via the 4-layer compiler.
+    pub fn node_compiled_artifact(&self, node: usize) -> Option<&seismic_schedule::CompiledArtifact> {
+        self.kernels.get(node)?.compiled_artifact()
+    }
+
+    /// The lowered [`CompiledStepProtocolPlan`](crate::compile_bridge::CompiledStepProtocolPlan)
+    /// retained by sealed node `node`.
+    pub fn node_protocol_plan(
+        &self,
+        node: usize,
+    ) -> Option<&crate::compile_bridge::CompiledStepProtocolPlan> {
+        self.kernels.get(node).map(|k| k.protocol_plan())
+    }
+
     /// Whether `self` and `other` share the same immutable [`SealedTopology`]
     /// allocation (true for every plan sealed from one [`NativeGraphLayout`]).
     pub fn shares_topology(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.topology, &other.topology)
+            || (self.shape.layout == other.shape.layout
+                && self.topology.ports == other.topology.ports
+                && self.topology.timelines == other.topology.timelines)
     }
 
     /// The host heap of the shared immutable [`SealedTopology`] referenced by
@@ -5520,7 +6157,7 @@ impl NativeGraphPlan {
     fn slot_hold(self: &Arc<Self>) -> Result<Arc<super::SlotGraphs>, TensorError> {
         let form: Arc<[u64]> = self.shape.structure.clone().into();
         let census = self.run_graphs(&form);
-        let layout = Arc::new(super::LayoutGraph { form, plans: vec![self.clone()] });
+        let layout = Arc::new(super::LayoutGraph::new(form, vec![self.clone()]));
         let layouts = super::LayoutForms::new([(self.identity, layout)]);
         let graphs = LaunchGraphs::of([LaunchedGraph { graph: census, pinned_runs: 0, runs: 1 }], Vec::new())
             .expect("a plan's graph census fits u64");
@@ -5863,7 +6500,7 @@ pub struct NativeGraphFamily {
     layouts: usize,
     /// Each layout its decode launches run, with the most runs of it any
     /// one of them makes, graphed only ([`Self::record_decode`]).
-    decode_layouts: Vec<(u64, usize)>,
+    decode_layouts: Vec<(u64, u64, usize)>,
     /// What each launch's runs replay, by launch, in the order given:
     /// each run's layout's graph (`GraphFamilyCensus`).
     launch_graphs: Vec<GraphCensus>,
@@ -5875,6 +6512,137 @@ pub struct NativeGraphFamily {
 pub struct GraphFamilyCensus {
     pub layouts: usize,
     pub launches: Vec<GraphCensus>,
+}
+
+/// Partition plans sharing one formed CUDA skeleton (`PlanShape.layout`) by
+/// exact active launch mask (`PlanShape.structure`), then greedily union-merge
+/// sub-groups only when keeping them separate would exceed the layout's
+/// unsplit graph budget (`pinned_limit`, `runs_limit`).
+fn partition_and_merge_layout_groups<T: Clone, I: Iterator<Item = u64>>(
+    layout_plans: &[T],
+    describe: impl Fn(&T) -> (u64, bool, &[u64]),
+    launch_count: usize,
+    launch_graphed_ids: impl Fn(usize) -> I,
+    decodes: usize,
+    pinned_limit: u64,
+    runs_limit: u64,
+) -> Vec<(Vec<T>, Vec<u64>)> {
+    struct SubGroup<T> {
+        graphed: bool,
+        plans: Vec<T>,
+        form: Vec<u64>,
+        counts: Vec<u64>,
+        pinned_runs: u64,
+        runs: u64,
+    }
+
+    let mut groups = Vec::<SubGroup<T>>::new();
+    let mut by_structure = std::collections::HashMap::<(bool, Vec<u64>), usize>::new();
+    for plan in layout_plans {
+        let (_, graphed, structure) = describe(plan);
+        let gi = *by_structure
+            .entry((graphed, structure.to_vec()))
+            .or_insert_with(|| {
+                groups.push(SubGroup {
+                    graphed,
+                    plans: Vec::new(),
+                    form: structure.to_vec(),
+                    counts: vec![0; launch_count],
+                    pinned_runs: 0,
+                    runs: 0,
+                });
+                groups.len() - 1
+            });
+        groups[gi].plans.push(plan.clone());
+    }
+
+    if groups.len() > 1 {
+        let mut local_group = std::collections::HashMap::<u64, usize>::new();
+        for (gi, group) in groups.iter().enumerate() {
+            for plan in &group.plans {
+                let (identity, _, _) = describe(plan);
+                local_group.insert(identity, gi);
+            }
+        }
+        for launch_idx in 0..launch_count {
+            for identity in launch_graphed_ids(launch_idx) {
+                if let Some(&gi) = local_group.get(&identity) {
+                    groups[gi].counts[launch_idx] += 1;
+                }
+            }
+        }
+        for group in &mut groups {
+            group.runs = group.counts.iter().copied().max().unwrap_or(0);
+            group.pinned_runs = group.counts[..decodes].iter().copied().max().unwrap_or(0);
+        }
+
+        loop {
+            let sum_pinned: u64 = groups.iter().map(|g| g.pinned_runs).sum();
+            let sum_runs: u64 = groups.iter().map(|g| g.runs).sum();
+            if sum_pinned <= pinned_limit && sum_runs <= runs_limit {
+                break;
+            }
+            // Pick the pair whose merge most reduces the budget excess,
+            // breaking ties by smallest dead-node bloat.
+            let mut best: Option<(usize, usize, u64, u64)> = None;
+            for a in 0..groups.len() {
+                if !groups[a].graphed {
+                    continue;
+                }
+                for b in (a + 1)..groups.len() {
+                    if !groups[b].graphed {
+                        continue;
+                    }
+                    let mut merged_pinned = 0u64;
+                    let mut merged_runs = 0u64;
+                    for (idx, (&ca, &cb)) in groups[a].counts.iter().zip(&groups[b].counts).enumerate() {
+                        let c = ca + cb;
+                        merged_runs = merged_runs.max(c);
+                        if idx < decodes {
+                            merged_pinned = merged_pinned.max(c);
+                        }
+                    }
+                    let saved_pinned = (groups[a].pinned_runs + groups[b].pinned_runs).saturating_sub(merged_pinned);
+                    let saved_runs = (groups[a].runs + groups[b].runs).saturating_sub(merged_runs);
+                    let excess_before = sum_pinned.saturating_sub(pinned_limit) + sum_runs.saturating_sub(runs_limit);
+                    let excess_after = sum_pinned.saturating_sub(saved_pinned).saturating_sub(pinned_limit)
+                        + sum_runs.saturating_sub(saved_runs).saturating_sub(runs_limit);
+                    let reduction = excess_before.saturating_sub(excess_after);
+                    if reduction == 0 {
+                        continue;
+                    }
+                    let bloat: u64 = groups[a]
+                        .form
+                        .iter()
+                        .zip(&groups[b].form)
+                        .map(|(&fa, &fb)| u64::from((fa ^ fb).count_ones()))
+                        .sum();
+                    if best.is_none_or(|(_, _, best_red, best_bloat)| {
+                        reduction > best_red || (reduction == best_red && bloat < best_bloat)
+                    }) {
+                        best = Some((a, b, reduction, bloat));
+                    }
+                }
+            }
+            let (a, b, _, _) = best.expect("merging sub-groups of one layout always reduces excess");
+            let merged = groups.swap_remove(b);
+            let target = &mut groups[a];
+            target.plans.extend(merged.plans);
+            for (fa, fb) in target.form.iter_mut().zip(&merged.form) {
+                *fa |= *fb;
+            }
+            for (ca, cb) in target.counts.iter_mut().zip(&merged.counts) {
+                *ca += *cb;
+            }
+            target.runs = target.counts.iter().copied().max().unwrap_or(0);
+            target.pinned_runs = target.counts[..decodes].iter().copied().max().unwrap_or(0);
+        }
+    }
+
+    groups
+        .into_iter()
+        .map(|g| (g.plans, g.form))
+        .collect()
 }
 
 impl NativeGraphFamily {
@@ -5935,15 +6703,22 @@ impl NativeGraphFamily {
         assert!(launched.is_subset(&members), "a family's launches run its plans");
         assert_eq!(launched.len(), members.len(), "every plan of a family runs in one of its launches");
 
-        // Group plans by `(layout, graphed)` first to compute each layout's
-        // budget limits (max pinned runs in any decode launch, max runs in any
-        // launch). Launched plans (`!plan.graphed()`) stay separate from
-        // graphed plans so `record_layout` never sees a launched plan.
-        let mut layout_index = std::collections::HashMap::<(u64, bool), usize>::new();
+        // Group plans by `(layout, regime_key, graphed)` first to compute each
+        // layout-regime's budget limits (max pinned runs in any decode launch,
+        // max runs in any launch). On CUDA a pinned graph is keyed by
+        // `(layout, launch_regime)`, so partitioning by immutable
+        // `(layout, regime_key)` guarantees `pinned_runs <= runs` by
+        // construction even when alternative decode launches share a layout in
+        // distinct regimes (Astra `mg7sxe` #1). Launched plans (`!plan.graphed()`)
+        // stay separate from graphed plans so `record_layout` never sees a
+        // launched plan.
+        let is_cuda = super::backend_name(&first.device.kind) == BackendName::Cuda;
+        let regime_key = |plan: &NativeGraphPlan| if is_cuda { plan.launch_regime } else { 0 };
+        let mut layout_index = std::collections::HashMap::<(u64, u64, bool), usize>::new();
         let mut raw_layouts = Vec::<Vec<Arc<NativeGraphPlan>>>::new();
         for plan in plans {
             let index = *layout_index
-                .entry((plan.shape.layout, plan.graphed()))
+                .entry((plan.shape.layout, regime_key(plan), plan.graphed()))
                 .or_insert_with(|| {
                     raw_layouts.push(Vec::new());
                     raw_layouts.len() - 1
@@ -5957,7 +6732,7 @@ impl NativeGraphFamily {
         for (launch_idx, runs) in launches.iter().enumerate() {
             let mut counts = vec![0u64; layout_count];
             for plan in runs.iter().filter(|plan| plan.graphed()) {
-                counts[layout_index[&(plan.shape.layout, true)]] += 1;
+                counts[layout_index[&(plan.shape.layout, regime_key(plan), true)]] += 1;
             }
             for (li, count) in counts.into_iter().enumerate() {
                 layout_runs_limit[li] = layout_runs_limit[li].max(count);
@@ -5988,128 +6763,27 @@ impl NativeGraphFamily {
                 "a layout's plans hold the same timeline nodes"
             );
 
-            struct SubGroup {
-                graphed: bool,
-                plans: Vec<Arc<NativeGraphPlan>>,
-                form: Vec<u64>,
-                counts: Vec<u64>,
-                pinned_runs: u64,
-                runs: u64,
-            }
+            let merged_groups = partition_and_merge_layout_groups(
+                &layout_plans,
+                |plan| (plan.identity, plan.graphed(), plan.shape.structure.as_slice()),
+                launches.len(),
+                |launch_idx| {
+                    launches[launch_idx]
+                        .iter()
+                        .filter(|plan| plan.graphed())
+                        .map(|plan| plan.identity)
+                },
+                decodes,
+                layout_pinned_limit[li],
+                layout_runs_limit[li],
+            );
 
-            let mut groups = Vec::<SubGroup>::new();
-            let mut by_structure = std::collections::HashMap::<(bool, &[u64]), usize>::new();
-            for plan in &layout_plans {
-                let graphed = plan.graphed();
-                let gi = *by_structure
-                    .entry((graphed, plan.shape.structure.as_slice()))
-                    .or_insert_with(|| {
-                        groups.push(SubGroup {
-                            graphed,
-                            plans: Vec::new(),
-                            form: plan.shape.structure.clone(),
-                            counts: vec![0; launches.len()],
-                            pinned_runs: 0,
-                            runs: 0,
-                        });
-                        groups.len() - 1
-                    });
-                groups[gi].plans.push(plan.clone());
-            }
-
-            if groups.len() > 1 {
-                let mut local_group = std::collections::HashMap::<u64, usize>::new();
-                for (gi, group) in groups.iter().enumerate() {
-                    for plan in &group.plans {
-                        local_group.insert(plan.identity, gi);
-                    }
-                }
-                for (launch_idx, runs) in launches.iter().enumerate() {
-                    for plan in runs.iter().filter(|plan| plan.graphed()) {
-                        if let Some(&gi) = local_group.get(&plan.identity) {
-                            groups[gi].counts[launch_idx] += 1;
-                        }
-                    }
-                }
-                for group in &mut groups {
-                    group.runs = group.counts.iter().copied().max().unwrap_or(0);
-                    group.pinned_runs = group.counts[..decodes].iter().copied().max().unwrap_or(0);
-                }
-
-                let pinned_limit = layout_pinned_limit[li];
-                let runs_limit = layout_runs_limit[li];
-                loop {
-                    let sum_pinned: u64 = groups.iter().map(|g| g.pinned_runs).sum();
-                    let sum_runs: u64 = groups.iter().map(|g| g.runs).sum();
-                    if sum_pinned <= pinned_limit && sum_runs <= runs_limit {
-                        break;
-                    }
-                    // Pick the pair whose merge most reduces the budget excess,
-                    // breaking ties by smallest dead-node bloat.
-                    let mut best: Option<(usize, usize, u64, u64)> = None;
-                    for a in 0..groups.len() {
-                        if !groups[a].graphed {
-                            continue;
-                        }
-                        for b in (a + 1)..groups.len() {
-                            if !groups[b].graphed {
-                                continue;
-                            }
-                            let mut merged_pinned = 0u64;
-                            let mut merged_runs = 0u64;
-                            for (idx, (&ca, &cb)) in groups[a].counts.iter().zip(&groups[b].counts).enumerate() {
-                                let c = ca + cb;
-                                merged_runs = merged_runs.max(c);
-                                if idx < decodes {
-                                    merged_pinned = merged_pinned.max(c);
-                                }
-                            }
-                            let saved_pinned = (groups[a].pinned_runs + groups[b].pinned_runs).saturating_sub(merged_pinned);
-                            let saved_runs = (groups[a].runs + groups[b].runs).saturating_sub(merged_runs);
-                            let excess_before = sum_pinned.saturating_sub(pinned_limit) + sum_runs.saturating_sub(runs_limit);
-                            let excess_after = sum_pinned.saturating_sub(saved_pinned).saturating_sub(pinned_limit)
-                                + sum_runs.saturating_sub(saved_runs).saturating_sub(runs_limit);
-                            let reduction = excess_before.saturating_sub(excess_after);
-                            if reduction == 0 {
-                                continue;
-                            }
-                            let bloat: u64 = groups[a]
-                                .form
-                                .iter()
-                                .zip(&groups[b].form)
-                                .map(|(&fa, &fb)| u64::from((fa ^ fb).count_ones()))
-                                .sum();
-                            if best.is_none_or(|(_, _, best_red, best_bloat)| {
-                                reduction > best_red || (reduction == best_red && bloat < best_bloat)
-                            }) {
-                                best = Some((a, b, reduction, bloat));
-                            }
-                        }
-                    }
-                    let (a, b, _, _) = best.expect("merging sub-groups of one layout always reduces excess");
-                    let merged = groups.swap_remove(b);
-                    let target = &mut groups[a];
-                    target.plans.extend(merged.plans);
-                    for (fa, fb) in target.form.iter_mut().zip(&merged.form) {
-                        *fa |= *fb;
-                    }
-                    for (ca, cb) in target.counts.iter_mut().zip(&merged.counts) {
-                        *ca += *cb;
-                    }
-                    target.runs = target.counts.iter().copied().max().unwrap_or(0);
-                    target.pinned_runs = target.counts[..decodes].iter().copied().max().unwrap_or(0);
-                }
-            }
-
-            for group in groups {
+            for (group_plans, form) in merged_groups {
                 let gi = layouts.len();
-                for plan in &group.plans {
+                for plan in &group_plans {
                     plan_group.insert(plan.identity, gi);
                 }
-                layouts.push(super::LayoutGraph {
-                    plans: group.plans,
-                    form: group.form.into(),
-                });
+                layouts.push(super::LayoutGraph::new(form.into(), group_plans));
             }
         }
 
@@ -6119,9 +6793,11 @@ impl NativeGraphFamily {
             .map(|runs| runs.iter().try_fold(GraphCensus::default(), |census, plan| census.plus(graph_of(plan))))
             .collect::<Option<Vec<_>>>()
             .expect("a family's graph census fits u64");
-        // Of each group, its largest plan's graph (every plan of a layout
-        // runs in some launch), and the most runs of it any one decode
-        // launch, and any one launch, makes.
+        // Of each `(layout, regime)` group, its largest plan's graph (every
+        // plan of a group runs in some launch), and the most runs of it any
+        // one decode launch, and any one launch, makes. Because decode launches
+        // are a prefix of `launches` and groups are partitioned by immutable
+        // `(layout, regime_key)`, `pinned_runs <= runs` holds by construction.
         let mut graphed = vec![LaunchedGraph { graph: GraphCensus::default(), pinned_runs: 0, runs: 0 }; layouts.len()];
         for (index, runs) in launches.iter().enumerate() {
             let mut counts = vec![0u64; layouts.len()];
@@ -6149,7 +6825,9 @@ impl NativeGraphFamily {
             .iter()
             .zip(&graphed)
             .filter(|(_, graphed)| graphed.pinned_runs > 0)
-            .map(|(graphs, graphed)| (graphs.plans[0].identity, graphed.pinned_runs as usize))
+            .map(|(graphs, graphed)| {
+                (graphs.plans[0].identity, graphs.plans[0].launch_regime, graphed.pinned_runs as usize)
+            })
             .collect::<Vec<_>>();
         let graphs = if serial {
             LaunchGraphs::of_serial(graphed)
@@ -6293,13 +6971,14 @@ impl NativeGraphFamily {
         // order lock, so nothing is queued between them (`cuda::record_run`).
         let _order = self.device.native.order.lock().expect("native submission order lock is never poisoned");
         let replays = &self.device.native.cuda_replays;
-        for &(layout, count) in &self.decode_layouts {
+        for &(layout, regime, count) in &self.decode_layouts {
             let graph = self.graphs.layout(layout);
-            let key = over_placeholders(&graph, |_, runs, _| super::cuda::run_key(runs)).map_err(TensorError::Execution)?;
+            let key = over_placeholders_for_regime(&graph, Some(regime), |_, runs, _| super::cuda::run_key(runs))
+                .map_err(TensorError::Execution)?;
             let retained: Arc<dyn std::any::Any + Send + Sync> = Arc::new(graph.plans.clone());
             replays
                 .ensure(&key, count, self.graphs.flights(), self.device.native.graph_budget(), &retained, || opened.service().drain(), || {
-                    let (recorded, graph) = record_layout(&graph)?;
+                    let (recorded, graph) = record_layout_for_regime(&graph, regime)?;
                     assert_eq!(recorded, key, "a layout's graph is of its key");
                     Ok(graph)
                 })
@@ -6331,7 +7010,7 @@ impl NativeGraphFamily {
         let has_shared_decode = self
             .decode_layouts
             .iter()
-            .any(|&(layout, _)| self.graphs.layout(layout).plans.len() > 1);
+            .any(|&(layout, _, _)| self.graphs.layout(layout).plans.len() > 1);
         if !has_shared_decode {
             return false;
         }
@@ -6368,7 +7047,7 @@ impl NativeGraphFamily {
     fn output_slot_of(
         self: &Arc<Self>,
         charges: &Charges,
-        allocate: impl FnOnce(&Charges, u64) -> Result<Arc<Allocation>, seismic_compiler::errors::ExecutionError>,
+        allocate: impl FnOnce(&Charges, u64) -> Result<Arc<Allocation>, seismic_native_target::errors::ExecutionError>,
     ) -> Result<NativeGraphFamilyOutputSlot, TensorError> {
         charges.of_device(&self.device);
         let arena = match self.output_bytes {
@@ -7600,6 +8279,212 @@ impl ReadyNativeGraphRun<'_> {
                 })
             })
             .collect::<Vec<_>>();
+        // Fail closed if any 4-layer compiled node's runtime binding violates a
+        // 16-byte origin-alignment assumption (`tensor_origin_aligned_16b`).
+        // `aligned_ords` are canonical schema-buffer ordinals matching
+        // `node.sites` (including `TensorAccess::Host` ports).
+        for (node_idx, node) in plan.topology.nodes.iter().enumerate() {
+            let kernel = &plan.kernels[node_idx];
+            let aligned_ords = kernel.origin_aligned_16b_buffers();
+            if aligned_ords.is_empty() {
+                continue;
+            }
+            for &ord in aligned_ords {
+                let Some(site) = node.sites.get(ord) else {
+                    continue;
+                };
+                let idx = node.site_base + ord;
+                let (external, slab) = match site.region {
+                    Region::External(port) => (
+                        externals[port as usize].as_ref(),
+                        self.externals[port as usize]
+                            .as_ref()
+                            .and_then(|bound| bound.tensor.slab_reach()),
+                    ),
+                    _ => (None, None),
+                };
+                if let Err(failure) = check_site_origin_alignment_16b(
+                    site.region,
+                    plan.site_records[idx],
+                    plan.site_offsets[idx],
+                    plan.site_bytes[idx],
+                    external,
+                    slab.as_deref(),
+                ) {
+                    let detail = match failure {
+                        OriginAlignmentFailure::MisalignedOffset(origin_offset) => {
+                            format!("got byte_offset={origin_offset}")
+                        }
+                        OriginAlignmentFailure::UnverifiedIndirectStorage => {
+                            "indirect record payload storage is unverified".to_owned()
+                        }
+                    };
+                    return Err(CallError::Execution(ExecutionError::SubmissionFailed(
+                        format!(
+                            "4-layer compiled graph node `{}` requires 16-byte origin alignment on buffer ordinal {ord}, {detail}",
+                            kernel.name
+                        ),
+                    )));
+                }
+            }
+        }
+        // Fail closed if any 4-layer compiled node's runtime binding violates a
+        // contiguous-layout requirement (`BindRequirement::ContiguousLayout`).
+        for (node_idx, node) in plan.topology.nodes.iter().enumerate() {
+            let kernel = &plan.kernels[node_idx];
+            let contig_ords = kernel.contiguous_layout_buffers();
+            if contig_ords.is_empty() {
+                continue;
+            }
+            for &ord in contig_ords {
+                let Some(site) = node.sites.get(ord) else {
+                    continue;
+                };
+                if let Region::External(port) = site.region {
+                    if let Some(bound) = self.externals[port as usize].as_ref() {
+                        if !bound.tensor.is_contiguous() {
+                            return Err(CallError::Execution(ExecutionError::SubmissionFailed(
+                                format!(
+                                    "4-layer compiled graph node `{}` requires contiguous row-major layout on buffer ordinal {ord}, got extents={:?} strides={:?}",
+                                    kernel.name,
+                                    bound.tensor.extents(),
+                                    bound.tensor.strides(),
+                                ),
+                            )));
+                        }
+                    }
+                }
+            }
+        }
+        // Fail closed if any 4-layer compiled node's runtime binding violates a
+        // ring-slot physical view requirement (`BindRequirement::RingSlotLayout`:
+        // contiguous layout, 8-byte origin alignment, and minimum byte length).
+        for (node_idx, node) in plan.topology.nodes.iter().enumerate() {
+            let kernel = &plan.kernels[node_idx];
+            let ring_reqs = kernel.ring_slot_layout_buffers();
+            if ring_reqs.is_empty() {
+                continue;
+            }
+            for req in ring_reqs {
+                let Some(site) = node.sites.get(req.ordinal) else {
+                    continue;
+                };
+                let align = u64::from(req.align_bytes.max(8));
+                match site.region {
+                    Region::External(port) => {
+                        if let Some(bound) = self.externals[port as usize].as_ref() {
+                            if req.contiguous && !bound.tensor.is_contiguous() {
+                                return Err(CallError::Execution(
+                                    ExecutionError::SubmissionFailed(format!(
+                                        "4-layer compiled graph node `{}` requires contiguous ring-slot layout on buffer ordinal {}, got extents={:?} strides={:?}",
+                                        kernel.name,
+                                        req.ordinal,
+                                        bound.tensor.extents(),
+                                        bound.tensor.strides(),
+                                    )),
+                                ));
+                            }
+                            if (bound.tensor.byte_offset() as u64) % align != 0 {
+                                return Err(CallError::Execution(
+                                    ExecutionError::SubmissionFailed(format!(
+                                        "4-layer compiled graph node `{}` requires {align}-byte aligned ring-slot origin on buffer ordinal {}, got byte_offset={}",
+                                        kernel.name,
+                                        req.ordinal,
+                                        bound.tensor.byte_offset(),
+                                    )),
+                                ));
+                            }
+                            let byte_len = bound.tensor.byte_len() as u64;
+                            let is_schema_empty =
+                                byte_len == 0 && bound.tensor.extents().contains(&0);
+                            if !is_schema_empty && byte_len < req.min_bytes {
+                                return Err(CallError::Execution(
+                                    ExecutionError::SubmissionFailed(format!(
+                                        "4-layer compiled graph node `{}` requires at least {} bytes for ring-slot buffer ordinal {}, got {} bytes",
+                                        kernel.name,
+                                        req.min_bytes,
+                                        req.ordinal,
+                                        byte_len,
+                                    )),
+                                ));
+                            }
+                        }
+                    }
+                    _ => {
+                        let idx = node.site_base + req.ordinal;
+                        let site_off = plan.site_offsets[idx];
+                        let site_bytes = plan.site_bytes[idx];
+                        if site_off % align != 0 {
+                            return Err(CallError::Execution(ExecutionError::SubmissionFailed(
+                                format!(
+                                    "4-layer compiled graph node `{}` requires {align}-byte aligned ring-slot origin on internal buffer ordinal {}, got byte_offset={site_off}",
+                                    kernel.name,
+                                    req.ordinal,
+                                ),
+                            )));
+                        }
+                        if site_bytes > 0 && site_bytes < req.min_bytes {
+                            return Err(CallError::Execution(ExecutionError::SubmissionFailed(
+                                format!(
+                                    "4-layer compiled graph node `{}` requires at least {} bytes for internal ring-slot buffer ordinal {}, got {site_bytes} bytes",
+                                    kernel.name,
+                                    req.min_bytes,
+                                    req.ordinal,
+                                ),
+                            )));
+                        }
+                    }
+                }
+            }
+        }
+        // Fail closed if any 4-layer compiled node's runtime binding violates a
+        // DecodedWeightFitsF16 requirement (`BindRequirement::DecodedWeightFitsF16`),
+        // and retain the bound tensor views on `sequence` so `submit()` and
+        // `CompiledWholeStep::launch()` re-verify if weights are later mutated.
+        for (node_idx, node) in plan.topology.nodes.iter().enumerate() {
+            let kernel = &plan.kernels[node_idx];
+            let f16_ords = kernel.decoded_weight_fits_f16_buffers();
+            if f16_ords.is_empty() {
+                continue;
+            }
+            for &ord in f16_ords {
+                let Some(site) = node.sites.get(ord) else {
+                    return Err(CallError::Execution(ExecutionError::SubmissionFailed(
+                        format!(
+                            "4-layer compiled graph node `{}` requires DecodedWeightFitsF16 on missing buffer ordinal {ord}",
+                            kernel.name,
+                        ),
+                    )));
+                };
+                let Region::External(port) = site.region else {
+                    return Err(CallError::Execution(ExecutionError::SubmissionFailed(
+                        format!(
+                            "4-layer compiled graph node `{}` requires DecodedWeightFitsF16 on non-external buffer ordinal {ord}",
+                            kernel.name,
+                        ),
+                    )));
+                };
+                let Some(bound) = self.externals[port as usize].as_ref() else {
+                    return Err(CallError::Execution(ExecutionError::SubmissionFailed(
+                        format!(
+                            "4-layer compiled graph node `{}` requires DecodedWeightFitsF16 on unbound external port {port} (buffer ordinal {ord})",
+                            kernel.name,
+                        ),
+                    )));
+                };
+                bound.tensor.verify_decoded_weight_fits_f16().map_err(|err| {
+                    CallError::Execution(ExecutionError::SubmissionFailed(format!(
+                        "4-layer compiled graph node `{}` failed DecodedWeightFitsF16 on buffer ordinal {ord}: {err}",
+                        kernel.name,
+                    )))
+                })?;
+                sequence.decoded_f16_requirements.push((
+                    bound.tensor.clone(),
+                    kernel.name.clone(),
+                    ord,
+                ));
+            }
+        }
         sequence.access.extend(
             self.externals
                 .iter()
@@ -7811,6 +8696,9 @@ pub struct NativeGraphSequence {
     /// Keep slab placements and pinned reserved regions fixed until the
     /// submission records its fences.
     binding_leases: Vec<Arc<TensorInner>>,
+    /// Bound weight views requiring `BindRequirement::DecodedWeightFitsF16`,
+    /// re-checked (O(1) generation-cached) at `submit()` and `CompiledWholeStep::launch()`.
+    decoded_f16_requirements: Vec<(Arc<TensorInner>, String, usize)>,
     /// Device-side transfer completion events this sequence waits on via
     /// cross-stream `cuStreamWaitEvent` before running any graph.
     after_transfers: Vec<super::transfer::TransferSync>,
@@ -7846,6 +8734,7 @@ impl NativeGraphSequence {
             runs: Vec::new(),
             access: Vec::new(),
             binding_leases: Vec::new(),
+            decoded_f16_requirements: Vec::new(),
             after_transfers: Vec::new(),
             gate_waits: Vec::new(),
             leading_copies: Vec::new(),
@@ -8223,7 +9112,7 @@ impl NativeGraphSequence {
             .into_iter()
             .filter(|(allocation, write)| *write || !allocation.storage().read_only())
             .collect();
-        let tracker = Arc::new(crate::driver::WholeStepTracker::default());
+        let tracker = Arc::new(crate::storage::WholeStepTracker::default());
         let mut has_writes = false;
         for (allocation, write) in &access {
             has_writes |= *write;
@@ -8237,6 +9126,8 @@ impl NativeGraphSequence {
             self.runs,
             self.binding_leases,
         ));
+        let decoded_f16_requirements: Box<[(Arc<TensorInner>, String, usize)]> =
+            self.decoded_f16_requirements.into_boxed_slice();
         CompiledWholeStep {
             device: self.device,
             cuda_device,
@@ -8246,16 +9137,17 @@ impl NativeGraphSequence {
             clean_fill_epoch: AtomicU64::new(u64::MAX),
             clean_quarantine_epoch: AtomicU64::new(u64::MAX),
             access,
+            decoded_f16_requirements,
             retained,
             fail_next_event_record: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
-    /// Compute the exact [`seismic_compiler::graph_cost::GraphCensus`] required
+    /// Compute the exact [`seismic_native_target::graph_cost::GraphCensus`] required
     /// to compile this CUDA sequence with [`Self::compile_whole_step`], or
     /// `None` if ineligible (non-CUDA, empty, timelines, stamps, gates, or
     /// transfer waits).
-    pub fn whole_step_census(&self) -> Option<seismic_compiler::graph_cost::GraphCensus> {
+    pub fn whole_step_census(&self) -> Option<seismic_native_target::graph_cost::GraphCensus> {
         if !self.dag_ops.is_empty() {
             return self.whole_step_dag_census();
         }
@@ -8282,10 +9174,10 @@ impl NativeGraphSequence {
         super::cuda::whole_sequence_census(&list)
     }
 
-    /// Compute the exact [`seismic_compiler::graph_cost::GraphCensus`] required
+    /// Compute the exact [`seismic_native_target::graph_cost::GraphCensus`] required
     /// to compile this multi-lane DAG CUDA sequence with
     /// [`Self::compile_whole_step_dag`], or `None` if ineligible.
-    pub fn whole_step_dag_census(&self) -> Option<seismic_compiler::graph_cost::GraphCensus> {
+    pub fn whole_step_dag_census(&self) -> Option<seismic_native_target::graph_cost::GraphCensus> {
         if self.dag_ops.is_empty() || !self.cuda_external_ops.is_empty() {
             return None;
         }
@@ -8345,6 +9237,10 @@ impl NativeGraphSequence {
             tracing::warn!("compile_whole_step refused: device backend is not CUDA");
             return Ok(Err(self));
         };
+        if !self.decoded_f16_requirements.is_empty() {
+            let access = merge_access(self.access.clone());
+            self.verify_decoded_f16_requirements(&access)?;
+        }
         let cuda_device = opened.service().clone();
         let mut by_boundary = vec![Vec::new(); views.nodes.len() + 1];
         for (run_idx, op) in &self.cuda_external_ops {
@@ -8434,6 +9330,10 @@ impl NativeGraphSequence {
             tracing::warn!("compile_whole_step_dag refused: device backend is not CUDA");
             return Ok(Err(self));
         };
+        if !self.decoded_f16_requirements.is_empty() {
+            let access = merge_access(self.access.clone());
+            self.verify_decoded_f16_requirements(&access)?;
+        }
         let cuda_device = opened.service().clone();
         let list = SequenceList {
             runs: &self.runs,
@@ -8512,6 +9412,54 @@ impl NativeGraphSequence {
         self.submit_inner(observed, false).map(|(completion, _)| completion)
     }
 
+    fn verify_decoded_f16_requirements(
+        &self,
+        access: &[(Arc<Allocation>, bool)],
+    ) -> Result<Vec<crate::storage::DecodedWeightF16Proof>, CallError> {
+        if self.decoded_f16_requirements.is_empty() {
+            return Ok(Vec::new());
+        }
+        if !self.gate_waits.is_empty() || !self.after_transfers.is_empty() {
+            let (_, kernel_name, ord) = &self.decoded_f16_requirements[0];
+            return Err(CallError::Execution(ExecutionError::SubmissionFailed(
+                format!(
+                    "4-layer compiled graph node `{kernel_name}` cannot certify DecodedWeightFitsF16 on buffer ordinal {ord} behind an unwaited gate or transfer"
+                ),
+            )));
+        }
+        // Acquire read permits in canonical allocation-identity order so
+        // multi-weight graphs never invert lock order.
+        let mut order: Vec<usize> = (0..self.decoded_f16_requirements.len()).collect();
+        order.sort_by_key(|&i| self.decoded_f16_requirements[i].0.allocation().identity());
+        let mut proofs = Vec::with_capacity(order.len());
+        for idx in order {
+            let (tensor, kernel_name, ord) = &self.decoded_f16_requirements[idx];
+            let mutated_in_graph = tensor.bound_allocations().any(|alloc| {
+                access
+                    .iter()
+                    .any(|(a, write)| *write && alloc.shares_access_with(a))
+                    || self
+                        .leading_copies
+                        .iter()
+                        .any(|c| alloc.shares_access_with(&c.destination))
+            });
+            if mutated_in_graph {
+                return Err(CallError::Execution(ExecutionError::SubmissionFailed(
+                    format!(
+                        "4-layer compiled graph node `{kernel_name}` cannot certify DecodedWeightFitsF16 on buffer ordinal {ord}: weight view is mutated within the same graph"
+                    ),
+                )));
+            }
+            let proof = tensor.verify_decoded_weight_fits_f16().map_err(|err| {
+                CallError::Execution(ExecutionError::SubmissionFailed(format!(
+                    "4-layer compiled graph node `{kernel_name}` failed DecodedWeightFitsF16 on buffer ordinal {ord}: {err}"
+                )))
+            })?;
+            proofs.push(proof);
+        }
+        Ok(proofs)
+    }
+
     fn submit_inner(
         self,
         observed: bool,
@@ -8523,7 +9471,14 @@ impl NativeGraphSequence {
                     .into(),
             )));
         }
-        let access = merge_access(self.access);
+        let access = merge_access(self.access.clone());
+        // Verify mutable DecodedWeightFitsF16 requirements before submission
+        // ordering (without holding host read permits across device-permit
+        // acquisition), then re-verify pinned generations under canonical device
+        // permits + `native.order` inside `submit_*` (`md6q9t #1`).
+        let f16_proofs = self.verify_decoded_f16_requirements(&access)?;
+        let f16_proof_refs: Vec<&crate::storage::DecodedWeightF16Proof> =
+            f16_proofs.iter().collect();
         for (_, operation) in &self.gate_waits {
             operation.timeline.await_at(operation.value);
         }
@@ -8610,6 +9565,7 @@ impl NativeGraphSequence {
                 self.queue,
                 &self.after_transfers,
                 &self.leading_copies,
+                &f16_proof_refs,
             )
             .map(|(sub, fence)| (sub, Some(fence)))
         } else {
@@ -8623,6 +9579,7 @@ impl NativeGraphSequence {
                 self.queue,
                 &self.after_transfers,
                 &self.leading_copies,
+                &f16_proof_refs,
             )
             .map(|sub| (sub, None))
         };
@@ -8657,7 +9614,7 @@ pub struct CompiledWholeStep {
     device: Arc<DeviceInner>,
     cuda_device: seismic_cuda::Device,
     graph: Arc<seismic_cuda::direct::DirectGraph>,
-    tracker: Arc<crate::driver::WholeStepTracker>,
+    tracker: Arc<crate::storage::WholeStepTracker>,
     has_writes: bool,
     /// Last `WholeStepTracker::fill_epoch` verified to have zero active
     /// `NativeQueue::Fill` fences across `access` (`u64::MAX` = unverified).
@@ -8669,6 +9626,9 @@ pub struct CompiledWholeStep {
     /// read-only storage) consulted only when `fill_epoch` or
     /// `global_quarantine_epoch` advances.
     access: Box<[(Arc<Allocation>, bool)]>,
+    /// Weight views requiring `BindRequirement::DecodedWeightFitsF16`, checked
+    /// O(1) via allocation write generation on every replay launch.
+    decoded_f16_requirements: Box<[(Arc<TensorInner>, String, usize)]>,
     retained: Arc<dyn std::any::Any + Send + Sync>,
     fail_next_event_record: std::sync::atomic::AtomicBool,
 }
@@ -8684,9 +9644,25 @@ impl CompiledWholeStep {
 
     /// Launch this compiled whole-step graph on the compute stream (1
     /// `cuGraphLaunch` + 1 `cuEventRecord`), preserving cross-queue allocation
-    /// hazards in O(1) steady-state via [`crate::driver::WholeStepTracker`] and
+    /// hazards in O(1) steady-state via [`crate::storage::WholeStepTracker`] and
     /// never synchronizing the stream on post-launch event-record failure.
     pub fn launch(&self) -> Result<NativeGraphCompletion, CallError> {
+        // Verify outside `_order` (so any uncached host read never blocks other
+        // submissions), then drop the host read permits before
+        // `acquire_for_launch` (whose `has_writes` waits for `host_readers == 0`)
+        // and re-verify under `permit + _order` that no mutable weight changed
+        // generation or acquired an active writer in between.
+        let mut pinned_gens: Vec<(usize, Option<u64>)> = Vec::new();
+        for (idx, (tensor, kernel_name, ord)) in self.decoded_f16_requirements.iter().enumerate() {
+            let proof = tensor.verify_decoded_weight_fits_f16().map_err(|err| {
+                CallError::Execution(ExecutionError::SubmissionFailed(format!(
+                    "4-layer compiled whole-step node `{kernel_name}` failed DecodedWeightFitsF16 on buffer ordinal {ord}: {err}"
+                )))
+            })?;
+            if proof.needs_pin() {
+                pinned_gens.push((idx, proof.generation()));
+            }
+        }
         let permit = self
             .tracker
             .acquire_for_launch(self.has_writes)
@@ -8697,13 +9673,24 @@ impl CompiledWholeStep {
             .order
             .lock()
             .expect("native submission order lock is never poisoned");
+        for (idx, expected_gen) in pinned_gens {
+            let (tensor, kernel_name, ord) = &self.decoded_f16_requirements[idx];
+            tensor
+                .allocation()
+                .assert_decoded_f16_generation_pinned(expected_gen)
+                .map_err(|err| {
+                    CallError::Execution(ExecutionError::SubmissionFailed(format!(
+                        "4-layer compiled whole-step node `{kernel_name}` failed DecodedWeightFitsF16 pinning on buffer ordinal {ord}: {err}"
+                    )))
+                })?;
+        }
         // Re-verify terminal quarantine under submission order so a second
         // concurrent permit on this graph or a different graph sharing a
         // mutable binding can never issue after an unfenced fault.
         self.tracker
             .check_not_quarantined()
             .map_err(CallError::Execution)?;
-        let q_epoch = crate::driver::WholeStepTracker::global_quarantine_epoch();
+        let q_epoch = crate::storage::WholeStepTracker::global_quarantine_epoch();
         if self.clean_quarantine_epoch.load(Ordering::Acquire) != q_epoch {
             for (allocation, write) in &self.access {
                 allocation
@@ -8900,6 +9887,117 @@ fn resolve_site_binding<'s>(
             abi_bytes: site_bytes,
             lease: None,
         },
+        (region, records) => unreachable!("a {records:?} record site in {region:?}"),
+    }
+}
+
+/// Reason a graph site fails a 4-layer compiled kernel's 16-byte
+/// origin-alignment assumption (`tensor_origin_aligned_16b`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OriginAlignmentFailure {
+    MisalignedOffset(u64),
+    UnverifiedIndirectStorage,
+}
+
+/// Verifies that `site` satisfies a 16-byte origin-alignment assumption on
+/// both its bound table/buffer offset and (for indirect record sites) its
+/// underlying record payloads, failing closed when indirect payload storage
+/// cannot be verified.
+fn check_site_origin_alignment_16b(
+    region: Region,
+    site_records: SiteRecords,
+    site_offset: u64,
+    site_bytes: u64,
+    external: Option<&External>,
+    slab: Option<&crate::api::tensor::SlabReach>,
+) -> Result<(), OriginAlignmentFailure> {
+    if site_bytes == 0 {
+        return Ok(());
+    }
+    match (region, site_records) {
+        (Region::External(_), SiteRecords::None) => {
+            let ext_off = external.map_or(0, |ext| ext.offset);
+            let off = ext_off.saturating_add(site_offset);
+            if off % 16 != 0 {
+                return Err(OriginAlignmentFailure::MisalignedOffset(off));
+            }
+            if let Some(slab) = slab {
+                for (_, range) in slab.bytes(site_offset, site_bytes) {
+                    if range.start % 16 != 0 {
+                        return Err(OriginAlignmentFailure::MisalignedOffset(range.start));
+                    }
+                }
+            }
+            Ok(())
+        }
+        (Region::External(_), SiteRecords::Port(count)) => {
+            if count == 0 {
+                return Ok(());
+            }
+            if let Some(records) = external.and_then(|e| e.records.as_ref()) {
+                let entry = site_offset / records.record;
+                let table_off = records
+                    .table_offset
+                    .saturating_add(seismic_lang::registry::record_table_entry(entry));
+                if table_off % 16 != 0 {
+                    return Err(OriginAlignmentFailure::MisalignedOffset(table_off));
+                }
+                if let Some((_, storage_off)) = records.storage {
+                    let data_off = storage_off.saturating_add(site_offset);
+                    if data_off % 16 != 0 {
+                        return Err(OriginAlignmentFailure::MisalignedOffset(data_off));
+                    }
+                    if count > 1 && records.record % 16 != 0 {
+                        return Err(OriginAlignmentFailure::MisalignedOffset(
+                            data_off.saturating_add(records.record),
+                        ));
+                    }
+                    Ok(())
+                } else if let Some(slab) = slab {
+                    for (_, range) in
+                        slab.bytes(site_offset, count.saturating_mul(records.record))
+                    {
+                        if range.start % 16 != 0 {
+                            return Err(OriginAlignmentFailure::MisalignedOffset(range.start));
+                        }
+                    }
+                    Ok(())
+                } else {
+                    Err(OriginAlignmentFailure::UnverifiedIndirectStorage)
+                }
+            } else {
+                let off = external
+                    .map_or(0, |e| e.offset)
+                    .saturating_add(site_offset);
+                if off % 16 != 0 {
+                    return Err(OriginAlignmentFailure::MisalignedOffset(off));
+                }
+                Ok(())
+            }
+        }
+        (Region::Workspace, SiteRecords::Workspace { records, table }) => {
+            if table % 16 != 0 {
+                return Err(OriginAlignmentFailure::MisalignedOffset(table));
+            }
+            if site_offset % 16 != 0 {
+                return Err(OriginAlignmentFailure::MisalignedOffset(site_offset));
+            }
+            if records.get() > 1 {
+                let record_bytes = site_bytes / records.get();
+                if record_bytes % 16 != 0 {
+                    return Err(OriginAlignmentFailure::MisalignedOffset(
+                        site_offset.saturating_add(record_bytes),
+                    ));
+                }
+            }
+            Ok(())
+        }
+        (_, SiteRecords::None) => {
+            if site_offset % 16 != 0 {
+                return Err(OriginAlignmentFailure::MisalignedOffset(site_offset));
+            }
+            Ok(())
+        }
         (region, records) => unreachable!("a {records:?} record site in {region:?}"),
     }
 }
@@ -9126,6 +10224,7 @@ impl SequenceAccessSummary {
                             if writes {
                                 written_groups.insert(records.table.access_identity());
                                 written_groups.extend(slab.lender_groups.iter().copied());
+                                written_groups.extend(slab.aliased_groups.iter().copied());
                             }
                         } else if let Some((storage, _)) = &records.storage {
                             let g = storage.access_identity();
@@ -9141,6 +10240,7 @@ impl SequenceAccessSummary {
                             if writes {
                                 written_groups.insert(g);
                                 written_groups.extend(slab.lender_groups.iter().copied());
+                                written_groups.extend(slab.aliased_groups.iter().copied());
                             }
                         } else {
                             plain_groups.insert(g);
@@ -9201,10 +10301,14 @@ impl SequenceAccessSummary {
                 .lender_groups
                 .iter()
                 .any(|group| self.written_groups.contains(group))
+            || slab
+                .aliased_groups
+                .iter()
+                .any(|group| self.written_groups.contains(group))
     }
 
-    fn slab_is_logical(&self, table_group: usize) -> bool {
-        !self.plain_groups.contains(&table_group)
+    fn slab_is_logical(&self, table_group: usize, slab: &crate::api::tensor::SlabReach) -> bool {
+        slab.aliased_groups.is_empty() && !self.plain_groups.contains(&table_group)
     }
 }
 
@@ -9212,11 +10316,11 @@ impl SequenceAccessSummary {
 /// CUDA graph for `layout`.
 pub(super) fn layout_graph_cost_and_census(
     layout: &Arc<super::LayoutGraph>,
-) -> (seismic_compiler::graph_cost::GraphCost, GraphCensus) {
+) -> (seismic_native_target::graph_cost::GraphCost, GraphCensus) {
     let cost = layout
         .plans
         .first()
-        .map_or(seismic_compiler::graph_cost::GraphCost::None, |plan| plan.device.graph_cost);
+        .map_or(seismic_native_target::graph_cost::GraphCost::None, |plan| plan.device.graph_cost);
     let launches = layout
         .plans
         .iter()
@@ -9239,10 +10343,31 @@ pub(super) fn record_layout(layout: &Arc<super::LayoutGraph>) -> Result<(Vec<u64
     over_placeholders(layout, |device, runs, placeholder| super::cuda::record_run(device, runs, placeholder))?
 }
 
+/// Record a CUDA graph for `layout` with a plan matching `regime` placed first
+/// (`runs[0]`), so every recorded kernel node is instantiated with the exact
+/// `CUfunction` of `regime` and `cuGraphExecKernelNodeSetParams` never mutates
+/// `CUfunction` across regimes on replay.
+pub(super) fn record_layout_for_regime(
+    layout: &Arc<super::LayoutGraph>,
+    regime: u64,
+) -> Result<(Vec<u64>, seismic_cuda::direct::DirectGraph), ExecutionError> {
+    over_placeholders_for_regime(layout, Some(regime), |device, runs, placeholder| {
+        super::cuda::record_run(device, runs, placeholder)
+    })?
+}
+
 /// `f` of a CUDA device, a run of each of `layout`'s plans over one
 /// placeholder allocation ([`PlaceholderRun`]), and that placeholder.
 fn over_placeholders<R>(
     layout: &Arc<super::LayoutGraph>,
+    f: impl FnOnce(&seismic_cuda::Device, &[PlaceholderRun<'_>], &Allocation) -> R,
+) -> Result<R, ExecutionError> {
+    over_placeholders_for_regime(layout, None, f)
+}
+
+fn over_placeholders_for_regime<R>(
+    layout: &Arc<super::LayoutGraph>,
+    preferred_regime: Option<u64>,
     f: impl FnOnce(&seismic_cuda::Device, &[PlaceholderRun<'_>], &Allocation) -> R,
 ) -> Result<R, ExecutionError> {
     let plans = &layout.plans;
@@ -9258,10 +10383,17 @@ fn over_placeholders<R>(
     // accounted once on `NativeState`), so newly instantiated graphs never
     // hold an immediately freed device pointer in disabled or upload nodes.
     let placeholder = device.native.recording_placeholder(device)?;
-    let runs = plans
+    let mut runs: Vec<PlaceholderRun<'_>> = plans
         .iter()
         .map(|plan| PlaceholderRun { plan, placeholder: &placeholder, layout })
-        .collect::<Vec<_>>();
+        .collect();
+    if let Some(target_regime) = preferred_regime {
+        if let Some(pos) = runs.iter().position(|r| r.plan.launch_regime == target_regime) {
+            if pos != 0 {
+                runs.swap(0, pos);
+            }
+        }
+    }
     Ok(f(opened.service(), &runs, &placeholder))
 }
 
@@ -9277,46 +10409,25 @@ struct PlaceholderRun<'a> {
     layout: &'a Arc<super::LayoutGraph>,
 }
 
-impl DispatchList for PlaceholderRun<'_> {
-    fn count(&self) -> usize {
-        self.plan.topology.nodes.len()
-    }
-
-    fn dispatch<'s>(&'s self, index: usize, buffers: &mut Vec<(&'s Allocation, u64)>) -> Dispatch<'s> {
-        let node = &self.plan.topology.nodes[index];
-        let kernel = &self.plan.kernels[index];
-        kernel.bind(node.sites.iter().map(|_| (self.placeholder, 0)), buffers);
-        Dispatch {
-            kernel,
-            words: self.plan.node_words(index),
-            launches: self.plan.node_launches(index),
-            rounds: self.plan.rounds[index],
-            representations: &node.representations,
-        }
-    }
-
-    fn encodes(&self, _index: usize, _ordinal: usize) -> bool {
-        true
-    }
-
+impl NativeGraphPlan {
     /// Static per-region byte reaches of call `index` for CUDA DAG hazard
     /// analysis: synthetic allocation identities (bit 63 set so they never
     /// collide with real allocations such as scalar-result slots) distinguish
     /// the four disjoint graph storage regions and each external port. Runs
     /// whose bound external ports alias a written port fall back to
     /// stream-ordered launch (`PlanRun::cross_port_alias`).
-    fn reaches(&self, index: usize, reaches: &mut Vec<Reach>) {
+    pub(super) fn placeholder_reaches(&self, index: usize, reaches: &mut Vec<Reach>) {
         const SYNTH_WORKSPACE: u64 = (1u64 << 63) | 1;
         const SYNTH_SYNC: u64 = (1u64 << 63) | 2;
         const SYNTH_UPLOAD: u64 = (1u64 << 63) | 3;
         const SYNTH_OUTPUTS: u64 = (1u64 << 63) | 4;
         const SYNTH_EXTERNAL: u64 = (1u64 << 63) | 5;
-        let static_node = &self.plan.topology.nodes[index];
+        let static_node = &self.topology.nodes[index];
         for (buffer, site) in static_node.sites.iter().enumerate() {
             let idx = static_node.site_base + buffer;
-            let site_bytes = self.plan.site_bytes[idx];
-            let site_offset = self.plan.site_offsets[idx];
-            let site_records = self.plan.site_records[idx];
+            let site_bytes = self.site_bytes[idx];
+            let site_offset = self.site_offsets[idx];
+            let site_records = self.site_records[idx];
             let (allocation, offset, bytes, through) = match (site.region, site_records) {
                 (Region::External(port), SiteRecords::Port(count)) => {
                     if count == 0 {
@@ -9356,9 +10467,78 @@ impl DispatchList for PlaceholderRun<'_> {
         }
     }
 
+    pub(super) fn cuda_node_kernel(&self, index: usize) -> &super::NativePrepared {
+        &self.kernels[index]
+    }
+
+    pub(super) fn cuda_node_has_barrier(&self, index: usize, ordinal: usize) -> bool {
+        self.node_launches(index)
+            .get(ordinal)
+            .copied()
+            .flatten()
+            .is_some_and(|launch| launch.barrier.is_some())
+    }
+
+    pub(super) fn cuda_segment_marks_and_timelines(&self) -> (Vec<usize>, Vec<(usize, TimelineNode)>) {
+        let count = self.topology.nodes.len();
+        let inside = 1..count;
+        let marks = self
+            .held_marks()
+            .into_iter()
+            .filter(|mark| inside.contains(mark))
+            .collect();
+        let mut timelines: Vec<(usize, TimelineNode)> = if self.holds_timelines() {
+            self.topology
+                .timelines
+                .iter()
+                .copied()
+                .filter(|(pos, _)| inside.contains(pos))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        if self
+            .topology
+            .timelines
+            .iter()
+            .any(|&(pos, node)| pos == 0 && node == TimelineNode::Park)
+        {
+            timelines.insert(0, (0, TimelineNode::Park));
+        }
+        (marks, timelines)
+    }
+}
+
+impl DispatchList for PlaceholderRun<'_> {
+    fn count(&self) -> usize {
+        self.plan.topology.nodes.len()
+    }
+
+    fn dispatch<'s>(&'s self, index: usize, buffers: &mut Vec<(&'s Allocation, u64)>) -> Dispatch<'s> {
+        let node = &self.plan.topology.nodes[index];
+        let kernel = &self.plan.kernels[index];
+        kernel.bind(node.sites.iter().map(|_| (self.placeholder, 0)), buffers);
+        Dispatch {
+            kernel,
+            words: self.plan.node_words(index),
+            launches: self.plan.node_launches(index),
+            rounds: self.plan.rounds[index],
+            representations: &node.representations,
+        }
+    }
+
+    fn encodes(&self, _index: usize, _ordinal: usize) -> bool {
+        true
+    }
+
+    fn reaches(&self, index: usize, reaches: &mut Vec<Reach>) {
+        self.plan.placeholder_reaches(index, reaches);
+    }
+
     fn runs(&self) -> Option<Vec<super::PlanRun>> {
         Some(vec![super::PlanRun {
             plan: self.plan.identity,
+            regime: self.plan.launch_regime,
             layout: self.plan.shape.layout,
             calls: 0..self.count(),
             timelines: self.plan.topology.timelines.to_vec(),
@@ -9428,7 +10608,7 @@ impl DispatchList for SequenceList<'_> {
             if !access_summary.slab_written(group, slab) {
                 return;
             }
-            if access_summary.slab_is_logical(group) {
+            if access_summary.slab_is_logical(group, slab) {
                 slab.extend_logical(buffer, table, table_offset, offset, bytes, reaches);
             } else {
                 slab.extend(buffer, table, table_offset, offset, bytes, reaches);
@@ -9532,6 +10712,7 @@ impl DispatchList for SequenceList<'_> {
                     let direct = !run.plan.graphed() || run.cross_port_alias;
                     super::PlanRun {
                         plan: run.plan.identity,
+                        regime: run.plan.launch_regime,
                         layout: run.plan.shape.layout,
                         calls,
                         timelines: run.plan.topology.timelines.to_vec(),
@@ -9778,6 +10959,7 @@ mod layout_certificate_tests {
                 operand: None,
                 emission: None,
             }],
+            writes: Vec::new(),
             activation: None,
             condition: None,
             share: None,
@@ -9795,8 +10977,19 @@ mod layout_certificate_tests {
     fn dominating_layout_accepts_smaller_exact_graph_and_rejects_larger_one() {
         let (ports, nodes, results) = class(16);
         let links = operand_links::<(), _>(&nodes, &[]).unwrap();
-        let certified =
-            make_layout(&ports, &nodes, &links, &results, &[], &[], HostHeap::default(), HostHeap::default(), 0, GraphCensus::default());
+        let certified = make_layout(
+            &ports,
+            &nodes,
+            &links,
+            &results,
+            &[],
+            &[],
+            &[],
+            &[],
+            HostHeap::default(),
+            HostHeap::default(),
+            GraphCensus::default(),
+        );
         let charge = certified.storage_bytes();
         let (ports, nodes, results) = class(8);
         let exact = certified
@@ -9827,6 +11020,7 @@ mod layout_certificate_tests {
             launches: 4,
             conditions: 0,
             parks: false,
+            writes: Vec::new(),
         };
         let build = |backend: BackendName, active: Option<NodeLaunches>| {
             let mut draft = NativeGraphMetadataDraft::new(backend);
@@ -9927,6 +11121,7 @@ mod layout_certificate_tests {
             launches: 1,
             conditions: 0,
             parks: false,
+            writes: Vec::new(),
         };
         let build = |owned_input: bool| {
             let mut draft = NativeGraphMetadataDraft::new(BackendName::Cuda);
@@ -10073,7 +11268,14 @@ mod operand_pairing_tests {
     fn node(source: (u32, u32), scratch: Vec<ScratchNeed>) -> PlannedNode {
         let mut args = EncodedWorkflowArgs::new();
         args.push_result_tensor(WorkflowResultRef { workflow: WORKFLOW, node: source.0, result: source.1 });
-        PlannedNode { args: Arc::new(args), scratch, activation: bf16(), condition: None, share: None }
+        PlannedNode {
+            args: Arc::new(args),
+            scratch,
+            writes: Vec::new(),
+            activation: bf16(),
+            condition: None,
+            share: None,
+        }
     }
 
     /// A node reading `source`, normed by port `norm`'s tensor under
@@ -10083,7 +11285,14 @@ mod operand_pairing_tests {
         args.push_result_tensor(WorkflowResultRef { workflow: WORKFLOW, node: source.0, result: source.1 });
         args.push_result_tensor(WorkflowResultRef { workflow: WORKFLOW, node: INPUT_NODE, result: norm });
         args.push_scalar(EncodedScalar::F32Bits(epsilon.to_bits()));
-        PlannedNode { args: Arc::new(args), scratch, activation: bf16(), condition: None, share: None }
+        PlannedNode {
+            args: Arc::new(args),
+            scratch,
+            writes: Vec::new(),
+            activation: bf16(),
+            condition: None,
+            share: None,
+        }
     }
 
     const NORM: Option<NativeOperandNorm> = Some(NativeOperandNorm { weight: 1, epsilon: 2 });
@@ -10157,7 +11366,7 @@ mod operand_pairing_tests {
         let links = operand_links::<(), _>(&nodes, &[]).unwrap();
         let ports = [port("f32", &[64], true)];
         let results = vec![vec![Some(spec(1024))]; nodes.len()];
-        plan_storage(&ports, &nodes, &links, &results, &[], &[])
+        plan_storage(&ports, &nodes, &links, &results, &[], &[], &[], &[])
     }
 
     /// A graph of more `sync` buffers than any fixed reservation held forms,
@@ -10219,19 +11428,23 @@ mod operand_pairing_tests {
 
         let ports = [port("f32", &[64], true)];
         let results = vec![vec![Some(spec(1024))], vec![Some(spec(1024))], vec![Some(spec(1024))], vec![Some(spec(1024))]];
-        let storage = plan_storage(&ports, &nodes, &links, &results, &[], &[]);
+        let storage = plan_storage(&ports, &nodes, &links, &results, &[], &[], &[], &[]);
         let scratch = |node: usize, ordinal: usize| match storage.node_scratch[node][ordinal] {
             Placement::Scratch(offset) => offset,
             other => panic!("node {node}'s buffer {ordinal} lies at {other:?}"),
         };
         let at = scratch(0, 0);
         assert_eq!(scratch(2, 0), at, "the consumer reads the producer's operand");
-        // The second consumer's larger buffer is placed only across its own
-        // step, never widening the paired buffer live across node 1.
+        // The second consumer's larger buffer (8192) is placed only across its
+        // own node, never widening the paired buffer (2176) live across node 1.
+        let mut widened_nodes = nodes;
+        widened_nodes[2].scratch[0].bytes = 8192;
+        let widened_storage = plan_storage(&ports, &widened_nodes, &links, &results, &[], &[], &[], &[]);
         assert!(
-            storage.scratch_bytes < 8192 + 4096 + 1024,
-            "the paired buffer is sized to its paired consumer alone: {}",
+            storage.scratch_bytes < widened_storage.scratch_bytes,
+            "the paired buffer is sized to its paired consumer alone: {} vs widened {}",
             storage.scratch_bytes,
+            widened_storage.scratch_bytes,
         );
         assert_eq!(storage.node_scratch[0][1], Placement::Sync(0), "sync scratch lies in the sync region");
         assert_eq!(storage.sync_bytes, 4, "the sync region is what its nodes place");
@@ -10311,22 +11524,34 @@ mod operand_pairing_tests {
 
         let producing = vec![producer()];
         let links = operand_links(&producing, &[carry_out(2)]).unwrap();
-        let storage = plan_storage(&ports, &producing, &links, &results, &[], &[]);
+        let storage = plan_storage(&ports, &producing, &links, &results, &[], &[], &[], &[]);
         assert_eq!(storage.node_scratch[0][0], Placement::Port(2));
         assert_eq!(storage.node_scratch[0][1], Placement::Port(3));
         assert!(matches!(storage.node_scratch[0][2], Placement::Sync(_)), "its arrivals stay in the slot's sync region");
 
         let consuming = vec![consumer((INPUT_NODE, 0))];
         let links = operand_links(&consuming, &[carry_in(2)]).unwrap();
-        let storage = plan_storage(&ports, &consuming, &links, &results, &[], &[]);
+        let storage = plan_storage(&ports, &consuming, &links, &results, &[], &[], &[], &[]);
         assert_eq!(storage.node_scratch[0][0], Placement::Port(2));
         assert_eq!(storage.node_scratch[0][1], Placement::Port(3));
         assert!(matches!(storage.node_scratch[0][2], Placement::Scratch(_)), "its staging stays in the workspace");
         let uncarried = operand_links::<(), _>(&consuming, &[]).unwrap();
-        let formed = plan_storage(&ports, &consuming, &uncarried, &results, &[], &[]);
+        let formed = plan_storage(&ports, &consuming, &uncarried, &results, &[], &[], &[], &[]);
         assert!(storage.scratch_bytes < formed.scratch_bytes, "carried buffers take no workspace");
 
-        let certified = make_layout(&ports, &consuming, &links, &results, &[], &[], HostHeap::default(), HostHeap::default(), 0, GraphCensus::default());
+        let certified = make_layout(
+            &ports,
+            &consuming,
+            &links,
+            &results,
+            &[],
+            &[],
+            &[],
+            &[],
+            HostHeap::default(),
+            HostHeap::default(),
+            GraphCensus::default(),
+        );
         assert!(certified.storage_for(&ports, &consuming, &links, &results, &[], &[]).is_ok());
         assert_eq!(
             certified.storage_for(&ports, &consuming, &uncarried, &results, &[], &[]).err(),
@@ -10834,7 +12059,7 @@ mod liveness_placement_tests {
     /// every arena.
     #[test]
     fn rb_never_exceeds_main_on_arena_fixture() {
-        for (row, (_first_fit, intervals)) in catalog_arenas().into_iter().enumerate() {
+        for (row, (first_fit, intervals)) in catalog_arenas().into_iter().enumerate() {
             let refs = intervals.iter().collect::<Vec<_>>();
             let rb = place(&refs);
             let main_placed = oracle_place(&refs);
@@ -10873,7 +12098,197 @@ mod liveness_placement_tests {
                 liveness_floor(&refs),
                 "arena {row}: CompiledPlacement::liveness_floor mismatch"
             );
+
+            // POIG on the equivalent linear chain must never exceed R_b and
+            // must be disjoint on every overlapping pair.
+            let max_step = intervals.iter().map(|i| i.end).max().unwrap_or(0);
+            let linear_topo = seismic_memory::placement::DagTopology {
+                node_count: max_step + 1,
+                edges: (0..max_step).map(|s| (s, s + 1)).collect(),
+                barriers: Vec::new(),
+            };
+            let dag_lives: Vec<seismic_memory::placement::DagBufferLife> = intervals
+                .iter()
+                .map(|i| seismic_memory::placement::DagBufferLife {
+                    producers: vec![i.start],
+                    last_touches: vec![i.end],
+                })
+                .collect();
+            let poig_compiled =
+                seismic_memory::placement::CompiledDagPlacement::of(&linear_topo, &dag_lives);
+            let poig = poig_compiled.place_padded(&padded_bytes);
+            assert_disjoint(&intervals, &poig.offsets);
+            assert_eq!(
+                poig_compiled.arena_bytes(&padded_bytes),
+                poig.bytes,
+                "arena {row}: CompiledDagPlacement::arena_bytes mismatch"
+            );
+            let first_fit_aligned = align_up(first_fit, BUFFER_ALIGNMENT);
+            assert!(
+                poig.bytes <= first_fit_aligned,
+                "arena {row}: POIG {} bytes above first-fit aligned {first_fit_aligned}",
+                poig.bytes
+            );
         }
+    }
+
+    /// POIG places all horizontal siblings (Q/K/V, gate/up, router+fill vs
+    /// shared expert) at disjoint workspace byte ranges so `hazard::Order`
+    /// keeps siblings in the same ASAP level (0 false barriers) and
+    /// `hazard::DagOrder` emits 0 false WAR/WAW edges.
+    #[test]
+    fn poig_eliminates_false_war_waw_barriers_on_horizontal_siblings() {
+        use super::super::hazard::{Access, DagOrder, Order};
+
+        const WORKFLOW: u64 = 77;
+        let port_ref = |ordinal: u32| WorkflowResultRef {
+            workflow: WORKFLOW,
+            node: INPUT_NODE,
+            result: ordinal,
+        };
+        let node_ref = |node: u32, result: u32| WorkflowResultRef {
+            workflow: WORKFLOW,
+            node,
+            result,
+        };
+        let make_args = |refs: &[WorkflowResultRef]| {
+            let mut args = EncodedWorkflowArgs::new();
+            for &r in refs {
+                args.push_result_tensor(r);
+            }
+            args
+        };
+
+        // 0: Q (reads port 0)
+        // 1: K (reads port 0)
+        // 2: V (reads port 0)
+        // 3: Attn (reads 0, 1, 2)
+        // 4: Gate (reads 3)
+        // 5: Up (reads 3)
+        // 6: SwiGLU (reads 4, 5)
+        // 7: Router (reads 6)
+        // 8: Fill (reads 7)
+        // 9: SharedExpert (reads 6 — sibling of Router+Fill!)
+        // 10: Combine (reads 8, 9)
+        let args = [
+            make_args(&[port_ref(0)]),
+            make_args(&[port_ref(0)]),
+            make_args(&[port_ref(0)]),
+            make_args(&[node_ref(0, 0), node_ref(1, 0), node_ref(2, 0)]),
+            make_args(&[node_ref(3, 0)]),
+            make_args(&[node_ref(3, 0)]),
+            make_args(&[node_ref(4, 0), node_ref(5, 0)]),
+            make_args(&[node_ref(6, 0)]),
+            make_args(&[node_ref(7, 0)]),
+            make_args(&[node_ref(6, 0)]),
+            make_args(&[node_ref(8, 0), node_ref(9, 0)]),
+        ];
+        let res_sizes: [u64; 11] = [
+            4096, 1024, 1024, 4096, 8192, 8192, 4096, 512, 2048, 4096, 4096,
+        ];
+        let scr_sizes: [u64; 11] = [
+            2048, 2048, 2048, 16384, 2048, 2048, 1024, 1024, 1024, 4096, 1024,
+        ];
+        let results_vec: Vec<[Option<u64>; 1]> = res_sizes.iter().map(|&b| [Some(b)]).collect();
+        let scratch_vec: Vec<[ScratchNeed; 1]> = scr_sizes
+            .iter()
+            .map(|&b| {
+                [ScratchNeed {
+                    bytes: b,
+                    sync: false,
+                    operand: None,
+                    emission: None,
+                }]
+            })
+            .collect();
+        let ports = [StoragePort {
+            byte_len: 4096,
+            local: false,
+            owned_input: false,
+            prewritten: false,
+        }];
+        let nodes: Vec<StorageNode<'_>> = (0..11)
+            .map(|i| StorageNode {
+                args: &args[i],
+                results: &results_vec[i],
+                scratch: &scratch_vec[i],
+                writes: &[],
+                activation: None,
+                share: None,
+            })
+            .collect();
+        let links = OperandLinks {
+            pairs: Vec::new(),
+            carried: Vec::new(),
+        };
+        let exports = [node_ref(10, 0)];
+        let planned = plan_storage_with_links(&ports, &nodes, &links, &exports, &[], &[], &[]);
+
+        const WORKSPACE_ALLOC: u64 = 1;
+        const PORT0_ALLOC: u64 = 2;
+        const EXPORT_ALLOC: u64 = 3;
+
+        let access_of = |placement: StoragePlacement, bytes: u64, write: bool| match placement {
+            StoragePlacement::Scratch(off) => Access::of(WORKSPACE_ALLOC, off, bytes, write),
+            StoragePlacement::Export(off) => Access::of(EXPORT_ALLOC, off, bytes, write),
+            other => panic!("unexpected placement {other:?}"),
+        };
+
+        let mut order = Order::default();
+        let mut dag_order = DagOrder::default();
+        let mut levels = Vec::with_capacity(11);
+        let mut dag_afters = Vec::with_capacity(11);
+        let mut after = Vec::new();
+
+        for i in 0..11 {
+            let mut accesses = Vec::new();
+            for arg in args[i].arguments() {
+                if let Some(r) = argument_reference(arg) {
+                    if r.node == INPUT_NODE {
+                        accesses.push(Access::of(PORT0_ALLOC, 0, 4096, false));
+                    } else {
+                        let p = r.node as usize;
+                        accesses.push(access_of(planned.placements[p][0], res_sizes[p], false));
+                    }
+                }
+            }
+            accesses.push(access_of(planned.placements[i][0], res_sizes[i], true));
+            accesses.push(access_of(planned.node_scratch[i][0], scr_sizes[i], true));
+
+            levels.push(order.place_next(&accesses, false));
+            dag_order.place_next(i, &accesses, false, &mut after);
+            dag_afters.push(after.clone());
+        }
+
+        // Metal/Vulkan ASAP levels: all horizontal siblings land in the same level (0 false barriers).
+        assert_eq!(levels[0], 0, "Q must be level 0");
+        assert_eq!(levels[1], 0, "K must be level 0 (no false WAW barrier with Q)");
+        assert_eq!(levels[2], 0, "V must be level 0 (no false WAW barrier with Q/K)");
+        assert_eq!(levels[3], 1, "Attn must be level 1");
+        assert_eq!(levels[4], 2, "Gate must be level 2");
+        assert_eq!(levels[5], 2, "Up must be level 2 (no false WAW barrier with Gate)");
+        assert_eq!(levels[6], 3, "SwiGLU must be level 3");
+        assert_eq!(levels[7], 4, "Router must be level 4");
+        assert_eq!(levels[9], 4, "SharedExpert must be level 4 (parallel with Router+Fill)");
+        assert_eq!(levels[8], 5, "Fill must be level 5");
+        assert_eq!(levels[10], 6, "Combine must be level 6");
+
+        // CUDA Graph DagOrder: 0 false WAR/WAW edges between siblings.
+        assert_eq!(dag_afters[0], Vec::<usize>::new(), "Q has no predecessors");
+        assert_eq!(dag_afters[1], Vec::<usize>::new(), "K has no false WAW predecessor");
+        assert_eq!(dag_afters[2], Vec::<usize>::new(), "V has no false WAW predecessor");
+        assert_eq!(dag_afters[3], vec![0, 1, 2], "Attn depends only on Q, K, V");
+        assert_eq!(dag_afters[4], vec![3], "Gate depends only on Attn");
+        assert_eq!(dag_afters[5], vec![3], "Up depends only on Attn (no false WAR/WAW with Gate)");
+        assert_eq!(dag_afters[6], vec![4, 5], "SwiGLU depends only on Gate, Up");
+        assert_eq!(dag_afters[7], vec![6], "Router depends only on SwiGLU");
+        assert_eq!(dag_afters[8], vec![7], "Fill depends only on Router");
+        assert_eq!(
+            dag_afters[9],
+            vec![6],
+            "SharedExpert depends only on SwiGLU (not serialized behind Router/Fill)"
+        );
+        assert_eq!(dag_afters[10], vec![8, 9], "Combine depends only on Fill and SharedExpert");
     }
 
     #[test]
@@ -11001,6 +12416,7 @@ mod liveness_placement_tests {
                 args: &args0,
                 results: &slices[0].1[0],
                 scratch: &slices[0].2[0],
+                writes: &[],
                 activation: None,
                 share: None,
             },
@@ -11008,6 +12424,7 @@ mod liveness_placement_tests {
                 args: &args1,
                 results: &slices[0].1[1],
                 scratch: &slices[0].2[1],
+                writes: &[],
                 activation: None,
                 share: None,
             },
@@ -11015,11 +12432,13 @@ mod liveness_placement_tests {
                 args: &args2,
                 results: &slices[0].1[2],
                 scratch: &slices[0].2[2],
+                writes: &[],
                 activation: None,
                 share: Some((1, node_ref(0, 0))),
             },
         ];
-        let compiled = CompiledStoragePlan::of(&init_ports, &init_nodes, &links, &exports, &stores);
+        let compiled =
+            CompiledStoragePlan::of(&init_ports, &init_nodes, &links, &exports, &stores, &[], &[]);
 
         for (idx, (port_bytes, result_bytes, scratch_needs)) in slices.iter().enumerate() {
             let ports = make_ports(*port_bytes);
@@ -11028,6 +12447,7 @@ mod liveness_placement_tests {
                     args: &args0,
                     results: &result_bytes[0],
                     scratch: &scratch_needs[0],
+                    writes: &[],
                     activation: None,
                     share: None,
                 },
@@ -11035,6 +12455,7 @@ mod liveness_placement_tests {
                     args: &args1,
                     results: &result_bytes[1],
                     scratch: &scratch_needs[1],
+                    writes: &[],
                     activation: None,
                     share: None,
                 },
@@ -11042,11 +12463,13 @@ mod liveness_placement_tests {
                     args: &args2,
                     results: &result_bytes[2],
                     scratch: &scratch_needs[2],
+                    writes: &[],
                     activation: None,
                     share: Some((1, node_ref(0, 0))),
                 },
             ];
-            let planned = plan_storage_with_links(&ports, &nodes, &links, &exports, &stores);
+            let planned =
+                plan_storage_with_links(&ports, &nodes, &links, &exports, &stores, &[], &[]);
             let sizes = compiled.storage_bytes(port_bytes, result_bytes, scratch_needs);
             assert_eq!(sizes.workspace, planned.workspace, "slice {idx}: workspace");
             assert_eq!(sizes.workspace_floor, planned.workspace_floor, "slice {idx}: workspace_floor");
@@ -11269,7 +12692,7 @@ mod upload_region_tests {
         use seismic_lang::registry::BackendName;
 
         struct NoHostDeviceOnlyStorage;
-        impl crate::driver::Storage for NoHostDeviceOnlyStorage {
+        impl crate::storage::Storage for NoHostDeviceOnlyStorage {
             fn read(&self, _: u64, _: &mut [u8]) -> Result<(), ExecutionError> {
                 Ok(())
             }
@@ -11366,8 +12789,8 @@ mod upload_region_tests {
             let host = charges
                 .allocate_mapped(seismic_topology::Contract::Upload, region_bytes, BUFFER_ALIGNMENT)
                 .unwrap();
-            let dev = crate::driver::Allocation::new_in(
-                crate::driver::fresh_allocation_identity(),
+            let dev = crate::storage::Allocation::new_in(
+                crate::storage::fresh_allocation_identity(),
                 region_bytes,
                 device_path,
                 Box::new(NoHostDeviceOnlyStorage),
@@ -11813,7 +13236,7 @@ mod upload_region_tests {
         use seismic_lang::registry::BackendName;
 
         struct NoHostDeviceOnlyStorage;
-        impl crate::driver::Storage for NoHostDeviceOnlyStorage {
+        impl crate::storage::Storage for NoHostDeviceOnlyStorage {
             fn read(&self, _: u64, _: &mut [u8]) -> Result<(), ExecutionError> {
                 Ok(())
             }
@@ -12011,8 +13434,8 @@ mod upload_region_tests {
             host: charges
                 .allocate_mapped(seismic_topology::Contract::Upload, region_bytes, BUFFER_ALIGNMENT)
                 .unwrap(),
-            device: Some(crate::driver::Allocation::new_in(
-                crate::driver::fresh_allocation_identity(),
+            device: Some(crate::storage::Allocation::new_in(
+                crate::storage::fresh_allocation_identity(),
                 region_bytes,
                 device_path,
                 Box::new(NoHostDeviceOnlyStorage),
@@ -12113,7 +13536,7 @@ mod upload_region_tests {
             done: done0.clone(),
             retired: retired0.clone(),
         });
-        let queue = crate::driver::DeviceQueue::Native(super::super::NativeQueue::Compute);
+        let queue = crate::storage::DeviceQueue::Native(super::super::NativeQueue::Compute);
         r0.host.record_device_use(queue, fence0.clone(), false);
         r0.device.as_ref().unwrap().record_device_use(queue, fence0, true);
         assert!(r0.is_handle_idle());
@@ -12342,6 +13765,109 @@ mod site_resolution_tests {
     }
 
     #[test]
+    fn site_origin_alignment_enforces_indirect_record_payloads_and_fails_closed() {
+        let device = crate::devices::Devices::discover(&[])
+            .expect("device discovery")
+            .open_backend(BackendName::Cpu)
+            .expect("CPU device");
+        let table_alloc = Charges::recording(&device).allocate_zeroed(256, BUFFER_ALIGNMENT).unwrap();
+        let slab_records = Arc::new(Records {
+            table: table_alloc.clone(),
+            table_offset: 0,
+            count: 2,
+            record: 64,
+            storage: None,
+        });
+        let ext = External {
+            allocation: table_alloc.clone(),
+            condition_allocation: table_alloc.clone(),
+            offset: 0,
+            records: Some(slab_records),
+            slab_hold: None,
+        };
+
+        // 1) Indirect record port with `storage: None` and no `SlabReach` fails closed.
+        assert_eq!(
+            check_site_origin_alignment_16b(
+                Region::External(0),
+                SiteRecords::Port(2),
+                0,
+                128,
+                Some(&ext),
+                None,
+            ),
+            Err(OriginAlignmentFailure::UnverifiedIndirectStorage),
+        );
+
+        // 2) Indirect record port backed by 16-byte aligned slabs passes.
+        let aligned_slabs = crate::api::tensor::SlabReach::for_test(
+            64,
+            vec![Some((1, 0, 64)), Some((1, 64, 64))],
+            1,
+            0,
+            None,
+        );
+        assert_eq!(
+            check_site_origin_alignment_16b(
+                Region::External(0),
+                SiteRecords::Port(2),
+                0,
+                128,
+                Some(&ext),
+                Some(&aligned_slabs),
+            ),
+            Ok(()),
+        );
+
+        // 3) Indirect record port with a misaligned backed slab fails closed.
+        let misaligned_slabs = crate::api::tensor::SlabReach::for_test(
+            64,
+            vec![Some((1, 0, 64)), Some((1, 72, 64))],
+            1,
+            0,
+            None,
+        );
+        assert_eq!(
+            check_site_origin_alignment_16b(
+                Region::External(0),
+                SiteRecords::Port(2),
+                0,
+                128,
+                Some(&ext),
+                Some(&misaligned_slabs),
+            ),
+            Err(OriginAlignmentFailure::MisalignedOffset(72)),
+        );
+
+        // 4) Direct record port (`storage: Some`) with misaligned record stride fails when count > 1.
+        let strided_records = Arc::new(Records {
+            table: table_alloc.clone(),
+            table_offset: 0,
+            count: 2,
+            record: 24,
+            storage: Some((table_alloc.clone(), 0)),
+        });
+        let strided_ext = External {
+            allocation: table_alloc.clone(),
+            condition_allocation: table_alloc,
+            offset: 0,
+            records: Some(strided_records),
+            slab_hold: None,
+        };
+        assert_eq!(
+            check_site_origin_alignment_16b(
+                Region::External(0),
+                SiteRecords::Port(2),
+                0,
+                48,
+                Some(&strided_ext),
+                None,
+            ),
+            Err(OriginAlignmentFailure::MisalignedOffset(24)),
+        );
+    }
+
+    #[test]
     fn native_graph_sequence_dag_builder_census_and_submit_guard() {
         let device = crate::devices::Devices::discover(&[])
             .expect("device discovery")
@@ -12440,7 +13966,7 @@ mod conditional_publish_tests {
         let kernel = noop_kernel(&device);
         let i32s = seismic_lang::registry::dense(seismic_lang::types::DType::I32);
         let f32s = seismic_lang::registry::dense(seismic_lang::types::DType::F32);
-        let shape = SealedNodeShape::of(kernel.inner.schema(), kernel.inner.implementation());
+        let shape = SealedNodeShape::of_abi(kernel.inner.schema(), kernel.inner.abi());
 
         let mut draft = NativeGraphDraft::new(&device);
         let mut metadata = NativeGraphMetadataDraft::new(BackendName::Cpu);
@@ -12629,7 +14155,7 @@ mod conditional_publish_tests {
         let kernel = noop_kernel(&device);
         let i32s = seismic_lang::registry::dense(seismic_lang::types::DType::I32);
         let f32s = seismic_lang::registry::dense(seismic_lang::types::DType::F32);
-        let shape = SealedNodeShape::of(kernel.inner.schema(), kernel.inner.implementation());
+        let shape = SealedNodeShape::of_abi(kernel.inner.schema(), kernel.inner.abi());
 
         // 1) publish_under before any node is rejected with PublishUnpreceded.
         let mut draft = NativeGraphDraft::new(&device);
@@ -12690,5 +14216,287 @@ mod conditional_publish_tests {
             ]),
             Err(WorkflowError::NativeGraphLayoutMismatch(LayoutMismatch::Topology))
         ));
+    }
+
+    #[test]
+    fn launch_regime_and_cuda_layout_distinguish_programmatic_edges_and_launch_counts() {
+        let geom = LaunchGeometry {
+            groups: [64, 1, 1],
+            grid: None,
+            barrier: None,
+            threads: [256, 1, 1],
+            shared_bytes: 4096,
+        };
+        // Identical geometry, rounds, ports, and kernel fingerprint, differing ONLY
+        // in PDL/programmatic edge bit (0 vs 1): must produce distinct `launch_regime`
+        // and distinct `cuda_layout_shape_id` so CUDA graph rebind never mismatches
+        // `formed.edge != current.launch.edge` (`direct.rs:1690`).
+        let non_pdl_node = [(Some(geom), 0u64)];
+        let pdl_node = [(Some(geom), 1u64)];
+        let barrier_node = [(Some(geom), 2u64)];
+        let regime_non_pdl = hash_launch_regime([42], [non_pdl_node.as_slice()], &[1], &[1024]);
+        let regime_pdl = hash_launch_regime([42], [pdl_node.as_slice()], &[1], &[1024]);
+        let regime_barrier = hash_launch_regime([42], [barrier_node.as_slice()], &[1], &[1024]);
+        assert_ne!(
+            regime_non_pdl, regime_pdl,
+            "PDL vs non-PDL launch with identical geometry must have distinct launch_regime"
+        );
+        assert_ne!(
+            regime_non_pdl, regime_barrier,
+            "barrier vs non-barrier launch with identical geometry must have distinct launch_regime"
+        );
+
+        // Repeat requests with the same compiled `CUfunction` fingerprint and edge/count
+        // structure but different runtime geometry (`groups`, `rounds`, `port_byte_lens`,
+        // e.g. 567-tok vs 37-tok prefill) MUST share the same `launch_regime` so Tier 2.5
+        // updates cached graphs via `cuGraphExecKernelNodeSetParams` (`recorded=0`).
+        let mut geom_other = geom;
+        geom_other.groups = [567, 4, 1];
+        let other_geom_node = [(Some(geom_other), 0u64)];
+        let regime_567 = hash_launch_regime([42], [other_geom_node.as_slice()], &[4], &[65536]);
+        assert_eq!(
+            regime_non_pdl, regime_567,
+            "same compiled regime with different groups/rounds/port_byte_lens must share launch_regime"
+        );
+        let regime_diff_fn = hash_launch_regime([43], [non_pdl_node.as_slice()], &[1], &[1024]);
+        assert_ne!(
+            regime_non_pdl, regime_diff_fn,
+            "distinct compiled CUfunction fingerprints must have distinct launch_regime"
+        );
+
+        let layout_non_pdl = cuda_layout_shape_id(99, [[0u64].as_slice()]);
+        let layout_pdl = cuda_layout_shape_id(99, [[1u64].as_slice()]);
+        assert_ne!(
+            layout_non_pdl, layout_pdl,
+            "PDL vs non-PDL plans sharing a layout must get distinct CUDA graph layout IDs"
+        );
+        assert_eq!(
+            layout_pdl,
+            cuda_layout_shape_id(99, [[1u64].as_slice()]),
+            "identical formed skeleton plans must share the same CUDA graph layout ID"
+        );
+
+        // Differing launch count (e.g., 22 vs 24 launches across nodes): must produce
+        // distinct `launch_regime` and distinct `cuda_layout_shape_id` so `cuda.rs:1447`
+        // (`node == graph.nodes()`) can never fail.
+        let launches_22: Vec<(Option<LaunchGeometry>, u64)> = vec![(Some(geom), 0); 22];
+        let launches_24: Vec<(Option<LaunchGeometry>, u64)> = vec![(Some(geom), 0); 24];
+        let regime_22 = hash_launch_regime([42], [launches_22.as_slice()], &[1], &[1024]);
+        let regime_24 = hash_launch_regime([42], [launches_24.as_slice()], &[1], &[1024]);
+        assert_ne!(
+            regime_22, regime_24,
+            "plans with differing total launch counts must have distinct launch_regime"
+        );
+        let edges_22 = vec![0u64; 22];
+        let edges_24 = vec![0u64; 24];
+        assert_ne!(
+            cuda_layout_shape_id(99, [edges_22.as_slice()]),
+            cuda_layout_shape_id(99, [edges_24.as_slice()]),
+            "plans with differing launch counts must get distinct CUDA graph layout IDs"
+        );
+
+        // mwvp53 #4: Two plans with the SAME formed skeleton (`launch_count = 2`,
+        // `edge_bits = [0, 1]`) but alternating active launch masks (`[0b01]` vs `[0b10]`)
+        // MUST share the same CUDA layout ID so `partition_and_merge_layout_groups` can
+        // keep them separate under loose budget and union-merge them under tight budget!
+        let skeleton_ab = [0u64, 1u64];
+        let layout_a = cuda_layout_shape_id(99, [skeleton_ab.as_slice()]);
+        let layout_b = cuda_layout_shape_id(99, [skeleton_ab.as_slice()]);
+        assert_eq!(
+            layout_a, layout_b,
+            "identical formed skeletons must map to the same CUDA layout ID regardless of active mask"
+        );
+
+        let mut structure_a = Vec::new();
+        crate::native::cuda::launch_structure(&[Some(geom), None], &mut structure_a);
+        let mut structure_b = Vec::new();
+        crate::native::cuda::launch_structure(&[None, Some(geom)], &mut structure_b);
+        assert_ne!(structure_a, structure_b, "alternating active masks produce distinct structures");
+
+        let shape_a = PlanShape {
+            layout: layout_a,
+            identity: 1,
+            structure: structure_a.clone(),
+        };
+        let shape_b = PlanShape {
+            layout: layout_b,
+            identity: 2,
+            structure: structure_b.clone(),
+        };
+        let layout_plans = vec![shape_a, shape_b];
+
+        // Tight graph budget: alternating decode launches (`[plan 1]`, `[plan 2]`),
+        // so `pinned_limit = 1, runs_limit = 1` -> must union-merge into 1 group with form `0b11`.
+        let alternating_launches = [vec![1u64], vec![2u64]];
+        let tight = partition_and_merge_layout_groups(
+            &layout_plans,
+            |s| (s.identity, true, s.structure.as_slice()),
+            alternating_launches.len(),
+            |i| alternating_launches[i].iter().copied(),
+            2,
+            1,
+            1,
+        );
+        assert_eq!(
+            tight.len(),
+            1,
+            "alternating active masks with identical formed skeleton must union-merge under tight budget"
+        );
+        assert_eq!(tight[0].0.len(), 2);
+        let expected_union: Vec<u64> = structure_a
+            .iter()
+            .zip(&structure_b)
+            .map(|(a, b)| a | b)
+            .collect();
+        assert_eq!(tight[0].1, expected_union);
+
+        // Loose graph budget: both plans in one launch (`pinned_limit = 2, runs_limit = 2`)
+        // -> must stay separate (2 groups) to avoid dead-node bloat.
+        let combined_launches = [vec![1u64, 2u64]];
+        let loose = partition_and_merge_layout_groups(
+            &layout_plans,
+            |s| (s.identity, true, s.structure.as_slice()),
+            combined_launches.len(),
+            |i| combined_launches[i].iter().copied(),
+            1,
+            2,
+            2,
+        );
+        assert_eq!(
+            loose.len(),
+            2,
+            "alternating active masks must remain separate when graph budget allows"
+        );
+    }
+
+    #[test]
+    fn mg7sxe_1_alternative_decode_launches_sharing_layout_in_distinct_regimes() {
+        // Two alternative decode launches A and B share ONE `layout` (`0xABCD`)
+        // in two different CUDA regimes (`regime = 101` vs `regime = 202`).
+        // Partitioning by immutable `(layout, regime_key, graphed)` ensures
+        // each `(layout, regime)` group has `pinned_runs = 1 <= runs = 1`,
+        // satisfying BOTH `LaunchGraphs::of` and `LaunchGraphs::of_serial` by
+        // construction without tripping `assert!(pinned_runs <= runs)`.
+        struct MockPlan {
+            identity: u64,
+            layout: u64,
+            regime: u64,
+            structure: Vec<u64>,
+            census: GraphCensus,
+        }
+        let plan_a = MockPlan {
+            identity: 1,
+            layout: 0xABCD,
+            regime: 101,
+            structure: vec![0b01],
+            census: GraphCensus {
+                graphs: 1,
+                launches: 2,
+                arguments: 64,
+                largest: 2,
+            },
+        };
+        let plan_b = MockPlan {
+            identity: 2,
+            layout: 0xABCD,
+            regime: 202,
+            structure: vec![0b01],
+            census: GraphCensus {
+                graphs: 1,
+                launches: 2,
+                arguments: 64,
+                largest: 2,
+            },
+        };
+        let plans = [&plan_a, &plan_b];
+        let launches: [Vec<&MockPlan>; 2] = [vec![&plan_a], vec![&plan_b]];
+        let decodes = 2usize;
+
+        let mut layout_index = std::collections::HashMap::<(u64, u64, bool), usize>::new();
+        let mut raw_layouts: Vec<Vec<&MockPlan>> = Vec::new();
+        for &p in &plans {
+            let idx = *layout_index
+                .entry((p.layout, p.regime, true))
+                .or_insert_with(|| {
+                    raw_layouts.push(Vec::new());
+                    raw_layouts.len() - 1
+                });
+            raw_layouts[idx].push(p);
+        }
+        assert_eq!(
+            raw_layouts.len(),
+            2,
+            "same layout with distinct CUDA regimes must partition into 2 immutable (layout, regime) groups"
+        );
+
+        let mut layout_pinned_limit = vec![0u64; raw_layouts.len()];
+        let mut layout_runs_limit = vec![0u64; raw_layouts.len()];
+        for (launch_idx, runs) in launches.iter().enumerate() {
+            let mut counts = vec![0u64; raw_layouts.len()];
+            for p in runs {
+                counts[layout_index[&(p.layout, p.regime, true)]] += 1;
+            }
+            for (li, count) in counts.into_iter().enumerate() {
+                layout_runs_limit[li] = layout_runs_limit[li].max(count);
+                if launch_idx < decodes {
+                    layout_pinned_limit[li] = layout_pinned_limit[li].max(count);
+                }
+            }
+        }
+
+        let mut plan_group = std::collections::HashMap::<u64, usize>::new();
+        let mut group_count = 0usize;
+        for (li, group_plans) in raw_layouts.into_iter().enumerate() {
+            let merged = partition_and_merge_layout_groups(
+                &group_plans,
+                |p| (p.identity, true, p.structure.as_slice()),
+                launches.len(),
+                |i| launches[i].iter().map(|p| p.identity),
+                decodes,
+                layout_pinned_limit[li],
+                layout_runs_limit[li],
+            );
+            for (gp, _) in merged {
+                for p in gp {
+                    plan_group.insert(p.identity, group_count);
+                }
+                group_count += 1;
+            }
+        }
+        assert_eq!(group_count, 2);
+
+        let mut graphed = vec![
+            LaunchedGraph {
+                graph: GraphCensus::default(),
+                pinned_runs: 0,
+                runs: 0,
+            };
+            group_count
+        ];
+        for (index, runs) in launches.iter().enumerate() {
+            let mut counts = vec![0u64; group_count];
+            for p in runs {
+                let g = plan_group[&p.identity];
+                counts[g] += 1;
+                graphed[g].graph = graphed[g].graph.most(p.census);
+            }
+            for (entry, count) in graphed.iter_mut().zip(counts) {
+                entry.runs = entry.runs.max(count);
+                if index < decodes {
+                    entry.pinned_runs = entry.pinned_runs.max(count);
+                }
+            }
+        }
+        for entry in &graphed {
+            assert_eq!(entry.runs, 1);
+            assert_eq!(entry.pinned_runs, 1);
+            assert!(entry.pinned_runs <= entry.runs);
+        }
+        let non_serial = LaunchGraphs::of(graphed.clone(), Vec::new())
+            .expect("LaunchGraphs::of must succeed for distinct (layout, regime) decode alternatives");
+        let serial = LaunchGraphs::of_serial(graphed)
+            .expect("LaunchGraphs::of_serial must succeed for distinct (layout, regime) decode alternatives");
+        assert_eq!(non_serial.pinned.launches, 4);
+        assert_eq!(serial.pinned.launches, 4);
     }
 }

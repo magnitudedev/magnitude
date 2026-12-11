@@ -33,8 +33,11 @@ use crate::api::device::DeviceInner;
 use crate::api::tensor::TensorInner;
 use crate::backends::OpenedKind;
 use crate::completion::{Committed, DeviceCompletion, RouteSubmission};
-use crate::driver::{typed_buffer, DeviceQueue};
-use seismic_compiler::errors::ExecutionError;
+use crate::backends::{cpu_buffer, cuda_buffer};
+#[cfg(target_os = "macos")]
+use crate::backends::metal_buffer;
+use crate::storage::DeviceQueue;
+use seismic_native_target::errors::ExecutionError;
 pub use seismic_io::{DeviceId, FenceCapability, FenceError, ProducerId, TimelineObserver, TimelinePoint};
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -184,12 +187,14 @@ pub struct TransferSyncId {
 #[derive(Clone)]
 enum TransferSyncHandle {
     /// Host-only timeline (CPU transfer or CPU compute submission).
-    Cpu(Option<Arc<seismic_io::HostTimeline>>),
-    /// CUDA transfer-stream completion event (and optional backing queue for host wait).
-    Cuda {
-        event: Option<Arc<seismic_cuda::PooledEvent>>,
-        queue: Option<Arc<Queue>>,
+    Cpu(Arc<seismic_io::HostTimeline>),
+    /// CUDA transfer-stream completion event + backing queue (`DeviceAndHost`).
+    CudaEvent {
+        event: Arc<seismic_cuda::PooledEvent>,
+        queue: Arc<Queue>,
     },
+    /// CUDA transfer batch queued without a `CUevent` (`HostOnly`, host-waitable via `queue`).
+    CudaHostOnly(Arc<Queue>),
     /// CUDA compute-stream completion event retained inside `RouteSubmission`.
     CudaSubmission(Arc<RouteSubmission>),
     /// Metal 64-bit monotonic `MTLSharedEvent` shared across compute/blit/host.
@@ -232,11 +237,12 @@ impl TransferSync {
     /// [`FenceCapability::DeviceAndHost`].
     pub fn timeline_point(&self) -> TimelinePoint {
         let capability = match &self.handle {
-            TransferSyncHandle::Cpu(_) | TransferSyncHandle::Cuda { event: None, .. } => {
+            TransferSyncHandle::Cpu(_) | TransferSyncHandle::CudaHostOnly(_) => {
                 FenceCapability::HostOnly
             }
-            TransferSyncHandle::Cuda { event: Some(_), .. }
-            | TransferSyncHandle::CudaSubmission(_) => FenceCapability::DeviceAndHost,
+            TransferSyncHandle::CudaEvent { .. } | TransferSyncHandle::CudaSubmission(_) => {
+                FenceCapability::DeviceAndHost
+            }
             #[cfg(target_os = "macos")]
             TransferSyncHandle::Metal(_) => FenceCapability::DeviceAndHost,
             #[cfg(not(target_os = "macos"))]
@@ -280,7 +286,7 @@ impl TransferSync {
         }
         match (&device.kind, &self.handle) {
             (OpenedKind::Cpu(_), TransferSyncHandle::Cpu(_)) => Ok(()),
-            (OpenedKind::Cuda(_), TransferSyncHandle::Cuda { event: Some(_), .. })
+            (OpenedKind::Cuda(_), TransferSyncHandle::CudaEvent { .. })
             | (OpenedKind::Cuda(_), TransferSyncHandle::CudaSubmission(_)) => Ok(()),
             #[cfg(target_os = "macos")]
             (OpenedKind::Metal(_), TransferSyncHandle::Metal(_)) => Ok(()),
@@ -305,7 +311,7 @@ impl TransferSync {
                 producer_queue_id,
                 value,
             },
-            handle: TransferSyncHandle::Cpu(Some(tl)),
+            handle: TransferSyncHandle::Cpu(tl),
         }
     }
 
@@ -392,7 +398,7 @@ impl TransferSync {
 
     pub(super) fn cuda_event(&self) -> Option<&seismic_cuda::Event> {
         match &self.handle {
-            TransferSyncHandle::Cuda { event, .. } => event.as_deref().map(std::ops::Deref::deref),
+            TransferSyncHandle::CudaEvent { event, .. } => Some(event.as_ref()),
             TransferSyncHandle::CudaSubmission(route) => match route.committed() {
                 Committed::Cuda(sub) => Some(sub.completion_event()),
                 _ => None,
@@ -447,6 +453,35 @@ impl TransferSync {
     }
 }
 
+/// Bounded-deadline poll for a non-blocking completion predicate so
+/// [`TimelineObserver::wait`] always honors `timeout` instead of blocking
+/// unboundedly.
+fn wait_completed_with_timeout(
+    completed: impl Fn() -> Result<bool, ExecutionError>,
+    timeout: Duration,
+) -> Result<bool, FenceError> {
+    if completed().map_err(|e| FenceError::Faulted(e.to_string()))? {
+        return Ok(true);
+    }
+    if timeout.is_zero() {
+        return Ok(false);
+    }
+    let deadline = std::time::Instant::now() + timeout;
+    let mut backoff = Duration::from_micros(50);
+    loop {
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            return completed().map_err(|e| FenceError::Faulted(e.to_string()));
+        }
+        let remaining = deadline.saturating_duration_since(now);
+        std::thread::sleep(backoff.min(remaining));
+        if completed().map_err(|e| FenceError::Faulted(e.to_string()))? {
+            return Ok(true);
+        }
+        backoff = (backoff * 2).min(Duration::from_millis(2));
+    }
+}
+
 impl TimelineObserver for TransferSync {
     fn is_reached(&self, point: TimelinePoint) -> Result<bool, FenceError> {
         let expected = self.timeline_point();
@@ -463,15 +498,11 @@ impl TimelineObserver for TransferSync {
             });
         }
         match &self.handle {
-            TransferSyncHandle::Cpu(Some(tl)) => tl.is_reached(point),
-            TransferSyncHandle::Cpu(None) => Ok(true),
-            TransferSyncHandle::Cuda { queue: Some(q), .. } => {
-                q.completed(point.value).map_err(|e| FenceError::Faulted(e.to_string()))
+            TransferSyncHandle::Cpu(tl) => tl.is_reached(point),
+            TransferSyncHandle::CudaEvent { queue, .. }
+            | TransferSyncHandle::CudaHostOnly(queue) => {
+                queue.completed(point.value).map_err(|e| FenceError::Faulted(e.to_string()))
             }
-            TransferSyncHandle::Cuda { event: Some(ev), queue: None } => {
-                ev.query().map_err(|e| FenceError::Faulted(e.to_string()))
-            }
-            TransferSyncHandle::Cuda { event: None, queue: None } => Ok(false),
             TransferSyncHandle::CudaSubmission(route) => {
                 route.completed().map_err(|e| FenceError::Faulted(e.to_string()))
             }
@@ -503,22 +534,13 @@ impl TimelineObserver for TransferSync {
             });
         }
         match &self.handle {
-            TransferSyncHandle::Cpu(Some(tl)) => tl.wait(point, timeout),
-            TransferSyncHandle::Cpu(None) => Ok(true),
-            TransferSyncHandle::Cuda { queue: Some(q), .. } => {
-                q.wait(point.value, timeout).map_err(|e| FenceError::Faulted(e.to_string()))
+            TransferSyncHandle::Cpu(tl) => tl.wait(point, timeout),
+            TransferSyncHandle::CudaEvent { queue, .. }
+            | TransferSyncHandle::CudaHostOnly(queue) => {
+                queue.wait(point.value, timeout).map_err(|e| FenceError::Faulted(e.to_string()))
             }
-            TransferSyncHandle::Cuda { event: Some(ev), queue: None } => {
-                ev.synchronize().map_err(|e| FenceError::Faulted(e.to_string()))?;
-                Ok(true)
-            }
-            TransferSyncHandle::Cuda { event: None, queue: None } => Ok(false),
             TransferSyncHandle::CudaSubmission(route) => {
-                if route.completed().map_err(|e| FenceError::Faulted(e.to_string()))? {
-                    return Ok(true);
-                }
-                route.ended().map_err(|e| FenceError::Faulted(e.to_string()))?;
-                Ok(true)
+                wait_completed_with_timeout(|| route.completed(), timeout)
             }
             #[cfg(target_os = "macos")]
             TransferSyncHandle::Metal(event) => Ok(event.wait(point.value, timeout)),
@@ -528,29 +550,19 @@ impl TimelineObserver for TransferSync {
             }
             #[cfg(not(target_os = "macos"))]
             TransferSyncHandle::VulkanSubmission { route, .. } => {
-                if route.completed().map_err(|e| FenceError::Faulted(e.to_string()))? {
-                    return Ok(true);
-                }
-                route.ended().map_err(|e| FenceError::Faulted(e.to_string()))?;
-                Ok(true)
+                wait_completed_with_timeout(|| route.completed(), timeout)
             }
         }
     }
 }
 
-/// Monotonic process-wide ID generator for independent [`TransferInner`] queues
-/// so each CUDA/Vulkan/CPU transfer stream tracks its own allocation fence slot
-/// (`DeviceQueue::Transfer(queue_id)`) and reverse-order completion on stream B
-/// can never overwrite or erase stream A's fence.
-static NEXT_TRANSFER_QUEUE_ID: AtomicU64 = AtomicU64::new(1);
-
 /// One device's transfer queue.
 pub struct TransferInner {
     device: Arc<DeviceInner>,
-    producer_queue_id: u64,
+    /// Single monotonic producer identity used for both `TransferSyncId` and
+    /// `DeviceQueue::Transfer(producer_id.0)` hazard tracking.
+    producer_id: ProducerId,
     queue: Arc<Queue>,
-    /// Unique producer queue ID for `DeviceQueue::Transfer(queue_id)`.
-    queue_id: u64,
     /// The value the next batch takes: batches are numbered here alone,
     /// every backend's queue signalling the value it is given.
     next: AtomicU64,
@@ -590,9 +602,8 @@ impl TransferInner {
         };
         Ok(Self {
             device: device.clone(),
-            producer_queue_id: next_queue_id(),
+            producer_id: ProducerId(next_queue_id()),
             queue: Arc::new(Queue { kind }),
-            queue_id: NEXT_TRANSFER_QUEUE_ID.fetch_add(1, Ordering::Relaxed),
             next: AtomicU64::new(1),
             issuing: Mutex::new(()),
         })
@@ -657,7 +668,7 @@ impl TransferInner {
         &self,
         kernel_device_id: u64,
         wait_fences: &[&TransferSync],
-        access: &[(Arc<crate::driver::Allocation>, bool)],
+        access: &[(Arc<crate::storage::Allocation>, bool)],
         f: impl FnOnce(
             &seismic_cuda::transfer::TransferQueue,
             u32,
@@ -715,19 +726,23 @@ impl TransferInner {
             value,
         });
         for (allocation, write) in access {
-            allocation.record_device_use(DeviceQueue::Transfer(self.queue_id), fence.clone(), *write);
+            allocation.record_device_use(DeviceQueue::Transfer(self.producer_id.0), fence.clone(), *write);
         }
         drop(permits);
+        let handle = match cuda_event {
+            Some(event) => TransferSyncHandle::CudaEvent {
+                event,
+                queue: Arc::clone(&self.queue),
+            },
+            None => TransferSyncHandle::CudaHostOnly(Arc::clone(&self.queue)),
+        };
         let sync = TransferSync {
             id: TransferSyncId {
                 device_id: self.device.device_id(),
-                producer_queue_id: self.producer_queue_id,
+                producer_queue_id: self.producer_id.0,
                 value,
             },
-            handle: TransferSyncHandle::Cuda {
-                event: cuda_event,
-                queue: Some(Arc::clone(&self.queue)),
-            },
+            handle,
         };
         Ok((value, sync))
     }
@@ -888,9 +903,7 @@ impl TransferInner {
                     Signal(*mut u8, i32),
                 }
                 let read_at = |tensor: &TensorInner, offset: u64| {
-                    let base = typed_buffer::<seismic_cpu::Cpu, seismic_cpu::Executor>(tensor.allocation())
-                        .data_pointer()
-                        .cast_const();
+                    let base = cpu_buffer(tensor.allocation()).data_pointer();
                     // SAFETY: within the tensor's view, checked above.
                     unsafe { base.add((tensor.byte_offset() + offset) as usize) }
                 };
@@ -935,13 +948,12 @@ impl TransferInner {
                 done.store(value, Ordering::Release);
                 let tl = seismic_io::HostTimeline::new(
                     DeviceId(self.device.device_id()),
-                    ProducerId(self.producer_queue_id),
+                    self.producer_id,
                 );
                 tl.advance(value);
-                TransferSyncHandle::Cpu(Some(tl))
+                TransferSyncHandle::Cpu(tl)
             }
             TransferKind::Cuda(queue) => {
-                type Cuda = seismic_cuda::Cuda;
                 type Executor = seismic_cuda::Executor;
                 let wait_events: Vec<&seismic_cuda::Event> = wait_fences
                     .iter()
@@ -957,14 +969,14 @@ impl TransferInner {
                     .iter()
                     .map(|item| match item {
                         TransferItem::Run(run) => seismic_cuda::transfer::TransferItem::Run(seismic_cuda::transfer::TransferRun {
-                            source: typed_buffer::<Cuda, Executor>(run.source.allocation()),
+                            source: cuda_buffer(run.source.allocation()),
                             source_offset: run.source.byte_offset() + run.source_offset,
-                            destination: typed_buffer::<Cuda, Executor>(run.destination.allocation()),
+                            destination: cuda_buffer(run.destination.allocation()),
                             destination_offset: run.destination.byte_offset() + run.destination_offset,
                             bytes: run.bytes,
                         }),
                         TransferItem::Signal { word, offset, value } => seismic_cuda::transfer::TransferItem::Signal {
-                            word: typed_buffer::<Cuda, Executor>(word.allocation()),
+                            word: cuda_buffer(word.allocation()),
                             offset: word.byte_offset() + offset,
                             value: *value as u32,
                         },
@@ -979,9 +991,12 @@ impl TransferInner {
                         return Err(error);
                     }
                 };
-                TransferSyncHandle::Cuda {
-                    event: cuda_event,
-                    queue: Some(Arc::clone(&self.queue)),
+                match cuda_event {
+                    Some(event) => TransferSyncHandle::CudaEvent {
+                        event,
+                        queue: Arc::clone(&self.queue),
+                    },
+                    None => TransferSyncHandle::CudaHostOnly(Arc::clone(&self.queue)),
                 }
             }
             #[cfg(not(target_os = "macos"))]
@@ -1024,13 +1039,13 @@ impl TransferInner {
         self.next.store(value + 1, Ordering::Release);
         let fence: Arc<dyn DeviceCompletion> = Arc::new(BatchFence { queue: self.queue.clone(), value });
         for (allocation, write) in &access {
-            allocation.record_device_use(DeviceQueue::Transfer(self.queue_id), fence.clone(), *write);
+            allocation.record_device_use(DeviceQueue::Transfer(self.producer_id.0), fence.clone(), *write);
         }
         drop(permits);
         let sync = TransferSync {
             id: TransferSyncId {
                 device_id: self.device.device_id(),
-                producer_queue_id: self.producer_queue_id,
+                producer_queue_id: self.producer_id.0,
                 value,
             },
             handle,
@@ -1051,7 +1066,7 @@ impl TransferInner {
         &self,
         result: Result<Option<Arc<seismic_cuda::PooledEvent>>, seismic_cuda::transfer::CopyError>,
         value: u64,
-        access: &[(Arc<crate::driver::Allocation>, bool)],
+        access: &[(Arc<crate::storage::Allocation>, bool)],
     ) -> Result<Option<Arc<seismic_cuda::PooledEvent>>, TransferError> {
         match result {
             Ok(event) => Ok(event),
@@ -1062,7 +1077,7 @@ impl TransferInner {
                 self.next.store(value + 1, Ordering::Release);
                 let fence: Arc<dyn DeviceCompletion> = Arc::new(BatchFence { queue: self.queue.clone(), value });
                 for (allocation, write) in access {
-                    allocation.record_device_use(DeviceQueue::Transfer(self.queue_id), fence.clone(), *write);
+                    allocation.record_device_use(DeviceQueue::Transfer(self.producer_id.0), fence.clone(), *write);
                 }
                 Err(TransferError::Execution(error))
             }
@@ -1503,10 +1518,11 @@ mod tests {
                 producer_queue_id: 99,
                 value: 1,
             },
-            handle: TransferSyncHandle::Cuda {
-                event: None,
-                queue: None,
-            },
+            handle: TransferSyncHandle::CudaHostOnly(Arc::new(Queue {
+                kind: TransferKind::Cpu {
+                    done: AtomicU64::new(0),
+                },
+            })),
         };
         let err = seq_a
             .follow_transfer(unsupported)
@@ -1923,5 +1939,85 @@ mod tests {
         bg.join().unwrap();
         assert_eq!(completed.current().unwrap(), TOTAL_FLIGHTS);
         assert_eq!(gate_sides.gate.load(), TOTAL_FLIGHTS as u32);
+    }
+
+    #[test]
+    fn wait_completed_with_timeout_honors_zero_and_finite_deadline() {
+        use std::sync::atomic::AtomicUsize;
+
+        // Zero timeout on an incomplete fence returns Ok(false) immediately.
+        let res = super::wait_completed_with_timeout(|| Ok(false), Duration::ZERO).unwrap();
+        assert!(!res);
+
+        // Finite timeout on a never-completing fence returns Ok(false) boundedly.
+        let t0 = std::time::Instant::now();
+        let res = super::wait_completed_with_timeout(|| Ok(false), Duration::from_millis(15)).unwrap();
+        let elapsed = t0.elapsed();
+        assert!(!res);
+        assert!(elapsed >= Duration::from_millis(10));
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "bounded wait must not block unboundedly (elapsed {elapsed:?})"
+        );
+
+        // Predicate that completes after a few polls returns Ok(true).
+        let polls = AtomicUsize::new(0);
+        let res = super::wait_completed_with_timeout(
+            || Ok(polls.fetch_add(1, Ordering::Relaxed) >= 2),
+            Duration::from_millis(200),
+        )
+        .unwrap();
+        assert!(res);
+        assert!(polls.load(Ordering::Relaxed) >= 3);
+
+        // Fault propagates immediately as FenceError::Faulted.
+        let err = super::wait_completed_with_timeout(
+            || Err(ExecutionError::DeviceLost("simulated fault".into())),
+            Duration::from_secs(5),
+        )
+        .expect_err("fault must propagate");
+        assert!(matches!(err, FenceError::Faulted(msg) if msg.contains("simulated fault")));
+    }
+
+    #[test]
+    fn transfer_inner_unifies_producer_id_and_cuda_host_only_capability() {
+        use crate::devices::Devices;
+        use crate::memory::Charges;
+
+        let catalog = Devices::discover(&[]).unwrap();
+        let cpu_id = catalog.resolve(seismic_topology::ExecutorSelector::HostCpu).unwrap();
+        let device = catalog.open(cpu_id).unwrap();
+        let charges = Charges::tally(&device);
+        let i32s = seismic_lang::registry::dense(seismic_lang::types::DType::I32);
+        let src = TensorInner::zeros(&charges, i32s, &[4]).unwrap();
+        let dst = TensorInner::zeros(&charges, i32s, &[4]).unwrap();
+        let transfer = TransferInner::new(&device).unwrap();
+        let (_val, sync) = transfer
+            .copy_synced(&[TransferItem::Run(TransferRun {
+                source: &src,
+                source_offset: 0,
+                destination: &dst,
+                destination_offset: 0,
+                bytes: 16,
+            })])
+            .unwrap();
+        assert_eq!(sync.id().producer_queue_id, transfer.producer_id.0);
+        assert_eq!(sync.timeline_point().producer, transfer.producer_id);
+
+        // CudaHostOnly is typed HostOnly by construction.
+        let host_only = TransferSync {
+            id: TransferSyncId {
+                device_id: device.device_id(),
+                producer_queue_id: 7,
+                value: 1,
+            },
+            handle: TransferSyncHandle::CudaHostOnly(Arc::new(Queue {
+                kind: TransferKind::Cpu {
+                    done: AtomicU64::new(0),
+                },
+            })),
+        };
+        assert_eq!(host_only.timeline_point().capability, FenceCapability::HostOnly);
+        assert!(!host_only.is_reached().unwrap());
     }
 }

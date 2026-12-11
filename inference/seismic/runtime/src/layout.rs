@@ -4,8 +4,8 @@
 
 use crate::api::kernel::ViewOperation;
 use crate::api::TensorError;
-use seismic_compiler::errors::ExecutionError;
-use seismic_compiler::prepared::ArgumentValue;
+use seismic_native_target::errors::ExecutionError;
+use seismic_native_target::invocation::ArgumentValue;
 use seismic_lang::ids::RepresentationId;
 use seismic_lang::reference_math::conversion::canonical_nan;
 use seismic_lang::registry::{self, representation_info, RepresentationKind};
@@ -157,13 +157,13 @@ pub(crate) fn transfer_ranges(
     if host_len == 0 {
         return Ok(());
     }
-    seismic_ir::storage::addressed_span_u64(representation, extents, strides)
+    seismic_lang::registry::addressed_span_u64(representation, extents, strides)
         .ok_or_else(invalid)?;
     if strides == canonical.strides {
         return transfer(0, 0..host_len);
     }
     let (units, width) =
-        seismic_ir::storage::concrete_storage_units(representation, extents).ok_or_else(invalid)?;
+        seismic_lang::registry::concrete_storage_units(representation, extents).ok_or_else(invalid)?;
     let host_width = usize::try_from(width).map_err(|_| invalid())?;
     for linear in 0..canonical.byte_len / width {
         let mut remaining = linear;
@@ -194,7 +194,7 @@ pub(crate) fn validates_view(
     byte_offset: u64,
     byte_len: u64,
 ) -> bool {
-    seismic_ir::storage::valid_concrete_view(
+    seismic_lang::registry::valid_concrete_view(
         representation,
         extents,
         strides,
@@ -344,7 +344,7 @@ fn leading_slice(
                     end,
                 });
             }
-            let (_, width) = seismic_ir::storage::concrete_storage_units(representation, extents)
+            let (_, width) = seismic_lang::registry::concrete_storage_units(representation, extents)
                 .ok_or_else(|| TensorError::Execution(unaddressable(info.name, extents)))?;
             (packet.logical_group, width)
         }
@@ -381,7 +381,7 @@ fn leading_slice(
     let mut extents = extents.to_vec();
     extents[0] = end - start;
     let overflow = || TensorError::Execution(unaddressable(info.name, &extents));
-    let (byte_len, _) = seismic_ir::storage::addressed_span_u64(representation, &extents, strides)
+    let (byte_len, _) = seismic_lang::registry::addressed_span_u64(representation, &extents, strides)
         .ok_or_else(overflow)?;
     // Empty views have no addressed element. Retain the backing's valid anchor
     // instead of inventing an out-of-allocation one-past strided coordinate.

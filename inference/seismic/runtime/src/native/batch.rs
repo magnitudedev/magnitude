@@ -55,7 +55,20 @@ impl NativeTensorBatch {
                 .map(|(kernel, _)| kernel.clone())
                 .collect::<Vec<_>>(),
         );
-        let submission = submit(&BatchCalls(&self.calls), &access, retained, 1, false, super::NativeQueue::Compute)?;
+        let f16_proofs: Vec<&crate::storage::DecodedWeightF16Proof> = self
+            .calls
+            .iter()
+            .flat_map(|(_, call)| call.decoded_f16_proofs.iter())
+            .collect();
+        let submission = submit_with_f16_proofs(
+            &BatchCalls(&self.calls),
+            &access,
+            retained,
+            1,
+            false,
+            super::NativeQueue::Compute,
+            &f16_proofs,
+        )?;
         // The fences are recorded: the calls' views, and their leases, end
         // here; a slab freed or a region shrunk from now on is released
         // physically once the batch completes (allocation fences).

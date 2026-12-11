@@ -58,9 +58,11 @@ use super::timeline::{TimelineAction, TimelineKind, TimelineNode, TimelineOperat
 use super::{graph_segments, DispatchList, EncodeFailure, Encoding, NativeRoute, ReplayKeys};
 use crate::api::CallError;
 use crate::completion::{Committed, DeviceCompletion};
-use crate::driver::{Allocation, typed_buffer};
-use seismic_compiler::errors::ExecutionError;
-use seismic_compiler::graph_cost::GraphCensus;
+use sha2::{Digest, Sha256};
+use crate::backends::cuda_buffer;
+use crate::storage::Allocation;
+use seismic_native_target::errors::ExecutionError;
+use seismic_native_target::graph_cost::GraphCensus;
 use seismic_cuda::direct::{DirectBatch, DirectGraph, DirectGraphBuilder, DirectLaunch, DirectSubmission, HostWord};
 use seismic_cuda::NativeStream;
 use seismic_lang::registry::BackendName;
@@ -68,7 +70,6 @@ use std::any::Any;
 use std::ops::Range;
 use std::sync::Arc;
 
-type Cuda = seismic_cuda::Cuda;
 type Executor = seismic_cuda::Executor;
 
 /// A device's CUDA graphs of sealed-plan submissions.
@@ -296,8 +297,8 @@ pub(super) fn encode_fill_copies(
         if run.bytes == 0 {
             continue;
         }
-        let src_buf = typed_buffer::<Cuda, Executor>(run.source.allocation());
-        let dst_buf = typed_buffer::<Cuda, Executor>(run.destination.allocation());
+        let src_buf = cuda_buffer(run.source.allocation());
+        let dst_buf = cuda_buffer(run.destination.allocation());
         let src_off = run.source.byte_offset() + run.source_offset;
         let dst_off = run.destination.byte_offset() + run.destination_offset;
         let dst_ptr = dst_buf.pointer() + dst_off;
@@ -358,7 +359,7 @@ pub(super) fn encode_upload_mirror(
         .expect("upload mirror source is pinned host memory")
         .as_ptr()
         .cast_const();
-    let dst_ptr = typed_buffer::<Cuda, Executor>(device_alloc).pointer();
+    let dst_ptr = cuda_buffer(device_alloc).pointer();
     let mut batch = DirectBatch::unobserved(device, NativeStream::Compute)
         .map_err(|error| EncodeFailure::uncommitted(CallError::Execution(error)))?;
     follow_fences(&mut batch, after)
@@ -413,8 +414,8 @@ fn issue(
             if copy.bytes == 0 {
                 continue;
             }
-            let src_ptr = typed_buffer::<Cuda, Executor>(&copy.source).pointer() + copy.source_offset;
-            let dst_ptr = typed_buffer::<Cuda, Executor>(&copy.destination).pointer() + copy.destination_offset;
+            let src_ptr = cuda_buffer(&copy.source).pointer() + copy.source_offset;
+            let dst_ptr = cuda_buffer(&copy.destination).pointer() + copy.destination_offset;
             batch
                 .copy(dst_ptr, src_ptr, copy.bytes)
                 .map_err(CallError::Execution)?;
@@ -570,10 +571,10 @@ fn issue_whole_sequence(
     let whole_census = incoming.expect("checked within private_budget above");
     let graph_cost = runs
         .first()
-        .map_or(seismic_compiler::graph_cost::GraphCost::None, |run| {
+        .map_or(seismic_native_target::graph_cost::GraphCost::None, |run| {
             super::graph::layout_graph_cost_and_census(&run.graph).0
         });
-    let whole_shaped = shaped_whole_sequence(list, &runs, encoded);
+    let whole_shaped = shaped_whole_sequence_for_device(Some(device), list, &runs, encoded);
     let (taken, _taken_guard) = replays.record_or_direct(
         std::slice::from_ref(&whole_shaped),
         private_budget,
@@ -824,6 +825,7 @@ fn record_whole_dag_sequence(
     let mut accesses = Vec::new();
     let mut after = Vec::new();
     let mut kernel_tokens: Vec<seismic_cuda::DagToken> = Vec::new();
+    let mut kernel_pdl_eligible: Vec<bool> = Vec::new();
     let mut spec_sinks: Vec<Vec<seismic_cuda::DagToken>> = Vec::with_capacity(dag_ops.len());
     let mut incoming: Vec<seismic_cuda::DagToken> = Vec::new();
 
@@ -889,7 +891,7 @@ fn record_whole_dag_sequence(
                                 .expect("upload mirror source is pinned host memory")
                                 .as_ptr()
                                 .cast_const();
-                            let dst_device = typed_buffer::<Cuda, Executor>(device_alloc).pointer();
+                            let dst_device = cuda_buffer(device_alloc).pointer();
                             let upload_tok = builder.upload_deps(
                                 dst_device,
                                 src_host,
@@ -916,9 +918,14 @@ fn record_whole_dag_sequence(
                         accesses.clear();
                         super::hazard::dispatch_accesses(&dispatch, &reaches, &mut accesses);
                         for ordinal in (0..u64::BITS as usize).filter(|&ordinal| holds(mask, ordinal)) {
-                            let alone = dispatch.launches[ordinal].is_some_and(|l| l.barrier.is_some());
+                            let alone = dispatch
+                                .launches
+                                .get(ordinal)
+                                .copied()
+                                .flatten()
+                                .is_some_and(|l| l.barrier.is_some());
                             let node_idx = kernel_tokens.len();
-                            dag.place_next_scoped(
+                            let pure_raw_pdl = dag.place_next_scoped(
                                 node_idx,
                                 &accesses,
                                 alone,
@@ -936,20 +943,39 @@ fn record_whole_dag_sequence(
                             }
                             let external_deps: &[seismic_cuda::DagToken] =
                                 if has_intra_run_dep { &[] } else { &cur_incoming };
-                            let allow_programmatic = has_intra_run_dep && after.len() == 1;
+                            // Admit PDL only on a single pure RAW predecessor
+                            // edge with zero WAR/WAW hazard AND where the
+                            // loaded producer launch was discharged as
+                            // single-wave safe via `cuOccupancyMaxActiveBlocksPerMultiprocessor`
+                            // (`CU_FUNC_ATTRIBUTE_NUM_REGS` + `SHARED_SIZE_BYTES`) (S3.4).
+                            let external_ok = external_deps.is_empty()
+                                || (external_deps.len() == 1
+                                    && after.len() == 1
+                                    && kernel_tokens[after[0]] == external_deps[0]);
                             let added = with_launch(list, index, ordinal, |launch| {
                                 let runs_now = encoded[index][ordinal] && !launch.is_empty();
-                                builder.launch_deps(
-                                    launch,
-                                    &after,
-                                    external_deps,
-                                    allow_programmatic,
-                                    runs_now,
-                                )
+                                let allow_programmatic = external_ok
+                                    && admit_loaded_pdl_edge(
+                                        pure_raw_pdl,
+                                        &after,
+                                        &kernel_pdl_eligible,
+                                        launch.module.programmatic(),
+                                    );
+                                let is_pdl = loaded_launch_single_wave_pdl_safe(device, launch)?;
+                                builder
+                                    .launch_deps(
+                                        launch,
+                                        &after,
+                                        external_deps,
+                                        allow_programmatic,
+                                        runs_now,
+                                    )
+                                    .map(|(_, tok)| (tok, is_pdl))
                             })
                             .expect("whole-sequence DAG holds only launches present in list");
-                            let (_, tok) = added?;
+                            let (tok, is_pdl) = added?;
                             kernel_tokens.push(tok);
+                            kernel_pdl_eligible.push(is_pdl);
                             has_intra_outgoing.push(false);
                         }
                     }
@@ -967,6 +993,290 @@ fn record_whole_dag_sequence(
     builder.instantiate()
 }
 
+/// Cached multiprocessor count per CUDA device ordinal (queried once).
+fn device_multiprocessor_count(device: &seismic_cuda::Device) -> Option<u64> {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<HashMap<u32, u64>>> = OnceLock::new();
+    let map = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let ordinal = device.ordinal();
+    if let Ok(guard) = map.lock() {
+        if let Some(&sms) = guard.get(&ordinal) {
+            return Some(sms);
+        }
+    }
+    let sms = seismic_cuda::describe(ordinal)
+        .ok()
+        .map(|d| d.properties.units.get())?;
+    if let Ok(mut guard) = map.lock() {
+        guard.insert(ordinal, sms);
+    }
+    Some(sms)
+}
+
+/// Pure loaded-executable single-wave PDL occupancy check (S3.4, Astra `mn79u8`).
+///
+/// Returns `true` iff the loaded producer kernel's concrete launch grid fits
+/// strictly within one resident wave on the device
+/// (`0 < grid_ctas <= active_blocks_per_sm * multiprocessor_count`), where
+/// `active_blocks_per_sm` comes from `cuOccupancyMaxActiveBlocksPerMultiprocessor`
+/// on the loaded `CUfunction` (reflecting actual `CU_FUNC_ATTRIBUTE_NUM_REGS`,
+/// `CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES`, and dynamic `shared_bytes`).
+fn is_loaded_launch_single_wave_pdl_safe(
+    module_programmatic: bool,
+    grid: [u64; 3],
+    block: [u64; 3],
+    active_blocks_per_sm: u64,
+    multiprocessor_count: u64,
+) -> bool {
+    if !module_programmatic || active_blocks_per_sm == 0 || multiprocessor_count == 0 {
+        return false;
+    }
+    let Some(block_threads) = block[0]
+        .checked_mul(block[1])
+        .and_then(|v| v.checked_mul(block[2]))
+    else {
+        return false;
+    };
+    let Some(grid_ctas) = grid[0]
+        .checked_mul(grid[1])
+        .and_then(|v| v.checked_mul(grid[2]))
+    else {
+        return false;
+    };
+    if block_threads == 0 || grid_ctas == 0 {
+        return false;
+    }
+    grid_ctas <= active_blocks_per_sm.saturating_mul(multiprocessor_count)
+}
+
+/// Pure producer/consumer PDL edge admission (S3.4): selects `Edge::Programmatic`
+/// iff the DAG edge has a single pure-RAW predecessor, the loaded producer launch
+/// was discharged as single-wave PDL safe, and the consumer module defines
+/// `seismic_programmatic_dependency`. Otherwise selects an ordinary barrier edge
+/// (`Edge::Complete`).
+fn admit_loaded_pdl_edge(
+    pure_raw_pdl: bool,
+    after: &[usize],
+    producer_pdl_safe: &[bool],
+    consumer_programmatic: bool,
+) -> bool {
+    pure_raw_pdl
+        && consumer_programmatic
+        && after.len() == 1
+        && producer_pdl_safe.get(after[0]).copied().unwrap_or(false)
+}
+
+/// Discharge single-wave PDL safety for one concrete loaded CUDA launch via
+/// `DirectModule::active_blocks` (`cuOccupancyMaxActiveBlocksPerMultiprocessor`,
+/// accounting for loaded `CU_FUNC_ATTRIBUTE_NUM_REGS` + `SHARED_SIZE_BYTES` +
+/// dynamic `launch.shared_bytes`).
+fn loaded_launch_single_wave_pdl_safe(
+    device: &seismic_cuda::Device,
+    launch: &DirectLaunch<'_>,
+) -> Result<bool, ExecutionError> {
+    if !launch.module.programmatic() || launch.is_empty() {
+        return Ok(false);
+    }
+    let Some(block_threads) = launch.block[0]
+        .checked_mul(launch.block[1])
+        .and_then(|v| v.checked_mul(launch.block[2]))
+    else {
+        return Ok(false);
+    };
+    if block_threads == 0 {
+        return Ok(false);
+    }
+    let active_blocks_per_sm = launch.module.active_blocks(
+        device,
+        launch.function,
+        block_threads,
+        launch.shared_bytes,
+    )?;
+    let Some(num_sms) = device_multiprocessor_count(device) else {
+        return Ok(false);
+    };
+    Ok(is_loaded_launch_single_wave_pdl_safe(
+        true,
+        launch.grid,
+        launch.block,
+        active_blocks_per_sm,
+        num_sms,
+    ))
+}
+
+/// Deterministic 256-bit digest of the recorded CUDA dependency graph
+/// (predecessor lists + PDL eligibility + DAG barrier resets), shared by both
+/// whole-sequence (`walk_whole_sequence_dag`) and per-segment layout
+/// (`walk_segment_dag`) keying so graph reuse is exact with respect to the
+/// recorded dependency edges.
+#[derive(Default)]
+struct DepTopologyHasher {
+    digest: Sha256,
+}
+
+impl DepTopologyHasher {
+    fn reset(&mut self, tag: u8) {
+        self.digest.update([tag]);
+    }
+
+    fn launch(&mut self, after: &[usize], pure_raw_pdl: bool) {
+        self.digest.update([0x10u8, u8::from(pure_raw_pdl)]);
+        self.digest.update((after.len() as u64).to_le_bytes());
+        for &pred in after {
+            self.digest.update((pred as u64).to_le_bytes());
+        }
+    }
+
+    fn finish(self) -> [u64; 4] {
+        let hash: [u8; 32] = self.digest.finalize().into();
+        [
+            u64::from_le_bytes(hash[0..8].try_into().expect("8 bytes")),
+            u64::from_le_bytes(hash[8..16].try_into().expect("8 bytes")),
+            u64::from_le_bytes(hash[16..24].try_into().expect("8 bytes")),
+            u64::from_le_bytes(hash[24..32].try_into().expect("8 bytes")),
+        ]
+    }
+}
+
+/// One recorded node/barrier step of a whole-sequence CUDA graph, emitted by
+/// [`walk_whole_sequence_dag`] in exact recording order so
+/// [`shaped_whole_sequence`] (keying) and [`record_whole_sequence`] (recording)
+/// share a single owner for `DagOrder` predecessor lists and PDL eligibility.
+enum WholeSequenceStep<'a> {
+    ExternalOp(&'a seismic_cuda::direct::DirectExternalOp),
+    Upload {
+        host: &'a Allocation,
+        device_alloc: &'a Allocation,
+        bytes: u64,
+    },
+    Launch {
+        index: usize,
+        ordinal: usize,
+        after: &'a [usize],
+        pure_raw_pdl: bool,
+    },
+}
+
+fn walk_whole_sequence_dag<E>(
+    list: &impl DispatchList,
+    runs: &[super::PlanRun],
+    mut visit: impl FnMut(WholeSequenceStep<'_>) -> Result<(), E>,
+) -> Result<(), E> {
+    let mut dag = super::hazard::DagOrder::default();
+    let mut buffers = Vec::new();
+    let mut reaches = Vec::new();
+    let mut accesses = Vec::new();
+    let mut after = Vec::new();
+    let mut nodes = 0usize;
+
+    for run in runs {
+        for index in run.calls.clone() {
+            for op in list.cuda_external_ops(index) {
+                visit(WholeSequenceStep::ExternalOp(op))?;
+                dag.reset(nodes);
+            }
+            if index == run.calls.start && run.mirrors_upload {
+                if let Some((host, device_alloc, bytes)) = list.upload_mirror(index) {
+                    visit(WholeSequenceStep::Upload {
+                        host,
+                        device_alloc,
+                        bytes,
+                    })?;
+                    dag.reset(nodes);
+                }
+            }
+            let local_idx = index - run.calls.start;
+            let mask = run.graph.form[local_idx];
+            if mask == 0 {
+                continue;
+            }
+            buffers.clear();
+            let dispatch = list.dispatch(index, &mut buffers);
+            reaches.clear();
+            list.reaches(index, &mut reaches);
+            accesses.clear();
+            super::hazard::dispatch_accesses(&dispatch, &reaches, &mut accesses);
+            for ordinal in (0..u64::BITS as usize).filter(|&ordinal| holds(mask, ordinal)) {
+                let alone = dispatch
+                    .launches
+                    .get(ordinal)
+                    .copied()
+                    .flatten()
+                    .is_some_and(|l| l.barrier.is_some());
+                let pure_raw_pdl = dag.place_next(nodes, &accesses, alone, &mut after);
+                visit(WholeSequenceStep::Launch {
+                    index,
+                    ordinal,
+                    after: &after,
+                    pure_raw_pdl,
+                })?;
+                nodes += 1;
+            }
+        }
+    }
+    for op in list.cuda_external_ops(list.count()) {
+        visit(WholeSequenceStep::ExternalOp(op))?;
+        dag.reset(nodes);
+    }
+    Ok(())
+}
+
+/// Hash the exact dependency topology (predecessor lists + discharged PDL
+/// eligibility + barrier resets) that [`record_whole_sequence`] will record
+/// for `(list, runs)`.
+fn whole_sequence_dep_topology_hash(
+    list: &impl DispatchList,
+    runs: &[super::PlanRun],
+) -> [u64; 4] {
+    whole_sequence_dep_topology_hash_for_device(None, list, runs)
+}
+
+fn whole_sequence_dep_topology_hash_for_device(
+    device: Option<&seismic_cuda::Device>,
+    list: &impl DispatchList,
+    runs: &[super::PlanRun],
+) -> [u64; 4] {
+    let mut hasher = DepTopologyHasher::default();
+    let mut producer_pdl_safe: Vec<bool> = Vec::new();
+    walk_whole_sequence_dag::<std::convert::Infallible>(list, runs, |step| {
+        match step {
+            WholeSequenceStep::ExternalOp(_) => hasher.reset(1),
+            WholeSequenceStep::Upload { .. } => hasher.reset(2),
+            WholeSequenceStep::Launch {
+                index,
+                ordinal,
+                after,
+                pure_raw_pdl,
+            } => {
+                let effective_pdl = if let Some(dev) = device {
+                    let (allow, is_safe) = with_launch(list, index, ordinal, |launch| {
+                        let allow = admit_loaded_pdl_edge(
+                            pure_raw_pdl,
+                            after,
+                            &producer_pdl_safe,
+                            launch.module.programmatic(),
+                        );
+                        let is_safe = loaded_launch_single_wave_pdl_safe(dev, launch)
+                            .unwrap_or(false);
+                        (allow, is_safe)
+                    })
+                    .unwrap_or((false, false));
+                    producer_pdl_safe.push(is_safe);
+                    allow
+                } else {
+                    producer_pdl_safe.push(pure_raw_pdl);
+                    pure_raw_pdl
+                };
+                hasher.launch(after, effective_pdl);
+            }
+        }
+        Ok(())
+    })
+    .unwrap_or_else(|never| match never {});
+    hasher.finish()
+}
+
 /// Build the `Shaped` key and exact binding words for a whole-sequence graph
 /// with embedded `DirectExternalOp`s.
 fn shaped_whole_sequence(
@@ -974,7 +1284,16 @@ fn shaped_whole_sequence(
     runs: &[super::PlanRun],
     encoded: &[Vec<bool>],
 ) -> Shaped {
-    let mut key = Vec::with_capacity(runs.len() * 8 + 32);
+    shaped_whole_sequence_for_device(None, list, runs, encoded)
+}
+
+fn shaped_whole_sequence_for_device(
+    device: Option<&seismic_cuda::Device>,
+    list: &impl DispatchList,
+    runs: &[super::PlanRun],
+    encoded: &[Vec<bool>],
+) -> Shaped {
+    let mut key = Vec::with_capacity(runs.len() * 8 + 36);
     // `key[0]` MUST be the first run's layout key so `Replays::by_plan`
     // accounting associates this graph with a registered plan key.
     key.push(runs[0].layout);
@@ -985,6 +1304,7 @@ fn shaped_whole_sequence(
             && !run.calls.is_empty()
             && list.upload_mirror(run.calls.start).is_some();
         key.push(run.layout);
+        key.push(run.regime);
         key.push(run.calls.start as u64);
         key.push(run.calls.end as u64);
         key.push(u64::from(has_upload));
@@ -993,12 +1313,23 @@ fn shaped_whole_sequence(
     }
     for boundary in 0..=list.count() {
         for op in list.cuda_external_ops(boundary) {
-            let (kind_tag, subcount) = op.structure_key();
+            let (kind_tag, subcount, fn_id) = op.structure_key();
             key.push(boundary as u64);
             key.push(kind_tag);
             key.push(subcount);
+            key.push(fn_id);
         }
     }
+    // Key graph reuse on the exact recorded dependency graph (predecessor lists
+    // + PDL eligibility derived from concrete allocation byte ranges via
+    // `walk_whole_sequence_dag`). Overlap-preserving size changes keep the exact
+    // same digest and reuse the cached graph via Tier 2.5 (`recorded = 0`);
+    // overlap-changing size changes (e.g. writer `[0,4)` -> `[0,8)` beside
+    // reader `[4,8)`) produce a distinct key so a fresh graph with the true
+    // RAW edge is always recorded and stale graphs can never be reused or stolen.
+    key.extend_from_slice(&whole_sequence_dep_topology_hash_for_device(
+        device, list, runs,
+    ));
 
     let mut launch_bound = Vec::with_capacity(runs.len() * 16 + 64);
     let mut deps: Vec<WeakDep> = Vec::new();
@@ -1024,7 +1355,7 @@ fn shaped_whole_sequence(
                                 .expect("upload mirror source is pinned host memory")
                                 .as_ptr() as usize as u64,
                             device_alloc.identity(),
-                            typed_buffer::<Cuda, Executor>(device_alloc).pointer(),
+                            cuda_buffer(device_alloc).pointer(),
                             bytes,
                         )
                     }
@@ -1041,8 +1372,15 @@ fn shaped_whole_sequence(
         }
     }
 
+    let mut regime: u64 = 0xcbf2_9ce4_8422_2325;
+    for run in runs {
+        regime ^= run.regime;
+        regime = regime.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+
     Shaped {
         key,
+        regime,
         launch_bound,
         word_bound: Vec::new(),
         deps,
@@ -1059,60 +1397,46 @@ fn record_whole_sequence(
 ) -> Result<DirectGraph, ExecutionError> {
     assert!(device.idle()?, "a graph is recorded only with no device work queued");
     let mut builder = DirectGraphBuilder::new(device)?;
-    let mut dag = super::hazard::DagOrder::default();
-    let mut buffers = Vec::new();
-    let mut reaches = Vec::new();
-    let mut accesses = Vec::new();
-    let mut after = Vec::new();
-    let mut nodes = 0usize;
-
-    for run in runs {
-        for index in run.calls.clone() {
-            for op in list.cuda_external_ops(index) {
-                builder.external_op(op.clone())?;
-                dag.reset(nodes);
-            }
-            if index == run.calls.start && run.mirrors_upload {
-                if let Some((host, device_alloc, bytes)) = list.upload_mirror(index) {
-                    let src_host = host
-                        .storage()
-                        .host_address()
-                        .expect("upload mirror source is pinned host memory")
-                        .as_ptr()
-                        .cast_const();
-                    let dst_device = typed_buffer::<Cuda, Executor>(device_alloc).pointer();
-                    builder.upload(dst_device, src_host, bytes.max(1))?;
-                    dag.reset(nodes);
-                }
-            }
-            let local_idx = index - run.calls.start;
-            let mask = run.graph.form[local_idx];
-            if mask == 0 {
-                continue;
-            }
-            buffers.clear();
-            let dispatch = list.dispatch(index, &mut buffers);
-            reaches.clear();
-            list.reaches(index, &mut reaches);
-            accesses.clear();
-            super::hazard::dispatch_accesses(&dispatch, &reaches, &mut accesses);
-            for ordinal in (0..u64::BITS as usize).filter(|&ordinal| holds(mask, ordinal)) {
-                let alone = dispatch.launches[ordinal].is_some_and(|l| l.barrier.is_some());
-                dag.place_next(nodes, &accesses, alone, &mut after);
-                let added = with_launch(list, index, ordinal, |launch| {
-                    let runs_now = encoded[index][ordinal] && !launch.is_empty();
-                    builder.launch(launch, &after, runs_now)
-                })
-                .expect("whole-sequence graph holds only launches present in list");
-                added?;
-                nodes += 1;
-            }
+    let mut producer_pdl_safe: Vec<bool> = Vec::new();
+    walk_whole_sequence_dag(list, runs, |step| match step {
+        WholeSequenceStep::ExternalOp(op) => builder.external_op(op.clone()),
+        WholeSequenceStep::Upload {
+            host,
+            device_alloc,
+            bytes,
+        } => {
+            let src_host = host
+                .storage()
+                .host_address()
+                .expect("upload mirror source is pinned host memory")
+                .as_ptr()
+                .cast_const();
+            let dst_device = cuda_buffer(device_alloc).pointer();
+            builder.upload(dst_device, src_host, bytes.max(1))
         }
-    }
-    for op in list.cuda_external_ops(list.count()) {
-        builder.external_op(op.clone())?;
-        dag.reset(nodes);
-    }
+        WholeSequenceStep::Launch {
+            index,
+            ordinal,
+            after,
+            pure_raw_pdl,
+        } => {
+            let is_safe = with_launch(list, index, ordinal, |launch| {
+                let runs_now = encoded[index][ordinal] && !launch.is_empty();
+                let allow_programmatic = admit_loaded_pdl_edge(
+                    pure_raw_pdl,
+                    after,
+                    &producer_pdl_safe,
+                    launch.module.programmatic(),
+                );
+                let safe = loaded_launch_single_wave_pdl_safe(device, launch)?;
+                builder.launch_with_pdl(launch, after, allow_programmatic, runs_now)?;
+                Ok::<bool, ExecutionError>(safe)
+            })
+            .expect("whole-sequence graph holds only launches present in list")?;
+            producer_pdl_safe.push(is_safe);
+            Ok(())
+        }
+    })?;
     builder.instantiate()
 }
 
@@ -1145,7 +1469,7 @@ fn bind_whole_sequence(
                         .expect("upload mirror source is pinned host memory")
                         .as_ptr()
                         .cast_const();
-                    let dst_device = typed_buffer::<Cuda, Executor>(device_alloc).pointer();
+                    let dst_device = cuda_buffer(device_alloc).pointer();
                     graph
                         .bind_upload_at(
                             upload_idx,
@@ -1291,7 +1615,7 @@ fn plan_segments<'l, 'r>(
     // to direct stream-ordered launch without calling `device.drain()`.
     let graph_cost = graphed_layouts
         .first()
-        .map_or(seismic_compiler::graph_cost::GraphCost::None, |layout| {
+        .map_or(seismic_native_target::graph_cost::GraphCost::None, |layout| {
             super::graph::layout_graph_cost_and_census(layout).0
         });
     let (taken, guard) = replays.record_or_direct(
@@ -1302,7 +1626,11 @@ fn plan_segments<'l, 'r>(
         retained,
         || device.drain().map_err(CallError::Execution),
         |index| {
-            let (key, graph) = super::graph::record_layout(graphed_layouts[index]).map_err(CallError::Execution)?;
+            let (key, graph) = super::graph::record_layout_for_regime(
+                graphed_layouts[index],
+                shaped_graphs[index].regime,
+            )
+            .map_err(CallError::Execution)?;
             assert_eq!(key, shaped_graphs[index].key, "a run's graph is its layout's");
             Ok(graph)
         },
@@ -1384,7 +1712,7 @@ fn bind_launches(
                     .expect("upload mirror source is pinned host memory")
                     .as_ptr()
                     .cast_const();
-                let dst_device = typed_buffer::<Cuda, Executor>(device_alloc).pointer();
+                let dst_device = cuda_buffer(device_alloc).pointer();
                 graph
                     .bind_upload(device_alloc.identity(), dst_device, host.identity(), src_host, bytes)
                     .map_err(CallError::Execution)?;
@@ -1519,7 +1847,7 @@ fn launch(batch: &mut DirectBatch, list: &impl DispatchList, calls: Range<usize>
                 .expect("upload mirror source is pinned host memory")
                 .as_ptr()
                 .cast_const();
-            let dst_device = typed_buffer::<Cuda, Executor>(device_alloc).pointer();
+            let dst_device = cuda_buffer(device_alloc).pointer();
             // SAFETY: caller retains `host` and `device_alloc` until submission completes.
             unsafe { batch.upload(dst_device, src_host, bytes) }.map_err(CallError::Execution)?;
         }
@@ -1560,7 +1888,7 @@ fn shaped(list: &impl DispatchList, keys: &ReplayKeys<'_>, calls: &Range<usize>,
                     .expect("upload mirror source is pinned host memory")
                     .as_ptr() as usize as u64,
                 device_alloc.identity(),
-                typed_buffer::<Cuda, Executor>(device_alloc).pointer(),
+                cuda_buffer(device_alloc).pointer(),
                 bytes,
             ),
             None => (0, 0, 0, 0, 0),
@@ -1569,7 +1897,7 @@ fn shaped(list: &impl DispatchList, keys: &ReplayKeys<'_>, calls: &Range<usize>,
     }
     launch_bound.extend(super::encoded_words(encoded, calls.clone()));
     if !list.extend_run_bindings(calls.clone(), &mut launch_bound, &|allocation| {
-        typed_buffer::<Cuda, Executor>(allocation).pointer()
+        cuda_buffer(allocation).pointer()
     }) {
         extend_buffer_bindings(list, calls.clone(), &mut launch_bound, |_| {});
     }
@@ -1582,7 +1910,23 @@ fn shaped(list: &impl DispatchList, keys: &ReplayKeys<'_>, calls: &Range<usize>,
     // `DirectGraph::recorded_bound()` is false: weak dependencies are collected
     // lazily inside `replay_with_deps` only when `needs_update` is true,
     // keeping Tier-1 hits free of `Weak` refcount cloning and `HashSet` work.
-    keys.shaped(calls, keys.form(calls).iter().copied(), launch_bound, word_bound, Vec::new())
+    // Key per-segment CUDA graph reuse on `(form, dep_topology, regime)` so
+    // distinct compiled `CUfunction` regimes (e.g. `M=1` GEMV vs `M=4`
+    // multi-row vs `M=23` prefill MMA with different static/dynamic `.shared`
+    // layouts) never share or steal a `CUgraphExec` and mutate `CUfunction`
+    // in place via `cuGraphExecKernelNodeSetParams` (which triggers CUDA
+    // 717/700 on Blackwell sm_121).
+    keys.shaped(
+        calls,
+        keys.form(calls)
+            .iter()
+            .copied()
+            .chain(keys.run(calls).graph.dep_topology)
+            .chain(std::iter::once(keys.run(calls).regime)),
+        launch_bound,
+        word_bound,
+        Vec::new(),
+    )
 }
 
 /// Collect deduplicated non-owning weak dependencies for `calls` on a graph
@@ -1623,6 +1967,126 @@ fn holds(word: u64, ordinal: usize) -> bool {
     word >> ordinal & 1 == 1
 }
 
+/// One recorded step of a per-segment layout CUDA graph, emitted by
+/// [`walk_segment_dag`] in exact recording order so [`layout_dep_topology_hash`]
+/// and [`record`] share a single owner for `DagOrder` predecessor lists and PDL
+/// eligibility.
+enum SegmentStep<'a> {
+    Mark,
+    Wait,
+    Signal,
+    Park,
+    Launch {
+        index: usize,
+        ordinal: usize,
+        after: &'a [usize],
+        pure_raw_pdl: bool,
+    },
+}
+
+fn walk_segment_dag<E>(
+    calls: Range<usize>,
+    form: &[u64],
+    marks: &[usize],
+    timelines: &[(usize, TimelineNode)],
+    mut fill_accesses: impl FnMut(usize, &mut Vec<super::hazard::Access>),
+    mut has_barrier: impl FnMut(usize, usize) -> bool,
+    mut visit: impl FnMut(SegmentStep<'_>) -> Result<(), E>,
+) -> Result<(), E> {
+    let mut dag = super::hazard::DagOrder::default();
+    let mut accesses = Vec::new();
+    let mut after = Vec::new();
+    let mut nodes = 0usize;
+    let mut marks = marks.iter().peekable();
+    let mut timelines = timelines.iter().peekable();
+    for index in calls {
+        while marks.next_if_eq(&&index).is_some() {
+            visit(SegmentStep::Mark)?;
+            dag.reset(nodes);
+        }
+        let mut parked_call = false;
+        while let Some((_, node)) = timelines.next_if(|(at, _)| *at == index) {
+            match node {
+                TimelineNode::Wait => {
+                    visit(SegmentStep::Wait)?;
+                    dag.reset(nodes);
+                }
+                TimelineNode::Signal => {
+                    visit(SegmentStep::Signal)?;
+                    dag.reset(nodes);
+                }
+                TimelineNode::Park => {
+                    parked_call = true;
+                    visit(SegmentStep::Park)?;
+                }
+                TimelineNode::Publish => {}
+            }
+        }
+        if form[index] == 0 {
+            continue;
+        }
+        accesses.clear();
+        fill_accesses(index, &mut accesses);
+        for ordinal in (0..u64::BITS as usize).filter(|&ordinal| holds(form[index], ordinal)) {
+            let alone = parked_call || has_barrier(index, ordinal);
+            let pure_raw_pdl = dag.place_next(nodes, &accesses, alone, &mut after);
+            visit(SegmentStep::Launch {
+                index,
+                ordinal,
+                after: &after,
+                pure_raw_pdl,
+            })?;
+            nodes += 1;
+        }
+    }
+    Ok(())
+}
+
+/// Compute the 256-bit dependency-topology digest for a CUDA [`LayoutGraph`]
+/// (`plans` + `form`) using the exact same [`walk_segment_dag`] driver as
+/// [`record`].
+pub(super) fn layout_dep_topology_hash(
+    plans: &[Arc<super::graph::NativeGraphPlan>],
+    form: &[u64],
+) -> [u64; 4] {
+    let Some(first) = plans.first() else {
+        return [0; 4];
+    };
+    let (marks, timelines) = first.cuda_segment_marks_and_timelines();
+    let mut reaches = Vec::new();
+    let mut hasher = DepTopologyHasher::default();
+    walk_segment_dag::<std::convert::Infallible>(
+        0..form.len(),
+        form,
+        &marks,
+        &timelines,
+        |index, accesses| {
+            for plan in plans {
+                reaches.clear();
+                plan.placeholder_reaches(index, &mut reaches);
+                super::hazard::kernel_accesses(plan.cuda_node_kernel(index), &reaches, accesses);
+            }
+        },
+        |index, ordinal| plans.iter().any(|plan| plan.cuda_node_has_barrier(index, ordinal)),
+        |step| {
+            match step {
+                SegmentStep::Mark => hasher.reset(1),
+                SegmentStep::Wait => hasher.reset(2),
+                SegmentStep::Signal => hasher.reset(3),
+                SegmentStep::Park => hasher.reset(4),
+                SegmentStep::Launch {
+                    after,
+                    pure_raw_pdl,
+                    ..
+                } => hasher.launch(after, pure_raw_pdl),
+            }
+            Ok(())
+        },
+    )
+    .unwrap_or_else(|never| match never {});
+    hasher.finish()
+}
+
 /// Record the graph of the segment `calls` of the plan runs `lists`, which
 /// are of one layout: a node for each launch `form` holds of a call (a word
 /// per call of the plan), each following the one before. A launch is the
@@ -1649,80 +2113,96 @@ fn record<L: DispatchList>(
     if let Some(dst_device) = upload_placeholder_device {
         builder.upload(dst_device, placeholder.host_pointer(), 4)?;
     }
-    let mut dag = super::hazard::DagOrder::default();
     let mut buffers = Vec::new();
     let mut reaches = Vec::new();
-    let mut accesses = Vec::new();
-    let mut after = Vec::new();
-    let mut nodes = 0usize;
-    let mut marks = marks.iter().peekable();
-    let mut timelines = timelines.iter().peekable();
-    for index in calls {
-        while marks.next_if_eq(&&index).is_some() {
-            builder.mark()?;
-            dag.reset(nodes);
-        }
-        let mut parked_call = false;
-        while let Some((_, node)) = timelines.next_if(|(at, _)| *at == index) {
-            match node {
-                TimelineNode::Wait => {
-                    builder.wait_word(placeholder, 0)?;
-                    dag.reset(nodes);
-                }
-                TimelineNode::Signal => {
-                    builder.write_word(placeholder, 0)?;
-                    dag.reset(nodes);
-                }
-                TimelineNode::Park => {
-                    // A parking kernel spins on a host word; isolate it in the
-                    // DAG (`alone = true`) so it never shares the GPU with
-                    // concurrent kernels, and mark the graph host-gated so
-                    // `DirectBatch::replay` guards WDDM/driver memory ops and
-                    // flushes immediately, and post-park launches linearize on
-                    // a single hardware queue.
-                    parked_call = true;
-                    builder.mark_host_gated();
-                }
-                TimelineNode::Publish => {}
+    let mut producer_pdl_safe: Vec<bool> = Vec::new();
+    walk_segment_dag(
+        calls,
+        form,
+        marks,
+        timelines,
+        |index, accesses| {
+            for list in lists {
+                buffers.clear();
+                let dispatch = list.dispatch(index, &mut buffers);
+                reaches.clear();
+                list.reaches(index, &mut reaches);
+                super::hazard::dispatch_accesses(&dispatch, &reaches, accesses);
             }
-        }
-        if form[index] == 0 {
-            continue;
-        }
-        accesses.clear();
-        for list in lists {
-            buffers.clear();
-            let dispatch = list.dispatch(index, &mut buffers);
-            reaches.clear();
-            list.reaches(index, &mut reaches);
-            super::hazard::dispatch_accesses(&dispatch, &reaches, &mut accesses);
-        }
-        for ordinal in (0..u64::BITS as usize).filter(|&ordinal| holds(form[index], ordinal)) {
-            let alone = parked_call
-                || lists.iter().any(|list| {
-                    buffers.clear();
-                    let dispatch = list.dispatch(index, &mut buffers);
-                    dispatch.launches[ordinal].is_some_and(|launch| launch.barrier.is_some())
-                });
-            dag.place_next(nodes, &accesses, alone, &mut after);
-            let added = lists
-                .iter()
-                .enumerate()
-                .find_map(|(made, list)| {
-                    with_launch(list, index, ordinal, |launch| {
-                        if launch.is_empty() {
-                            return None;
-                        }
-                        let runs = made == 0 && encoded[index][ordinal];
-                        Some(builder.launch(launch, &after, runs))
-                    })
+        },
+        |index, ordinal| {
+            lists.iter().any(|list| {
+                let mut bufs = Vec::new();
+                let dispatch = list.dispatch(index, &mut bufs);
+                dispatch
+                    .launches
+                    .get(ordinal)
+                    .copied()
                     .flatten()
-                })
-                .expect("a layout's graph holds only non-empty launches a plan of it makes");
-            added?;
-            nodes += 1;
-        }
-    }
+                    .is_some_and(|launch| launch.barrier.is_some())
+            })
+        },
+        |step| match step {
+            SegmentStep::Mark => builder.mark(),
+            SegmentStep::Wait => builder.wait_word(placeholder, 0),
+            SegmentStep::Signal => builder.write_word(placeholder, 0),
+            SegmentStep::Park => {
+                // A parking kernel spins on a host word; isolate it in the
+                // DAG (`alone = true`) so it never shares the GPU with
+                // concurrent kernels, and mark the graph host-gated so
+                // `DirectBatch::replay` guards WDDM/driver memory ops and
+                // flushes immediately, and post-park launches linearize on
+                // a single hardware queue.
+                builder.mark_host_gated();
+                Ok(())
+            }
+            SegmentStep::Launch {
+                index,
+                ordinal,
+                after,
+                pure_raw_pdl,
+            } => {
+                // Discharge loaded-executable single-wave PDL safety across
+                // every plan in `lists` that issues this node so a shared
+                // layout graph never admits `Edge::Programmatic` when any
+                // concrete launch in the layout exceeds 1 resident wave (S3.4).
+                let mut all_plans_single_wave_safe = true;
+                for list in lists {
+                    if let Some(safe) = with_launch(list, index, ordinal, |launch| {
+                        if launch.is_empty() {
+                            Ok(true)
+                        } else {
+                            loaded_launch_single_wave_pdl_safe(device, launch)
+                        }
+                    }) {
+                        all_plans_single_wave_safe &= safe?;
+                    }
+                }
+                lists
+                    .iter()
+                    .enumerate()
+                    .find_map(|(made, list)| {
+                        with_launch(list, index, ordinal, |launch| {
+                            if launch.is_empty() {
+                                return None;
+                            }
+                            let runs = made == 0 && encoded[index][ordinal];
+                            let allow_programmatic = admit_loaded_pdl_edge(
+                                pure_raw_pdl,
+                                after,
+                                &producer_pdl_safe,
+                                launch.module.programmatic(),
+                            );
+                            Some(builder.launch_with_pdl(launch, after, allow_programmatic, runs))
+                        })
+                        .flatten()
+                    })
+                    .expect("a layout's graph holds only non-empty launches a plan of it makes")?;
+                producer_pdl_safe.push(all_plans_single_wave_safe);
+                Ok(())
+            }
+        },
+    )?;
     builder.instantiate()
 }
 
@@ -1764,7 +2244,7 @@ pub(super) fn record_run<L: DispatchList>(
         timelines.insert(0, (calls.start, TimelineNode::Park));
     }
     let upload_placeholder_device = (mirrors_upload && !calls.is_empty())
-        .then(|| typed_buffer::<Cuda, Executor>(placeholder).pointer());
+        .then(|| cuda_buffer(placeholder).pointer());
     let graph = record(
         device,
         lists,
@@ -1890,7 +2370,7 @@ fn call_launches<'s, E>(
     list: &'s impl DispatchList,
     index: usize,
     buffers: &mut Vec<(&'s Allocation, u64)>,
-    typed: &mut Vec<(&'s crate::driver::Buffer<Cuda, Executor>, u64)>,
+    typed: &mut Vec<(&'s seismic_cuda::Buffer, u64)>,
     mut visit: impl FnMut(usize, Option<&DirectLaunch<'_>>) -> Result<(), E>,
 ) -> Result<(), E> {
     buffers.clear();
@@ -1899,11 +2379,11 @@ fn call_launches<'s, E>(
         unreachable!("one device has one native route");
     };
     typed.clear();
-    typed.extend(buffers.iter().map(|(allocation, offset)| (typed_buffer::<Cuda, Executor>(allocation), *offset)));
+    typed.extend(buffers.iter().map(|(allocation, offset)| (cuda_buffer(allocation), *offset)));
     let scalars = dispatch
         .kernel
         .scalar_slots()
-        .map(|slots| (typed_buffer::<Cuda, Executor>(slots), 0));
+        .map(|slots| (cuda_buffer(slots), 0));
     for (ordinal, launch) in dispatch.launches.iter().enumerate() {
         let Some(launch) = launch else {
             visit(ordinal, None)?;
@@ -1976,7 +2456,7 @@ fn extend_buffer_bindings(
                 suballoc_id,
                 offset,
                 view_bytes,
-                typed_buffer::<Cuda, Executor>(allocation).pointer() + offset,
+                cuda_buffer(allocation).pointer() + offset,
             ]);
         }
         if let Some(slots) = dispatch.kernel.scalar_slots() {
@@ -1984,8 +2464,611 @@ fn extend_buffer_bindings(
             into.extend([
                 slots.identity(),
                 slots.bytes(),
-                typed_buffer::<Cuda, Executor>(slots).pointer(),
+                cuda_buffer(slots).pointer(),
             ]);
         }
+    }
+}
+
+#[cfg(test)]
+mod dep_topology_tests {
+    use super::*;
+    use crate::native::graph_replays::RecordedGraph;
+    use crate::native::hazard::{Reach, Through};
+    use seismic_native_target::graph_cost::{GraphCensus, GraphCost};
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct RecordedNodeEdges {
+        after: Vec<usize>,
+        pure_raw_pdl: bool,
+    }
+
+    struct MockGraph {
+        edges: Vec<RecordedNodeEdges>,
+    }
+
+    impl RecordedGraph for MockGraph {
+        fn census(&self) -> GraphCensus {
+            GraphCensus {
+                graphs: 1,
+                launches: self.edges.len() as u64,
+                ..Default::default()
+            }
+        }
+
+        fn idle(&self) -> Result<bool, CallError> {
+            Ok(true)
+        }
+
+        fn updates_in_flight() -> bool {
+            false
+        }
+    }
+
+    struct RangeDispatchList<'a> {
+        kernel: &'a super::super::NativePrepared,
+        /// Per-call `(read_alloc_id, read_range, write_alloc_id, write_range)`.
+        calls: Vec<(u64, Range<u64>, u64, Range<u64>)>,
+    }
+
+    const ACTIVE: [Option<super::super::LaunchGeometry>; 1] = [Some(super::super::LaunchGeometry {
+        groups: [1, 1, 1],
+        grid: None,
+        barrier: None,
+        threads: [1, 1, 1],
+        shared_bytes: 0,
+    })];
+
+    impl DispatchList for RangeDispatchList<'_> {
+        fn count(&self) -> usize {
+            self.calls.len()
+        }
+
+        fn dispatch<'s>(&'s self, _index: usize, _buffers: &mut Vec<(&'s Allocation, u64)>) -> super::super::Dispatch<'s> {
+            super::super::Dispatch {
+                kernel: self.kernel,
+                words: &[],
+                launches: &ACTIVE,
+                rounds: 1,
+                representations: &[],
+            }
+        }
+
+        fn reaches(&self, index: usize, reaches: &mut Vec<Reach>) {
+            let (read_alloc, ref read_range, write_alloc, ref write_range) = self.calls[index];
+            reaches.push(Reach {
+                buffer: 0,
+                allocation: read_alloc,
+                offset: read_range.start,
+                bytes: read_range.end - read_range.start,
+                through: Through::Binding,
+            });
+            reaches.push(Reach {
+                buffer: 1,
+                allocation: write_alloc,
+                offset: write_range.start,
+                bytes: write_range.end - write_range.start,
+                through: Through::Binding,
+            });
+        }
+
+        fn encodes(&self, _index: usize, _ordinal: usize) -> bool {
+            true
+        }
+
+        fn runs(&self) -> Option<Vec<super::super::PlanRun>> {
+            None
+        }
+    }
+
+    fn copy_kernel() -> Arc<super::super::NativePrepared> {
+        use crate::native::{CpuLaunchVariants, CpuNativeKernels};
+        use seismic_lang::checked::{check_source, SourceFile, SourceSet};
+        static KERNELS: CpuNativeKernels = CpuNativeKernels {
+            digest: "cuda-dep-topology-test",
+            elements: &[],
+            launches: &[CpuLaunchVariants {
+                kernel: "copy",
+                variants: &crate::native::cpu::UNRUN_VARIANTS,
+            }],
+        };
+        let device = crate::devices::Devices::discover(&[])
+            .unwrap()
+            .open_backend(seismic_lang::registry::BackendName::Cpu)
+            .unwrap();
+        let module = check_source(SourceSet::new(vec![SourceFile {
+            path: "cuda-dep-topology.seismic".into(),
+            text: "fn copy[N](x: &tensor[N] f32, y: &mut tensor[N] f32):\n    for i in 0..N:\n        y[i] = x[i]\n\nnative copy for cpu from \"copy.rs\":\n    static (N)\n    launch copy:\n        threadgroups (1, 1, 1)\n        threads_per_threadgroup (1, 1, 1)\n".into(),
+        }]))
+        .unwrap();
+        super::super::NativePrepared::prepare(
+            &device,
+            &module,
+            module.entry_named("copy").unwrap(),
+            seismic_lang::entry::ElementBindings::new(),
+            seismic_lang::checked::NativeSpecialization::new().with_static("N", 8),
+            Some(&KERNELS),
+        )
+        .unwrap()
+    }
+
+    fn collect_edges(list: &RangeDispatchList<'_>, runs: &[super::super::PlanRun]) -> Vec<RecordedNodeEdges> {
+        let mut edges = Vec::new();
+        walk_whole_sequence_dag::<std::convert::Infallible>(list, runs, |step| {
+            if let WholeSequenceStep::Launch {
+                after,
+                pure_raw_pdl,
+                ..
+            } = step
+            {
+                edges.push(RecordedNodeEdges {
+                    after: after.to_vec(),
+                    pure_raw_pdl,
+                });
+            }
+            Ok(())
+        })
+        .unwrap_or_else(|never| match never {});
+        edges
+    }
+
+    fn mock_run(plan_id: u64, regime: u64, layout: u64) -> super::super::PlanRun {
+        super::super::PlanRun {
+            plan: plan_id,
+            regime,
+            layout,
+            calls: 0..2,
+            timelines: Vec::new(),
+            marks: Vec::new(),
+            launched: false,
+            holds_timelines: false,
+            mirrors_upload: false,
+            graph: Arc::new(super::super::LayoutGraph::new(
+                Arc::from([1u64, 1u64]),
+                Vec::new(),
+            )),
+        }
+    }
+
+    /// Astra `m5eeyw`: CUDA whole-sequence graph reuse MUST be keyed on the
+    /// actual recorded dependency topology (`DagOrder` predecessor lists + PDL
+    /// eligibility derived from concrete allocation byte ranges).
+    ///
+    /// - Overlap-preserving size changes (same RAW/WAR/WAW graph, e.g. repeat
+    ///   requests with different prompt/KV lengths) produce the EXACT same
+    ///   dependency key and reuse the cached graph via Tier 2.5 (`recorded=0`).
+    /// - Overlap-changing size changes (writer `[0,4)` -> `[0,8)` beside reader
+    ///   `[4,8)`) produce a DISTINCT dependency key so a fresh graph with the
+    ///   true RAW edge is recorded (and never reused or stolen even under tight
+    ///   1-graph budget).
+    #[test]
+    fn whole_sequence_dependency_topology_keying_reuses_overlap_preserving_and_separates_overlap_changing() {
+        let kernel = copy_kernel();
+        let encoded = vec![vec![true], vec![true]];
+        let retained: Arc<dyn Any + Send + Sync> = Arc::new(());
+
+        // Shared allocation `SHARED = 100`; distinct scratch allocations for
+        // the non-overlapping operand of each call.
+        const SHARED: u64 = 100;
+        const SRC0: u64 = 101;
+        const DST1: u64 = 102;
+
+        // 1) Disjoint baseline: call 0 writes SHARED[0..4), call 1 reads SHARED[4..8).
+        let list_disjoint_small = RangeDispatchList {
+            kernel: &kernel,
+            calls: vec![
+                (SRC0, 0..4, SHARED, 0..4),
+                (SHARED, 4..8, DST1, 0..4),
+            ],
+        };
+        // 2) Overlap-preserving disjoint resize: call 0 writes SHARED[0..4), call 1 reads SHARED[16..64).
+        let list_disjoint_large = RangeDispatchList {
+            kernel: &kernel,
+            calls: vec![
+                (SRC0, 0..4, SHARED, 0..4),
+                (SHARED, 16..64, DST1, 0..48),
+            ],
+        };
+        // 3) Overlap-changing resize (Astra m5eeyw): call 0 widens write to SHARED[0..8) beside reader SHARED[4..8).
+        let list_raw_small = RangeDispatchList {
+            kernel: &kernel,
+            calls: vec![
+                (SRC0, 0..8, SHARED, 0..8),
+                (SHARED, 4..8, DST1, 0..4),
+            ],
+        };
+        // 4) Overlap-preserving RAW resize (normal repeat request with larger prompt/KV length):
+        //    call 0 writes SHARED[0..64), call 1 reads SHARED[32..64).
+        let list_raw_large = RangeDispatchList {
+            kernel: &kernel,
+            calls: vec![
+                (SRC0, 0..64, SHARED, 0..64),
+                (SHARED, 32..64, DST1, 0..32),
+            ],
+        };
+
+        // All four share the exact same layout, launch mask, and compiled `regime`
+        // (differing only in plan_id / byte ranges).
+        let run_1 = [mock_run(1, 777, 42)];
+        let run_2 = [mock_run(2, 777, 42)];
+        let run_3 = [mock_run(3, 777, 42)];
+        let run_4 = [mock_run(4, 777, 42)];
+
+        let edges_disjoint_small = collect_edges(&list_disjoint_small, &run_1);
+        let edges_disjoint_large = collect_edges(&list_disjoint_large, &run_2);
+        let edges_raw_small = collect_edges(&list_raw_small, &run_3);
+        let edges_raw_large = collect_edges(&list_raw_large, &run_4);
+
+        assert_eq!(
+            edges_disjoint_small,
+            vec![
+                RecordedNodeEdges { after: vec![], pure_raw_pdl: false },
+                RecordedNodeEdges { after: vec![], pure_raw_pdl: false },
+            ],
+            "disjoint [0,4) and [4,8) must record no RAW edge"
+        );
+        assert_eq!(edges_disjoint_small, edges_disjoint_large);
+        assert_eq!(
+            edges_raw_small,
+            vec![
+                RecordedNodeEdges { after: vec![], pure_raw_pdl: false },
+                RecordedNodeEdges { after: vec![0], pure_raw_pdl: true },
+            ],
+            "widened [0,8) beside [4,8) must record a pure RAW edge from node 0"
+        );
+        assert_eq!(edges_raw_small, edges_raw_large);
+
+        let shaped_disjoint_small = shaped_whole_sequence(&list_disjoint_small, &run_1, &encoded);
+        let shaped_disjoint_large = shaped_whole_sequence(&list_disjoint_large, &run_2, &encoded);
+        let shaped_raw_small = shaped_whole_sequence(&list_raw_small, &run_3, &encoded);
+        let shaped_raw_large = shaped_whole_sequence(&list_raw_large, &run_4, &encoded);
+
+        assert_eq!(
+            shaped_disjoint_small.key, shaped_disjoint_large.key,
+            "overlap-preserving disjoint size change must share the exact same Shaped::key"
+        );
+        assert_ne!(
+            shaped_disjoint_small.key, shaped_raw_small.key,
+            "overlap-changing [0,4)->[0,8) beside [4,8) MUST produce a distinct Shaped::key"
+        );
+        assert_eq!(
+            shaped_raw_small.key, shaped_raw_large.key,
+            "overlap-preserving RAW size change must share the exact same Shaped::key"
+        );
+
+        // Verify end-to-end replay cache behavior with generous budget (2 graphs).
+        let replays: Replays<MockGraph> = Replays::default();
+        let budget_2 = GraphCensus {
+            graphs: 2,
+            launches: 4,
+            ..Default::default()
+        };
+        let census_1 = GraphCensus {
+            graphs: 1,
+            launches: 2,
+            ..Default::default()
+        };
+
+        // Step 1: Record disjoint baseline.
+        let (taken_1, guard_1) = replays
+            .record_or_direct(
+                std::slice::from_ref(&shaped_disjoint_small),
+                budget_2,
+                GraphCost::None,
+                |_| census_1,
+                &retained,
+                || Ok(()),
+                |_| Ok(MockGraph { edges: edges_disjoint_small.clone() }),
+            )
+            .unwrap();
+        let id_disjoint = taken_1[0].expect("disjoint graph recorded");
+        replays
+            .replay(&shaped_disjoint_small, id_disjoint, |_, _| Ok(()), |g| {
+                assert_eq!(g.edges, edges_disjoint_small);
+                Ok(())
+            })
+            .unwrap();
+        drop(guard_1);
+        assert_eq!(replays.counts().recorded, 1);
+
+        // Step 2: Overlap-preserving disjoint resize -> MUST hit Tier 2.5 (recorded stays 1, same graph id).
+        let (taken_2, guard_2) = replays
+            .record_or_direct(
+                std::slice::from_ref(&shaped_disjoint_large),
+                budget_2,
+                GraphCost::None,
+                |_| census_1,
+                &retained,
+                || panic!("overlap-preserving resize must reuse cached graph without draining"),
+                |_| panic!("overlap-preserving resize must reuse cached graph without recording"),
+            )
+            .unwrap();
+        assert_eq!(
+            taken_2[0],
+            Some(id_disjoint),
+            "overlap-preserving resize must reuse cached graph via Tier 2.5"
+        );
+        let mut updated_on_reuse = false;
+        replays
+            .replay(
+                &shaped_disjoint_large,
+                id_disjoint,
+                |_, update| {
+                    updated_on_reuse = update == ReplayUpdate::Launches;
+                    Ok(())
+                },
+                |_| Ok(()),
+            )
+            .unwrap();
+        assert!(updated_on_reuse, "different launch_bound must trigger param update");
+        drop(guard_2);
+        assert_eq!(replays.counts().recorded, 1);
+
+        // Step 3: Overlap-changing [0,4)->[0,8) beside [4,8) -> MUST NOT reuse
+        // `id_disjoint`; MUST record a fresh graph with the true RAW edge `[0]`.
+        let (taken_3, guard_3) = replays
+            .record_or_direct(
+                std::slice::from_ref(&shaped_raw_small),
+                budget_2,
+                GraphCost::None,
+                |_| census_1,
+                &retained,
+                || Ok(()),
+                |_| Ok(MockGraph { edges: edges_raw_small.clone() }),
+            )
+            .unwrap();
+        let id_raw = taken_3[0].expect("RAW graph recorded");
+        assert_ne!(
+            id_raw, id_disjoint,
+            "overlap-changing resize must record a distinct graph with RAW edge"
+        );
+        replays
+            .replay(&shaped_raw_small, id_raw, |_, _| Ok(()), |g| {
+                assert_eq!(g.edges, edges_raw_small);
+                Ok(())
+            })
+            .unwrap();
+        drop(guard_3);
+        assert_eq!(replays.counts().recorded, 2);
+
+        // Step 4: Overlap-preserving RAW resize ([0,8) -> [0,64) beside [32,64))
+        // -> MUST hit Tier 2.5 on `id_raw` (recorded stays 2, 0 new recordings!).
+        let (taken_4, guard_4) = replays
+            .record_or_direct(
+                std::slice::from_ref(&shaped_raw_large),
+                budget_2,
+                GraphCost::None,
+                |_| census_1,
+                &retained,
+                || panic!("overlap-preserving RAW resize must reuse cached graph without draining"),
+                |_| panic!("overlap-preserving RAW resize must reuse cached graph without recording"),
+            )
+            .unwrap();
+        assert_eq!(
+            taken_4[0],
+            Some(id_raw),
+            "overlap-preserving RAW resize must reuse cached RAW graph via Tier 2.5"
+        );
+        replays
+            .replay(&shaped_raw_large, id_raw, |_, _| Ok(()), |g| {
+                assert_eq!(g.edges, edges_raw_large);
+                Ok(())
+            })
+            .unwrap();
+        drop(guard_4);
+        assert_eq!(replays.counts().recorded, 2);
+
+        // Step 5: Tight budget (1 graph total): switching from disjoint to RAW
+        // MUST evict and record a fresh RAW graph, NEVER steal the stale
+        // no-edge graph via Tier 3.
+        let tight_replays: Replays<MockGraph> = Replays::default();
+        let budget_1 = GraphCensus {
+            graphs: 1,
+            launches: 2,
+            ..Default::default()
+        };
+        let (t1, g1) = tight_replays
+            .record_or_direct(
+                std::slice::from_ref(&shaped_disjoint_small),
+                budget_1,
+                GraphCost::None,
+                |_| census_1,
+                &retained,
+                || Ok(()),
+                |_| Ok(MockGraph { edges: edges_disjoint_small.clone() }),
+            )
+            .unwrap();
+        let tight_disjoint_id = t1[0].unwrap();
+        drop(g1);
+        let (t2, g2) = tight_replays
+            .record_or_direct(
+                std::slice::from_ref(&shaped_raw_small),
+                budget_1,
+                GraphCost::None,
+                |_| census_1,
+                &retained,
+                || Ok(()),
+                |_| Ok(MockGraph { edges: edges_raw_small.clone() }),
+            )
+            .unwrap();
+        let tight_raw_id = t2[0].unwrap();
+        assert_ne!(
+            tight_raw_id, tight_disjoint_id,
+            "even under 1-graph budget, RAW submission must NEVER steal stale no-edge graph"
+        );
+        tight_replays
+            .replay(&shaped_raw_small, tight_raw_id, |_, _| Ok(()), |g| {
+                assert_eq!(g.edges, edges_raw_small);
+                Ok(())
+            })
+            .unwrap();
+        drop(g2);
+        assert_eq!(tight_replays.counts().recorded, 2);
+    }
+
+    #[test]
+    fn distinct_cufunction_regimes_never_share_or_steal_cuda_graph_exec() {
+        let kernel = copy_kernel();
+        const SRC0: u64 = 0x1001;
+        const SHARED: u64 = 0x2002;
+        const DST1: u64 = 0x3003;
+        let list = RangeDispatchList {
+            kernel: &kernel,
+            calls: vec![
+                (SRC0, 0..8, SHARED, 0..8),
+                (SHARED, 4..8, DST1, 0..4),
+            ],
+        };
+        let encoded = vec![vec![true], vec![true]];
+
+        // Hold `layout` CONSTANT (`42`) and vary ONLY `regime` (`CUfunction` set)!
+        let run_m1 = mock_run(100, 0x1111_2222_3333_4444, 42);
+        let run_m4 = mock_run(101, 0xaaaa_bbbb_cccc_dddd, 42);
+        let run_m4_kv2 = mock_run(102, 0xaaaa_bbbb_cccc_dddd, 42);
+
+        // Whole-sequence keys MUST differ across regimes (different `CUfunction` sets)
+        // and match within the same regime.
+        let ws_m1 = shaped_whole_sequence(&list, std::slice::from_ref(&run_m1), &encoded);
+        let ws_m4 = shaped_whole_sequence(&list, std::slice::from_ref(&run_m4), &encoded);
+        let ws_m4_kv2 = shaped_whole_sequence(&list, std::slice::from_ref(&run_m4_kv2), &encoded);
+        assert_ne!(
+            ws_m1.key, ws_m4.key,
+            "different CUfunction regimes must produce distinct whole-sequence graph keys"
+        );
+        assert_eq!(
+            ws_m4.key, ws_m4_kv2.key,
+            "same CUfunction regime must share whole-sequence graph key for Tier 2.5 reuse"
+        );
+
+        // Per-segment `shaped()` keys MUST also differ across regimes and match within a regime.
+        let keys_m1 = ReplayKeys {
+            runs: vec![run_m1],
+            encoded: None,
+        };
+        let keys_m4 = ReplayKeys {
+            runs: vec![run_m4],
+            encoded: None,
+        };
+        let keys_m4_kv2 = ReplayKeys {
+            runs: vec![run_m4_kv2],
+            encoded: None,
+        };
+        let seg_m1 = shaped(&list, &keys_m1, &(0..2), &encoded, &[]);
+        let seg_m4 = shaped(&list, &keys_m4, &(0..2), &encoded, &[]);
+        let seg_m4_kv2 = shaped(&list, &keys_m4_kv2, &(0..2), &encoded, &[]);
+        assert_ne!(
+            seg_m1.key, seg_m4.key,
+            "different CUfunction regimes must produce distinct per-segment graph keys"
+        );
+        assert_eq!(
+            seg_m4.key, seg_m4_kv2.key,
+            "same CUfunction regime must share per-segment graph key for Tier 2.5 reuse"
+        );
+
+        // Even under a 1-graph budget, `seg_m4` MUST NOT steal `seg_m1`'s `CUgraphExec`
+        // (which would mutate `CUfunction` in place via `cuGraphExecKernelNodeSetParams`).
+        let replays: Replays<MockGraph> = Replays::default();
+        let retained: Arc<dyn std::any::Any + Send + Sync> = Arc::new(());
+        let census_1 = GraphCensus {
+            graphs: 1,
+            launches: 2,
+            ..Default::default()
+        };
+        let budget_1 = census_1;
+        let edges = vec![
+            RecordedNodeEdges {
+                after: vec![],
+                pure_raw_pdl: false,
+            },
+            RecordedNodeEdges {
+                after: vec![0],
+                pure_raw_pdl: true,
+            },
+        ];
+        let (t1, g1) = replays
+            .record_or_direct(
+                std::slice::from_ref(&seg_m1),
+                budget_1,
+                GraphCost::None,
+                |_| census_1,
+                &retained,
+                || Ok(()),
+                |_| Ok(MockGraph { edges: edges.clone() }),
+            )
+            .unwrap();
+        let id_m1 = t1[0].expect("M=1 graph recorded");
+        drop(g1);
+        let (t2, g2) = replays
+            .record_or_direct(
+                std::slice::from_ref(&seg_m4),
+                budget_1,
+                GraphCost::None,
+                |_| census_1,
+                &retained,
+                || Ok(()),
+                |_| Ok(MockGraph { edges: edges.clone() }),
+            )
+            .unwrap();
+        let id_m4 = t2[0].expect("M=4 graph recorded");
+        assert_ne!(
+            id_m1, id_m4,
+            "different CUfunction regime must NEVER steal an existing regime's CUgraphExec"
+        );
+        drop(g2);
+    }
+
+    #[test]
+    fn s3_loaded_executable_pdl_edge_discharge() {
+        // 170 SMs * 2 active blocks/SM = 340 CTAs wave capacity.
+        assert!(is_loaded_launch_single_wave_pdl_safe(
+            true,
+            [340, 1, 1],
+            [256, 1, 1],
+            2,
+            170
+        ));
+        // 341 CTAs requires 2 waves -> MUST NOT be single-wave PDL safe!
+        assert!(!is_loaded_launch_single_wave_pdl_safe(
+            true,
+            [341, 1, 1],
+            [256, 1, 1],
+            2,
+            170
+        ));
+        // Loaded occupancy dropped to 1 block/SM (e.g. ptxas raised CU_FUNC_ATTRIBUTE_NUM_REGS)
+        // -> 200 CTAs > 170 capacity -> rejected at loaded-executable edge selection!
+        assert!(!is_loaded_launch_single_wave_pdl_safe(
+            true,
+            [200, 1, 1],
+            [256, 1, 1],
+            1,
+            170
+        ));
+        // Non-programmatic module or 0 active blocks -> rejected.
+        assert!(!is_loaded_launch_single_wave_pdl_safe(
+            false,
+            [1, 1, 1],
+            [256, 1, 1],
+            2,
+            170
+        ));
+        assert!(!is_loaded_launch_single_wave_pdl_safe(
+            true,
+            [1, 1, 1],
+            [256, 1, 1],
+            0,
+            170
+        ));
+
+        // Edge admission: pure RAW + single single-wave producer + programmatic consumer -> PDL.
+        let producer_safe = [true, false];
+        assert!(admit_loaded_pdl_edge(true, &[0], &producer_safe, true));
+        // Multi-wave producer (index 1) -> ordinary barrier edge (false).
+        assert!(!admit_loaded_pdl_edge(true, &[1], &producer_safe, true));
+        // Non-RAW (WAR/WAW) or multiple predecessors -> ordinary barrier edge (false).
+        assert!(!admit_loaded_pdl_edge(false, &[0], &producer_safe, true));
+        assert!(!admit_loaded_pdl_edge(true, &[0, 1], &producer_safe, true));
+        // Non-programmatic consumer -> ordinary barrier edge (false).
+        assert!(!admit_loaded_pdl_edge(true, &[0], &producer_safe, false));
     }
 }

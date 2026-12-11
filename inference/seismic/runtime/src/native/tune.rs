@@ -43,8 +43,8 @@ use crate::api::device::DeviceInner;
 use crate::memory::Charges;
 use crate::api::kernel::{EncodedArgs, PrepareError};
 use crate::api::{CallError, TensorError};
-use seismic_compiler::errors::ExecutionError;
-use seismic_compiler::prepared::{validate_invocation, InvocationContract};
+use seismic_native_target::errors::ExecutionError;
+use seismic_native_target::invocation::{validate_invocation, InvocationContract};
 use seismic_lang::checked::{
     CheckedModule, NativeImplementation, NativeParameter, NativeSpecialization,
 };
@@ -8220,7 +8220,7 @@ pub fn kernel_digest(
     let entry_name = super::entry_name(module, entry);
     let declaration = |detail: String| {
         PrepareError::Preparation(
-            seismic_compiler::errors::PreparationError::NativeSpecialization(detail),
+            seismic_native_target::errors::PreparationError::NativeSpecialization(detail),
         )
     };
     let implementation = module

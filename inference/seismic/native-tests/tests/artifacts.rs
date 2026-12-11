@@ -149,33 +149,6 @@ fn formed(backend: BackendName, store: &Arc<RecordingStore>) -> Option<(u64, u64
     })
 }
 
-/// Form `add_one` from its Seismic IR both ways a process prepares it, and
-/// run it. Analytical preparation opens the device's analytical context,
-/// whose service probes are formed through the device's programs before any
-/// is timed; whether their timings then qualify is the host's, not the
-/// store's, so its verdict is reported and never asserted. Preparation by
-/// feedback with no search time times nothing: it forms the entry's one
-/// candidate, which is run. The entry has no loop, so its IR leaves no
-/// mapping to choose and every process forms the same kernel whichever
-/// estimates its analytical context measured.
-fn form_and_run_planned(device: &Device) {
-    let charges = seismic::Charges::tally(device);
-    let analytical = seismic::PreparationOptions::analytical(seismic::PrecisionPolicy::Exact);
-    match add_one::for_device(&charges, analytical) {
-        Ok(_) => println!("{CHILD} analytical {:?} prepared", device.backend()),
-        Err(error) => println!("{CHILD} analytical {:?} not prepared: {error}", device.backend()),
-    }
-    let options = seismic::PreparationOptions::feedback(
-        seismic::PrecisionPolicy::Exact,
-        seismic::FeedbackOptions { search_time: std::time::Duration::ZERO, ..Default::default() },
-    );
-    let kernel = add_one::for_device(&charges, options).unwrap_or_else(|error| panic!("{:?}: {error}", device.backend()));
-    let x = Tensor::from_host(&charges, Element::f32(), &[1], &1.0f32.to_le_bytes()).expect("host tensor");
-    let result = kernel.call(&charges, add_one::Args { x: &x }).expect("call").value;
-    let result = f32::from_le_bytes(result.read_to_host().expect("read")[..4].try_into().unwrap());
-    assert_eq!(result, 2.0, "{:?}", device.backend());
-}
-
 /// The stored entries that are pointers: the artifact key each names, its
 /// pointer's first word.
 fn pointers(stored: &HashMap<(String, ArtifactKey), Vec<u8>>) -> Vec<(String, String)> {
@@ -362,9 +335,6 @@ fn form_every_program() {
     for device in &devices {
         if device.backend() != Cpu {
             form_and_run(device);
-        }
-        if device.backend() != Vulkan {
-            form_and_run_planned(device);
         }
     }
     ProgramStore::user().settle();

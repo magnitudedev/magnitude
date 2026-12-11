@@ -9,10 +9,12 @@ seismic-topology.workspace = true
 seismic-discovery.workspace = true
 seismic-io.workspace = true
 seismic-measure.workspace = true
-seismic-ir.workspace = true
 seismic-lang.workspace = true
 seismic-native-library.workspace = true
-seismic-compiler.workspace = true
+seismic-loop-ir.workspace = true
+seismic-operand.workspace = true
+seismic-schedule.workspace = true
+seismic-codegen.workspace = true
 seismic-native-target.workspace = true
 seismic-metal.workspace = true
 seismic-cpu.workspace = true
@@ -67,6 +69,10 @@ windows-sys = { version = "0.61", features = [
 [[test]]
 name = "probes"
 harness = false
+
+[build-dependencies]
+# Build identity of the 4-layer compiler closure (`FOUR_LAYER_COMPILER_BUILD_ID`).
+magnitude-source-identity = { path = "../../engine/source-identity" }
 
 [lints]
 workspace = true

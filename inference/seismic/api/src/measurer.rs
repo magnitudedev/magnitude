@@ -187,8 +187,65 @@ impl KernelIdentity {
         entry: &BoundEntry<E>,
         statics: &NativeSpecialization,
     ) -> Result<Self, LoadError> {
+        let four_layer = matches!(
+            std::env::var("SEISMIC_USE_4LAYER").as_deref(),
+            Ok("1" | "true" | "TRUE")
+        );
+        Self::of_with_route(backend, tensor_ops, entry, statics, four_layer)
+    }
+
+    /// The identity of `entry`'s kernel on `backend` at `statics` for an
+    /// explicit compilation route (`four_layer == true` for the 4-layer
+    /// compiler, `false` for legacy authored native kernels).
+    pub fn of_with_route<E: Entry>(
+        backend: BackendName,
+        tensor_ops: bool,
+        entry: &BoundEntry<E>,
+        statics: &NativeSpecialization,
+        four_layer: bool,
+    ) -> Result<Self, LoadError> {
         let module = E::module().map_err(LoadError::Bundle)?;
         let resolved = E::resolve(&module).map_err(LoadError::Bundle)?;
+        if four_layer {
+            use sha2::Digest;
+            let info = module
+                .checked()
+                .entries()
+                .iter()
+                .find(|candidate| candidate.id == resolved.id())
+                .expect("resolved entry belongs to its module");
+            let mut hasher = sha2::Sha256::new();
+            hasher.update(b"seismic-4layer-kernel-identity-v1\0");
+            hasher.update(backend.as_str().as_bytes());
+            hasher.update([u8::from(tensor_ops)]);
+            hasher.update(info.content.digest());
+            let mut elements: Vec<(&str, &str)> = entry
+                .elements
+                .iter()
+                .map(|(name, element)| (*name, element.name()))
+                .collect();
+            elements.sort_unstable_by_key(|(name, _)| *name);
+            hasher.update((elements.len() as u64).to_le_bytes());
+            for (name, repr) in elements {
+                hasher.update((name.len() as u64).to_le_bytes());
+                hasher.update(name.as_bytes());
+                hasher.update((repr.len() as u64).to_le_bytes());
+                hasher.update(repr.as_bytes());
+            }
+            hasher.update((statics.statics().len() as u64).to_le_bytes());
+            for (name, value) in statics.statics() {
+                hasher.update((name.len() as u64).to_le_bytes());
+                hasher.update(name.as_bytes());
+                hasher.update(value.to_le_bytes());
+            }
+            let digest = hasher.finalize();
+            let mut hex = String::with_capacity(digest.len() * 2);
+            for byte in digest {
+                use std::fmt::Write;
+                let _ = write!(&mut hex, "{byte:02x}");
+            }
+            return Ok(Self(hex));
+        }
         let bindings = entry.elements.iter().fold(
             seismic_lang::entry::ElementBindings::new(),
             |bindings, (name, element)| bindings.bind(name, element.id()),

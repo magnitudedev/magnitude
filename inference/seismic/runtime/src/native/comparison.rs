@@ -19,7 +19,7 @@
 //! Admission reads `sqrt(error_power / step_power_T)`: the candidate's error
 //! in units of what rounding the subject into `T` adds.
 use super::observation::{Observation, Page, Subject};
-use seismic_compiler::prepared::ArgumentValue;
+use seismic_native_target::invocation::ArgumentValue;
 use seismic_lang::{
     lattice::RoundingCells,
     reference_math::conversion::exact_f64,

@@ -9,7 +9,7 @@ use super::RouteSubmission;
 use crate::completion::Committed;
 use crate::api::device::DeviceInner;
 use crate::backends::OpenedKind;
-use seismic_compiler::errors::ExecutionError;
+use seismic_native_target::errors::ExecutionError;
 use std::sync::{Arc, Mutex};
 
 /// How much a trace records.

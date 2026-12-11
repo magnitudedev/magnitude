@@ -49,11 +49,87 @@ pub struct ProgramStore {
     /// Its stores under way, whichever former began them
     /// ([`ProgramStore::settle`]).
     stores: Stores,
-    /// The one thread its stores run on, in turn, off every path that
+    /// The bounded pool of threads its stores run on, off every path that
     /// formed a program ([`Claim::store`]); started by the first store, and
-    /// none where it would not start, each store then running on the
-    /// former that compiled it. It ends with the store.
+    /// none where no thread would start, each store then running on the
+    /// former that compiled it. They end with the store.
     worker: std::sync::OnceLock<Option<std::sync::mpsc::Sender<Store>>>,
+    /// Active persistence concurrency limiter so room-bounded preparation
+    /// waves can cap concurrent background archive serializations.
+    persistence: Arc<PersistenceConcurrency>,
+}
+
+/// Dynamic concurrency cap for background [`ProgramStore`] persistence workers.
+#[derive(Default)]
+struct PersistenceConcurrency {
+    state: std::sync::Mutex<PersistenceState>,
+    changed: std::sync::Condvar,
+}
+
+#[derive(Default)]
+struct PersistenceState {
+    active: usize,
+    /// Active RAII narrow limits (effective cap = minimum, or unbounded when empty).
+    limits: Vec<usize>,
+}
+
+impl PersistenceState {
+    fn limit(&self) -> usize {
+        self.limits.iter().copied().min().unwrap_or(usize::MAX)
+    }
+}
+
+/// RAII guard narrowing a [`ProgramStore`]'s background persistence concurrency
+/// for the lifetime of the guard (matching `Workers::narrowed`).
+pub struct PersistenceNarrow {
+    concurrency: Arc<PersistenceConcurrency>,
+    limit: usize,
+}
+
+impl Drop for PersistenceNarrow {
+    fn drop(&mut self) {
+        let mut state = self
+            .concurrency
+            .state
+            .lock()
+            .expect("persistence concurrency lock is never poisoned");
+        if let Some(pos) = state.limits.iter().position(|&v| v == self.limit) {
+            state.limits.swap_remove(pos);
+        }
+        self.concurrency.changed.notify_all();
+    }
+}
+
+struct PersistenceSlot<'a> {
+    concurrency: &'a PersistenceConcurrency,
+}
+
+impl Drop for PersistenceSlot<'_> {
+    fn drop(&mut self) {
+        let mut state = self
+            .concurrency
+            .state
+            .lock()
+            .expect("persistence concurrency lock is never poisoned");
+        state.active = state.active.saturating_sub(1);
+        self.concurrency.changed.notify_all();
+    }
+}
+
+impl PersistenceConcurrency {
+    fn acquire(&self) -> PersistenceSlot<'_> {
+        let mut state = self
+            .changed
+            .wait_while(
+                self.state
+                    .lock()
+                    .expect("persistence concurrency lock is never poisoned"),
+                |s| s.active >= s.limit(),
+            )
+            .expect("persistence concurrency lock is never poisoned");
+        state.active += 1;
+        PersistenceSlot { concurrency: self }
+    }
 }
 
 /// One store a [`ProgramStore`]'s thread runs.
@@ -135,6 +211,24 @@ impl ProgramStore {
             changed: std::sync::Condvar::new(),
             stores: Stores::default(),
             worker: std::sync::OnceLock::new(),
+            persistence: Arc::new(PersistenceConcurrency::default()),
+        }
+    }
+
+    /// Narrow concurrent background artifact persistence to at most
+    /// `max_concurrent.max(1)` active workers until the returned guard drops.
+    pub fn narrow_persistence(&self, max_concurrent: usize) -> PersistenceNarrow {
+        let limit = max_concurrent.max(1);
+        let mut state = self
+            .persistence
+            .state
+            .lock()
+            .expect("persistence concurrency lock is never poisoned");
+        state.limits.push(limit);
+        drop(state);
+        PersistenceNarrow {
+            concurrency: Arc::clone(&self.persistence),
+            limit,
         }
     }
 
@@ -193,21 +287,49 @@ impl ProgramStore {
         self.stores.settle();
     }
 
-    /// Run `store` on the store's thread, in turn with every other.
+    /// Run `store` on the store's worker pool, off the path that formed the
+    /// program. Up to 4 workers serialize and persist artifacts in parallel
+    /// so heavy archive serialization (e.g. Metal `MTLBinaryArchive`) does
+    /// not queue on a single thread during cold compilation.
     fn run(&self, store: Store) {
+        const MAX_STORE_WORKERS: usize = 4;
         let worker = self.worker.get_or_init(|| {
-            let (sender, stores) = std::sync::mpsc::channel::<Store>();
-            match seismic_threads::spawn("seismic-store", move || stores.into_iter().for_each(|store| store()))
-            {
-                Ok(_) => Some(sender),
-                Err(error) => {
-                    tracing::warn!("the program store's thread does not start ({error}): each store runs on the former that compiled it");
-                    None
+            let count = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1)
+                .clamp(1, MAX_STORE_WORKERS);
+            let (sender, receiver) = std::sync::mpsc::channel::<Store>();
+            let receiver = Arc::new(std::sync::Mutex::new(receiver));
+            let mut started = 0usize;
+            for _ in 0..count {
+                let receiver = Arc::clone(&receiver);
+                let persistence = Arc::clone(&self.persistence);
+                match seismic_threads::spawn("seismic-store", move || loop {
+                    let next = receiver
+                        .lock()
+                        .expect("program store queue lock is never poisoned")
+                        .recv();
+                    match next {
+                        Ok(store) => {
+                            let _slot = persistence.acquire();
+                            store();
+                        }
+                        Err(_) => break,
+                    }
+                }) {
+                    Ok(_) => started += 1,
+                    Err(error) => {
+                        if started == 0 {
+                            tracing::warn!("the program store's threads do not start ({error}): each store runs on the former that compiled it");
+                        }
+                        break;
+                    }
                 }
             }
+            (started > 0).then_some(sender)
         });
         match worker {
-            Some(worker) => worker.send(store).expect("the program store's thread lives as long as the store: no store unwinds it"),
+            Some(worker) => worker.send(store).expect("the program store's threads live as long as the store: no store unwinds them"),
             None => store(),
         }
     }
@@ -461,7 +583,7 @@ pub struct DeviceOptions {
     pub artifacts: Option<Arc<ProgramStore>>,
     /// What its recorded graphs hold, as records hold it. Without one its
     /// backend measures it on opening, once a process.
-    pub graph_cost: Option<seismic_compiler::graph_cost::GraphCost>,
+    pub graph_cost: Option<seismic_native_target::graph_cost::GraphCost>,
 }
 
 #[cfg(test)]

@@ -3,11 +3,11 @@
 //! and storage behind the shared allocation core.
 
 use crate::devices::OpenError;
-use crate::driver::{self, Allocation, AllocationLimits, Storage};
+use crate::storage::{self, Allocation, AllocationLimits, Storage};
 use crate::memory::DeviceStores;
 use crate::native::abi::vulkan::VulkanFeatures;
-use seismic_compiler::errors::{ExecutionError, TargetError};
-use seismic_compiler::prepared::DeviceIdentity;
+use seismic_native_target::errors::{ExecutionError, TargetError};
+use seismic_native_target::invocation::DeviceIdentity;
 use seismic_topology::Executor;
 use std::any::Any;
 use std::sync::Arc;
@@ -42,7 +42,7 @@ impl VulkanOpened {
             other => OpenError::Backend(TargetError::DeviceUnavailable(other.to_string())),
         })?;
         Ok(Self {
-            identity: driver::fresh_device_identity(),
+            identity: storage::fresh_device_identity(),
             service,
             memory,
         })
@@ -73,10 +73,10 @@ impl VulkanOpened {
         charge: crate::memory::AllocationCharge<'_>,
         bytes: u64,
         alignment: u64,
-        access: Option<Arc<driver::AccessGroup>>,
+        access: Option<Arc<storage::AccessGroup>>,
     ) -> Result<Arc<Allocation>, ExecutionError> {
         let crate::memory::AllocationCharge { entry, kinds } = charge;
-        driver::allocate_in(self.allocation_limits(), &self.memory, bytes, alignment, access, || {
+        storage::allocate_in(self.allocation_limits(), &self.memory, bytes, alignment, access, || {
             let buffer = self.service.allocate_kinds(kinds, bytes, alignment, entry)?;
             let kind = buffer.kind();
             let storage: Box<dyn Storage> = Box::new(VulkanStorage { service: self.service.clone(), buffer: Arc::new(buffer) });
@@ -92,14 +92,14 @@ impl VulkanOpened {
         kinds: &[u32],
         bytes: u64,
         entry: &Arc<dyn crate::memory::Entry>,
-        access: Arc<driver::AccessGroup>,
+        access: Arc<storage::AccessGroup>,
         fill: seismic_memory::SlabFill,
     ) -> Result<Arc<Allocation>, ExecutionError> {
         self.allocation_limits().admit_bytes(bytes)?;
         let buffer = self.service.allocate_block_kinds(kinds, bytes, entry, fill)?;
         let kind = buffer.kind();
         Ok(Allocation::new_in(
-            driver::fresh_allocation_identity(),
+            storage::fresh_allocation_identity(),
             bytes,
             self.memory.path_of(kind),
             Box::new(VulkanStorage { service: self.service.clone(), buffer: Arc::new(buffer) }),
@@ -166,4 +166,95 @@ pub(crate) fn test_stores(info: &seismic_vulkan::DeviceInfo) -> seismic_vulkan::
         Arc::new(seismic_memory::entry::Tally::unbounded(seismic_topology::StoreIdentity::HostRam));
     let kinds = (0..info.memory.types.len() as u32).map(|kind| (kind, store.clone())).collect();
     seismic_vulkan::MemoryStores { kinds, host: store }
+}
+
+/// Direct `SpirvEmitter` version token for keying compiled SPIR-V pipelines
+/// independently of `glslang` / `seismic_vulkan::formation::compiler()`.
+pub(crate) const DIRECT_SPIRV_EMITTER_VERSION: &str = "seismic-spirv-emitter-v2";
+
+/// Direct SPIR-V 1.5/1.6 toolchain for 4-layer compiler outputs on Vulkan,
+/// forming validated SPIR-V modules into [`seismic_vulkan::formation::DirectModule`]
+/// through [`crate::formation::ProgramFormer`].
+pub(crate) struct VulkanSpirvToolchain {
+    device: seismic_vulkan::Device,
+    identity: seismic_native_target::ToolchainIdentity,
+}
+
+impl VulkanSpirvToolchain {
+    pub(crate) fn new(device: seismic_vulkan::Device) -> Self {
+        let material = format!(
+            "vulkan-spirv;{};{}",
+            DIRECT_SPIRV_EMITTER_VERSION,
+            device.info().formation_identity(device.properties()),
+        );
+        let identity = seismic_native_target::ToolchainIdentity {
+            namespace: "vulkan-spirv",
+            material,
+            stored: format!(
+                "build {};spirv-pipelines-v2",
+                seismic_vulkan::toolchain::FORMATION_BUILD
+            ),
+        };
+        Self { device, identity }
+    }
+}
+
+impl seismic_native_target::Toolchain for VulkanSpirvToolchain {
+    type Artifact = seismic_vulkan::toolchain::SpirvPipelines;
+    type Program = seismic_vulkan::formation::DirectModule;
+    type Pending = seismic_vulkan::toolchain::SpirvPipelines;
+
+    fn identity(&self) -> &seismic_native_target::ToolchainIdentity {
+        &self.identity
+    }
+
+    fn compile(
+        &self,
+        source: &seismic_native_target::ProgramSource,
+    ) -> Result<
+        (
+            seismic_vulkan::toolchain::SpirvPipelines,
+            seismic_vulkan::formation::DirectModule,
+        ),
+        seismic_native_target::NativeCompilationError,
+    > {
+        let words = crate::compile_bridge::lookup_spirv_words(&source.text).map_err(|detail| {
+            seismic_native_target::NativeCompilationError::MalformedToolchainOutput(detail)
+        })?;
+        let entries = source
+            .entries
+            .iter()
+            .map(|entry| (words.as_ref(), entry))
+            .collect::<Vec<_>>();
+        let (program, pipelines) = seismic_vulkan::formation::DirectModule::compile(&self.device, &entries)?;
+        let modules = source
+            .entries
+            .iter()
+            .map(|entry| (entry.symbol.clone(), words.to_vec()))
+            .collect();
+        let artifact = seismic_vulkan::toolchain::SpirvPipelines::new(modules, pipelines);
+        Ok((artifact, program))
+    }
+
+    fn artifact(
+        &self,
+        pending: seismic_vulkan::toolchain::SpirvPipelines,
+    ) -> Result<Vec<u8>, seismic_native_target::NativeCompilationError> {
+        Ok(pending.encode())
+    }
+
+    fn load(
+        &self,
+        artifact: &seismic_vulkan::toolchain::SpirvPipelines,
+        entries: &[seismic_native_target::ProgramEntry],
+    ) -> Result<seismic_vulkan::formation::DirectModule, seismic_native_target::Declined> {
+        artifact.load(&self.device, entries)
+    }
+
+    fn statistics(
+        program: &seismic_vulkan::formation::DirectModule,
+        entry: usize,
+    ) -> &[seismic_native_target::ProgramStatistic] {
+        program.statistics(entry)
+    }
 }

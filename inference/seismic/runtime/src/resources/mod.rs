@@ -5,7 +5,7 @@
 //! admitted transaction: admission serialization and persistent allocations.
 //! Memory is charged by the backends, each allocation's charge held with it.
 
-use crate::driver::{Allocation, AllocationPermit};
+use crate::storage::{Allocation, AllocationPermit};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
@@ -94,11 +94,11 @@ impl AdmittedResources {
     pub(crate) fn check_reached_capacity(
         &self,
         bytes: u64,
-    ) -> Result<(), seismic_compiler::errors::ExecutionError> {
+    ) -> Result<(), seismic_native_target::errors::ExecutionError> {
         let available = self.reached_budget.saturating_sub(self.reached_live);
         if bytes > available {
             return Err(
-                seismic_compiler::errors::ExecutionError::AllocationCapacity {
+                seismic_native_target::errors::ExecutionError::AllocationCapacity {
                     required: bytes.into(),
                     available,
                 },

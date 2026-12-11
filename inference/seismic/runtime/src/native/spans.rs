@@ -19,7 +19,7 @@
 use crate::api::device::DeviceInner;
 use crate::api::{CallError, WorkflowError};
 use crate::backends::OpenedKind;
-use seismic_compiler::errors::ExecutionError;
+use seismic_native_target::errors::ExecutionError;
 use std::sync::Arc;
 
 /// A sampled run's stamps at its plan's marks, by mark ordinal.

@@ -46,10 +46,10 @@ use crate::api::device::DeviceInner;
 use crate::api::tensor::TensorInner;
 use crate::api::TensorError;
 use crate::completion::DeviceCompletion;
-use crate::driver::{AccessGroup, Allocation, DeviceUses};
+use crate::storage::{AccessGroup, Allocation, DeviceUses};
 use crate::native::moves::{self, MoveStep};
 use crate::memory::{Charges, Entry, Wiring};
-use seismic_compiler::errors::ExecutionError;
+use seismic_native_target::errors::ExecutionError;
 use seismic_lang::ids::RepresentationId;
 use seismic_memory::pool::{BlockId, Blocks, Claimed, Fence, GranuleId, GranulePool, Move};
 use seismic_topology::Contract;
@@ -279,6 +279,11 @@ struct PoolState {
     /// `MoveStep::Copy` completions should be retired once their flights end
     /// ([`Pool::return_freed_sync`] and [`Pool::await_owed`]).
     pending_adopts: Vec<Arc<AdoptFence>>,
+    /// Sticky execution/device-lost error recorded when settling a deferred
+    /// [`AdoptFence`] fails (either synchronously or on the background
+    /// `spawn_await_owed` waiter), so GPU execution failures are never silently
+    /// swallowed.
+    adopt_error: Option<ExecutionError>,
     #[cfg(test)]
     waiters: Vec<std::thread::JoinHandle<()>>,
 }
@@ -398,6 +403,7 @@ impl Pool {
                 waiting: false,
                 wakers: Vec::new(),
                 pending_adopts: Vec::new(),
+                adopt_error: None,
                 #[cfg(test)]
                 waiters: Vec::new(),
             }),
@@ -675,19 +681,45 @@ impl Pool {
             }
         }
         self.wait_release_idle();
-        self.settle_pending_adopts();
+        self.settle_pending_adopts().map_err(TensorError::Execution)?;
         Ok(returned)
+    }
+
+    /// Sticky execution error recorded from a failed deferred [`AdoptFence`]
+    /// wait, if any.
+    pub fn adopt_error(&self) -> Option<ExecutionError> {
+        self.0.state().adopt_error.clone()
     }
 
     /// Wait on and settle any [`AdoptFence`]s queued by [`Slots::adopt`] on
     /// this non-blocking-free thread, flipping `AdoptFence::settled` to `true`
     /// and dropping their `DeviceCompletion`s so subsequent host reads inside
     /// `NoBlockingAllocationGuard` take the lock-free fast path.
-    fn settle_pending_adopts(&self) {
+    ///
+    /// Propagates the first GPU execution/device-lost error and records it as
+    /// sticky `PoolState::adopt_error` so neither synchronous nor background
+    /// callers silently swallow device failures.
+    fn settle_pending_adopts(&self) -> Result<(), ExecutionError> {
         let adopts = std::mem::take(&mut self.0.state().pending_adopts);
+        let mut first_error: Option<ExecutionError> = None;
         for fence in adopts {
-            let _ = fence.wait();
+            if let Err(error) = fence.wait() {
+                if first_error.is_none() {
+                    first_error = Some(error);
+                }
+            }
         }
+        if let Some(error) = first_error {
+            let mut state = self.0.state();
+            if state.adopt_error.is_none() {
+                state.adopt_error = Some(error.clone());
+            }
+            return Err(error);
+        }
+        if let Some(error) = self.0.state().adopt_error.clone() {
+            return Err(error);
+        }
+        Ok(())
     }
 
     /// Where blocks wait on flights to return, return them as those flights
@@ -726,7 +758,9 @@ impl Pool {
             // so `wake_on_release()` / `releasing()` never observe a gap before
             // newly emptied blocks have physically dropped.
             pool.return_empty(false);
-            pool.settle_pending_adopts();
+            if let Err(error) = pool.settle_pending_adopts() {
+                tracing::error!("pool: background adopt fence wait failed: {error}");
+            }
             let next = {
                 let mut state = pool.0.state();
                 let mut fences = state.granules.awaited().unwrap_or_default();
@@ -1098,11 +1132,22 @@ struct Slab {
     /// [`Slots::adopt`] detects any view created (and possibly written and
     /// dropped) during its unlocked copy phase.
     views: u64,
+    /// External backing allocation when this slot was populated by
+    /// [`SlabStore::alias_buffer_from`]; `None` for pooled, lent, or copied slabs.
+    aliased: Option<Arc<Allocation>>,
 }
 
 impl Slab {
     fn new(regions: Vec<(Arc<Allocation>, u64)>, hold: Arc<SlabHold>) -> Self {
-        Self { regions, hold, views: 0 }
+        Self { regions, hold, views: 0, aliased: None }
+    }
+
+    fn aliased(
+        regions: Vec<(Arc<Allocation>, u64)>,
+        hold: Arc<SlabHold>,
+        backing: Arc<Allocation>,
+    ) -> Self {
+        Self { regions, hold, views: 0, aliased: Some(backing) }
     }
 
     fn granule(&self) -> Option<GranuleId> {
@@ -1116,19 +1161,47 @@ impl Slab {
 #[derive(Default)]
 struct Slabs {
     slots: BTreeMap<usize, Slab>,
+    /// External allocations currently backing aliased slots
+    /// (`SlabStore::alias_buffer_from`), mapped by `Allocation::identity()` to
+    /// `(allocation, live_slot_count)`. Maintained atomically with `slots`.
+    aliased_backings: HashMap<u64, (Arc<Allocation>, usize)>,
 }
 
 impl Slabs {
     fn from_map(slots: BTreeMap<usize, Slab>) -> Self {
-        Self { slots }
+        Self { slots, aliased_backings: HashMap::new() }
     }
 
     fn insert(&mut self, slot: usize, slab: Slab) {
-        self.slots.insert(slot, slab);
+        if let Some(backing) = &slab.aliased {
+            let entry = self
+                .aliased_backings
+                .entry(backing.identity())
+                .or_insert_with(|| (backing.clone(), 0));
+            entry.1 += 1;
+        }
+        if let Some(prev) = self.slots.insert(slot, slab) {
+            if let Some(backing) = &prev.aliased {
+                self.decrement_aliased(backing.identity());
+            }
+        }
     }
 
     fn take(&mut self, slot: usize) -> Option<Slab> {
-        self.slots.remove(&slot)
+        let slab = self.slots.remove(&slot)?;
+        if let Some(backing) = &slab.aliased {
+            self.decrement_aliased(backing.identity());
+        }
+        Some(slab)
+    }
+
+    fn decrement_aliased(&mut self, id: u64) {
+        if let std::collections::hash_map::Entry::Occupied(mut entry) = self.aliased_backings.entry(id) {
+            entry.get_mut().1 -= 1;
+            if entry.get().1 == 0 {
+                entry.remove();
+            }
+        }
     }
 }
 
@@ -1159,6 +1232,8 @@ pub(crate) struct Slots {
     table: Arc<Allocation>,
     capacity: usize,
     slab_bytes: u64,
+    /// Required byte alignment of every slab's base address (`SlabGeometry::slab_alignment`).
+    slab_alignment: u64,
     /// Each region's byte offset in a granule.
     offsets: Vec<u64>,
     /// Per region, a globally unique synthetic allocation identity
@@ -1189,6 +1264,10 @@ pub(crate) struct Slots {
     /// never acquire the `slabs` mutex.
     backed: Box<[AtomicBool]>,
     backed_count: AtomicUsize,
+    /// Number of currently backed aliased slots (`SlabStore::alias_buffer_from`),
+    /// allowing `aliased_backings()` to skip locking `slabs` in the common case
+    /// where no slots are aliased.
+    aliased_count: AtomicUsize,
     /// The device work that last wrote the table ([`Self::adopt`] or
     /// [`Self::point_many`]), while it may still run: a later repoint is
     /// ordered after it, never a host write it could land over. Changed under
@@ -1289,6 +1368,25 @@ impl Slots {
             .enumerate()
             .filter(move |(region, (lender, _))| !lent[..*region].iter().any(|(earlier, _)| Arc::ptr_eq(earlier, lender)))
             .map(|(_, (lender, _))| lender)
+    }
+
+    /// Distinct external allocations currently backing aliased slots
+    /// (`SlabStore::alias_buffer_from`), excluding the table and any lent
+    /// allocations already yielded by [`Self::lenders`]. Lock-free empty return
+    /// when no slots are aliased.
+    pub(crate) fn aliased_backings(&self) -> Vec<Arc<Allocation>> {
+        if self.aliased_count.load(Ordering::Acquire) == 0 {
+            return Vec::new();
+        }
+        self.slabs()
+            .aliased_backings
+            .values()
+            .filter(|(alloc, _)| {
+                !Arc::ptr_eq(alloc, &self.table)
+                    && !self.lent_regions.iter().any(|(lender, _)| Arc::ptr_eq(lender, alloc))
+            })
+            .map(|(alloc, _)| alloc.clone())
+            .collect()
     }
 
     /// The table's generation now: a view's reach read after it shows
@@ -1657,7 +1755,7 @@ impl Slots {
         images: &[Option<Vec<u8>>],
     ) -> Result<Arc<Self>, TensorError> {
         let device = charges.device();
-        let id = crate::driver::fresh_allocation_identity();
+        let id = crate::storage::fresh_allocation_identity();
         let capacity = images.len();
         let table = Self::allocate_table(charges, Contract::DeviceOnly, 1, capacity, None)?;
         let slabs = images
@@ -1693,8 +1791,9 @@ impl Slots {
             table,
             capacity,
             slab_bytes: crate::layout::canonical(representation, extents)?.byte_len,
+            slab_alignment: 1,
             offsets: vec![0],
-            region_ids: vec![crate::driver::fresh_allocation_identity()],
+            region_ids: vec![crate::storage::fresh_allocation_identity()],
             absent,
             lent: 0,
             lent_regions: Vec::new(),
@@ -1709,6 +1808,7 @@ impl Slots {
             )),
             backed,
             backed_count,
+            aliased_count: AtomicUsize::new(0),
             repointed: Mutex::new(None),
             device_repoints: AtomicU64::new(0),
         }))
@@ -1780,7 +1880,7 @@ impl SlabStore {
         }
         let device = &shared.device;
         charges.of_device(device);
-        let id = crate::driver::fresh_allocation_identity();
+        let id = crate::storage::fresh_allocation_identity();
         let capacity = geometry.capacity;
         let mut slabs = BTreeMap::new();
         let lent_slabs = match lent {
@@ -1866,8 +1966,9 @@ impl SlabStore {
             table,
             capacity,
             slab_bytes: geometry.slab_bytes,
+            slab_alignment: geometry.slab_alignment,
             region_ids: (0..offsets.len())
-                .map(|_| crate::driver::fresh_allocation_identity())
+                .map(|_| crate::storage::fresh_allocation_identity())
                 .collect(),
             offsets,
             absent,
@@ -1880,6 +1981,7 @@ impl SlabStore {
                 .map(|slot| AtomicBool::new(slot < lent_slabs))
                 .collect(),
             backed_count: AtomicUsize::new(lent_slabs),
+            aliased_count: AtomicUsize::new(0),
             repointed: Mutex::new(None),
             device_repoints: AtomicU64::new(0),
         });
@@ -1898,7 +2000,7 @@ impl SlabStore {
         slots.table.storage().write(0, &words)?;
         *slots.slabs() = Slabs::from_map(slabs);
         shared.state().stores.insert(slots.id, Arc::downgrade(&slots));
-        let aliases = (0..geometry.regions.len()).map(|_| crate::driver::fresh_allocation_identity()).collect();
+        let aliases = (0..geometry.regions.len()).map(|_| crate::storage::fresh_allocation_identity()).collect();
         Ok(Self { slots, geometry, aliases })
     }
 
@@ -2090,7 +2192,7 @@ impl SlabStore {
             for item in &claimed {
                 if !item.fresh {
                     match item.block.storage().host_address() {
-                        Some(_) => crate::driver::write_zeros(item.block.storage(), item.base, slots.slab_bytes)?,
+                        Some(_) => crate::storage::write_zeros(item.block.storage(), item.base, slots.slab_bytes)?,
                         None => copies.push(MoveStep::Copy {
                             source: &pool.absent.allocation,
                             source_offset: 0,
@@ -2173,6 +2275,9 @@ impl SlabStore {
         if backing.is_slab_view() || backing.slab_hold().is_some() {
             return Err(TensorError::SlabLayout("aliased backing tensor must not be a slab view".into()));
         }
+        if backing.is_read_only() {
+            return Err(TensorError::SlabLayout("aliased backing tensor must not be read-only".into()));
+        }
         if slot_stride_bytes < slots.slab_bytes {
             return Err(TensorError::SlabLayout(format!(
                 "aliased slot stride {slot_stride_bytes} is smaller than slab size {}",
@@ -2197,6 +2302,19 @@ impl SlabStore {
                 backing.byte_len()
             )));
         }
+        let backing_offset = backing.byte_offset();
+        for i in 0..count {
+            let base = backing_offset
+                .checked_add((i as u64) * slot_stride_bytes)
+                .ok_or_else(|| TensorError::SlabLayout("aliased slot offset overflows".into()))?;
+            if base % slots.slab_alignment != 0 {
+                return Err(TensorError::SlabLayout(format!(
+                    "aliased slot {} offset {base} is not aligned to slab alignment {}",
+                    start_slot + i,
+                    slots.slab_alignment
+                )));
+            }
+        }
         let _mutate = slots.mutate();
         {
             let slabs = slots.slabs();
@@ -2207,7 +2325,6 @@ impl SlabStore {
             }
         }
         let allocation = backing.allocation().clone();
-        let backing_offset = backing.byte_offset();
         let updates: Vec<(usize, u64)> = (0..count)
             .map(|i| {
                 let slot = start_slot + i;
@@ -2225,14 +2342,16 @@ impl SlabStore {
                 let hold = SlabHold::new(slots.id, slot, None, None);
                 slabs.insert(
                     slot,
-                    Slab::new(
+                    Slab::aliased(
                         slots.offsets.iter().map(|offset| (allocation.clone(), base + offset)).collect(),
                         hold,
+                        allocation.clone(),
                     ),
                 );
                 slots.backed[slot].store(true, Ordering::Release);
             }
             slots.backed_count.fetch_add(count, Ordering::Release);
+            slots.aliased_count.fetch_add(count, Ordering::Release);
             slots.generation.fetch_add(1, Ordering::AcqRel);
         }
         Ok((start_slot..end_slot).collect())
@@ -2257,9 +2376,12 @@ impl SlabStore {
         let slab = {
             let mut slabs = slots.slabs();
             let slab = slabs.take(slot);
-            if slab.is_some() {
+            if let Some(ref removed) = slab {
                 slots.backed[slot].store(false, Ordering::Release);
                 slots.backed_count.fetch_sub(1, Ordering::Release);
+                if removed.aliased.is_some() {
+                    slots.aliased_count.fetch_sub(1, Ordering::Release);
+                }
             }
             slots.generation.fetch_add(1, Ordering::AcqRel);
             slab
@@ -2272,7 +2394,7 @@ impl SlabStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::driver::DeviceQueue;
+    use crate::storage::DeviceQueue;
 
     /// Work in flight on a pool until the test ends it, recording each
     /// thread that waited on it.
@@ -3168,6 +3290,46 @@ mod tests {
         assert_eq!(ended_calls.load(Ordering::Acquire), 1);
     }
 
+    #[test]
+    fn settle_pending_adopts_propagates_sync_and_records_background_errors() {
+        let catalog = crate::devices::Devices::discover(&[]).unwrap();
+        let id = catalog.resolve(seismic_topology::ExecutorSelector::HostCpu).unwrap();
+        let device = catalog.open(id).unwrap();
+        let charges = Charges::tally(&device);
+        let (granule, block) = (1 << 16, 1 << 18);
+
+        // 1. Synchronous `return_freed_sync` propagates AdoptFence failure.
+        let pool_sync = Pool::open(&PoolCharges::one(&charges), Contract::DeviceOnly, granule, block).unwrap();
+        let failing_sync = Arc::new(AdoptFence::pending());
+        failing_sync.failed("simulated GPU device lost".into());
+        pool_sync.0.state().pending_adopts.push(failing_sync);
+        let err = pool_sync.return_freed_sync(0).unwrap_err();
+        assert!(
+            matches!(err, TensorError::Execution(ExecutionError::SubmissionFailed(ref msg)) if msg.contains("simulated GPU device lost")),
+            "expected SubmissionFailed error, got {err:?}"
+        );
+        assert!(pool_sync.adopt_error().is_some());
+
+        // 2. Background `spawn_await_owed` records sticky `adopt_error`, and a later
+        //    `return_freed_sync` surfaces it rather than silently succeeding.
+        let pool_bg = Pool::open(&PoolCharges::one(&charges), Contract::DeviceOnly, granule, block).unwrap();
+        let failing_bg = Arc::new(AdoptFence::pending());
+        failing_bg.failed("background device lost".into());
+        pool_bg.0.state().pending_adopts.push(failing_bg);
+        pool_bg.await_owed();
+        pool_bg.join_waiters();
+        assert!(
+            matches!(pool_bg.adopt_error(), Some(ExecutionError::SubmissionFailed(ref msg)) if msg.contains("background device lost")),
+            "expected sticky background adopt_error, got {:?}",
+            pool_bg.adopt_error()
+        );
+        let err_bg = pool_bg.return_freed_sync(0).unwrap_err();
+        assert!(
+            matches!(err_bg, TensorError::Execution(ExecutionError::SubmissionFailed(ref msg)) if msg.contains("background device lost")),
+            "expected sticky error on return_freed_sync, got {err_bg:?}"
+        );
+    }
+
     /// While `Slots::adopt` Phase 4 is still submitting table repoints
     /// (`AdoptFence` in `Pending`), `region_view` returns immediately under
     /// `NoBlockingAllocationGuard`; `wait_adopted` blocks until submission
@@ -3342,5 +3504,124 @@ mod tests {
         handle.join().expect("waiter thread joins cleanly");
         assert!(done.load(Ordering::Acquire));
         assert!(ended_calls.load(Ordering::Acquire) >= 1);
+    }
+
+    #[test]
+    fn alias_buffer_from_rejects_read_only_and_misaligned_backings() {
+        let catalog = crate::devices::Devices::discover(&[]).unwrap();
+        let id = catalog.resolve(seismic_topology::ExecutorSelector::HostCpu).unwrap();
+        let device = catalog.open(id).unwrap();
+        let charges = Charges::tally(&device);
+        let pool = Pool::open(&PoolCharges::one(&charges), Contract::DeviceOnly, 1 << 16, 1 << 18).unwrap();
+        let i32s = seismic_lang::registry::dense(seismic_lang::types::DType::I32);
+        let elems_per_slab = BLOCK_ALIGNMENT / 4;
+        let geometry = SlabGeometry {
+            rows_per_slab: 1,
+            logical_rows: 4,
+            capacity: 4,
+            slab_bytes: BLOCK_ALIGNMENT,
+            slab_alignment: BLOCK_ALIGNMENT,
+            regions: vec![(i32s, vec![elems_per_slab], 0)],
+        };
+        let slabs = SlabStore::in_pool(&charges, &pool, geometry, &[]).unwrap();
+
+        let backing = TensorInner::zeros(&charges, i32s, &[elems_per_slab * 4]).unwrap();
+
+        // 1) Read-only backing must be rejected.
+        let ro = TensorInner::mirrored(&charges, &backing).unwrap();
+        assert!(ro.is_read_only());
+        let err = slabs
+            .alias_buffer_from(0, 2, &ro, BLOCK_ALIGNMENT)
+            .expect_err("read-only backing must be rejected");
+        assert!(err.to_string().contains("read-only"), "unexpected error: {err}");
+
+        // 2) Misaligned backing byte_offset must be rejected (16 i32s = 64 bytes).
+        let misaligned_view = backing.slice_leading(16, 16 + elems_per_slab * 2).unwrap();
+        let err = slabs
+            .alias_buffer_from(0, 1, &misaligned_view, BLOCK_ALIGNMENT)
+            .expect_err("misaligned backing_offset must be rejected");
+        assert!(err.to_string().contains("not aligned"), "unexpected error: {err}");
+
+        // 3) Misaligned slot_stride_bytes (when count > 1) must be rejected.
+        let err = slabs
+            .alias_buffer_from(0, 2, &backing, BLOCK_ALIGNMENT + 64)
+            .expect_err("misaligned slot_stride_bytes must be rejected");
+        assert!(err.to_string().contains("not aligned"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn alias_buffer_from_tracks_bound_allocations_and_slab_reach_until_freed() {
+        let catalog = crate::devices::Devices::discover(&[]).unwrap();
+        let id = catalog.resolve(seismic_topology::ExecutorSelector::HostCpu).unwrap();
+        let device = catalog.open(id).unwrap();
+        let charges = Charges::tally(&device);
+        let pool = Pool::open(&PoolCharges::one(&charges), Contract::DeviceOnly, 1 << 16, 1 << 18).unwrap();
+        let i32s = seismic_lang::registry::dense(seismic_lang::types::DType::I32);
+        let elems_per_slab = BLOCK_ALIGNMENT / 4;
+        let geometry = SlabGeometry {
+            rows_per_slab: 1,
+            logical_rows: 4,
+            capacity: 4,
+            slab_bytes: BLOCK_ALIGNMENT,
+            slab_alignment: BLOCK_ALIGNMENT,
+            regions: vec![(i32s, vec![elems_per_slab], 0)],
+        };
+        let slabs = SlabStore::in_pool(&charges, &pool, geometry, &[]).unwrap();
+        let view = slabs.logical_region(0).unwrap();
+        let backing = TensorInner::zeros(&charges, i32s, &[elems_per_slab * 4]).unwrap();
+
+        // Before aliasing: neither bound_allocations nor aliased_groups contains backing.
+        assert!(!view.bound_allocations().any(|a| Arc::ptr_eq(&a, backing.allocation())));
+        assert!(view.slab_reach().unwrap().aliased_groups.is_empty());
+
+        // Alias slots 1..3 from backing.
+        let aliased = slabs.alias_buffer_from(1, 2, &backing, BLOCK_ALIGNMENT).unwrap();
+        assert_eq!(aliased, vec![1, 2]);
+        assert!(
+            view.bound_allocations().any(|a| Arc::ptr_eq(&a, backing.allocation())),
+            "bound_allocations must include aliased external backing"
+        );
+        let reach = view.slab_reach().unwrap();
+        assert_eq!(
+            reach.aliased_groups.as_ref(),
+            &[backing.allocation().access_identity()],
+            "SlabReach::aliased_groups must include aliased backing access group"
+        );
+
+        // SlabReach::extend_logical must emit physical backing allocation reaches
+        // so plain-tensor vs slab-view accesses detect RAW/WAR/WAW hazards.
+        let mut reaches = Vec::new();
+        reach.extend_logical(0, view.allocation(), view.byte_offset(), 0, BLOCK_ALIGNMENT * 4, &mut reaches);
+        assert!(
+            reaches.iter().any(|r| r.allocation == backing.allocation().identity()
+                && r.through == crate::native::hazard::Through::Slab),
+            "extend_logical on aliased slab view must emit exact physical backing reaches"
+        );
+
+        // Ordering: plain write to backing followed by slab read must land on distinct levels.
+        let mut order = crate::native::hazard::Order::default();
+        let plain_write = [crate::native::hazard::Access::of(
+            backing.allocation().identity(),
+            0,
+            BLOCK_ALIGNMENT * 2,
+            true,
+        )];
+        let l0 = order.place_next(&plain_write, false);
+        let slab_reads: Vec<_> = reaches
+            .iter()
+            .map(|r| crate::native::hazard::Access::of(r.allocation, r.offset, r.bytes, false))
+            .collect();
+        let l1 = order.place_next(&slab_reads, false);
+        assert!(l1 > l0, "slab read of aliased backing must order after plain write (RAW)");
+
+        // Free one slot: backing still tracked for remaining aliased slot.
+        assert!(slabs.free_slab(1).unwrap());
+        assert!(view.bound_allocations().any(|a| Arc::ptr_eq(&a, backing.allocation())));
+        assert!(!view.slab_reach().unwrap().aliased_groups.is_empty());
+
+        // Free last aliased slot: backing is released from tracking cleanly.
+        assert!(slabs.free_slab(2).unwrap());
+        assert!(!view.bound_allocations().any(|a| Arc::ptr_eq(&a, backing.allocation())));
+        assert!(view.slab_reach().unwrap().aliased_groups.is_empty());
     }
 }
