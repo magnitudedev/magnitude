@@ -43,6 +43,8 @@ irm https://magnitude.dev/install.ps1 | iex          # Windows PowerShell
 
 For more info, see [CLI only](https://docs.magnitude.dev/installation/cli-only). For Docker container installs, see [Docker](https://docs.magnitude.dev/installation/docker).
 
+For a Linux source checkout, see [Run from source](CONTRIBUTING.md#run-from-source-on-linux).
+
 ## Why Magnitude?
 
 - **Use your whole machine:** streams experts from RAM and SSD, not just your GPU

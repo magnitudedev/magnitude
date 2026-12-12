@@ -1,5 +1,46 @@
 # Contributing to Magnitude
 
+## Run from source on Linux
+
+Install Git, the Bun version in [`package.json`](package.json), Rust via rustup,
+and a C/C++ toolchain (for example, `build-essential` on Debian and Ubuntu).
+Rustup uses the version pinned in [`rust-toolchain.toml`](rust-toolchain.toml).
+For Desktop, use Node.js 24 and have the Electron system libraries installed.
+
+Start at the root of a Git checkout.
+
+```sh
+bun run bootstrap
+bun run dev:client --help
+```
+
+`bootstrap` installs the locked workspace dependencies. The help command checks
+that the CLI loads before you build the inference engine.
+
+Build the engine and run the CLI server in the foreground with this command.
+
+```sh
+bun run dev serve
+```
+
+The first build needs network access to resolve the model catalog and stage the
+inference runtime. The server uses `~/.magnitude-desktop-dev` and port `11101`
+by default. Press Ctrl+C to stop it.
+
+For the development Desktop app, build the engine and set up Electron before
+launching.
+
+```sh
+bun run icn:build
+bun run desktop:setup
+bun run desktop
+```
+
+See [Inference build and test](inference/README.md#build-and-test) for engine
+checks and the local installation layout.
+
+## Submitting changes
+
 Contributions should be conducted through GitHub Issues and PRs.
 
 It is expected that contributions involve AI-generated content. However, to facilate useful discussion, issues and PRs should include human-written descriptions. Ideally, designate human and AI written sections clearly.
