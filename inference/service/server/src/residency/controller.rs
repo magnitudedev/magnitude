@@ -61,8 +61,6 @@ use crate::hardware::execution_backend;
 use crate::memory_domains::instance_allocation;
 use crate::worker_process::WorkerLauncher;
 
-/// How long a ready instance with no lease stays resident.
-pub const MODEL_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60 * 60);
 /// How long a released worker has to answer its shutdown — and, once answered, to finish exiting
 /// — before it is killed.
 pub(crate) const GRACEFUL_EXIT: std::time::Duration = std::time::Duration::from_secs(2);
@@ -98,7 +96,7 @@ pub struct ResidencyEnvironment {
     pub assessor: Option<Arc<ModelAssessor>>,
     /// The service process's device catalog: previews read it.
     pub catalog: Arc<Devices>,
-    /// [`MODEL_IDLE_TIMEOUT`] in the service.
+    /// How long a ready instance with no lease stays resident.
     pub idle_timeout: std::time::Duration,
     pub launcher: WorkerLauncher,
     /// Shared by every load and optimization for its lifetime, against the measurement job.

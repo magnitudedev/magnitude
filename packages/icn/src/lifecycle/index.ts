@@ -116,6 +116,7 @@ export class IcnLifecycleConfig extends Schema.Class<IcnLifecycleConfig>(
 )({
   binary: IcnBinaryResolutionConfig,
   storage: IcnStorageConfig,
+  modelIdleTimeoutMinutes: Schema.optionalWith(PositiveInt, { as: "Option", exact: true }),
   host: Schema.Literal("127.0.0.1", "::1"),
   startupTimeout: Schema.DurationFromSelf.pipe(
     Schema.greaterThanDuration(Duration.zero)
@@ -389,6 +390,10 @@ export const renderIcnArguments = (
   ...(config.storage.devicesConfigurationFile !== undefined && config.storage.devices !== undefined
     ? ["--devices-config", config.storage.devicesConfigurationFile]
     : []),
+  ...Option.match(config.modelIdleTimeoutMinutes, {
+    onNone: () => [],
+    onSome: (minutes) => ["--model-idle-timeout-minutes", String(minutes)],
+  }),
 ];
 
 /** ICN's first scan reads this snapshot, so it must exist before the child starts. */
