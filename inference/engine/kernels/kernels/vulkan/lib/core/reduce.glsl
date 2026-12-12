@@ -36,6 +36,28 @@ float reduce_group_sum(float value, const uint partials) {
     return total;
 }
 
+// Inlined fixed-order workgroup sum directly inside the caller's function body
+// (exact same xor-16..1 butterfly + subgroup-index sum as `reduce_group_sum`).
+// Placing the leading `barrier()` before the butterfly both drains prior LDS
+// reads and hardware-reconverges lanes ahead of `subgroupShuffleXor` (without
+// relying on `MaximallyReconvergesKHR`), while keeping every `OpControlBarrier`
+// and subgroup operation out of non-inlined helper calls on drivers with
+// `inline_calls = false` (`AMD_PROPRIETARY` LLPC).
+#define REDUCE_GROUP_SUM_INLINE(VALUE, PARTIALS, OUT_TOTAL)                  \
+    {                                                                        \
+        barrier();                                                           \
+        float _rgs_val = (VALUE);                                            \
+        [[unroll]] for (uint _rgs_m = 16u; _rgs_m > 0u; _rgs_m >>= 1u)       \
+            _rgs_val = _rgs_val + subgroupShuffleXor(_rgs_val, _rgs_m);      \
+        if (SEISMIC_LANE == 0u)                                              \
+            seismic_shared_f32[(PARTIALS) + SEISMIC_SUBGROUP] = _rgs_val;    \
+        barrier();                                                           \
+        float _rgs_tot = 0.0;                                                \
+        for (uint _rgs_s = 0u; _rgs_s < SEISMIC_SUBGROUPS; ++_rgs_s)         \
+            _rgs_tot += seismic_shared_f32[(PARTIALS) + _rgs_s];             \
+        OUT_TOTAL = _rgs_tot;                                                \
+    }
+
 float reduce_group_max(float value, const uint partials) {
     value = seismic_subgroup_max(value);
     barrier();

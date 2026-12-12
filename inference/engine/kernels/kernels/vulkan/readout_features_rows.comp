@@ -110,7 +110,7 @@ void readout_features_rows() {
             squares = seismic_fma_rn(v, v, squares);
         }
     }
-    squares = reduce_group_sum(squares, 0u);
+    REDUCE_GROUP_SUM_INLINE(squares, 0u, squares);
     const float inverse = inversesqrt(seismic_div_rn(squares, float(width)) + epsilon);
     if (store_vec) {
         [[unroll]] for (uint slot = 0u; slot < 8u; ++slot) {
@@ -170,7 +170,7 @@ void readout_features_rows() {
             squares = seismic_fma_rn(v, v, squares);
         }
     }
-    squares = reduce_group_sum(squares, 0u);
+    REDUCE_GROUP_SUM_INLINE(squares, 0u, squares);
     const float inverse = inversesqrt(seismic_div_rn(squares, float(width)) + epsilon);
     if (store_vec) {
         for (uint i = thread * 4u; i < width4; i += step4) {

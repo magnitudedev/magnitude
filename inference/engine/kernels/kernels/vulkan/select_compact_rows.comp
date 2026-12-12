@@ -56,13 +56,13 @@ void compact_sm_merge(float other_max, float other_sum, inout float local_max, i
     }
 }
 
-// Shared layout (1536 bytes = 384 words):
-//   [0..64)    score (f32)
-//   [64..128)  logit (f32)
+// Shared layout (1536 bytes = 384 u32 words, single Workgroup block):
+//   [0..64)    score bits (u32)
+//   [64..128)  logit bits (u32)
 //   [128..192) token (u32)
 //   [192..256) bad (u32)
-//   [256..320) sm_max (f32)
-//   [320..384) sm_sum (f32)
+//   [256..320) sm_max bits (u32)
+//   [320..384) sm_sum bits (u32)
 void select_compact_rows() {
     const uint64_t scores = SEISMIC_PTR(SEISMIC_BUFFER_SCORES);
     const uint64_t token_rows = SEISMIC_PTR(SEISMIC_BUFFER_TOKEN_ROWS);
@@ -118,18 +118,18 @@ void select_compact_rows() {
         }
     }
 
-    seismic_shared_f32[tid] = best_score;
-    seismic_shared_f32[64u + tid] = best_logit;
+    seismic_shared_u32[tid] = floatBitsToUint(best_score);
+    seismic_shared_u32[64u + tid] = floatBitsToUint(best_logit);
     seismic_shared_u32[128u + tid] = best_token;
     seismic_shared_u32[192u + tid] = bad;
-    seismic_shared_f32[256u + tid] = sm_max;
-    seismic_shared_f32[320u + tid] = sm_sum;
+    seismic_shared_u32[256u + tid] = floatBitsToUint(sm_max);
+    seismic_shared_u32[320u + tid] = floatBitsToUint(sm_sum);
     barrier();
 
     for (uint stride = 32u; stride > 0u; stride >>= 1u) {
         if (tid < stride) {
-            const float other_score = seismic_shared_f32[tid + stride];
-            const float other_logit = seismic_shared_f32[64u + tid + stride];
+            const float other_score = uintBitsToFloat(seismic_shared_u32[tid + stride]);
+            const float other_logit = uintBitsToFloat(seismic_shared_u32[64u + tid + stride]);
             const uint other_token = seismic_shared_u32[128u + tid + stride];
             const uint other_bad = seismic_shared_u32[192u + tid + stride];
             if (compact_better(other_score, other_token, best_score, best_token)) {
@@ -139,16 +139,16 @@ void select_compact_rows() {
             }
             bad |= other_bad;
             compact_sm_merge(
-                seismic_shared_f32[256u + tid + stride],
-                seismic_shared_f32[320u + tid + stride],
+                uintBitsToFloat(seismic_shared_u32[256u + tid + stride]),
+                uintBitsToFloat(seismic_shared_u32[320u + tid + stride]),
                 sm_max,
                 sm_sum);
-            seismic_shared_f32[tid] = best_score;
-            seismic_shared_f32[64u + tid] = best_logit;
+            seismic_shared_u32[tid] = floatBitsToUint(best_score);
+            seismic_shared_u32[64u + tid] = floatBitsToUint(best_logit);
             seismic_shared_u32[128u + tid] = best_token;
             seismic_shared_u32[192u + tid] = bad;
-            seismic_shared_f32[256u + tid] = sm_max;
-            seismic_shared_f32[320u + tid] = sm_sum;
+            seismic_shared_u32[256u + tid] = floatBitsToUint(sm_max);
+            seismic_shared_u32[320u + tid] = floatBitsToUint(sm_sum);
         }
         barrier();
     }

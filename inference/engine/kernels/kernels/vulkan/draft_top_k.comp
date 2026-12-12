@@ -1,41 +1,53 @@
 // draft_top_k: one workgroup of 256 invocations per row selects the row's K
 // highest logits in (value descending, token ascending) order. For K <= 16,
 // each invocation scans its share of the vocabulary once (vec4-vectorized when
-// unit-strided and 16-byte aligned) keeping its sorted local top-K in
-// registers, then K workgroup argmax reductions merge the register candidates
+// unit-strided and 16-byte aligned) keeping its sorted local top-16 in
+// constant-indexed registers (zero dynamic Function-array indexing or scratch
+// spilling), then K workgroup argmax reductions merge the register candidates
 // with no global memory re-reads. Larger K falls back to multi-pass selection.
 // The Vulkan form of `metal/draft_top_k.metal`.
 #include <seismic/element.glsl>
 
 #define TOP_K_INF uintBitsToFloat(0x7f800000u)
 #define TOP_K_LOCAL 16u
-// Disjoint shared partial slices within the launch's 128-byte region:
-//   seismic_shared_f32[0..SEISMIC_SUBGROUPS)                     — subgroup max score
+// Disjoint u32 slices within the launch's 128-byte region using a single
+// WorkgroupMemoryExplicitLayoutKHR block (`seismic_shared_u32` only):
+//   seismic_shared_u32[0..SEISMIC_SUBGROUPS)                     — subgroup max score bits
 //   seismic_shared_u32[TOP_K_TOKEN_PARTIALS..+SEISMIC_SUBGROUPS) — subgroup min token
 #define TOP_K_TOKEN_PARTIALS 16u
 
 // Inlined workgroup argmax over `(CAND_VAL, CAND_TOK)` in (value descending,
-// token ascending) order. Keeping both `barrier()` calls directly inside
-// `draft_top_k()` eliminates cross-call barrier/LDS helper races on drivers
-// with `inline_calls = false` (AMD proprietary LLPC), halves the barrier count
-// per rank, and passes raw unsigned token IDs through `seismic_shared_u32`
-// without qNaN bit-pattern smuggling (`0x7fffffffu - tok`) in float LDS.
+// token ascending) order.
+// - Leading `barrier()` drains prior LDS reads and hardware-reconverges all
+//   lanes before the butterfly (eliminating `MaximallyReconvergesKHR` reliance).
+// - Paired `(val, tok)` `subgroupShuffleXor` butterfly avoids separate
+//   `OpGroupNonUniformFMax` + non-inlined `OpGroupNonUniformUMin` calls and
+//   float `==` re-comparisons.
+// - Single `seismic_shared_u32` Workgroup block eliminates multi-block
+//   `WorkgroupMemoryExplicitLayoutKHR` aliasing on Windows `amdvlk64.dll` LLPC.
 #define TOP_K_GROUP_ARGMAX(CAND_VAL, CAND_TOK, OUT_VAL, OUT_TOK)             \
     {                                                                        \
-        const float _sg_val = seismic_subgroup_max(CAND_VAL);                \
-        const uint _sg_tok = seismic_redux_min_u32(                          \
-            (CAND_VAL) == _sg_val ? uint(CAND_TOK) : 0x7fffffffu);           \
         barrier();                                                           \
+        float _bv = (CAND_VAL);                                              \
+        uint _bt = uint(CAND_TOK);                                           \
+        [[unroll]] for (uint _m = 16u; _m > 0u; _m >>= 1u) {                 \
+            const float _ov = subgroupShuffleXor(_bv, _m);                   \
+            const uint _ot = subgroupShuffleXor(_bt, _m);                    \
+            if (_ov > _bv || (_ov == _bv && _ot < _bt)) {                    \
+                _bv = _ov;                                                   \
+                _bt = _ot;                                                   \
+            }                                                                \
+        }                                                                    \
         if (SEISMIC_LANE == 0u) {                                            \
-            seismic_shared_f32[SEISMIC_SUBGROUP] = _sg_val;                  \
+            seismic_shared_u32[SEISMIC_SUBGROUP] = floatBitsToUint(_bv);     \
             seismic_shared_u32[TOP_K_TOKEN_PARTIALS + SEISMIC_SUBGROUP] =    \
-                _sg_tok;                                                     \
+                _bt;                                                         \
         }                                                                    \
         barrier();                                                           \
-        float _best_v = seismic_shared_f32[0u];                              \
+        float _best_v = uintBitsToFloat(seismic_shared_u32[0u]);             \
         uint _best_t = seismic_shared_u32[TOP_K_TOKEN_PARTIALS];             \
         for (uint _s = 1u; _s < SEISMIC_SUBGROUPS; ++_s) {                   \
-            const float _v = seismic_shared_f32[_s];                         \
+            const float _v = uintBitsToFloat(seismic_shared_u32[_s]);        \
             const uint _t = seismic_shared_u32[TOP_K_TOKEN_PARTIALS + _s];   \
             if (_v > _best_v || (_v == _best_v && _t < _best_t)) {           \
                 _best_v = _v;                                                \
@@ -46,35 +58,99 @@
         OUT_TOK = int(_best_t);                                              \
     }
 
-void top_k_insert(inout float vals[TOP_K_LOCAL], inout int toks[TOP_K_LOCAL],
-        uint k, float value, int tok) {
-    uint pos = k - 1u;
-    while (pos > 0u) {
-        const float prev_v = vals[pos - 1u];
-        const int prev_t = toks[pos - 1u];
-        if (value > prev_v || (value == prev_v && tok < prev_t)) {
-            vals[pos] = prev_v;
-            toks[pos] = prev_t;
-            pos -= 1u;
-        } else {
-            break;
-        }
+// Literally constant-indexed register insertion/init/pop over `TOP_K_LOCAL == 16`
+// slots (every `OpAccessChain` index in shipped SPIR-V is an `OpConstant`):
+// eliminates non-inlined `inout` array `OpFunctionCall`s, dynamic Function-array
+// indexing / scratch-memory spilling, and lane-varying `break` loops on drivers
+// with `inline_calls = false` (`AMD_PROPRIETARY` LLPC).
+#define TOP_K_SLOT(VALS, TOKS, IDX, V, T)                                    \
+    {                                                                        \
+        const float _cur_v = (VALS)[IDX];                                    \
+        const int _cur_t = (TOKS)[IDX];                                      \
+        if ((V) > _cur_v || ((V) == _cur_v && (T) < _cur_t)) {               \
+            (VALS)[IDX] = (V);                                               \
+            (TOKS)[IDX] = (T);                                               \
+            (V) = _cur_v;                                                    \
+            (T) = _cur_t;                                                    \
+        }                                                                    \
     }
-    vals[pos] = value;
-    toks[pos] = tok;
-}
 
-void top_k_consider(float value, int tok, float previous, int previous_token,
-        inout float best, inout int best_token) {
-    const bool after = value < previous || (value == previous && tok > previous_token);
-    if (after && (value > best || (value == best && tok < best_token))) {
-        best = value;
-        best_token = tok;
+#define TOP_K_INIT(VALS, TOKS)                                               \
+    {                                                                        \
+        (VALS)[0u]  = -TOP_K_INF; (TOKS)[0u]  = 0x7fffffff;                  \
+        (VALS)[1u]  = -TOP_K_INF; (TOKS)[1u]  = 0x7fffffff;                  \
+        (VALS)[2u]  = -TOP_K_INF; (TOKS)[2u]  = 0x7fffffff;                  \
+        (VALS)[3u]  = -TOP_K_INF; (TOKS)[3u]  = 0x7fffffff;                  \
+        (VALS)[4u]  = -TOP_K_INF; (TOKS)[4u]  = 0x7fffffff;                  \
+        (VALS)[5u]  = -TOP_K_INF; (TOKS)[5u]  = 0x7fffffff;                  \
+        (VALS)[6u]  = -TOP_K_INF; (TOKS)[6u]  = 0x7fffffff;                  \
+        (VALS)[7u]  = -TOP_K_INF; (TOKS)[7u]  = 0x7fffffff;                  \
+        (VALS)[8u]  = -TOP_K_INF; (TOKS)[8u]  = 0x7fffffff;                  \
+        (VALS)[9u]  = -TOP_K_INF; (TOKS)[9u]  = 0x7fffffff;                  \
+        (VALS)[10u] = -TOP_K_INF; (TOKS)[10u] = 0x7fffffff;                  \
+        (VALS)[11u] = -TOP_K_INF; (TOKS)[11u] = 0x7fffffff;                  \
+        (VALS)[12u] = -TOP_K_INF; (TOKS)[12u] = 0x7fffffff;                  \
+        (VALS)[13u] = -TOP_K_INF; (TOKS)[13u] = 0x7fffffff;                  \
+        (VALS)[14u] = -TOP_K_INF; (TOKS)[14u] = 0x7fffffff;                  \
+        (VALS)[15u] = -TOP_K_INF; (TOKS)[15u] = 0x7fffffff;                  \
     }
-}
 
-// Shared: one score partial per subgroup at `seismic_shared_f32[0..8)` and one
-// token partial per subgroup at `seismic_shared_u32[16..24)` (128 bytes total).
+#define TOP_K_INSERT(VALS, TOKS, VALUE, TOK)                                 \
+    {                                                                        \
+        float _ins_v = (VALUE);                                              \
+        int _ins_t = (TOK);                                                  \
+        TOP_K_SLOT(VALS, TOKS, 0u,  _ins_v, _ins_t);                         \
+        TOP_K_SLOT(VALS, TOKS, 1u,  _ins_v, _ins_t);                         \
+        TOP_K_SLOT(VALS, TOKS, 2u,  _ins_v, _ins_t);                         \
+        TOP_K_SLOT(VALS, TOKS, 3u,  _ins_v, _ins_t);                         \
+        TOP_K_SLOT(VALS, TOKS, 4u,  _ins_v, _ins_t);                         \
+        TOP_K_SLOT(VALS, TOKS, 5u,  _ins_v, _ins_t);                         \
+        TOP_K_SLOT(VALS, TOKS, 6u,  _ins_v, _ins_t);                         \
+        TOP_K_SLOT(VALS, TOKS, 7u,  _ins_v, _ins_t);                         \
+        TOP_K_SLOT(VALS, TOKS, 8u,  _ins_v, _ins_t);                         \
+        TOP_K_SLOT(VALS, TOKS, 9u,  _ins_v, _ins_t);                         \
+        TOP_K_SLOT(VALS, TOKS, 10u, _ins_v, _ins_t);                         \
+        TOP_K_SLOT(VALS, TOKS, 11u, _ins_v, _ins_t);                         \
+        TOP_K_SLOT(VALS, TOKS, 12u, _ins_v, _ins_t);                         \
+        TOP_K_SLOT(VALS, TOKS, 13u, _ins_v, _ins_t);                         \
+        TOP_K_SLOT(VALS, TOKS, 14u, _ins_v, _ins_t);                         \
+        TOP_K_SLOT(VALS, TOKS, 15u, _ins_v, _ins_t);                         \
+    }
+
+#define TOP_K_POP(VALS, TOKS)                                                \
+    {                                                                        \
+        (VALS)[0u]  = (VALS)[1u];  (TOKS)[0u]  = (TOKS)[1u];                 \
+        (VALS)[1u]  = (VALS)[2u];  (TOKS)[1u]  = (TOKS)[2u];                 \
+        (VALS)[2u]  = (VALS)[3u];  (TOKS)[2u]  = (TOKS)[3u];                 \
+        (VALS)[3u]  = (VALS)[4u];  (TOKS)[3u]  = (TOKS)[4u];                 \
+        (VALS)[4u]  = (VALS)[5u];  (TOKS)[4u]  = (TOKS)[5u];                 \
+        (VALS)[5u]  = (VALS)[6u];  (TOKS)[5u]  = (TOKS)[6u];                 \
+        (VALS)[6u]  = (VALS)[7u];  (TOKS)[6u]  = (TOKS)[7u];                 \
+        (VALS)[7u]  = (VALS)[8u];  (TOKS)[7u]  = (TOKS)[8u];                 \
+        (VALS)[8u]  = (VALS)[9u];  (TOKS)[8u]  = (TOKS)[9u];                 \
+        (VALS)[9u]  = (VALS)[10u]; (TOKS)[9u]  = (TOKS)[10u];                \
+        (VALS)[10u] = (VALS)[11u]; (TOKS)[10u] = (TOKS)[11u];                \
+        (VALS)[11u] = (VALS)[12u]; (TOKS)[11u] = (TOKS)[12u];                \
+        (VALS)[12u] = (VALS)[13u]; (TOKS)[12u] = (TOKS)[13u];                \
+        (VALS)[13u] = (VALS)[14u]; (TOKS)[13u] = (TOKS)[14u];                \
+        (VALS)[14u] = (VALS)[15u]; (TOKS)[14u] = (TOKS)[15u];                \
+        (VALS)[15u] = -TOP_K_INF;  (TOKS)[15u] = 0x7fffffff;                 \
+    }
+
+#define TOP_K_CONSIDER(VALUE, TOK, PREV_V, PREV_T, BEST_V, BEST_T)           \
+    {                                                                        \
+        const float _c_v = (VALUE);                                          \
+        const int _c_t = (TOK);                                              \
+        const bool _after = _c_v < (PREV_V)                                  \
+            || (_c_v == (PREV_V) && _c_t > (PREV_T));                        \
+        if (_after && (_c_v > (BEST_V) || (_c_v == (BEST_V) && _c_t < (BEST_T)))) { \
+            (BEST_V) = _c_v;                                                 \
+            (BEST_T) = _c_t;                                                 \
+        }                                                                    \
+    }
+
+// Shared: one score-bits partial per subgroup at `seismic_shared_u32[0..8)` and
+// one token partial per subgroup at `seismic_shared_u32[16..24)` (128 bytes total).
 void draft_top_k() {
     if (SEISMIC_DIM_K > 0ul) {
         const uint64_t logits = SEISMIC_PTR(SEISMIC_BUFFER_LOGITS);
@@ -90,10 +166,7 @@ void draft_top_k() {
             const uint k = uint(SEISMIC_DIM_K);
             float local_val[TOP_K_LOCAL];
             int local_tok[TOP_K_LOCAL];
-            for (uint i = 0u; i < k; ++i) {
-                local_val[i] = -TOP_K_INF;
-                local_tok[i] = 0x7fffffff;
-            }
+            TOP_K_INIT(local_val, local_tok);
             float worst_val = -TOP_K_INF;
             int worst_tok = 0x7fffffff;
 
@@ -102,34 +175,23 @@ void draft_top_k() {
                 seismic_strided(uint64_t, vec_idx, uint64_t(SEISMIC_THREAD), vec_count, gl_WorkGroupSize.x) {
                     const vec4 v = element_vec4_at(row_base + vec_idx * 16ul);
                     const int base_tok = int(vec_idx << 2);
-                    if (v.x > worst_val || (v.x == worst_val && base_tok < worst_tok)) {
-                        top_k_insert(local_val, local_tok, k, v.x, base_tok);
-                        worst_val = local_val[k - 1u];
-                        worst_tok = local_tok[k - 1u];
-                    }
-                    if (v.y > worst_val || (v.y == worst_val && (base_tok + 1) < worst_tok)) {
-                        top_k_insert(local_val, local_tok, k, v.y, base_tok + 1);
-                        worst_val = local_val[k - 1u];
-                        worst_tok = local_tok[k - 1u];
-                    }
-                    if (v.z > worst_val || (v.z == worst_val && (base_tok + 2) < worst_tok)) {
-                        top_k_insert(local_val, local_tok, k, v.z, base_tok + 2);
-                        worst_val = local_val[k - 1u];
-                        worst_tok = local_tok[k - 1u];
-                    }
-                    if (v.w > worst_val || (v.w == worst_val && (base_tok + 3) < worst_tok)) {
-                        top_k_insert(local_val, local_tok, k, v.w, base_tok + 3);
-                        worst_val = local_val[k - 1u];
-                        worst_tok = local_tok[k - 1u];
+                    for (uint elem = 0u; elem < 4u; ++elem) {
+                        const float value = elem == 0u ? v.x : (elem == 1u ? v.y : (elem == 2u ? v.z : v.w));
+                        const int tok = base_tok + int(elem);
+                        if (value > worst_val || (value == worst_val && tok < worst_tok)) {
+                            TOP_K_INSERT(local_val, local_tok, value, tok);
+                            worst_val = local_val[15u];
+                            worst_tok = local_tok[15u];
+                        }
                     }
                 }
                 seismic_strided_from(uint64_t, token, vec_end, uint64_t(SEISMIC_THREAD), SEISMIC_DIM_V, gl_WorkGroupSize.x) {
                     const float value = element_f32_at(row_base + token * 4ul);
                     const int tok = int(token);
                     if (value > worst_val || (value == worst_val && tok < worst_tok)) {
-                        top_k_insert(local_val, local_tok, k, value, tok);
-                        worst_val = local_val[k - 1u];
-                        worst_tok = local_tok[k - 1u];
+                        TOP_K_INSERT(local_val, local_tok, value, tok);
+                        worst_val = local_val[15u];
+                        worst_tok = local_tok[15u];
                     }
                 }
             } else {
@@ -137,27 +199,23 @@ void draft_top_k() {
                     const float value = element_f32_at(row_base + token * SEISMIC_LOGITS_STRIDE_1 * 4ul);
                     const int tok = int(token);
                     if (value > worst_val || (value == worst_val && tok < worst_tok)) {
-                        top_k_insert(local_val, local_tok, k, value, tok);
-                        worst_val = local_val[k - 1u];
-                        worst_tok = local_tok[k - 1u];
+                        TOP_K_INSERT(local_val, local_tok, value, tok);
+                        worst_val = local_val[15u];
+                        worst_tok = local_tok[15u];
                     }
                 }
             }
 
-            // `top_k_insert` breaks early per lane; rejoin before subgroup reductions
-            // when the device lacks `MaximallyReconvergesKHR`.
-            seismic_rejoin();
-
-            uint cursor = 0u;
             for (uint rank = 0u; rank < k; ++rank) {
-                const float cand_val = cursor < k ? local_val[cursor] : -TOP_K_INF;
-                const int cand_tok = cursor < k ? local_tok[cursor] : 0x7fffffff;
+                const float cand_val = local_val[0u];
+                const int cand_tok = local_tok[0u];
                 float chosen;
                 int chosen_token;
                 TOP_K_GROUP_ARGMAX(cand_val, cand_tok, chosen, chosen_token);
-                if (cursor < k && chosen_token != 0x7fffffff && cand_tok == chosen_token)
-                    cursor += 1u;
-                if (gl_LocalInvocationIndex == 0u) {
+                if (chosen_token != 0x7fffffff && cand_tok == chosen_token) {
+                    TOP_K_POP(local_val, local_tok);
+                }
+                if (SEISMIC_THREAD == 0u) {
                     const uint64_t at = row * SEISMIC_DIM_K + uint64_t(rank);
                     element_i32_put(candidates + at * SEISMIC_CANDIDATES_STRIDE_0 * 4ul, chosen_token);
                     element_i32_put(candidates + (at * SEISMIC_CANDIDATES_STRIDE_0 + SEISMIC_CANDIDATES_STRIDE_1) * 4ul, 0);
@@ -175,18 +233,18 @@ void draft_top_k() {
                     seismic_strided(uint64_t, vec_idx, uint64_t(SEISMIC_THREAD), vec_count, gl_WorkGroupSize.x) {
                         const vec4 v = element_vec4_at(row_base + vec_idx * 16ul);
                         const int base_tok = int(vec_idx << 2);
-                        top_k_consider(v.x, base_tok, previous, previous_token, best, best_token);
-                        top_k_consider(v.y, base_tok + 1, previous, previous_token, best, best_token);
-                        top_k_consider(v.z, base_tok + 2, previous, previous_token, best, best_token);
-                        top_k_consider(v.w, base_tok + 3, previous, previous_token, best, best_token);
+                        TOP_K_CONSIDER(v.x, base_tok, previous, previous_token, best, best_token);
+                        TOP_K_CONSIDER(v.y, base_tok + 1, previous, previous_token, best, best_token);
+                        TOP_K_CONSIDER(v.z, base_tok + 2, previous, previous_token, best, best_token);
+                        TOP_K_CONSIDER(v.w, base_tok + 3, previous, previous_token, best, best_token);
                     }
                     seismic_strided_from(uint64_t, token, vec_end, uint64_t(SEISMIC_THREAD), SEISMIC_DIM_V, gl_WorkGroupSize.x) {
-                        top_k_consider(element_f32_at(row_base + token * 4ul), int(token),
+                        TOP_K_CONSIDER(element_f32_at(row_base + token * 4ul), int(token),
                             previous, previous_token, best, best_token);
                     }
                 } else {
                     seismic_strided(uint64_t, token, uint64_t(SEISMIC_THREAD), SEISMIC_DIM_V, gl_WorkGroupSize.x) {
-                        top_k_consider(element_f32_at(row_base + token * SEISMIC_LOGITS_STRIDE_1 * 4ul), int(token),
+                        TOP_K_CONSIDER(element_f32_at(row_base + token * SEISMIC_LOGITS_STRIDE_1 * 4ul), int(token),
                             previous, previous_token, best, best_token);
                     }
                 }
@@ -195,7 +253,7 @@ void draft_top_k() {
                 TOP_K_GROUP_ARGMAX(best, best_token, chosen, chosen_token);
                 previous = chosen;
                 previous_token = chosen_token;
-                if (gl_LocalInvocationIndex == 0u) {
+                if (SEISMIC_THREAD == 0u) {
                     const uint64_t at = row * SEISMIC_DIM_K + rank;
                     element_i32_put(candidates + at * SEISMIC_CANDIDATES_STRIDE_0 * 4ul, previous_token);
                     element_i32_put(candidates + (at * SEISMIC_CANDIDATES_STRIDE_0 + SEISMIC_CANDIDATES_STRIDE_1) * 4ul, 0);
