@@ -3,6 +3,7 @@ import { fileURLToPath } from "node:url"
 import { buildLocalInference } from "../inference/scripts/build-local"
 
 const PROJECT_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..")
+const cliArguments = process.argv.slice(2)
 
 const run = async (
   command: string[],
@@ -34,6 +35,11 @@ const versionExit = await run([
 ])
 if (versionExit !== 0) process.exit(versionExit)
 
+if (cliArguments.length === 1 && cliArguments[0] === "serve") {
+  const nativeExit = await run(["bun", "packages/daemon-management/scripts/build-native.ts"])
+  if (nativeExit !== 0) process.exit(nativeExit)
+}
+
 const explicit = process.env.MAGNITUDE_ICN_PATH?.trim()
 let icnPath: string
 if (explicit) {
@@ -46,7 +52,7 @@ if (explicit) {
 }
 
 const clientExit = await run(
-  ["bun", "run", "cli/src/index.ts", ...process.argv.slice(2)],
+  ["bun", "run", "cli/src/index.ts", ...cliArguments],
   {
     ...process.env,
     MAGNITUDE_ICN_PATH: icnPath,
