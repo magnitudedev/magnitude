@@ -991,6 +991,99 @@ fn open_group_yields_spare_slabs_only_when_uncached_room_is_short() {
     }
 }
 
+/// Synchronous `CacheKind::Spare` reclaim (`make_spare_reclaimer`) triggered
+/// during ledger relief (e.g. `open_group`, `grant_state_growth`, or
+/// `provision_output`) MUST preserve every slab backing live requests'
+/// reservations and next steps — only reclaiming genuinely surplus slabs
+/// beyond `shrink_next_steps` — so `can_reserve` never observes
+/// `StateRows { available: 0 }` immediately after `open_state` / `provision`.
+#[test]
+fn spare_reclaimer_preserves_live_request_reserved_slabs() {
+    use crate::memory::ledger::{CacheKind, CommittedKind};
+
+    let mut definition = super::fixtures::tiny_definition();
+    definition.decoder.context_limit = 4096;
+    let (mut domain, mut bindings) = super::fixtures::fixture_with_state_block_granules(
+        definition,
+        super::fixtures::limits(512, 3, false),
+        crate::platform::DeviceRequest::Backend(seismic::BackendName::Cpu),
+        1,
+    );
+    // First create genuinely surplus `CacheKind::Spare` slabs via a closed
+    // request so `make_spare_reclaimer` is guaranteed to run under pressure.
+    let (other, request) = (RequestId(804), RequestId(805));
+    open(&mut domain, &mut bindings, other);
+    for chunk in 0..4 {
+        let fill = Operation::Forward {
+            request: other,
+            kind: WorkKind::Prefill,
+            tokens: vec![crate::TokenId(1); 512],
+            position: chunk * 512,
+            conditioning: None,
+            demand: crate::batching::Demand::NONE,
+            select: Vec::new(),
+            committed: 512,
+            prime: None,
+            front: Vec::new(),
+            chain: None,
+        };
+        let flight = submit_reserved_target(&mut domain, bindings, vec![fill]);
+        let (pending, next) = finish_one(&mut domain, flight);
+        bindings = next;
+        domain
+            .reconcile(
+                pending,
+                PhysicalDecision { accepted_rows: 512, ahead: crate::AheadVerdict::default() },
+            )
+            .unwrap();
+    }
+    domain.close(other).unwrap();
+
+    domain
+        .install_input(request, PreparedModelInput::continuation_only())
+        .unwrap();
+    let unchained = domain.unchained(&mut bindings).expect("no chain is under way");
+    assert!(domain.open_state(unchained, request, None, 512).unwrap().is_empty());
+
+    let step = Operation::Forward {
+        request,
+        kind: WorkKind::Prefill,
+        tokens: vec![crate::TokenId(1); 512],
+        position: 0,
+        conditioning: None,
+        demand: crate::batching::Demand::NONE,
+        select: Vec::new(),
+        committed: 512,
+        prime: None,
+        front: Vec::new(),
+        chain: None,
+    };
+    domain.provision(&mut bindings, &[step.clone()], None).unwrap();
+    let reqs = domain.requirements(&[step]).unwrap();
+    domain
+        .can_reserve(&reqs)
+        .expect("provisioned request's backed slabs cover its first step");
+
+    // Force synchronous `CacheKind::Spare` reclaim via ledger pressure while
+    // `request` is live (mirroring `grant_state_growth(head)` / `provision_output`
+    // / `open_group` triggering `make_spare_reclaimer` on tight VRAM).
+    let ledger = domain.resources.ledgers().device().clone();
+    let est = ledger.estimate();
+    let spare = est.cache_of(CacheKind::Spare);
+    assert!(spare > 0, "closed request's surplus slabs must register as CacheKind::Spare");
+    let uncached = est.free().saturating_sub(est.guarantee()).min(est.allocatable());
+    let ask = uncached.saturating_add(spare);
+    let _ = ledger.change(|keeping| {
+        ledger.claim_at(&keeping.claims(), None, CommittedKind::Scratch, ask)
+    });
+
+    // Live request's provisioned slabs MUST still be backed (`free_rows >= 512`),
+    // never wiped out to `available: 0`.
+    domain
+        .can_reserve(&reqs)
+        .expect("synchronous CacheKind::Spare reclaim must not unback live request's provisioned slabs");
+}
+
 /// When `yield_state` releases granules inside a partially-occupied
 /// multi-granule state pool block that cannot empty or vacate right now
 /// (`pool.owed() > 0 && !pool.releasing()`), `release_yielded` must NOT report

@@ -731,6 +731,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         let experts = self.measures.as_ref().and_then(|measures| measures.experts.as_ref());
         let concluded = self.queue.conclude(&mut self.requests, experts, self.family.expert_bank());
         self.sync_queue_pinned();
+        self.sync_protected_steps();
         concluded.and_then(|()| self.close_group())
     }
 

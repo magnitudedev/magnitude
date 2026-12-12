@@ -492,6 +492,23 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                 });
             }
         }
+        // Guard every slab required by live requests AND this group's upcoming
+        // launch (`target`/`target_queued`/`target_banks` and
+        // `head`/`head_queued`/`head_banks`) across all ledger-claiming steps
+        // below (`extend`, `back_reservation`, `grant_state_growth` for target
+        // and head, `allocate_boundary`, `provision_vision`, `provision_output`)
+        // so synchronous `CacheKind::Spare` / `CacheKind::Prefix` reclaim in a
+        // later step can never unback slabs just provisioned earlier in this
+        // call.
+        let _provisioning_guard = self.guard_provisioning_steps(
+            operations,
+            &target,
+            &target_queued,
+            target_banks,
+            &head,
+            &head_queued,
+            head_banks,
+        );
         // A request whose group reaches past its reservation extends it
         // first, a launch's rows ahead (`RequestRows::reach`), and backs
         // the rows it added: short, the group is refused for memory here,
@@ -2483,6 +2500,84 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
     /// ledger settled with the slabs the stores hold after it
     /// ([`StateSlabs::settle`]), as one change
     /// (`memory::ledger::Changes::change`).
+    pub(super) fn sync_protected_steps(&self) {
+        let target = self.shrink_next_steps(false);
+        let head = if self.head_store.is_some() {
+            self.shrink_next_steps(true)
+        } else {
+            magnitude_state::NextSteps::default()
+        };
+        self.state_slabs.set_committed_steps(target, head);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn guard_provisioning_steps(
+        &self,
+        operations: &[Operation],
+        target: &[RowDemand],
+        target_queued: &[RowDemand],
+        target_banks: usize,
+        head: &[RowDemand],
+        head_queued: &[RowDemand],
+        head_banks: usize,
+    ) -> ProvisioningStepsGuard {
+        let participating: std::collections::BTreeSet<RequestId> =
+            operations.iter().map(Operation::request).collect();
+        let build = |is_head: bool,
+                     op_demands: &[RowDemand],
+                     op_queued: &[RowDemand],
+                     op_banks: usize|
+         -> magnitude_state::NextSteps {
+            if is_head && self.head_store.is_none() {
+                return magnitude_state::NextSteps::default();
+            }
+            let steps = self.execution.policy().limits().target_successor_banks();
+            let mut rows_by_domain = std::collections::BTreeMap::<magnitude_state::HistoryDomainId, usize>::new();
+            let mut op_by_domain = std::collections::BTreeMap::<magnitude_state::HistoryDomainId, usize>::new();
+            for demand in op_demands.iter().chain(op_queued) {
+                *op_by_domain.entry(demand.domain).or_insert(0) += demand.rows;
+            }
+            let mut part_res_by_domain = std::collections::BTreeMap::<magnitude_state::HistoryDomainId, usize>::new();
+            let mut other_banks = 0usize;
+            let mut part_banks = 0usize;
+            for (req_id, resident) in self.resident_requests() {
+                if let Some(state) = resident.lane(is_head) {
+                    let res_demands = state.reservation_demands(resident.unwritten_rows().max(steps));
+                    if participating.contains(&req_id) {
+                        for demand in res_demands {
+                            *part_res_by_domain.entry(demand.domain).or_insert(0) += demand.rows;
+                        }
+                        part_banks += steps;
+                    } else {
+                        for demand in res_demands {
+                            *rows_by_domain.entry(demand.domain).or_insert(0) += demand.rows;
+                        }
+                        other_banks += steps;
+                    }
+                }
+            }
+            for (domain, rows) in part_res_by_domain {
+                let op_rows = op_by_domain.remove(&domain).unwrap_or(0);
+                *rows_by_domain.entry(domain).or_insert(0) += rows.max(op_rows);
+            }
+            for (domain, op_rows) in op_by_domain {
+                *rows_by_domain.entry(domain).or_insert(0) += op_rows;
+            }
+            let rows = rows_by_domain
+                .into_iter()
+                .filter(|&(_, rows)| rows > 0)
+                .map(|(domain, rows)| RowDemand { domain, rows })
+                .collect();
+            magnitude_state::NextSteps {
+                rows,
+                banks: other_banks + part_banks.max(op_banks),
+            }
+        };
+        let target_steps = build(false, target, target_queued, target_banks);
+        let head_steps = build(true, head, head_queued, head_banks);
+        self.state_slabs.guard_provisioning(target_steps, head_steps)
+    }
+
     pub(super) fn change_state<R>(&mut self, change: impl FnOnce(&mut Self, crate::memory::ledger::Keeping<'_>) -> R) -> R {
         let changes = self.resources.ledgers().changes().clone();
         changes.change(|keeping| {
@@ -2513,6 +2608,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                 history_committed += resident.claim.history_bytes();
                 recurrent_committed += resident.claim.recurrent_bytes();
             }
+            self.sync_protected_steps();
             self.state_slabs.settle(
                 ledger,
                 (
@@ -2547,6 +2643,14 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
 pub(super) struct StateSlabsInner {
     history: PoolSlabs,
     recurrent: PoolSlabs,
+    /// Protected `NextSteps` for live resident requests' reservations & next
+    /// steps, updated on every state transition so synchronous `Spare` /
+    /// `Prefix` reclaimers never unback slabs belonging to live requests.
+    committed_target: magnitude_state::NextSteps,
+    committed_head: magnitude_state::NextSteps,
+    /// Active `provision_after_open` protected `NextSteps` override (target,
+    /// head), cleared on guard drop.
+    provisioning: Option<(magnitude_state::NextSteps, magnitude_state::NextSteps)>,
 }
 
 impl StateSlabsInner {
@@ -2555,6 +2659,21 @@ impl StateSlabsInner {
         Self {
             history: PoolSlabs::new(PoolClass::HistoryState),
             recurrent: PoolSlabs::new(PoolClass::RecurrentState),
+            committed_target: magnitude_state::NextSteps::default(),
+            committed_head: magnitude_state::NextSteps::default(),
+            provisioning: None,
+        }
+    }
+
+    /// Protected `NextSteps` that synchronous reclaimers must preserve for the
+    /// target (`head == false`) or head (`head == true`) store.
+    pub(super) fn protected_steps(&self, head: bool) -> magnitude_state::NextSteps {
+        if let Some((target, head_steps)) = &self.provisioning {
+            if head { head_steps.clone() } else { target.clone() }
+        } else if head {
+            self.committed_head.clone()
+        } else {
+            self.committed_target.clone()
         }
     }
 
@@ -2575,6 +2694,18 @@ impl StateSlabsInner {
             _ => return,
         };
         cache.shrink_by(freed);
+    }
+}
+
+/// RAII guard keeping in-flight `provision_after_open` state demands protected
+/// from synchronous `CacheKind::Spare` / `CacheKind::Prefix` reclaimers.
+struct ProvisioningStepsGuard {
+    inner: Rc<RefCell<StateSlabsInner>>,
+}
+
+impl Drop for ProvisioningStepsGuard {
+    fn drop(&mut self) {
+        self.inner.borrow_mut().provisioning = None;
     }
 }
 
@@ -2726,6 +2857,27 @@ impl Default for StateSlabs {
 impl StateSlabs {
     pub(super) fn weak(&self) -> std::rc::Weak<RefCell<StateSlabsInner>> {
         Rc::downgrade(&self.inner)
+    }
+
+    pub(super) fn set_committed_steps(
+        &self,
+        target: magnitude_state::NextSteps,
+        head: magnitude_state::NextSteps,
+    ) {
+        let mut inner = self.inner.borrow_mut();
+        inner.committed_target = target;
+        inner.committed_head = head;
+    }
+
+    fn guard_provisioning(
+        &self,
+        target: magnitude_state::NextSteps,
+        head: magnitude_state::NextSteps,
+    ) -> ProvisioningStepsGuard {
+        self.inner.borrow_mut().provisioning = Some((target, head));
+        ProvisioningStepsGuard {
+            inner: self.inner.clone(),
+        }
     }
 
     pub(super) fn attach_reclaimers(

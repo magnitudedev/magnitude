@@ -2540,55 +2540,75 @@ impl StateStore {
     }
 
     pub fn shrink_by_pool(&self, next: &NextSteps) -> Result<ShrinkRelease, Error> {
+        self.shrink_pools(next, true, true)
+    }
+
+    /// Release only history slabs beyond `next`'s row demands, leaving
+    /// recurrent bank slabs untouched.
+    pub fn shrink_history_by_pool(&self, next: &NextSteps) -> Result<u64, Error> {
+        Ok(self.shrink_pools(next, true, false)?.history)
+    }
+
+    /// Release only recurrent bank slabs beyond `next`'s bank demand, leaving
+    /// history slabs untouched.
+    pub fn shrink_recurrent_by_pool(&self, next: &NextSteps) -> Result<u64, Error> {
+        Ok(self.shrink_pools(next, false, true)?.recurrent)
+    }
+
+    fn shrink_pools(&self, next: &NextSteps, shrink_history: bool, shrink_recurrent: bool) -> Result<ShrinkRelease, Error> {
         let mut history_released = 0u64;
         let mut recurrent_released = 0u64;
         let mut backing = self.backing.borrow_mut();
         let (history_victims, recurrent_victims) = self.shrink_victims(&backing, next)?;
-        for (index, victims) in history_victims.into_iter().enumerate() {
-            if victims.is_empty() {
-                continue;
+        if shrink_history {
+            for (index, victims) in history_victims.into_iter().enumerate() {
+                if victims.is_empty() {
+                    continue;
+                }
+                let domain = &self.domains[index];
+                backing
+                    .history
+                    .mutate_domain(index, |history| -> Result<(), Error> {
+                        for slab in victims {
+                            assert!(history.slabs.free_slab(slab)?, "a backed history slab frees");
+                            domain.arena.borrow_mut().unback_empty_slab(slab);
+                            history_released += 1;
+                        }
+                        history.rows = domain.backed_extent(&history.slabs);
+                        Ok(())
+                    })?;
             }
-            let domain = &self.domains[index];
-            backing
-                .history
-                .mutate_domain(index, |history| -> Result<(), Error> {
-                    for slab in victims {
-                        assert!(history.slabs.free_slab(slab)?, "a backed history slab frees");
-                        domain.arena.borrow_mut().unback_empty_slab(slab);
-                        history_released += 1;
-                    }
-                    history.rows = domain.backed_extent(&history.slabs);
-                    Ok(())
-                })?;
         }
         let mut recurrent_granule = 0u64;
-        if let Some(recurrent) = backing.recurrent.as_mut() {
-            recurrent_granule = recurrent.slabs().pool().granule();
-            let reserved = self.bank_capacity.storage_total()?;
-            let span = |slab: usize| {
-                let start = slab * self.bank_slab_banks;
-                start..(start + self.bank_slab_banks).min(reserved)
-            };
-            if !recurrent_victims.is_empty() {
-                recurrent.mutate_slabs(|slabs, banks| -> Result<(), Error> {
-                    for slab in recurrent_victims {
-                        assert!(slabs.free_slab(slab)?, "a backed bank slab frees");
-                        recurrent_released += 1;
-                        let range = span(slab);
-                        self.banks.mark_slab_unavailable(range.start, range.end);
-                    }
-                    let extent = slabs
-                        .backed()
-                        .into_iter()
-                        .map(|slab| span(slab).end)
-                        .max()
-                        .unwrap_or(1);
-                    if extent < *banks {
-                        self.banks.resize(*banks, extent);
-                        *banks = extent;
-                    }
-                    Ok(())
-                })?;
+        if shrink_recurrent {
+            if let Some(recurrent) = backing.recurrent.as_mut() {
+                recurrent_granule = recurrent.slabs().pool().granule();
+                let reserved = self.bank_capacity.storage_total()?;
+                let span = |slab: usize| {
+                    let start = slab * self.bank_slab_banks;
+                    start..(start + self.bank_slab_banks).min(reserved)
+                };
+                if !recurrent_victims.is_empty() {
+                    recurrent.mutate_slabs(|slabs, banks| -> Result<(), Error> {
+                        for slab in recurrent_victims {
+                            assert!(slabs.free_slab(slab)?, "a backed bank slab frees");
+                            recurrent_released += 1;
+                            let range = span(slab);
+                            self.banks.mark_slab_unavailable(range.start, range.end);
+                        }
+                        let extent = slabs
+                            .backed()
+                            .into_iter()
+                            .map(|slab| span(slab).end)
+                            .max()
+                            .unwrap_or(1);
+                        if extent < *banks {
+                            self.banks.resize(*banks, extent);
+                            *banks = extent;
+                        }
+                        Ok(())
+                    })?;
+                }
             }
         }
         Ok(ShrinkRelease {

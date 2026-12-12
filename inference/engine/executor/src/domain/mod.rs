@@ -1030,23 +1030,19 @@ pub enum MemoryStanding {
     Active,
 }
 
-/// Cached bank recompute valuation ([`ExecutorDomain::value_cache`]):
-/// invalidated automatically whenever `measures_generation`, `held`, or
-/// `live_steps` moves, avoiding repeated `LiveDecode` clones and `DecodePrice`
-/// evaluations on flight boundaries that changed none of them (e.g. `Head`).
-#[derive(Clone, Debug)]
-struct BankValueCache {
+/// Single-owner memoized [`magnitude_cost_model::DecodePrice`] step evaluator:
+/// keyed on `(measures_generation, bank_slots, live_steps)` so repeated
+/// counterfactual evaluations across [`ExecutorDomain::value_cache`],
+/// [`ExecutorDomain::serving_prior`], [`ExecutorDomain::expert_benefit`], and
+/// [`ExecutorDomain::evaluate_drafter_yield`] (including `step_idle` right
+/// after `step_boundary`) reuse one `DecodePrice` and memoized `HeldSlots`
+/// step times without re-running `StreamedLayers::step_seconds`.
+struct DecodePriceCache {
     measures_generation: u64,
-    held: magnitude_cost_model::HeldSlots,
+    bank_slots: u64,
     live_steps: u64,
-    held_step_seconds: Option<f64>,
-    saved: f64,
-    /// Marginal step-time penalty per byte of evicting one bank block when the
-    /// bank currently holds every expert (`RunStage::Resident` fast path):
-    /// prevents `admit_or_reclaim` from smearing the `Resident -> Streamed`
-    /// cliff over the entire bank and evicting `CacheKind::Bank` before cold
-    /// `CacheKind::Prefix` entries.
-    marginal_evict: Option<(f64, std::num::NonZeroU64)>,
+    price: Option<magnitude_cost_model::DecodePrice>,
+    steps: Vec<(magnitude_cost_model::HeldSlots, f64)>,
 }
 
 /// Initial and maximum backoff intervals for retrying bank growth after an
@@ -1273,14 +1269,15 @@ pub struct ExecutorDomain<F: ProgramFamily = NativeFamily> {
     /// counted.
     measures: Option<LoadMeasures>,
     /// Incremented on every [`Self::measure_load`] call so cached derivations
-    /// (`streamed_layers`, `bank_value_cache`) invalidate by construction.
+    /// (`streamed_layers`, `decode_price_cache`) invalidate by construction.
     measures_generation: u64,
     /// Cached [`magnitude_cost_model::StreamedLayers`] built once per
     /// [`Self::measure_load`] instead of reconstructing `MissModel` on every
     /// flight boundary.
     streamed_layers: Option<magnitude_cost_model::StreamedLayers>,
-    /// Memoized bank recompute valuation for [`Self::value_cache`].
-    bank_value_cache: Option<BankValueCache>,
+    /// Single-owner memoized [`magnitude_cost_model::DecodePrice`] step cache
+    /// shared across cache valuation, priors, and drafter-yield counterfactuals.
+    decode_price_cache: RefCell<Option<DecodePriceCache>>,
     /// What expert bank resizes held the submitting thread.
     resize_held: ResizeHeld,
     /// A bank shrink began and its step, the next decode launch, has not
@@ -1587,7 +1584,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             _ => None,
         };
         self.measures_generation += 1;
-        self.bank_value_cache = None;
+        self.invalidate_decode_price_cache();
         self.measures = Some(measures);
         Ok(())
     }
@@ -1653,6 +1650,92 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
     /// start of its context (`DecodePrice::prior`), so every decision is
     /// priced from the load's first boundary. None before its lines, read
     /// line and step are measured.
+    pub(super) fn invalidate_decode_price_cache(&self) {
+        *self.decode_price_cache.borrow_mut() = None;
+    }
+
+    /// Ensure [`Self::decode_price_cache`] matches `(measures_generation,
+    /// bank.slots())` and a fresh `bank.live_steps()` snapshot, refreshing
+    /// `DecodePrice` at most once per regime/cadence.
+    ///
+    /// Structural changes (`measures_generation`, `bank.slots()`) and the first
+    /// 16 counted steps always refresh immediately. Beyond 16 steps,
+    /// `LiveDecode` is a cumulative running mean whose shift per step is
+    /// `< 1 / live_steps`, so refreshing every `(cached / 8).clamp(1, 16)`
+    /// steps eliminates multi-millisecond per-token `StreamedLayers`
+    /// re-simulation on every decode boundary while keeping `Value::recompute`
+    /// exact on live `bank_uses` and ledger room every step.
+    fn ensure_decode_price_cache(&self) -> Result<bool, DomainError> {
+        let Some(bank) = self.family.expert_bank() else {
+            return Ok(false);
+        };
+        let key = (self.measures_generation, bank.slots(), bank.live_steps());
+        let needs_refresh = self.decode_price_cache.borrow().as_ref().is_none_or(|c| {
+            if c.measures_generation != key.0 || c.bank_slots != key.1 {
+                return true;
+            }
+            if key.2 < c.live_steps {
+                return true;
+            }
+            if c.live_steps < 16 {
+                return key.2 != c.live_steps;
+            }
+            let stride = (c.live_steps / 8).clamp(1, 16);
+            key.2.saturating_sub(c.live_steps) >= stride
+        });
+        if needs_refresh {
+            let price = self.decode_price()?;
+            *self.decode_price_cache.borrow_mut() = Some(DecodePriceCache {
+                measures_generation: key.0,
+                bank_slots: key.1,
+                live_steps: key.2,
+                price,
+                steps: Vec::new(),
+            });
+        }
+        Ok(self
+            .decode_price_cache
+            .borrow()
+            .as_ref()
+            .is_some_and(|c| c.price.is_some()))
+    }
+
+    /// Memoized `DecodePrice::step(held).total_seconds` keyed on
+    /// `(measures_generation, bank.slots(), bank.live_steps())`.
+    /// Returns `Ok(None)` when `decode_price()` is unavailable (no bank or
+    /// unmeasured load).
+    pub(super) fn decode_step_seconds(
+        &self,
+        held: &magnitude_cost_model::HeldSlots,
+    ) -> Result<Option<f64>, DomainError> {
+        if !self.ensure_decode_price_cache()? {
+            return Ok(None);
+        }
+        let mut guard = self.decode_price_cache.borrow_mut();
+        let cache = guard.as_mut().expect("populated above");
+        let price = cache.price.as_ref().expect("checked above");
+        if let Some((_, seconds)) = cache.steps.iter().find(|(k, _)| k == held) {
+            return Ok(Some(*seconds));
+        }
+        let seconds = price.step(held).total_seconds;
+        cache.steps.push((held.clone(), seconds));
+        Ok(Some(seconds))
+    }
+
+    /// Memoized `DecodePrice::depth()` keyed on the same cache as
+    /// [`Self::decode_step_seconds`], returning `Ok(None)` when unpriced.
+    pub(super) fn decode_price_depth(&self) -> Result<Option<u32>, DomainError> {
+        if !self.ensure_decode_price_cache()? {
+            return Ok(None);
+        }
+        Ok(self
+            .decode_price_cache
+            .borrow()
+            .as_ref()
+            .and_then(|c| c.price.as_ref())
+            .map(magnitude_cost_model::DecodePrice::depth))
+    }
+
     pub(crate) fn decode_price(&self) -> Result<Option<magnitude_cost_model::DecodePrice>, DomainError> {
         let (Some(measures), Some(bank)) = (self.measures.as_ref(), self.family.expert_bank()) else {
             return Ok(None);
@@ -4285,7 +4368,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             measures: None,
             measures_generation: 0,
             streamed_layers: None,
-            bank_value_cache: None,
+            decode_price_cache: RefCell::new(None),
             resize_held: ResizeHeld::default(),
             shrink_step: false,
             growth_refused: [None; crate::planning::BankTier::COUNT],
@@ -4474,22 +4557,35 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                     return Ok(crate::memory::ledger::ReclaimOutcome::AtFloor);
                 };
                 let head = head.as_ref().and_then(std::rc::Weak::upgrade);
+                let (target_next, head_next) = {
+                    let s = slabs.borrow();
+                    (s.protected_steps(false), s.protected_steps(true))
+                };
                 let changes = res.ledgers().changes().clone();
                 let returned = changes.change(|_| -> Result<u64, crate::memory::ledger::ReclaimError> {
-                    let next = magnitude_state::NextSteps::default();
-                    let mut rel = target
-                        .shrink_by_pool(&next)
-                        .map_err(|error| crate::memory::ledger::ReclaimError::Invariant(error.to_string()))?;
-                    if let Some(head) = &head {
-                        let h = head
-                            .shrink_by_pool(&next)
-                            .map_err(|error| crate::memory::ledger::ReclaimError::Invariant(error.to_string()))?;
-                        rel.history += h.history;
-                        rel.recurrent += h.recurrent;
-                    }
                     let slab_freed = match class {
-                        crate::memory::ledger::PoolClass::HistoryState => rel.history,
-                        crate::memory::ledger::PoolClass::RecurrentState => rel.recurrent,
+                        crate::memory::ledger::PoolClass::HistoryState => {
+                            let mut freed = target
+                                .shrink_history_by_pool(&target_next)
+                                .map_err(|error| crate::memory::ledger::ReclaimError::Invariant(error.to_string()))?;
+                            if let Some(head) = &head {
+                                freed += head
+                                    .shrink_history_by_pool(&head_next)
+                                    .map_err(|error| crate::memory::ledger::ReclaimError::Invariant(error.to_string()))?;
+                            }
+                            freed
+                        }
+                        crate::memory::ledger::PoolClass::RecurrentState => {
+                            let mut freed = target
+                                .shrink_recurrent_by_pool(&target_next)
+                                .map_err(|error| crate::memory::ledger::ReclaimError::Invariant(error.to_string()))?;
+                            if let Some(head) = &head {
+                                freed += head
+                                    .shrink_recurrent_by_pool(&head_next)
+                                    .map_err(|error| crate::memory::ledger::ReclaimError::Invariant(error.to_string()))?;
+                            }
+                            freed
+                        }
                         _ => 0,
                     };
                     let returned = pool
@@ -4536,12 +4632,14 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                 let Some(evict_one) = evictor.borrow().clone() else {
                     return Ok(crate::memory::ledger::ReclaimOutcome::AtFloor);
                 };
-                let pool = match class {
-                    crate::memory::ledger::PoolClass::HistoryState => Some(target.pool().clone()),
-                    crate::memory::ledger::PoolClass::RecurrentState => target.recurrent_pool().cloned(),
+                let history_pool = target.pool().clone();
+                let recurrent_pool = target.recurrent_pool().cloned();
+                let primary_pool = match class {
+                    crate::memory::ledger::PoolClass::HistoryState => Some(history_pool.clone()),
+                    crate::memory::ledger::PoolClass::RecurrentState => recurrent_pool.clone(),
                     _ => None,
                 };
-                let Some(pool) = pool else {
+                let Some(primary_pool) = primary_pool else {
                     return Ok(crate::memory::ledger::ReclaimOutcome::AtFloor);
                 };
                 let head = head.as_ref().and_then(std::rc::Weak::upgrade);
@@ -4551,32 +4649,65 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                     if !(evict_one)() {
                         break;
                     }
+                    let (target_next, head_next) = {
+                        let s = slabs.borrow();
+                        (s.protected_steps(false), s.protected_steps(true))
+                    };
+                    let remaining = need.saturating_sub(total_returned);
                     let returned = changes.change(|_| -> Result<u64, crate::memory::ledger::ReclaimError> {
-                        let next = magnitude_state::NextSteps::default();
                         let mut rel = target
-                            .shrink_by_pool(&next)
+                            .shrink_by_pool(&target_next)
                             .map_err(|error| crate::memory::ledger::ReclaimError::Invariant(error.to_string()))?;
                         if let Some(head) = &head {
                             let h = head
-                                .shrink_by_pool(&next)
+                                .shrink_by_pool(&head_next)
                                 .map_err(|error| crate::memory::ledger::ReclaimError::Invariant(error.to_string()))?;
                             rel.history += h.history;
                             rel.recurrent += h.recurrent;
                         }
-                        let slab_freed = match class {
-                            crate::memory::ledger::PoolClass::HistoryState => rel.history,
-                            crate::memory::ledger::PoolClass::RecurrentState => rel.recurrent,
-                            _ => 0,
+                        {
+                            let mut s = slabs.borrow_mut();
+                            s.shrink_cache(
+                                crate::memory::ledger::PoolClass::HistoryState,
+                                crate::memory::ledger::CacheKind::Prefix,
+                                rel.history,
+                            );
+                            s.shrink_cache(
+                                crate::memory::ledger::PoolClass::RecurrentState,
+                                crate::memory::ledger::CacheKind::Prefix,
+                                rel.recurrent,
+                            );
+                        }
+                        let mut step_returned = 0u64;
+                        let hist_ask = if class == crate::memory::ledger::PoolClass::HistoryState {
+                            remaining.max(rel.history)
+                        } else {
+                            rel.history
                         };
-                        slabs.borrow_mut().shrink_cache(class, crate::memory::ledger::CacheKind::Prefix, slab_freed);
-                        pool.return_freed_sync(need.saturating_sub(total_returned).max(slab_freed))
-                            .map_err(|error| crate::memory::ledger::ReclaimError::Invariant(error.to_string()))
+                        if hist_ask > 0 {
+                            step_returned += history_pool
+                                .return_freed_sync(hist_ask)
+                                .map_err(|error| crate::memory::ledger::ReclaimError::Invariant(error.to_string()))?;
+                        }
+                        if let Some(rpool) = &recurrent_pool {
+                            let rec_ask = if class == crate::memory::ledger::PoolClass::RecurrentState {
+                                remaining.saturating_sub(step_returned).max(rel.recurrent)
+                            } else {
+                                rel.recurrent
+                            };
+                            if rec_ask > 0 {
+                                step_returned += rpool
+                                    .return_freed_sync(rec_ask)
+                                    .map_err(|error| crate::memory::ledger::ReclaimError::Invariant(error.to_string()))?;
+                            }
+                        }
+                        Ok(step_returned)
                     })?;
                     total_returned = total_returned.saturating_add(returned);
                 }
                 if total_returned > 0 {
                     Ok(crate::memory::ledger::ReclaimOutcome::Reclaimed(total_returned))
-                } else if pool.releasing() {
+                } else if primary_pool.releasing() {
                     Ok(crate::memory::ledger::ReclaimOutcome::Pending)
                 } else {
                     Ok(crate::memory::ledger::ReclaimOutcome::AtFloor)

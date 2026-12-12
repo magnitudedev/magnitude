@@ -342,22 +342,28 @@ impl StreamedLayers {
     /// priced by the one step model over the period ([`Self::period`]), with
     /// no read ahead.
     pub fn step_seconds(&self, live: Option<&LiveDecode>, read: ReadLine, held: &HeldSlots, rows: f64, compute: FormSeconds) -> StreamedStep {
-        self.prepare(live, held, rows).step_seconds(read, compute)
+        if self.whole(held) {
+            return StreamedStep { compute_seconds: compute.resident, exposed_seconds: 0., total_seconds: compute.resident };
+        }
+        // With `live` per-layer measurements (`width == self.layers()`), nearly
+        // every step across the period has a distinct `(tier, file)` vector;
+        // evaluate directly over the flat period buffer without building a
+        // one-shot deduplication map or cloning per-step pattern `Vec`s.
+        if live.is_some() {
+            let (flat, width) = self.fill_period(live, held, rows);
+            let compute_seconds = compute.streamed;
+            let step = step_inputs(compute_seconds, read, ReadAhead::NONE, &self.lines)
+                .run_unique_no_ahead(flat.chunks_exact(width).map(|row| (row, 1)));
+            return StreamedStep {
+                compute_seconds,
+                exposed_seconds: step.total - compute_seconds,
+                total_seconds: step.total,
+            };
+        }
+        self.prepare(None, held, rows).step_seconds(read, compute)
     }
 
-    /// The period of the widest layer's `E` steps of `rows` rows holding
-    /// `held`, aggregated into distinct step patterns in order first seen with
-    /// their step counts: its layers' loads ([`fill_layer_period`]) as runs of
-    /// consecutive layers whose inputs are one by construction, their misses
-    /// and distinct experts `live`'s where it read and the generic model's
-    /// elsewhere ([`LiveDecode::shares`], [`LiveDecode::routed`]).
-    /// The generic model loads a kind's consecutive layers alike, so without
-    /// `live` a run is its kind's (split only where per-layer holdings differ);
-    /// a load's own reads differ layer by layer,
-    /// so with it each layer is a run of its own. Within a period every group's
-    /// `routed`, `rows`, `recall` and `layers` are fixed, so `(tier, file)`
-    /// across groups identifies each distinct step exactly.
-    fn period(&self, live: Option<&LiveDecode>, held: &HeldSlots, rows: f64) -> Vec<(Vec<LayerRun>, usize)> {
+    fn fill_period(&self, live: Option<&LiveDecode>, held: &HeldSlots, rows: f64) -> (Vec<LayerRun>, usize) {
         let period = self.runs.iter().map(|run| run.experts).max().expect("a streamed plan streams a layer") as usize;
         // Pre-coalesce consecutive layers with equal `(run, held.layer)` when
         // `live` is `None` so per-layer holdings across uniform groups still
@@ -412,36 +418,70 @@ impl StreamedLayers {
                 }
             }
         }
+        (flat, width)
+    }
+
+    /// The period of the widest layer's `E` steps of `rows` rows holding
+    /// `held`, aggregated into distinct step patterns in order first seen with
+    /// their step counts: its layers' loads ([`fill_layer_period`]) as runs of
+    /// consecutive layers whose inputs are one by construction, their misses
+    /// and distinct experts `live`'s where it read and the generic model's
+    /// elsewhere ([`LiveDecode::shares`], [`LiveDecode::routed`]).
+    /// The generic model loads a kind's consecutive layers alike, so without
+    /// `live` a run is its kind's (split only where per-layer holdings differ);
+    /// a load's own reads differ layer by layer,
+    /// so with it each layer is a run of its own. Within a period every group's
+    /// `routed`, `rows`, `recall` and `layers` are fixed, so `(tier, file)`
+    /// across groups identifies each distinct step exactly.
+    fn period(&self, live: Option<&LiveDecode>, held: &HeldSlots, rows: f64) -> Vec<(Vec<LayerRun>, usize)> {
+        #[derive(Clone, Copy)]
+        struct RowKey<'a>(&'a [LayerRun]);
+        impl PartialEq for RowKey<'_> {
+            fn eq(&self, other: &Self) -> bool {
+                self.0.len() == other.0.len()
+                    && self
+                        .0
+                        .iter()
+                        .zip(other.0)
+                        .all(|(a, b)| a.load.tier == b.load.tier && a.load.file == b.load.file)
+            }
+        }
+        impl Eq for RowKey<'_> {}
+        impl std::hash::Hash for RowKey<'_> {
+            fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+                for run in self.0 {
+                    run.load.tier.hash(state);
+                    run.load.file.hash(state);
+                }
+            }
+        }
+
+        let (flat, width) = self.fill_period(live, held, rows);
         const LINEAR_LIMIT: usize = 8;
-        let mut patterns = Vec::<(Vec<LayerRun>, usize)>::new();
-        let mut seen = HashMap::<Vec<(u64, u64)>, usize>::new();
-        let mut key = Vec::<(u64, u64)>::with_capacity(width);
-        for step in 0..period {
-            let row = &flat[step * width..(step + 1) * width];
-            key.clear();
-            key.extend(row.iter().map(|run| (run.load.tier, run.load.file)));
+        let mut patterns = Vec::<(RowKey<'_>, usize)>::new();
+        let mut seen = HashMap::<RowKey<'_>, usize>::new();
+        for row in flat.chunks_exact(width) {
+            let key = RowKey(row);
             if seen.is_empty() {
-                if let Some((_, count)) = patterns.iter_mut().find(|(runs, _)| {
-                    runs.iter().zip(&key).all(|(run, &(tier, file))| run.load.tier == tier && run.load.file == file)
-                }) {
+                if let Some((_, count)) = patterns.iter_mut().find(|(runs, _)| *runs == key) {
                     *count += 1;
                     continue;
                 }
-                patterns.push((row.to_vec(), 1));
+                patterns.push((key, 1));
                 if patterns.len() > LINEAR_LIMIT {
                     seen.reserve(patterns.len());
-                    for (at, (runs, _)) in patterns.iter().enumerate() {
-                        seen.insert(runs.iter().map(|run| (run.load.tier, run.load.file)).collect(), at);
+                    for (at, &(runs, _)) in patterns.iter().enumerate() {
+                        seen.insert(runs, at);
                     }
                 }
-            } else if let Some(&at) = seen.get(key.as_slice()) {
+            } else if let Some(&at) = seen.get(&key) {
                 patterns[at].1 += 1;
             } else {
-                seen.insert(key.clone(), patterns.len());
-                patterns.push((row.to_vec(), 1));
+                seen.insert(key, patterns.len());
+                patterns.push((key, 1));
             }
         }
-        patterns
+        patterns.into_iter().map(|(key, count)| (key.0.to_vec(), count)).collect()
     }
 
     /// The seconds a prompt pass of `rows` rows waits on its misses' staging
@@ -886,6 +926,50 @@ mod tests {
         for bad_rows in [0., -1., f64::NAN, f64::INFINITY] {
             let bad = LiveDecode { layers: vec![reads.clone()], steps: 1, rows: bad_rows, depth: 100 };
             assert_eq!(bad.shares(0, 1, || model), model);
+        }
+    }
+
+    /// The direct zero-map `step_seconds` fast path for `live = Some(...)`
+    /// matches `prepare(Some(&live), ...).step_seconds(...)` across distinct
+    /// per-layer read profiles (40 layers x 256 experts).
+    #[test]
+    fn live_step_seconds_direct_fast_path_matches_prepared_period() {
+        let lines = ExpertLines::reference(1_000_000);
+        let num_layers = 40usize;
+        let experts = 256u64;
+        let layers = StreamedLayers::new(
+            vec![experts; num_layers],
+            8,
+            std::sync::Arc::from(vec![lines; num_layers]),
+        );
+        let live_layers = (0..num_layers)
+            .map(|l| {
+                let mut misses = vec![0u64; experts as usize + 1];
+                let mut requests = vec![0u64; experts as usize + 1];
+                misses[0] = 60 + (l as u64 % 7);
+                misses[100 + l] = 12 + (l as u64 % 5);
+                misses[220 + (l % 20)] = 4 + (l as u64 % 3);
+                misses[experts as usize] = 2;
+                requests[0] = 10;
+                requests[100 + l] = 8;
+                requests[220 + (l % 20)] = 3;
+                requests[experts as usize] = 1;
+                LayerReads::of_depths(&misses, &requests)
+            })
+            .collect();
+        let live = LiveDecode { layers: live_layers, steps: 10, rows: 1., depth: 8192 };
+        let compute = FormSeconds { resident: 0.008, streamed: 0.012 };
+        for held in [HeldSlots::tiered(227, 29), HeldSlots::tiered(208, 48), HeldSlots::bank(220)] {
+            let direct = layers.step_seconds(Some(&live), READ, &held, 1., compute);
+            let prepared = layers.prepare(Some(&live), &held, 1.).step_seconds(READ, compute);
+            assert!(
+                (direct.total_seconds - prepared.total_seconds).abs() < 1e-12,
+                "direct ({}) must match prepared ({}) for {held:?}",
+                direct.total_seconds,
+                prepared.total_seconds,
+            );
+            assert!((direct.exposed_seconds - prepared.exposed_seconds).abs() < 1e-12);
+            assert_eq!(direct.compute_seconds, prepared.compute_seconds);
         }
     }
 
