@@ -616,6 +616,12 @@ impl Queue {
             _ => Ok(()),
         }
     }
+
+    /// Whether a host-gated submission is currently parked in the driver
+    /// (`waiting`) or any later submission is held behind one (`held`).
+    fn is_host_gated(&self) -> bool {
+        self.waiting.is_some() || !self.held.is_empty()
+    }
 }
 
 /// How the queue refused submissions ([`Inner::refuse`]).
@@ -695,6 +701,31 @@ fn wait_for_held_room(
     }
 }
 
+/// Block while any host-gated submission is parked in `queue.waiting` or any
+/// submission is held behind one in `queue.held`, until every host gate opens
+/// and drains the hold, the queue refuses, or the device is lost.
+fn wait_for_host_gates_open(
+    queue: &Mutex<Queue>,
+    handover: &Condvar,
+    lost: &OnceLock<ExecutionError>,
+) -> Result<(), ExecutionError> {
+    let mut queue = queue.lock().expect("queue lock is never poisoned");
+    loop {
+        if let Some(error) = lost.get() {
+            return Err(error.clone());
+        }
+        if let Some((_, refusal)) = &queue.refused {
+            return Err(refusal.error().clone());
+        }
+        if !queue.is_host_gated() {
+            return Ok(());
+        }
+        queue = handover
+            .wait(queue)
+            .expect("queue lock is never poisoned");
+    }
+}
+
 /// Advance `queue`'s waiting and held submissions using the provided gate
 /// query, submit, handover-notify, and refusal hooks.
 ///
@@ -717,6 +748,7 @@ fn release_queue(
                     .opened
                     .set((Instant::now(), opening))
                     .expect("a waiting submission opens once");
+                notify();
             }
             Ok(false) => {}
             Err(failed) => {
@@ -1894,6 +1926,45 @@ impl Device {
         handed: Handed,
     ) -> Result<u64, ExecutionError> {
         let mut queue = self.queue();
+        self.submit_locked(&mut queue, command, waits, device_waits, signals, handed)
+    }
+
+    /// Submit `command` atomically iff no host-gated submission is currently
+    /// parked in `queue.waiting` or holding entries in `queue.held`. Returns
+    /// `Ok(None)` without assigning a timeline value or enqueueing behind the
+    /// shut gate when a host gate is parked, guaranteeing that unordered slab
+    /// adoption copies (`Slots::adopt` -> `encode_moves`) can never be trapped
+    /// in `queue.held` behind a host gate that a `wait_adopted()` caller must
+    /// open.
+    pub(crate) fn submit_with_if_unheld(
+        &self,
+        command: vk::CommandBuffer,
+        waits: &[(vk::Semaphore, u64)],
+        device_waits: &[(vk::Semaphore, u64)],
+        signals: &[(vk::Semaphore, u64)],
+        handed: Handed,
+    ) -> Result<Option<u64>, ExecutionError> {
+        let mut queue = self.queue();
+        self.inner.check_lost()?;
+        if let Some((_, refusal)) = &queue.refused {
+            return Err(refusal.error().clone());
+        }
+        if queue.is_host_gated() {
+            return Ok(None);
+        }
+        self.submit_locked(&mut queue, command, waits, device_waits, signals, handed)
+            .map(Some)
+    }
+
+    fn submit_locked(
+        &self,
+        queue: &mut Queue,
+        command: vk::CommandBuffer,
+        waits: &[(vk::Semaphore, u64)],
+        device_waits: &[(vk::Semaphore, u64)],
+        signals: &[(vk::Semaphore, u64)],
+        handed: Handed,
+    ) -> Result<u64, ExecutionError> {
         self.inner.check_lost()?;
         if let Some((_, refusal)) = &queue.refused {
             return Err(refusal.error().clone());
@@ -1910,7 +1981,7 @@ impl Device {
         });
         // Taking a submission raises no gate: one found raised here was
         // raised by a signal whose own release saw it first.
-        self.inner.release(&mut queue, GateOpening::Signalled);
+        self.inner.release(queue, GateOpening::Signalled);
         if let Err(err) = queue.refused(value) {
             if matches!(err, ExecutionError::DeviceRefused { .. })
                 && queue
@@ -1925,6 +1996,20 @@ impl Device {
             return Err(err);
         }
         Ok(value)
+    }
+
+    /// Whether a host-gated submission is currently parked on the compute
+    /// queue (`queue.waiting`) or holding later submissions in `queue.held`.
+    pub fn has_parked_host_gate(&self) -> bool {
+        self.queue().is_host_gated()
+    }
+
+    /// Wait until every parked host-gated submission on the compute queue has
+    /// had its host gate raised and drained out of `queue.held`. Never call
+    /// from a thread responsible for answering a host gate or while holding
+    /// submission-order locks.
+    pub fn wait_host_gates_open(&self) -> Result<(), ExecutionError> {
+        wait_for_host_gates_open(&self.inner.queue, &self.inner.handover, &self.inner.lost)
     }
 
     /// Submit the held submissions whose gates the host has raised, in
@@ -3371,6 +3456,88 @@ mod reconcile_tests {
         assert!(queue.waiting.is_some());
         assert_eq!(queue.held.len(), 1);
         assert_eq!(queue.held[0].value, 2);
+    }
+
+    #[test]
+    fn release_queue_notifies_when_waiting_clears_with_empty_held() {
+        let gate = (vk::Semaphore::from_raw(0xdef0), 1);
+        let mut queue = test_queue(Vec::new());
+        queue.waiting = Some((vec![gate], Handed::default()));
+        let mut notified = 0usize;
+
+        release_queue(
+            &mut queue,
+            GateOpening::Signalled,
+            |_| Ok(true),
+            |_| panic!("no held submission to submit"),
+            || notified += 1,
+            |_, _, _| panic!("unexpected refusal"),
+        );
+
+        assert!(queue.waiting.is_none());
+        assert!(!queue.is_host_gated());
+        assert_eq!(notified, 1, "opening queue.waiting with empty queue.held must wake handover waiters");
+    }
+
+    #[test]
+    fn wait_for_host_gates_open_blocks_while_waiting_or_held_and_wakes_on_release_and_loss() {
+        let queue = Arc::new(Mutex::new(test_queue(Vec::new())));
+        let handover = Arc::new(Condvar::new());
+        let lost = Arc::new(OnceLock::<ExecutionError>::new());
+
+        // Idle queue returns immediately.
+        assert!(wait_for_host_gates_open(&queue, &handover, &lost).is_ok());
+
+        // Parked in `queue.waiting` with empty `queue.held` blocks until opened via `release_queue`.
+        let gate = (vk::Semaphore::from_raw(0x1111), 1);
+        queue.lock().unwrap().waiting = Some((vec![gate], Handed::default()));
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let waiter = {
+            let (queue, handover, lost) = (Arc::clone(&queue), Arc::clone(&handover), Arc::clone(&lost));
+            std::thread::spawn(move || {
+                let _ = done_tx.send(wait_for_host_gates_open(&queue, &handover, &lost));
+            })
+        };
+        assert!(done_rx.recv_timeout(std::time::Duration::from_millis(20)).is_err());
+        {
+            let mut guard = queue.lock().unwrap();
+            release_queue(
+                &mut guard,
+                GateOpening::Signalled,
+                |_| Ok(true),
+                |_| panic!("no held submission"),
+                || handover.notify_all(),
+                |_, _, _| panic!("unexpected refusal"),
+            );
+        }
+        assert!(
+            done_rx
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .expect("release_queue clearing waiting must wake wait_for_host_gates_open")
+                .is_ok()
+        );
+        waiter.join().unwrap();
+
+        // Parked queue wakes with DeviceLost on device loss.
+        queue.lock().unwrap().waiting = Some((vec![gate], Handed::default()));
+        let (lost_tx, lost_rx) = std::sync::mpsc::channel();
+        let waiter = {
+            let (queue, handover, lost) = (Arc::clone(&queue), Arc::clone(&handover), Arc::clone(&lost));
+            std::thread::spawn(move || {
+                let _ = lost_tx.send(wait_for_host_gates_open(&queue, &handover, &lost));
+            })
+        };
+        assert!(lost_rx.recv_timeout(std::time::Duration::from_millis(20)).is_err());
+        {
+            let _guard = queue.lock().unwrap();
+            let _ = lost.set(ExecutionError::DeviceLost("lost".into()));
+            handover.notify_all();
+        }
+        let result = lost_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("device loss must unblock wait_for_host_gates_open");
+        assert!(matches!(result, Err(ExecutionError::DeviceLost(_))));
+        waiter.join().unwrap();
     }
 
     #[test]

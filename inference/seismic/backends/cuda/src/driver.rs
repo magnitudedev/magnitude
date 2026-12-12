@@ -806,6 +806,14 @@ impl Context {
         self.stack.changing_memory()
     }
 
+    /// Non-blocking variant of [`Self::changing_memory`]: acquires the
+    /// exclusive memory-change permit iff no host-gated `WAIT_VALUE_32` flight
+    /// and no other memory change is active, otherwise returns `None`
+    /// immediately.
+    pub(crate) fn try_changing_memory(&self) -> Option<ChangingMemoryGuard<'_>> {
+        self.stack.try_changing_memory()
+    }
+
     /// Acquire a shared permit before submitting a compute-stream flight that
     /// may park on a host-signaled `WAIT_VALUE_32` gate. Waits for any active
     /// or waiting `changing_memory()` call first (unless this thread already
@@ -1119,6 +1127,29 @@ impl StackGrowth {
         state.changing_memory_active = true;
         drop(state);
         ChangingMemoryGuard { gate }
+    }
+
+    fn try_changing_memory(&self) -> Option<ChangingMemoryGuard<'_>> {
+        let gate = &self.memory_gate;
+        let mut state = gate
+            .state
+            .lock()
+            .expect("a device's driver memory gate lock is never poisoned");
+        let retired = gate.prune_deferred_locked(&mut state);
+        if !retired.is_empty() {
+            drop(state);
+            drop(retired);
+            state = gate
+                .state
+                .lock()
+                .expect("a device's driver memory gate lock is never poisoned");
+        }
+        if state.changing_memory_active || state.active_host_gated > 0 {
+            return None;
+        }
+        state.changing_memory_active = true;
+        drop(state);
+        Some(ChangingMemoryGuard { gate })
     }
 
     fn begin_host_gated_flight(self: &Arc<Self>) -> HostGatedFlightGuard {
@@ -4331,6 +4362,38 @@ mod tests {
         assert_eq!(
             stack.memory_gate.active_host_gated.load(AtomicOrdering::Acquire),
             1
+        );
+    }
+
+    #[test]
+    fn try_changing_memory_defers_while_host_gated_and_succeeds_once_released() {
+        let stack = Arc::new(StackGrowth::default());
+        let flight = StackGrowth::begin_host_gated_flight(&stack);
+        assert!(
+            stack.try_changing_memory().is_none(),
+            "try_changing_memory must return None immediately while a host-gated flight is active"
+        );
+        drop(flight);
+
+        let guard = stack
+            .try_changing_memory()
+            .expect("try_changing_memory succeeds once no host-gated flight is active");
+        assert!(
+            stack.try_changing_memory().is_none(),
+            "a second concurrent try_changing_memory returns None while active"
+        );
+        drop(guard);
+
+        // Deferred flight completion predicate pruned before returning Some.
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let done_flag = Arc::clone(&done);
+        let deferred = StackGrowth::begin_host_gated_flight(&stack);
+        deferred.release_when(move || done_flag.load(AtomicOrdering::Acquire));
+        assert!(stack.try_changing_memory().is_none());
+        done.store(true, AtomicOrdering::Release);
+        assert!(
+            stack.try_changing_memory().is_some(),
+            "try_changing_memory prunes completed deferred flights and succeeds"
         );
     }
 }

@@ -241,7 +241,10 @@ pub(super) fn encode(
 /// Encode ordered moves (`super::moves`) on the compute stream, after
 /// `after` (the fill stream's work they follow), each step's ends at the
 /// device addresses `address` names: refused where none of them was
-/// issued.
+/// issued. Callers acquire [`seismic_cuda::Device::drain_host_gated_flights`]
+/// (or [`seismic_cuda::Device::try_drain_host_gated_flights`]) via
+/// `moves::prepare` / `moves::try_prepare` OUTSIDE `device.native.order` so
+/// moves never queue behind or deadlock against a parked `WAIT_VALUE_32` gate.
 ///
 /// # Panics
 /// Where issuing failed after a step was issued (`super::moves::submit`).
@@ -252,7 +255,6 @@ pub(super) fn encode_moves(
     address: impl Fn(&Arc<Allocation>, u64) -> u64,
 ) -> Result<Committed, ExecutionError> {
     use super::moves::MoveStep;
-    let _no_host_gated = device.drain_host_gated_flights();
     let mut batch = DirectBatch::unobserved(device, NativeStream::Compute)?;
     follow_fences(&mut batch, after)?;
     for (index, step) in steps.iter().enumerate() {

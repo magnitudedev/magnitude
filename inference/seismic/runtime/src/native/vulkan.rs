@@ -1411,6 +1411,21 @@ impl QueueBatch {
     }
 }
 
+/// How [`encode_moves_with`] interacts with a parked Vulkan host gate
+/// (`vulkan::Queue::waiting` / `queue.held`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum MoveSubmitMode {
+    /// Standard submission (`DirectBatch::unmeasured` + `commit`).
+    Normal,
+    /// Atomic non-blocking check (`unmeasured_if_unheld` + `commit_if_unheld`):
+    /// returns `Ok(None)` without queueing behind a parked host gate.
+    IfUnheld,
+    /// Skip `wait_held_room` backpressure (`unmeasured_without_held_wait` +
+    /// `commit`) for `Slots::adopt` Phase 4 table repoints while `AdoptFence`
+    /// is in `Pending`.
+    NoHeldWait,
+}
+
 /// Encode ordered moves (`super::moves`) as one queue submission of
 /// copies and word writes (`DirectBatch::transfer`), which the queue runs
 /// after every earlier submission and any fill copies in `after`: refused,
@@ -1421,6 +1436,18 @@ pub(super) fn encode_moves(
     after: &[Arc<dyn crate::completion::DeviceCompletion>],
     steps: &[super::moves::MoveStep<'_>],
 ) -> Result<Committed, ExecutionError> {
+    encode_moves_with(device, device_id, after, steps, MoveSubmitMode::Normal)
+        .map(|committed| committed.expect("MoveSubmitMode::Normal always commits"))
+}
+
+/// [`encode_moves`] with explicit host-gate handling ([`MoveSubmitMode`]).
+pub(super) fn encode_moves_with(
+    device: &seismic_vulkan::Device,
+    device_id: u64,
+    after: &[Arc<dyn crate::completion::DeviceCompletion>],
+    steps: &[super::moves::MoveStep<'_>],
+    mode: MoveSubmitMode,
+) -> Result<Option<Committed>, ExecutionError> {
     use super::moves::MoveStep;
     use crate::backends::vulkan_transfer_end;
     let (mut copies, mut words) = (Vec::new(), Vec::new());
@@ -1433,7 +1460,14 @@ pub(super) fn encode_moves(
         }
     }
     let device_waits = collect_device_waits(device_id, after, &[])?;
-    let mut batch = DirectBatch::unmeasured(device)?;
+    let mut batch = match mode {
+        MoveSubmitMode::Normal => DirectBatch::unmeasured(device)?,
+        MoveSubmitMode::IfUnheld => match DirectBatch::unmeasured_if_unheld(device)? {
+            Some(batch) => batch,
+            None => return Ok(None),
+        },
+        MoveSubmitMode::NoHeldWait => DirectBatch::unmeasured_without_held_wait(device)?,
+    };
     for wait in device_waits {
         match wait.owner {
             Some(owner) => batch.wait_device_semaphore_owned(wait.semaphore, wait.value, owner),
@@ -1441,8 +1475,14 @@ pub(super) fn encode_moves(
         }
     }
     batch.transfer(&copies, &words)?;
-    let submission = QueueSubmission::Unmeasured(batch.commit()?);
-    Ok(Committed::Vulkan(VulkanSubmission::new(vec![submission], None)))
+    let submission = match mode {
+        MoveSubmitMode::Normal | MoveSubmitMode::NoHeldWait => QueueSubmission::Unmeasured(batch.commit()?),
+        MoveSubmitMode::IfUnheld => match batch.commit_if_unheld()? {
+            Some(submission) => QueueSubmission::Unmeasured(submission),
+            None => return Ok(None),
+        },
+    };
+    Ok(Some(Committed::Vulkan(VulkanSubmission::new(vec![submission], None))))
 }
 
 /// Encode a batch of byte copies on Vulkan: on `side_family` via

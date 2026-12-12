@@ -19,6 +19,11 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
+/// Exclusive guard proving no host-gated `WAIT_VALUE_32` flight is active on
+/// the CUDA device for its lifetime ([`Device::drain_host_gated_flights`],
+/// [`Device::try_drain_host_gated_flights`]).
+pub struct HostGatedDrainGuard<'a>(#[allow(dead_code)] crate::driver::ChangingMemoryGuard<'a>);
+
 /// Per-device pool of completed CUDA [`Event`] handles, eliminating per-submission
 /// and per-transfer `cuEventCreate`/`cuEventDestroy_v2` driver calls on hot decode
 /// and DMA paths (those calls take `libcuda`'s context `pthread_rwlock_wrlock`,
@@ -515,8 +520,17 @@ impl Device {
     /// stream has completed before submitting compute-stream slab moves
     /// (`Slots::adopt` -> `encode_moves`), so an unordered transfer's
     /// `wait_adopted()` can never block behind a parked `WAIT_VALUE_32` gate.
-    pub fn drain_host_gated_flights(&self) -> impl Drop + '_ {
-        self.context.changing_memory()
+    pub fn drain_host_gated_flights(&self) -> HostGatedDrainGuard<'_> {
+        HostGatedDrainGuard(self.context.changing_memory())
+    }
+
+    /// Non-blocking variant of [`Self::drain_host_gated_flights`]: acquires
+    /// the exclusive drain guard iff no host-gated `WAIT_VALUE_32` flight and
+    /// no concurrent memory change is active, otherwise returns `None`
+    /// immediately so non-blocking pool compaction (`Pool::return_freed`) can
+    /// defer cleanly without blocking or holding submission-order locks.
+    pub fn try_drain_host_gated_flights(&self) -> Option<HostGatedDrainGuard<'_>> {
+        self.context.try_changing_memory().map(HostGatedDrainGuard)
     }
 
     /// The device's memory as a refusal reads it ([`device_free`]).

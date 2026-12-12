@@ -591,10 +591,11 @@ impl Pool {
         self.return_empty(true)
     }
 
-    fn return_freed_inner(&self, freed: u64, spawn_waiter: bool) -> Result<u64, TensorError> {
+    fn return_freed_inner(&self, freed: u64, spawn_waiter: bool) -> Result<(u64, bool), TensorError> {
         self.0.state().granules.owe(freed);
         let mut returned = self.return_empty(spawn_waiter);
         let mut skip = std::collections::BTreeSet::new();
+        let mut deferred = false;
         loop {
             let owed = self.0.state().granules.owed() > 0;
             if !owed {
@@ -603,6 +604,10 @@ impl Pool {
             match self.vacate_emptiest(&mut skip) {
                 Ok(VacateStep::Vacated(bytes)) => returned += bytes,
                 Ok(VacateStep::Skipped) => continue,
+                Ok(VacateStep::Deferred) => {
+                    deferred = true;
+                    break;
+                }
                 Ok(VacateStep::None) => break,
                 Err(TensorError::Execution(
                     error @ (ExecutionError::DeviceRefused { .. }
@@ -628,7 +633,7 @@ impl Pool {
         if spawn_waiter {
             self.await_owed();
         }
-        Ok(returned)
+        Ok((returned, deferred))
     }
 
     /// Return `freed` bytes to the OS or driver, what a shrink of the
@@ -658,7 +663,7 @@ impl Pool {
     }
 
     pub fn return_freed(&self, freed: u64) -> Result<u64, TensorError> {
-        self.return_freed_inner(freed, true)
+        self.return_freed_inner(freed, true).map(|(returned, _)| returned)
     }
 
     /// Synchronously return `freed` bytes to the OS or driver, waiting on any
@@ -666,8 +671,8 @@ impl Pool {
     /// returned block is physically dropped and its ledger entry freed before
     /// this call returns.
     pub fn return_freed_sync(&self, freed: u64) -> Result<u64, TensorError> {
-        let mut returned = match self.return_freed_inner(freed, false) {
-            Ok(bytes) => bytes,
+        let (mut returned, mut deferred) = match self.return_freed_inner(freed, false) {
+            Ok(outcome) => outcome,
             Err(error) => {
                 self.await_owed();
                 return Err(error);
@@ -681,6 +686,22 @@ impl Pool {
                 fences
             };
             if fences.is_empty() {
+                if deferred && self.0.state().granules.owed() > 0 {
+                    if let Err(error) = self.0.device.wait_host_gates_open() {
+                        self.await_owed();
+                        return Err(TensorError::Execution(error));
+                    }
+                    let (more_returned, more_deferred) = match self.return_freed_inner(0, false) {
+                        Ok(outcome) => outcome,
+                        Err(error) => {
+                            self.await_owed();
+                            return Err(error);
+                        }
+                    };
+                    returned += more_returned;
+                    deferred = more_deferred;
+                    continue;
+                }
                 break;
             }
             for fence in &fences {
@@ -689,13 +710,17 @@ impl Pool {
             returned += self.return_empty(false);
             let more = self.0.state().granules.owed() > 0;
             if more {
-                returned += match self.return_freed_inner(0, false) {
-                    Ok(bytes) => bytes,
+                let (more_returned, more_deferred) = match self.return_freed_inner(0, false) {
+                    Ok(outcome) => outcome,
                     Err(error) => {
                         self.await_owed();
                         return Err(error);
                     }
                 };
+                returned += more_returned;
+                deferred = more_deferred;
+            } else {
+                deferred = false;
             }
         }
         self.wait_release_idle();
@@ -825,15 +850,22 @@ impl Pool {
         for moved in vacating.moves() {
             by_store.entry(moved.holder.store).or_default().push(*moved);
         }
-        let (mut failure, mut stays) = (None, false);
+        let (mut failure, mut stays, mut deferred) = (None, false, false);
         for (store, moved) in by_store {
+            if deferred {
+                let mut state = pool.state();
+                for m in &moved {
+                    state.granules.release(m.to, None);
+                }
+                continue;
+            }
             let slots = pool.state().stores.get(&store).and_then(Weak::upgrade);
             let adopted = match &slots {
                 Some(slots) => slots.adopt(&moved),
-                None => Ok(vec![Adopted::Left; moved.len()]),
+                None => Ok(AdoptOutcome::Done(vec![Adopted::Left; moved.len()])),
             };
             match adopted {
-                Ok(adopted) => {
+                Ok(AdoptOutcome::Done(adopted)) => {
                     for (moved, adopted) in moved.iter().zip(adopted) {
                         match adopted {
                             Adopted::Moved => {}
@@ -845,6 +877,14 @@ impl Pool {
                             }
                         }
                     }
+                }
+                Ok(AdoptOutcome::Deferred) => {
+                    let mut state = pool.state();
+                    for m in &moved {
+                        state.granules.release(m.to, None);
+                    }
+                    deferred = true;
+                    stays = true;
                 }
                 // The store's moves failed: release any destination granule not
                 // already handed to a `GranuleHold` (which releases on drop).
@@ -863,8 +903,16 @@ impl Pool {
         if stays {
             // A slab stayed in the block: it serves again, the slabs moved
             // out staying at their new granules. Skip this block in this
-            // return pass so another block can still vacate.
+            // return pass so another block can still vacate (unless compaction
+            // was deferred behind a parked host gate, in which case stop
+            // vacating until the gate opens).
             pool.state().granules.unvacate(vacating);
+            if deferred {
+                return match failure {
+                    Some(error) => Err(error),
+                    None => Ok(VacateStep::Deferred),
+                };
+            }
             skip.insert(block);
             match failure {
                 Some(error) => Err(error),
@@ -895,6 +943,9 @@ enum VacateStep {
     Vacated(u64),
     /// The emptiest block had a viewed slab and was skipped; try another.
     Skipped,
+    /// A host-gated submission is currently parked on the compute queue, so
+    /// compaction defers without enqueueing an `AdoptFence` behind that gate.
+    Deferred,
     /// No block can be vacated now.
     None,
 }
@@ -1227,6 +1278,15 @@ impl PendingSlabRepairs {
     pub(crate) fn has_pending(&self) -> bool {
         self.has_pending.load(Ordering::Acquire)
     }
+}
+
+/// Outcome of [`Slots::adopt`] for one store's moves out of a vacating block.
+enum AdoptOutcome {
+    /// Per-move outcome (`Moved`, `Left`, or `Viewed`).
+    Done(Vec<Adopted>),
+    /// A host-gated submission is parked/active on the compute queue, so no
+    /// copies were submitted and no slabs were relocated.
+    Deferred,
 }
 
 /// A store's slots and its address table, shared by the store, the views of
@@ -1613,7 +1673,7 @@ impl Slots {
     /// On error, returns `(error, owned)` where `owned[i]` is true when
     /// `moved[i].to` was already transferred to a [`GranuleHold`] (which
     /// releases it on drop) and must not be released again by the caller.
-    fn adopt(&self, moved: &[Move<Holder>]) -> Result<Vec<Adopted>, (TensorError, Vec<bool>)> {
+    fn adopt(&self, moved: &[Move<Holder>]) -> Result<AdoptOutcome, (TensorError, Vec<bool>)> {
         let pool = self.pool.as_ref().expect("a store whose granules move is a pool's");
         let _mutate = self.mutate();
         // Phase 1: classify candidate moves under a brief `slabs` leaf lock
@@ -1642,7 +1702,7 @@ impl Slots {
             .filter_map(|(i, status)| matches!(status, Adopted::Moved).then_some(i))
             .collect();
         if moving.is_empty() {
-            return Ok(adopted);
+            return Ok(AdoptOutcome::Done(adopted));
         }
         let blocks: Vec<(Arc<Allocation>, Arc<Allocation>)> = {
             let state = pool.state();
@@ -1660,8 +1720,14 @@ impl Slots {
         // immediately on `from` (no parked-kernel deadlock) and increments
         // `slab.views`, which Phase 3 detects so no write to `from` can ever
         // be orphaned behind a repointed table entry.
-        let move_permit = match moves::prepare(&self.device, &self.table) {
-            Ok(permit) => permit,
+        //
+        // Uses `try_prepare` + `try_submit_prepared` so compaction NEVER
+        // enqueues `MoveStep::Copy` behind a parked host-gated submission on
+        // Vulkan or blocks while holding `native.order` on CUDA; if a host
+        // gate is parked/active, defer cleanly before touching `self.slabs`.
+        let move_permit = match moves::try_prepare(&self.device, &self.table) {
+            Ok(Some(permit)) => permit,
+            Ok(None) => return Ok(AdoptOutcome::Deferred),
             Err(error) => return Err((error.into(), vec![false; moved.len()])),
         };
         let at = |granule: GranuleId| u64::from(granule.index) * pool.granule;
@@ -1678,8 +1744,9 @@ impl Slots {
             .collect();
         let copy_written = {
             let _repointed = self.repointed();
-            match moves::submit_prepared(&self.device, &self.table, &copies, move_permit) {
-                Ok(written) => written,
+            match moves::try_submit_prepared(&self.device, &self.table, &copies, &move_permit) {
+                Ok(moves::MoveOutcome::Submitted(written)) => written,
+                Ok(moves::MoveOutcome::Deferred) => return Ok(AdoptOutcome::Deferred),
                 Err(error) => return Err((error.into(), vec![false; moved.len()])),
             }
         };
@@ -1732,7 +1799,7 @@ impl Slots {
             }
         }
         let Some(fence) = fence else {
-            return Ok(adopted);
+            return Ok(AdoptOutcome::Done(adopted));
         };
         // Restore `previous`, bump `generation`, fail `fence`, and drop the
         // rolled-back destination slabs outside `self.slabs()` if Phase 4
@@ -1801,7 +1868,7 @@ impl Slots {
         }
         let submitted = {
             let mut repointed = self.repointed();
-            match moves::submit(&self.device, &self.table, &words) {
+            match moves::submit_words_prepared(&self.device, &self.table, &words, &move_permit) {
                 Ok(written) => {
                     *repointed = written.or_else(|| copy_written.clone());
                     Ok(())
@@ -1809,6 +1876,7 @@ impl Slots {
                 Err(error) => Err(error),
             }
         };
+        drop(move_permit);
         if let Err(error) = submitted {
             guard.rollback(error.to_string());
             return Err((error.into(), owned));
@@ -1824,7 +1892,7 @@ impl Slots {
             pool.state().pending_adopts.push(fence);
         }
         drop(previous);
-        Ok(adopted)
+        Ok(AdoptOutcome::Done(adopted))
     }
 
     /// A store of fixed slabs, one region of `representation` over
@@ -4249,5 +4317,270 @@ mod tests {
         let table = slabs.table(0).unwrap().read_to_host().unwrap();
         let word_228 = u64::from_le_bytes(table[228 * 8..229 * 8].try_into().unwrap());
         assert_eq!(word_228, slabs.slots.absent, "Vulkan table entry 228 repaired to pool.absent");
+    }
+
+    /// Regression for #527: on Vulkan, a pool shrink (`Pool::return_freed`)
+    /// that runs while a host-gated compute submission is parked in
+    /// `vulkan::Queue::waiting` MUST NOT enqueue `Slots::adopt` compaction
+    /// behind that parked gate. Otherwise, a gate-answering thread (such as
+    /// `expert-compute` running `LandedRecord::convert` -> `Records::hold` ->
+    /// `wait_adopted()` to publish `FILE_ANSWER`, or `SiteRecords::weights`)
+    /// deadlocks waiting for the held compaction copy behind the very host
+    /// gate it must open.
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn vulkan_return_freed_while_host_gated_never_deadlocks_wait_adopted() {
+        let catalog = crate::devices::Devices::discover(&[]).unwrap();
+        let topology = catalog.topology();
+        let Some(id) = topology
+            .executors()
+            .iter()
+            .find(|executor| executor.backend() == seismic_lang::registry::BackendName::Vulkan)
+            .map(|executor| executor.id())
+        else {
+            return;
+        };
+        let Ok(device) = catalog.open(id) else {
+            return;
+        };
+        let vk_device = match &device.kind {
+            crate::backends::OpenedKind::Vulkan(opened) => opened.service().clone(),
+            _ => unreachable!("selected Vulkan executor"),
+        };
+        let store = topology.first_store(topology.executor(id).unwrap(), Contract::Shared).unwrap();
+        let tally = crate::memory::Tally::unbounded(topology.store_identity(store).unwrap());
+        let (granule, block) = (1 << 16, 1 << 18); // 4 granules per block
+        let charges = PoolCharges::one(&Charges::in_store(&device, Contract::Shared, Arc::new(tally.clone())));
+        let pool = Pool::open(&charges, Contract::Shared, granule, block).unwrap();
+        let absent = tally.held();
+        let i32s = seismic_lang::registry::dense(seismic_lang::types::DType::I32);
+        let geometry = SlabGeometry {
+            rows_per_slab: 4,
+            logical_rows: 32,
+            capacity: 8,
+            slab_bytes: BLOCK_ALIGNMENT,
+            slab_alignment: BLOCK_ALIGNMENT,
+            regions: vec![(i32s, vec![2], 0)],
+        };
+        let slabs = SlabStore::in_pool(&Charges::tally(&device), &pool, geometry, &[]).unwrap();
+        slabs.add_slabs(8, SlabFill::Zeroed).unwrap();
+        // Vulkan rounds each block allocation up to at least the device's
+        // minimum memory object size, so each pool block may charge >= `block`.
+        let held_two_blocks = tally.held();
+        assert!(
+            held_two_blocks >= absent + 2 * block,
+            "expected at least two blocks ({} B) above absent ({absent} B), got {held_two_blocks}",
+            2 * block
+        );
+        let one_block_held = (held_two_blocks - absent) / 2;
+
+        let image: Vec<u8> = (0..8i32).flat_map(|v| (v + 42).to_le_bytes()).collect();
+        {
+            let view = slabs.slab_region(7, 0).unwrap().unwrap();
+            view.write_from_host(&image).unwrap();
+        }
+        // Free 1 slot in block 0 and 3 slots in block 1 so vacating block 1
+        // wants to relocate slot 7 into block 0 via `Slots::adopt`.
+        for slot in [1, 4, 5, 6] {
+            assert!(slabs.free_slab(slot).unwrap());
+        }
+
+        // Park a host-gated compute submission on Vulkan (mirrors DecodeBack
+        // parked on `HostTimeline<Gate>` waiting for `FILE_ANSWER`).
+        let gate = seismic_vulkan::direct::HostTimeline::<seismic_vulkan::direct::Gate>::new(&vk_device).unwrap();
+        let mut parked_batch = seismic_vulkan::direct::DirectBatch::unmeasured(&vk_device).unwrap();
+        parked_batch.wait_timeline(&gate, 1);
+        let parked_submission = parked_batch.commit().unwrap();
+
+        // Trigger pool compaction while the host gate is parked (mirrors
+        // `HostTier` / `Experts` shrink or `drain_owed` running concurrently).
+        let returned_while_parked = pool.return_freed(4 * granule).unwrap();
+
+        // A gate-answering worker (e.g. `expert-compute` running
+        // `LandedRecord::convert` -> `Records::hold` -> `wait_adopted()`)
+        // MUST NOT deadlock waiting behind the parked host gate it needs to open.
+        let view = slabs.slab_region(7, 0).unwrap().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let res = view.wait_adopted();
+            let _ = tx.send(res);
+        });
+        let waited = rx.recv_timeout(std::time::Duration::from_secs(2));
+        // Always open the gate so teardown does not hang even if the assertion fails.
+        gate.signal(1).unwrap();
+        parked_submission.finish().unwrap();
+        worker.join().unwrap();
+
+        let waited = waited.expect("wait_adopted() deadlocked behind parked Vulkan host gate");
+        waited.expect("wait_adopted() succeeded");
+        assert_eq!(
+            returned_while_parked, 0,
+            "vacating a fragmented block must defer while a Vulkan host gate is parked"
+        );
+        assert!(pool.owed() >= 4 * granule, "owed bytes remain pending for the next boundary");
+
+        // Once the host gate has opened and the parked flight settled, draining
+        // owed bytes vacates block 1 cleanly and preserves slot 7's contents.
+        let returned_after = pool.return_freed(0).unwrap();
+        assert!(
+            returned_after >= block,
+            "drain_owed must vacate block 1 (>= {block} B) once gate opens, got {returned_after}"
+        );
+        pool.wait_release_idle();
+        assert_eq!(tally.held(), absent + one_block_held);
+        let relocated = slabs.slab_region(7, 0).unwrap().unwrap();
+        relocated.wait_adopted().unwrap();
+        assert_eq!(relocated.read_to_host().unwrap(), image);
+    }
+
+    /// Regression for #527 (CUDA twin): while a host-gated `WAIT_VALUE_32`
+    /// flight is active on the CUDA compute stream, `Pool::return_freed` MUST
+    /// defer `Slots::adopt` immediately without blocking or holding
+    /// `device.native.order`, leaving `wait_adopted()` lock-free and allowing
+    /// `drain_owed()` (`return_freed(0)`) to compact cleanly once the gate
+    /// opens. `Pool::return_freed_sync` waits outside `device.native.order`
+    /// until the gate opens and then completes the compaction.
+    #[test]
+    fn cuda_return_freed_while_host_gated_defers_and_never_deadlocks_wait_adopted() {
+        let catalog = crate::devices::Devices::discover(&[]).unwrap();
+        let topology = catalog.topology();
+        let Some(id) = topology
+            .executors()
+            .iter()
+            .find(|executor| executor.backend() == seismic_lang::registry::BackendName::Cuda)
+            .map(|executor| executor.id())
+        else {
+            return;
+        };
+        let Ok(device) = catalog.open(id) else {
+            return;
+        };
+        let cuda_device = match &device.kind {
+            crate::backends::OpenedKind::Cuda(opened) => opened.service().clone(),
+            _ => unreachable!("selected CUDA executor"),
+        };
+        let store = topology.first_store(topology.executor(id).unwrap(), Contract::Shared).unwrap();
+        let tally = crate::memory::Tally::unbounded(topology.store_identity(store).unwrap());
+        let (granule, block) = (1 << 16, 1 << 18); // 4 granules per block
+        let charges = PoolCharges::one(&Charges::in_store(&device, Contract::Shared, Arc::new(tally.clone())));
+        let pool = Pool::open(&charges, Contract::Shared, granule, block).unwrap();
+        let absent = tally.held();
+        let i32s = seismic_lang::registry::dense(seismic_lang::types::DType::I32);
+        let geometry = SlabGeometry {
+            rows_per_slab: 4,
+            logical_rows: 32,
+            capacity: 8,
+            slab_bytes: BLOCK_ALIGNMENT,
+            slab_alignment: BLOCK_ALIGNMENT,
+            regions: vec![(i32s, vec![2], 0)],
+        };
+        let slabs = SlabStore::in_pool(&Charges::tally(&device), &pool, geometry, &[]).unwrap();
+        slabs.add_slabs(8, SlabFill::Zeroed).unwrap();
+        // Vulkan rounds each block allocation up to at least the device's
+        // minimum memory object size, so each pool block may charge >= `block`.
+        let held_two_blocks = tally.held();
+        assert!(
+            held_two_blocks >= absent + 2 * block,
+            "expected at least two blocks ({} B) above absent ({absent} B), got {held_two_blocks}",
+            2 * block
+        );
+        let one_block_held = (held_two_blocks - absent) / 2;
+
+        let image: Vec<u8> = (0..8i32).flat_map(|v| (v + 77).to_le_bytes()).collect();
+        {
+            let view = slabs.slab_region(7, 0).unwrap().unwrap();
+            view.write_from_host(&image).unwrap();
+        }
+        for slot in [1, 4, 5, 6] {
+            assert!(slabs.free_slab(slot).unwrap());
+        }
+
+        // Park a real host-gated WAIT_VALUE_32 flight on the CUDA compute stream.
+        let gate = seismic_cuda::direct::HostWord::new(&cuda_device).unwrap();
+        let mut parked_batch =
+            seismic_cuda::direct::DirectBatch::unobserved(&cuda_device, seismic_cuda::NativeStream::Compute).unwrap();
+        parked_batch.wait_word(&gate, 1).unwrap();
+        let parked_submission = parked_batch.commit_no_sync().unwrap();
+
+        // `Pool::return_freed` must return IMMEDIATELY (deferred, not blocking
+        // inside `drain_host_gated_flights()` while holding `device.native.order`).
+        let pool_bg = pool.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let shrinker = std::thread::spawn(move || {
+            let _ = tx.send(pool_bg.return_freed(4 * granule));
+        });
+        let returned_while_parked = rx.recv_timeout(std::time::Duration::from_secs(2));
+
+        // `wait_adopted()` on slot 7 must succeed immediately without blocking
+        // behind the parked host gate.
+        let view = slabs.slab_region(7, 0).unwrap().unwrap();
+        assert!(view.is_adopted());
+        view.wait_adopted().unwrap();
+        drop(view);
+
+        // Always open the gate so teardown never hangs.
+        gate.store(1);
+        parked_submission.finish().unwrap();
+        shrinker.join().unwrap();
+
+        let returned_while_parked = returned_while_parked
+            .expect("Pool::return_freed blocked behind parked CUDA WAIT_VALUE_32 flight")
+            .unwrap();
+        assert_eq!(
+            returned_while_parked, 0,
+            "vacating a fragmented block must defer while a CUDA host gate is parked"
+        );
+        assert!(pool.owed() >= 4 * granule);
+
+        // Once the gate opens and the flight settles, draining owed bytes
+        // vacates block 1 cleanly and preserves slot 7's contents.
+        assert_eq!(pool.return_freed(0).unwrap(), block, "drain_owed vacates block 1 once gate opens");
+        pool.wait_release_idle();
+        assert_eq!(tally.held(), absent + block);
+        let relocated = slabs.slab_region(7, 0).unwrap().unwrap();
+        relocated.wait_adopted().unwrap();
+        assert_eq!(relocated.read_to_host().unwrap(), image);
+        drop(relocated);
+
+        // Also verify `return_freed_sync`: when a second host-gated flight is
+        // parked, `return_freed_sync` waits outside `native.order` until the
+        // gate opens, then completes the compaction and drops the freed block.
+        slabs.add_slabs(4, SlabFill::Zeroed).unwrap();
+        assert_eq!(tally.held(), absent + 2 * block);
+        let image2: Vec<u8> = (0..8i32).flat_map(|v| (v + 91).to_le_bytes()).collect();
+        {
+            let view = slabs.slab_region(6, 0).unwrap().unwrap();
+            view.write_from_host(&image2).unwrap();
+        }
+        for slot in [0, 1, 4, 5] {
+            assert!(slabs.free_slab(slot).unwrap());
+        }
+        let gate2 = seismic_cuda::direct::HostWord::new(&cuda_device).unwrap();
+        let mut parked_batch2 =
+            seismic_cuda::direct::DirectBatch::unobserved(&cuda_device, seismic_cuda::NativeStream::Compute).unwrap();
+        parked_batch2.wait_word(&gate2, 1).unwrap();
+        let parked_submission2 = parked_batch2.commit_no_sync().unwrap();
+
+        let pool_sync = pool.clone();
+        let (sync_tx, sync_rx) = std::sync::mpsc::channel();
+        let sync_thread = std::thread::spawn(move || {
+            let _ = sync_tx.send(pool_sync.return_freed_sync(4 * granule));
+        });
+        assert!(
+            sync_rx.recv_timeout(std::time::Duration::from_millis(30)).is_err(),
+            "return_freed_sync waits while host gate is parked"
+        );
+        gate2.store(1);
+        parked_submission2.finish().unwrap();
+        let sync_returned = sync_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("return_freed_sync must complete once host gate opens")
+            .unwrap();
+        sync_thread.join().unwrap();
+        assert_eq!(sync_returned, block);
+        assert_eq!(tally.held(), absent + block);
+        let relocated2 = slabs.slab_region(6, 0).unwrap().unwrap();
+        assert!(relocated2.is_adopted(), "return_freed_sync settles pending adopts");
+        assert_eq!(relocated2.read_to_host().unwrap(), image2);
     }
 }
