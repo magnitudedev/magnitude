@@ -31,7 +31,7 @@ use crate::source::{
     BoundInvocation, GenerationEvent, GenerationStream, HostChat, LoadProgress, ModelInvocation,
     ModelLoadProgress, ModelLoadStage, ModelLookup, ServedModels,
 };
-use crate::{Serving, anthropic, responses, router};
+use crate::{MAX_CONCURRENT_INFERENCE_REQUESTS, Serving, anthropic, responses, router};
 
 // ---------------------------------------------------------------------------
 // Scripted model source
@@ -3368,6 +3368,36 @@ async fn shutdown_ends_committed_chat_stream_and_cancels_generation() {
     })
     .await
     .expect("shutdown cancels the underlying chat generation");
+}
+
+/// Admission is bounded across the protocol routes: once
+/// [`MAX_CONCURRENT_INFERENCE_REQUESTS`] streams are live, the next request
+/// is shed before its body is read with the retryable overload refusal, and
+/// dropping a live stream frees its slot again.
+#[tokio::test]
+async fn inference_admission_sheds_beyond_the_concurrency_bound() {
+    let mut script = Script::text("held");
+    script.hang = true;
+    let app = app(Scripted::new(script));
+    let request = || {
+        Request::post("/v1/chat/completions")
+            .header("content-type", "application/json")
+            .body(Body::from(minimal_request().to_string()))
+            .unwrap()
+    };
+    let mut held = Vec::new();
+    for _ in 0..MAX_CONCURRENT_INFERENCE_REQUESTS {
+        let response = app.clone().oneshot(request()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        held.push(response);
+    }
+    let shed = send(app.clone(), "/v1/chat/completions", &[], minimal_request()).await;
+    assert_eq!(shed.status, StatusCode::SERVICE_UNAVAILABLE, "{}", shed.body);
+    assert_eq!(shed.headers[axum::http::header::RETRY_AFTER], "1");
+    assert!(shed.body.contains("\"code\":\"overloaded\""), "{}", shed.body);
+    drop(held);
+    let admitted = app.oneshot(request()).await.unwrap();
+    assert_eq!(admitted.status(), StatusCode::OK);
 }
 
 #[tokio::test]
