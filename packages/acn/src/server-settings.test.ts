@@ -151,6 +151,26 @@ describe("network access", () => {
     expect(settings).toMatchObject({ bind: Option.some("10.0.0.9"), pending: true, reachableAddresses: ["192.168.1.67"] })
   })
 
+  it("surfaces a startup loopback fallback warning when the configured bind address was unavailable", async () => {
+    const dataDir = fresh()
+    writeFileSync(join(dataDir, "config.json"), JSON.stringify({ network: { enabled: true, bind: "192.0.2.1", apiKey: "mag-fixed", requireApiKey: true, allowedHosts: [] } }))
+    const fallback = {
+      enabled: false,
+      bind: "127.0.0.1",
+      apiKey: Option.some("mag-fixed"),
+      requireApiKey: true,
+      allowedHosts: [],
+      warning: Option.some('Configured network.bind "192.0.2.1" is not available on this computer. Listening on 127.0.0.1 only until you choose an available address and restart.'),
+    }
+    const settings = await run(dataDir, Effect.flatMap(ServerSettings, service => service.networkAccess), fallback)
+    expect(settings.enabled).toBe(true)
+    expect(settings.bind).toEqual(Option.some("192.0.2.1"))
+    expect(settings.reachableAddresses).toEqual([])
+    expect(settings.pending).toBe(true)
+    expect(Option.getOrThrow(settings.warning)).toContain("192.0.2.1")
+    expect(Option.getOrThrow(settings.warning)).toContain("127.0.0.1")
+  })
+
   it("is not pending when the saved settings match what the service bound", async () => {
     const dataDir = fresh()
     writeFileSync(join(dataDir, "config.json"), JSON.stringify({ network: { enabled: true, apiKey: "mag-fixed", requireApiKey: true, allowedHosts: [] } }))

@@ -6,7 +6,7 @@ import type { MagnitudeHealthResponse } from "@magnitudedev/acn-protocol"
 import { FetchHttpClient, HttpBody, HttpClient, HttpClientRequest, HttpServer, HttpServerRequest, HttpServerResponse } from "@effect/platform"
 import * as HttpLayerRouter from "@effect/platform/HttpLayerRouter"
 import { Rpc, RpcClient, RpcGroup, RpcSerialization, RpcServer } from "@effect/rpc"
-import { Cause, Context, Effect, Exit, Layer, Option, Queue, Schema, Stream } from "effect"
+import { Cause, Context, Deferred, Effect, Exit, Layer, Option, Queue, Schema, Scope, Stream } from "effect"
 import { networkInterfaces } from "node:os"
 import { LOOPBACK_ONLY, type NetworkAccess } from "@magnitudedev/storage"
 import { IcnBinaryNotFound } from "@magnitudedev/icn"
@@ -14,7 +14,7 @@ import { describe, expect, it, vi } from "vitest"
 import { ACN_INSTANCE_ID } from "./identity"
 import { makeAcnServiceLifecycle } from "./service-lifecycle"
 import { makeRemoteAccess } from "./remote-access"
-import { ACN_PUBLIC_PORT, acnRpcServerOptions, acnStartupFailureDetail, installAcnHealthRoutes, installAcnPublicRoutes, launchAcnServer, readNetworkAccess } from "./server"
+import { ACN_PUBLIC_PORT, AcnServerBindError, acnRpcServerOptions, acnStartupFailureDetail, bindHttpServer, installAcnHealthRoutes, installAcnPublicRoutes, launchAcnServer, readNetworkAccess } from "./server"
 
 describe("ACN startup failure presentation", () => {
   it("finishes a delayed stopping report after application acquisition fails", async () => {
@@ -431,6 +431,105 @@ describe("network access read at startup", () => {
       expect(await read(dataDir)).toEqual(LOOPBACK_ONLY)
       expect((await saved(dataDir)).network.apiKey).toBeUndefined()
     }))
+})
+
+describe("HTTP bind error classification and stale bind fallback", () => {
+  it("reports EADDRNOTAVAIL for an address not on any local interface instead of port-in-use", async () => {
+    const exit = await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
+      const scope = yield* Scope.Scope
+      return yield* bindHttpServer("192.0.2.1", 0, scope)
+    })).pipe(Effect.exit))
+    expect(Exit.isFailure(exit)).toBe(true)
+    if (Exit.isFailure(exit)) {
+      const failure = Cause.failureOption(exit.cause)
+      expect(Option.isSome(failure)).toBe(true)
+      if (Option.isSome(failure)) {
+        expect(failure.value).toBeInstanceOf(AcnServerBindError)
+        expect(failure.value.code).toEqual(Option.some("EADDRNOTAVAIL"))
+        expect(failure.value.message).toContain("192.0.2.1")
+        expect(failure.value.message).toContain("not available on any local network interface")
+        expect(failure.value.message).not.toContain("in use")
+      }
+    }
+  })
+
+  it("reports EADDRINUSE when the port on a local address is already occupied", async () => {
+    const holder = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response("ok") })
+    const occupiedPort = holder.port
+    expect(occupiedPort).toBeDefined()
+    try {
+      const exit = await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
+        const scope = yield* Scope.Scope
+        return yield* bindHttpServer("127.0.0.1", occupiedPort!, scope)
+      })).pipe(Effect.exit))
+      expect(Exit.isFailure(exit)).toBe(true)
+      if (Exit.isFailure(exit)) {
+        const failure = Cause.failureOption(exit.cause)
+        expect(Option.isSome(failure)).toBe(true)
+        if (Option.isSome(failure)) {
+          expect(failure.value).toBeInstanceOf(AcnServerBindError)
+          expect(failure.value.code).toEqual(Option.some("EADDRINUSE"))
+          expect(failure.value.message).toContain(`port ${occupiedPort} is already in use`)
+        }
+      }
+    } finally {
+      holder.stop(true)
+    }
+  })
+
+  it("falls back to loopback when configured network.bind is unavailable instead of crash-looping", async () => {
+    const root = await mkdtemp(join(tmpdir(), "magnitude-stale-bind-"))
+    const delivered: MagnitudeHealthResponse[] = []
+    vi.stubEnv("MAGNITUDE_ICN_PATH", join(root, "absent-installation.json"))
+    try {
+      await Bun.write(join(root, "config.json"), JSON.stringify({
+        network: {
+          enabled: true,
+          bind: "192.0.2.1",
+          requireApiKey: true,
+          apiKey: "mag-stale-bind-test",
+          allowedHosts: [],
+        },
+      }))
+      const shutdown = Effect.runSync(Deferred.make<void>())
+      // Allocate a free ephemeral port so we can probe /health while startup runs.
+      const probe = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response() })
+      const port = probe.port!
+      probe.stop(true)
+
+      let sawHealth = false
+      const result = await Effect.runPromise(launchAcnServer({ dataDir: root, port }, {
+        awaitStart: Effect.void,
+        awaitShutdown: Deferred.await(shutdown),
+        ownerState: Stream.never,
+        request: () => Effect.never,
+        reportHealth: health => Effect.gen(function* () {
+          delivered.push(health)
+          if (health.state._tag === "Starting" && !sawHealth) {
+            const response = yield* Effect.tryPromise(() => fetch(`http://127.0.0.1:${port}/health`)).pipe(Effect.option)
+            if (Option.isSome(response) && response.value.status === 503) {
+              const body = yield* Effect.tryPromise(() => response.value.json() as Promise<{ service?: string }>).pipe(Effect.option)
+              if (Option.isSome(body) && body.value.service === "magnitude-acn") sawHealth = true
+            }
+          }
+        }),
+      }).pipe(Effect.exit, Effect.provide([BunContext.layer, FetchHttpClient.layer])))
+
+      // The server bound 127.0.0.1, served /health, and only stopped later when the missing test ICN failed to resolve.
+      expect(sawHealth).toBe(true)
+      expect(delivered.some(item => item.state._tag === "Starting")).toBe(true)
+      expect(Exit.isFailure(result)).toBe(true)
+      const terminal = delivered.at(-1)?.state
+      expect(terminal?._tag).toBe("Stopping")
+      if (terminal?._tag === "Stopping") {
+        expect(terminal.reason).toBe("startup-failed")
+        expect(Option.getOrElse(terminal.safeDetail, () => "")).not.toContain("in use")
+      }
+    } finally {
+      vi.unstubAllEnvs()
+      await rm(root, { recursive: true, force: true })
+    }
+  })
 })
 
 const DefectRpcs = RpcGroup.make(

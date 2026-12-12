@@ -279,7 +279,7 @@ export const ServerSettingsLive = Layer.effect(ServerSettings, Effect.gen(functi
           port: host.port,
           reachableAddresses: servedAddresses(host.activeNetwork, interfaces),
           pending: !networkAccessEquals(resolved, host.activeNetwork),
-          warning: resolved.warning,
+          warning: Option.orElse(resolved.warning, () => host.activeNetwork.warning),
           container: Option.isSome(host.container),
         }
       }),
