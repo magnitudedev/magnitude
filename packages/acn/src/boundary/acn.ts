@@ -79,6 +79,8 @@ export const AcnBoundaryLive = AcnRpcGroup.toLayer(Effect.gen(function* () {
       RenameChat: (payload) => observeRpcDefects("RenameChat", chats.rename(payload)),
       StopChatResponse: (payload) => observeRpcDefects("StopChatResponse", chats.stop(payload)),
       RemoveChat: ({ chatId }) => observeRpcDefects("RemoveChat", chats.remove(chatId)),
+      ReadChatAttachment: ({ chatId, attachmentId }) =>
+        observeRpcDefects("ReadChatAttachment", chats.readAttachment(chatId, attachmentId)),
       WatchChat: ({ chatId }) => observeRpcStreamDefects("WatchChat", chats.watch(chatId)),
       ListChatModelDefaults: () => observeRpcDefects("ListChatModelDefaults", modelDefaults.list),
       SaveChatModelDefaults: ({ model, defaults }) =>

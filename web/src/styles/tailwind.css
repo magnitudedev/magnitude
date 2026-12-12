@@ -380,6 +380,19 @@
 .chat-scroll { scrollbar-gutter: stable; }
 .chat-composer:focus-within { border-color: color-mix(in srgb, var(--magnitude-slate-300) 70%, var(--magnitude-slate-500)); }
 [data-theme=dark] .chat-composer:focus-within { border-color: color-mix(in srgb, var(--magnitude-slate-700) 70%, var(--magnitude-slate-500)); }
+.chat-composer[data-dragging=true] { border-color: var(--magnitude-blue-500); border-style: dashed; }
+.chat-composer-icon { display: inline-flex; width: 30px; height: 30px; align-items: center; justify-content: center; border-radius: 6px; color: var(--magnitude-slate-500); }
+.chat-composer-icon:hover { background: var(--magnitude-slate-100); color: var(--magnitude-slate-900); }
+[data-theme=dark] .chat-composer-icon:hover { background: var(--magnitude-slate-800); color: var(--magnitude-slate-100); }
+.chat-chip { display: inline-flex; max-width: 240px; align-items: center; gap: 2px; padding: 2px 4px 2px 8px; border-radius: 999px; border: 1px solid var(--magnitude-slate-200); background: var(--magnitude-slate-50); font-size: 12px; color: var(--magnitude-slate-700); }
+[data-theme=dark] .chat-chip { border-color: var(--magnitude-slate-750); background: var(--magnitude-slate-850); color: var(--magnitude-slate-200); }
+.chat-chip-open { display: inline-flex; min-width: 0; align-items: center; gap: 5px; padding-right: 4px; }
+.chat-chip-open:enabled:hover { color: var(--magnitude-blue-600); }
+[data-theme=dark] .chat-chip-open:enabled:hover { color: var(--magnitude-blue-400); }
+.chat-chip-thumb { width: 18px; height: 18px; border-radius: 4px; object-fit: cover; flex-shrink: 0; }
+.chat-chip-remove { display: inline-flex; width: 18px; height: 18px; align-items: center; justify-content: center; border-radius: 999px; color: var(--magnitude-slate-450); flex-shrink: 0; }
+.chat-chip-remove:hover { background: var(--magnitude-slate-200); color: var(--magnitude-slate-800); }
+[data-theme=dark] .chat-chip-remove:hover { background: var(--magnitude-slate-700); color: var(--magnitude-slate-100); }
 .chat-prose { overflow-wrap: anywhere; }
 .chat-prose > * + * { margin-top: 12px; }
 .chat-prose ul { list-style: disc; padding-left: 20px; }

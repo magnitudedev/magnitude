@@ -1,6 +1,7 @@
-import { Effect, Option } from "effect"
+import { Context, Effect, Option } from "effect"
 import { Ambient, EventEngine, type EventSettlementError, isEventSettlementError } from "@magnitudedev/event-engine"
 import {
+  type AttachmentId,
   type ChatContentPart,
   ChatStorageFailed,
   type LivePhase,
@@ -9,7 +10,15 @@ import {
   type ResponseUsage,
   type SessionEvent,
 } from "@magnitudedev/acn-protocol"
-import type { ChatStoreError } from "@magnitudedev/storage"
+import type { ChatStoreError, StoredChatAttachment } from "@magnitudedev/storage"
+
+/** Reads stored attachment payloads for the open chat session when building inference requests. */
+export interface ChatAttachmentReader {
+  readonly read: (
+    ids: ReadonlyArray<AttachmentId>,
+  ) => Effect.Effect<ReadonlyMap<AttachmentId, StoredChatAttachment>, ChatStoreError>
+}
+export const ChatAttachmentReader = Context.GenericTag<ChatAttachmentReader>("@magnitudedev/acn/ChatAttachmentReader")
 
 /** The chat engine family: one session's events, stored in the chat store. */
 export const ChatEngine = EventEngine.define<SessionEvent, "_tag", ChatStoreError>({ discriminator: "_tag" })

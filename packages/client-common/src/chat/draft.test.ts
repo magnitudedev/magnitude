@@ -4,16 +4,19 @@ import { ChatAssistantMessage, ChatMessage, MessageId, ServingModelId, SessionId
 import {
   type ChatDraft,
   chatComposerText,
+  chatComposerUploads,
   chatRequest,
   chatRequestSettings,
   chatRetry,
   chatSend,
   completeChatSubmission,
   defaultResponseSettings,
+  type PendingUpload,
+  uploadProblem,
 } from "./draft"
 
 const id = MessageId.make("response")
-const draft: ChatDraft = { text: "Submitted text", settings: {}, submitted: null }
+const draft: ChatDraft = { text: "Submitted text", uploads: [], settings: {}, submitted: null }
 const failed = Schema.decodeUnknownSync(ChatAssistantMessage)({
   type: "assistant",
   id,
@@ -60,8 +63,31 @@ describe("Chat draft lifecycle", () => {
   })
   it("does not restore an unrelated failed response", () => {
     expect(
-      chatComposerText({ ...draft, text: "", submitted: { id: MessageId.make("other"), text: "Other" } }, failed)
+      chatComposerText({ ...draft, text: "", submitted: { id: MessageId.make("other"), text: "Other", uploads: [] } }, failed)
     ).toBe("")
+  })
+  it("clears and restores submitted uploads after a failed response", () => {
+    const upload: PendingUpload = {
+      key: "note-1",
+      name: "note.txt",
+      upload: { type: "raw_text_file", filename: "note.txt", data: "aGVsbG8=" },
+      previewUrl: Option.none(),
+    }
+    const withUpload: ChatDraft = { ...draft, text: "", uploads: [upload] }
+    const next = completeChatSubmission(withUpload, "", id, false, [upload])
+    expect(next.uploads).toEqual([])
+    expect(chatComposerUploads(next, failed)).toEqual([upload])
+    expect(chatComposerUploads(next, completed)).toEqual([])
+  })
+})
+
+describe("Upload limits", () => {
+  it("refuses unsupported types, oversized images/text/PDFs, and excess counts", () => {
+    expect(Option.isSome(uploadProblem([], { name: "archive.zip", size: 100, kind: "unsupported" }))).toBe(true)
+    expect(Option.isSome(uploadProblem([], { name: "huge.png", size: 9 * 1024 * 1024, kind: "image" }))).toBe(true)
+    expect(Option.isSome(uploadProblem([], { name: "huge.txt", size: 600 * 1024, kind: "text" }))).toBe(true)
+    expect(Option.isSome(uploadProblem([], { name: "huge.pdf", size: 26 * 1024 * 1024, kind: "pdf" }))).toBe(true)
+    expect(Option.isNone(uploadProblem([], { name: "ok.pdf", size: 2 * 1024 * 1024, kind: "pdf" }))).toBe(true)
   })
 })
 
@@ -78,9 +104,9 @@ describe("Chat requests", () => {
   it("starts from the transcript's latest response's settings, else the defaults", () => {
     expect(chatRequestSettings([])).toEqual({ ...defaultResponseSettings, model: Option.none(), reasoningEffort: Option.none() })
     const messages = Schema.decodeUnknownSync(Schema.Array(ChatMessage))([
-      { type: "user", id: "message-1", text: "Hi", time: 0 },
+      { type: "user", id: "message-1", text: "Hi", attachments: [], time: 0 },
       { type: "assistant", id, model: "qwen3-8b", reasoningEffort: "high", settings: { systemPrompt: "Be brief.", temperature: 0.5, stop: ["END"] }, started: 0, content: [] },
-      { type: "user", id: "message-2", text: "Again", time: 1 },
+      { type: "user", id: "message-2", text: "Again", attachments: [], time: 1 },
     ])
     const settings = chatRequestSettings(messages)
     expect(settings.model).toEqual(Option.some("qwen3-8b"))

@@ -1,12 +1,15 @@
 import { DateTime, Effect, Layer, Option, type ParseResult, Ref, Schema, type Scope, Stream } from "effect"
 import { EventStore, type MemoryEventStore } from "@magnitudedev/event-engine"
 import {
+  type AttachmentId,
   type Change,
+  type ChatAttachment,
   ChatSummary,
   generateMessageId,
   generateSessionId,
   type MessageId,
   type MessageSent,
+  type RawMessageUpload,
   type RequestedResponseSettings,
   type ResponseSettings,
   type ResponseStarted,
@@ -24,6 +27,7 @@ import {
   makeGlobalStorage,
   renamedRecord,
   renameOutcome,
+  type StoredChatAttachment,
 } from "@magnitudedev/storage"
 import { BunSqliteDriverLayer } from "@magnitudedev/storage/sqlite/bun"
 import { BunFileSystem, BunPath } from "@effect/platform-bun"
@@ -31,6 +35,7 @@ import * as Native from "@magnitudedev/icn-protocol/schemas"
 import { AcnChanges } from "../changes"
 import { InferenceActivity, InferenceActivityLive } from "../inference-activity"
 import { ServingUsage, type ServingUsageRecord } from "../serving-usage"
+import { ChatAttachmentReader } from "./engine"
 import { ChatInference } from "./inference"
 import { ChatService, ChatServiceLive } from "./service"
 
@@ -55,8 +60,12 @@ export const settings: RequestedResponseSettings & ResponseSettings = {
   stop: ["</end>"],
 }
 
-export const sent = (messageId: MessageId, text: string, time: number): MessageSent =>
-  ({ _tag: "message_sent", time: at(time), messageId, text })
+export const sent = (
+  messageId: MessageId,
+  text: string,
+  time: number,
+  attachments: ReadonlyArray<ChatAttachment> = [],
+): MessageSent => ({ _tag: "message_sent", time: at(time), messageId, text, attachments })
 
 export const started = (responseId: MessageId, time: number, replaces = Option.none<MessageId>()): ResponseStarted => ({
   _tag: "response_started",
@@ -97,6 +106,7 @@ export const storeFailure = new ChatStoreCorrupt({ cause: parseError })
 export const memoryChatStore = Effect.gen(function* () {
   const logs = new Map<SessionId, MemoryEventStore<SessionEvent>>()
   const records = new Map<SessionId, ChatSessionRecord>()
+  const attachments = new Map<SessionId, Map<AttachmentId, StoredChatAttachment>>()
   /** Fails every operation, or only commits whose events match. */
   const failing = yield* Ref.make<(commit: Option.Option<ReadonlyArray<SessionEvent>>) => boolean>(() => false)
   /** Sessions whose record does not decode. */
@@ -136,6 +146,31 @@ export const memoryChatStore = Effect.gen(function* () {
         corrupt.has(id) ? Effect.fail(storeFailure) : Effect.succeed(logOf(id).read)))),
       commit: (events) => guard(Option.some(events), append(id, events)),
     }),
+    saveAttachments: (id, items) => guard(Option.none(), Effect.sync(() => {
+      let bucket = attachments.get(id)
+      if (bucket === undefined) {
+        bucket = new Map()
+        attachments.set(id, bucket)
+      }
+      for (const item of items) bucket.set(item.id, item)
+    })),
+    deleteAttachments: (id, ids) => guard(Option.none(), Effect.sync(() => {
+      const bucket = attachments.get(id)
+      if (bucket === undefined) return
+      for (const attachmentId of ids) bucket.delete(attachmentId)
+    })),
+    readAttachment: (id, attachmentId) => guard(Option.none(), Effect.sync(() =>
+      Option.fromNullable(attachments.get(id)?.get(attachmentId)))),
+    readAttachments: (id, ids) => guard(Option.none(), Effect.sync(() => {
+      const bucket = attachments.get(id)
+      const found = new Map<AttachmentId, StoredChatAttachment>()
+      if (bucket === undefined) return found
+      for (const attachmentId of ids) {
+        const item = bucket.get(attachmentId)
+        if (item !== undefined) found.set(attachmentId, item)
+      }
+      return found
+    })),
     record: (id) => guard(Option.none(), Effect.suspend(() =>
       unreadable.has(id) ? Effect.fail(storeFailure) : Effect.succeed(Option.fromNullable(records.get(id))))),
     rename: (id, change) => guard(Option.none(), Effect.sync(() => {
@@ -152,6 +187,7 @@ export const memoryChatStore = Effect.gen(function* () {
     delete: (id) => Effect.zipRight(Effect.flatten(Ref.get(deleting)), guard(Option.none(), Effect.sync(() => {
       logs.delete(id)
       records.delete(id)
+      attachments.delete(id)
       unreadable.delete(id)
       corrupt.delete(id)
     }))),
@@ -194,6 +230,12 @@ export const servedModel = {
     mandatory: false,
     supported_efforts: ["off", "low", "medium", "high"],
   },
+}
+export const visionModel = {
+  ...servedModel,
+  id: ServingModelId.make("vision-test"),
+  name: "Vision test",
+  architecture: { input_modalities: ["text", "image"], output_modalities: ["text"] },
 }
 export const imageModel = {
   ...servedModel,
@@ -244,10 +286,13 @@ export type Generate = ChatInference["generate"]
 /** The inference service, scripted, recording what it was asked. */
 export const scriptedInference = (generate: Generate) => Effect.gen(function* () {
   const requests: Native.ChatCompletionRequest[] = []
-  const models = yield* Ref.make(served([servedModel, imageModel]))
+  const models = yield* Ref.make(served([servedModel, visionModel, imageModel]))
   const usage: ServingUsageRecord[] = []
   const layer = Layer.mergeAll(
     InferenceActivityLive,
+    Layer.succeed(ChatAttachmentReader, {
+      read: () => Effect.succeed(new Map()),
+    }),
     Layer.succeed(ServingUsage, {
       record: (record) => Effect.sync(() => { usage.push(record) }),
       read: () => Effect.die("Unused"),
@@ -295,11 +340,12 @@ export const sqliteServiceFixture = (generate: Generate, root: string) => fixtur
   )))
 )
 
-export const payload = (chatId: SessionId, value = "Hi") => ({
+export const payload = (chatId: SessionId, value = "Hi", uploads: ReadonlyArray<RawMessageUpload> = []) => ({
   chatId,
   messageId: newId(),
   responseId: newId(),
   text: value,
+  uploads,
   model,
   reasoningEffort: Option.some("medium"),
   settings,
