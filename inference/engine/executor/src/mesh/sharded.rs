@@ -13307,9 +13307,26 @@ impl ShardedMeshExecutor {
     /// `ExecutorDomain::begin_host_backing` for `P = 1`). Idempotent and a
     /// safe no-op on unified memory or banks with `host_slots == 0`.
     pub fn begin_host_backing(&self) -> Result<(), String> {
+        let shared_host_ranks = self
+            .ranks
+            .iter()
+            .filter(|r| {
+                r.bank
+                    .as_ref()
+                    .is_some_and(|b| b.has_planned_host_tier())
+                    && r.resident.ledgers.is_some()
+            })
+            .count()
+            .max(1);
+        let extra_host_reserve = self.ranks.iter().fold(0u64, |acc, r| {
+            let (drafter_res, vision_res, upload) = Self::rank_unbound_optional_component_bytes(r);
+            acc.saturating_add(drafter_res)
+                .saturating_add(vision_res)
+                .saturating_add(upload)
+        });
         for rank in self.ranks.iter() {
             if let (Some(bank), Some(ledgers)) = (&rank.bank, &rank.resident.ledgers) {
-                bank.begin_host_backing(ledgers)
+                bank.begin_host_backing_shared(ledgers, shared_host_ranks, extra_host_reserve)
                     .map_err(|e| format!("rank {} begin_host_backing: {e}", rank.rank))?;
             }
         }

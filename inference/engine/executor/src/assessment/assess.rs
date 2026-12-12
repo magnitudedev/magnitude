@@ -437,6 +437,25 @@ impl PreparedExecutionAssessment {
         &self.primary().draft
     }
 
+    /// Minimum mandatory bank floor (`floor_allocation_bytes`) and paired
+    /// banked device overhead across the banked form's `window_slots` ladder
+    /// (`None` when the prepared execution is not banked).
+    pub fn minimum_bank_floor_and_overhead(
+        &self,
+        context_limit: u64,
+        topology: &seismic::DeviceTopology,
+        executor: &seismic::Executor,
+        pricing: crate::platform::GraphPricing,
+    ) -> Option<(u64, u64)> {
+        self.forms.bank()?.minimum_floor_and_overhead(
+            &self.definition,
+            context_limit,
+            topology,
+            executor,
+            pricing,
+        )
+    }
+
     /// Cached [`Self::censuses`], computed once per prepared execution.
     pub fn target_census(&self) -> &TargetCensus {
         self.target_census.get_or_init(|| match &self.whole {
@@ -1588,6 +1607,27 @@ impl StructuralCharge {
             context_limit,
             self.state_sizer.limits.conversations,
         )
+    }
+
+    /// Marginal unsharded rank-0 drafter `head_state` bytes at `context_limit`
+    /// (`0` when the model has no head history domains).
+    pub fn head_state_bytes_at_context(&self, context_limit: u64) -> Result<u64, AssessmentError> {
+        if self.state_sizer.head_history.is_empty() {
+            return Ok(0);
+        }
+        let (with_head, _) = self.state_bytes_at_context(context_limit)?;
+        let (without_head, _) = ResourcePlanner::state_bytes_from_layout(
+            &self.state_sizer.target_history,
+            &self.state_sizer.target_recurrent,
+            &[],
+            context_limit,
+            self.state_sizer.method,
+            self.state_sizer.limits,
+            self.state_sizer.capacity_bytes,
+            self.state_sizer.seeded_banks,
+        )
+        .map_err(AssessmentError::Plan)?;
+        Ok(with_head.saturating_sub(without_head))
     }
 
     fn state_bytes_at_context_and_conversations(

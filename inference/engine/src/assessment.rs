@@ -1501,10 +1501,12 @@ fn pool_streamed_mesh_ranks(
             .max(min_rank_bank_bytes.min(resident_spare));
 
         let owned_experts = owned_experts_per_rank[rank];
-        let rank_slots = (elastic_spare / slot_bytes).min(owned_experts);
-        let rank_bank_bytes = rank_slots
-            .saturating_mul(slot_bytes)
-            .max(min_rank_bank_bytes)
+        let floor_slots = bank.floor().min(owned_experts);
+        let extra_slots = (elastic_spare.saturating_sub(min_rank_bank_bytes) / slot_bytes)
+            .min(owned_experts.saturating_sub(floor_slots));
+        let rank_slots = floor_slots.saturating_add(extra_slots);
+        let rank_bank_bytes = min_rank_bank_bytes
+            .saturating_add(extra_slots.saturating_mul(slot_bytes))
             .min(resident_spare);
         let rank_w = w_nonbank.checked_add(rank_bank_bytes)?;
         let req = base_req.checked_add(rank_bank_bytes)?;
@@ -1812,8 +1814,19 @@ fn upgrade_streamed_fit_to_mesh(
     if total_stored == 0 {
         return None;
     }
-    let per_rank_overhead =
-        per_rank_device_overhead(execution, fit.fit_context_tokens, structure);
+    let (min_bank_floor, per_rank_overhead) = match execution.minimum_bank_floor_and_overhead(
+        u64::from(fit.fit_context_tokens),
+        &structure.topology,
+        &structure.selected.info,
+        structure.selected.graph_cost,
+    ) {
+        Some((floor, oh)) => (Some(floor), oh),
+        None => (
+            bank.floor_allocation_bytes(&structure.topology, &structure.selected.info)
+                .ok(),
+            per_rank_device_overhead(execution, fit.fit_context_tokens, structure),
+        ),
+    };
     let overheads = vec![per_rank_overhead; structure.devices.len()];
     let cost_refs: Vec<Option<&ExecutorCosts>> =
         per_rank_costs.iter().map(|c| c.as_deref()).collect();
@@ -1827,7 +1840,14 @@ fn upgrade_streamed_fit_to_mesh(
             moe.streamed_transfer_bytes_per_sec = bw;
         }
     }
-    let min_bank_floor = bank.resident_charge(bank.floor()).ok();
+    let head_kv = execution
+        .primary()
+        .structure
+        .head_state_bytes_at_context(u64::from(fit.fit_context_tokens))
+        .unwrap_or(0)
+        .min(fit.breakdown.context_bytes);
+    let shardable_kv = fit.breakdown.context_bytes.saturating_sub(head_kv);
+    model.rank0_unsharded_kv_bytes = head_kv;
     let input = crate::planning::build_placement_input(crate::planning::PlacementInputParams {
         selected: &structure.devices,
         budget: &budget,
@@ -1835,7 +1855,7 @@ fn upgrade_streamed_fit_to_mesh(
         per_rank_costs: &cost_refs,
         group_links: links,
         model: model.clone(),
-        target_kv_budget_bytes: fit.breakdown.context_bytes,
+        target_kv_budget_bytes: shardable_kv,
         prefill_tokens: structure.service.prefill_tokens() as u64,
         min_streamed_bank_bytes: min_bank_floor,
     });
@@ -1852,7 +1872,7 @@ fn upgrade_streamed_fit_to_mesh(
         structure,
         per_rank_overhead,
         total_stored,
-        0,
+        min_bank_floor.unwrap_or(0),
     )?;
     let mut seen_stores = pooled.seen_stores;
 
@@ -1995,7 +2015,6 @@ fn assess_mesh_pooled_fit(
     let mut model =
         crate::planning::model_geometry_from_load(execution.definition(), primary.draft.load());
     let primary_bank = primary.draft.load().expert_bank();
-    let min_bank_floor = primary_bank.and_then(|b| b.resident_charge(b.floor()).ok());
     if allow_streamed
         && primary_bank.is_some()
         && structure.devices.iter().all(|dev| {
@@ -2017,9 +2036,31 @@ fn assess_mesh_pooled_fit(
             .charge_at_context_with_pricing(u64::from(tier), &primary.draft, pricing)
             .ok()?;
         let kv_bytes = charge.state_bytes;
-        let per_rank_overhead = charge
-            .device_overhead_bytes(&structure.topology, &structure.selected.info)
-            .unwrap_or(0);
+        let head_kv = primary
+            .structure
+            .head_state_bytes_at_context(u64::from(tier))
+            .unwrap_or(0)
+            .min(kv_bytes);
+        let shardable_kv = kv_bytes.saturating_sub(head_kv);
+        let mut tier_model = model.clone();
+        tier_model.rank0_unsharded_kv_bytes = head_kv;
+        let (min_bank_floor, per_rank_overhead) = match execution.minimum_bank_floor_and_overhead(
+            u64::from(tier),
+            &structure.topology,
+            &structure.selected.info,
+            pricing,
+        ) {
+            Some((floor, oh)) => (Some(floor), oh),
+            None => (
+                primary_bank.and_then(|b| {
+                    b.floor_allocation_bytes(&structure.topology, &structure.selected.info)
+                        .ok()
+                }),
+                charge
+                    .device_overhead_bytes(&structure.topology, &structure.selected.info)
+                    .unwrap_or(0),
+            ),
+        };
         let overheads = vec![per_rank_overhead; structure.devices.len()];
         let input = crate::planning::build_placement_input(crate::planning::PlacementInputParams {
             selected: &structure.devices,
@@ -2027,8 +2068,8 @@ fn assess_mesh_pooled_fit(
             per_rank_overhead: &overheads,
             per_rank_costs: &cost_refs,
             group_links: links.clone(),
-            model: model.clone(),
-            target_kv_budget_bytes: kv_bytes,
+            model: tier_model,
+            target_kv_budget_bytes: shardable_kv,
             prefill_tokens: structure.service.prefill_tokens() as u64,
             min_streamed_bank_bytes: min_bank_floor,
         });
@@ -2047,6 +2088,7 @@ fn assess_mesh_pooled_fit(
                 tier,
                 &charge,
                 per_rank_overhead,
+                min_bank_floor.unwrap_or(0),
                 total_weights,
                 bank,
                 &model,
@@ -2131,6 +2173,7 @@ fn build_pooled_streamed_mesh_fit(
     tier: u32,
     charge: &magnitude_executor::AssessmentMemoryCharge,
     per_rank_overhead: u64,
+    min_rank_bank_bytes: u64,
     total_stored: u64,
     bank: &ExpertBankPlan,
     model: &magnitude_cost_model::ModelGeometry,
@@ -2147,7 +2190,6 @@ fn build_pooled_streamed_mesh_fit(
     if p < 2 {
         return None;
     }
-    let min_rank_bank_bytes = model.moe.as_ref().map_or(0, |moe| moe.min_streamed_bank_bytes);
     let pooled = pool_streamed_mesh_ranks(
         bank,
         model,

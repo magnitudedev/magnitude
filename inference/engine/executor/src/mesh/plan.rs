@@ -1463,10 +1463,14 @@ impl MeshShardPlan {
                         })
                         .collect()
                 };
+                let shared_owner = placement
+                    .streamed_shared_owner
+                    .filter(|&owner| owner < p)
+                    .unwrap_or(0);
                 for (idx, r) in self.ranks.iter_mut().enumerate() {
                     if let Some(exp) = &mut r.expert {
                         let owns_shared =
-                            exp.total_shared_intermediate.is_some() && r.rank == 0;
+                            exp.total_shared_intermediate.is_some() && r.rank == shared_owner;
                         exp.intermediate = IndexRange::new(0, exp.total_intermediate);
                         exp.owned_experts = Some(expert_ranges[idx]);
                         exp.sharded = true;
@@ -2169,6 +2173,26 @@ mod tests {
             );
             assert_eq!(exp.expert_up_slice(), AxisSlice::Full);
             assert_eq!(exp.expert_down_slice(), AxisSlice::Full);
+        }
+
+        // Streamed EP with `streamed_shared_owner = Some(1)` moves shared-expert
+        // ownership off rank 0 onto rank 1 while keeping disjoint routed experts.
+        let mut peer_shared_placement = placement.clone();
+        peer_shared_placement.streamed_shared_owner = Some(1);
+        let peer_streamed_plan =
+            MeshShardPlan::from_definition_for_streamed(&def, &peer_shared_placement, true)
+                .expect("streamed expert plan with streamed_shared_owner=Some(1)");
+        for r in 0..2 {
+            let exp = peer_streamed_plan.ranks[r]
+                .expert
+                .as_ref()
+                .expect("streamed expert shard");
+            assert!(exp.is_sharded() && exp.streamed_bank);
+            assert_eq!(exp.owns_shared, r == 1);
+            assert_eq!(
+                exp.shared_intermediate,
+                (r == 1).then(|| IndexRange::new(0, shared_inter))
+            );
         }
         assert_eq!(covered, experts);
 

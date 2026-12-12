@@ -1889,6 +1889,45 @@ impl ExpertBankPlan {
             .ok_or_else(|| "bank storage demand overflows".to_owned())
     }
 
+    /// The physical demand of the bank at its minimum floor (`slots == self.floor()`,
+    /// `host_slots == 0`): layout buffers (conveyor / scratch / lent records),
+    /// floor placed allocations, pooled records at `self.floor()`, shared
+    /// decode-stage buffer, slab address tables, and CPU site host staging.
+    pub fn floor_storage_demand(&self) -> Result<ClaimDemand, String> {
+        let (layout, floor) = (self.layout()?, self.placed_allocations(NonZeroU64::MIN)?);
+        let floor_pool = ClaimDemand {
+            device: self.resident_charge(self.floor())?,
+            ..ClaimDemand::default()
+        };
+        let shared_stage = ClaimDemand {
+            device: self.shared_decode_stage_bytes()?,
+            ..ClaimDemand::default()
+        };
+        let slab_tables = self.slab_table_demand()?;
+        let site_host = self.site_host_demand()?;
+        self.demand(layout.iter().chain(&floor))?
+            .checked_plus(floor_pool)
+            .and_then(|d| d.checked_plus(shared_stage))
+            .and_then(|d| d.checked_plus(slab_tables))
+            .and_then(|d| d.checked_plus(site_host))
+            .ok_or_else(|| "bank floor storage demand overflows".to_owned())
+    }
+
+    /// Mandatory allocation-store bytes required by this bank at its minimum floor
+    /// (`self.floor()`), matching the bank portion subtracted from
+    /// [`crate::AssessmentMemoryCharge::device_overhead_bytes`]: routes
+    /// [`Self::floor_storage_demand`] through [`crate::StoreDemands::from_claim_demand`]
+    /// so split discrete GPUs count device VRAM only while unified-memory devices
+    /// count the full unified store demand.
+    pub fn floor_allocation_bytes(
+        &self,
+        topology: &seismic::DeviceTopology,
+        executor: &seismic::Executor,
+    ) -> Result<u64, String> {
+        let demand = self.floor_storage_demand()?;
+        Ok(crate::StoreDemands::from_claim_demand(topology, executor, demand)?.allocation_bytes())
+    }
+
     /// Per-group device `SlabTensor` address table bytes
     /// (`seismic::record_table_bytes(regions * slab_records(group))`).
     pub fn slab_table_device_allocations(&self) -> Result<Vec<u64>, String> {

@@ -1911,6 +1911,25 @@ impl StateResourcePlan {
         self.head_state.as_ref()
     }
 
+    /// Unsharded rank-0 workload state bytes owned by `head_state` (speculative
+    /// drafter KV/state), returning `0` when no head state store exists.
+    pub fn head_workload_state_bytes(&self) -> Result<u64, String> {
+        let Some(head) = self.head_state.as_ref() else {
+            return Ok(0);
+        };
+        let fit_depth = self.definition.decoder.context_limit;
+        let conversations = self.limits.conversations.get() as u64;
+        let slabs = crate::memory::ledger::StoreShape::of(head)
+            .history_state_bytes(conversations, fit_depth)
+            .map_err(|error| error.to_string())?;
+        let tables = head.table_bytes()?;
+        let bytes = head
+            .slab_charge(slabs)?
+            .checked_add(tables)
+            .ok_or_else(|| "head workload state bytes overflow".to_owned())?;
+        Ok(bytes.min(self.capacity.workload_state_bytes))
+    }
+
     /// Clamp `target_state.bank_capacity` element-wise down to `min_capacity`
     /// and invalidate cached slab layout derived under a larger capacity so
     /// heterogeneous/asymmetric sharded ranks construct `MeshStateStore` with

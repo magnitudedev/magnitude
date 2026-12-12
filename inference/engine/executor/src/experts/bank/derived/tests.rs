@@ -2767,3 +2767,79 @@ fn linked_host_tier_derive_reserves_prefill_host_headroom_and_shrinks_on_heap_ex
     );
     drop(host_bank);
 }
+
+/// Multi-GPU sharded ranks (`P >= 2`) share one host RAM pool while running
+/// parallel `begin_host_backing` loops. `shared_host_import_room` (backing
+/// `clamped_host_slots_for_share`) partitions live `pinned_import_room()`
+/// evenly across `shared_host_ranks` while withholding `extra_host_reserve`
+/// (unbound lazy drafter/vision upload peak) and `(P - 1)` concurrent-peer
+/// slot margins so `P` ranks never oversubscribe a Linux cgroup memory limit.
+#[test]
+fn shared_host_import_room_partitions_pinned_room_across_sharded_ranks() {
+    use crate::memory::ledger::{Ledgers, LoadShape, PoolClass};
+    use crate::memory::supply::Reading;
+    use std::num::NonZeroU64;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    const MIB: u64 = 1 << 20;
+    const GIB: u64 = 1 << 30;
+    const TOTAL: u64 = 240 * GIB;
+    const RECLAIM_BAND: u64 = 128 * MIB;
+    const HOST_SLOT: u64 = 1094 * MIB; // ~1.07 GiB per 63-layer Ergo streamed EP host slot
+    const EXTRA_DRAFTER_RESERVE: u64 = 6_500 * MIB; // ~6.35 GiB DSpark BF16 upload peak
+
+    let t0 = Instant::now();
+    let sample = seismic::HostSample {
+        at: t0,
+        page_bytes: 4096,
+        total: TOTAL,
+        supply: seismic::Supply {
+            free_beyond_target: (208 * GIB) as i64,
+            clean_cache: 4 * GIB,
+            cold_reclaimable: 0,
+        },
+        reclaim_band: RECLAIM_BAND,
+        counted: seismic::Counted { at: t0, lag: Duration::ZERO },
+        cold: seismic::ColdPages { machine: 0, own: None },
+        evicted_anon: 0,
+        own_reclaimed: None,
+        wired: None,
+        harm: Some(seismic::Harm { machine: 0, own: 0 }),
+        pressure: Some(seismic::PressureLevel::Normal),
+        lag: seismic::Lag { release: Duration::ZERO, growth: Duration::ZERO },
+    };
+
+    let scope = Ledgers::new();
+    let ledger = scope.ledger(seismic::StoreIdentity::HostRam, Arc::new(LoadShape { stores: Vec::new() }));
+    let _pool = ledger.pool_block(PoolClass::PRIMARY_RECORDS, NonZeroU64::new(HOST_SLOT).unwrap());
+    ledger.read(ledger.sampled(t0), Reading::host(&sample));
+    let est = ledger.estimate();
+
+    let host_shape = BankShape::new(HOST_SLOT, 0, 52, 52);
+    let host_charge = |slots: u64| slots * HOST_SLOT;
+
+    // Single rank gets the full pinned room (uncapped at ceiling 52).
+    let single_room = shared_host_import_room(&est, 0, HOST_SLOT, 1, 0);
+    assert_eq!(single_room, est.pinned_import_room());
+    assert_eq!(target_slots(single_room, &host_shape, &host_charge), 52);
+
+    // 4 sharded ranks share pinned_import_room() minus DSpark upload peak and 3 concurrent peer slots.
+    let per_rank_room = shared_host_import_room(&est, 0, HOST_SLOT, 4, EXTRA_DRAFTER_RESERVE);
+    let per_rank_slots = target_slots(per_rank_room, &host_shape, &host_charge);
+    assert!(
+        per_rank_slots > 0 && per_rank_slots < 52,
+        "4-rank share must clamp below unpartitioned 52-slot ceiling (got {per_rank_slots})"
+    );
+    let total_4_ranks = 4 * per_rank_slots * HOST_SLOT;
+    assert!(
+        total_4_ranks + EXTRA_DRAFTER_RESERVE + 3 * HOST_SLOT <= est.pinned_import_room(),
+        "4 ranks ({total_4_ranks}) + drafter reserve ({EXTRA_DRAFTER_RESERVE}) + peer margin must fit within pinned_import_room ({})",
+        est.pinned_import_room()
+    );
+    // And adding 1 extra slot per rank would breach that budget.
+    assert!(
+        4 * (per_rank_slots + 1) * HOST_SLOT + EXTRA_DRAFTER_RESERVE + 3 * HOST_SLOT > est.pinned_import_room(),
+        "clamping should pack as tightly as safely possible"
+    );
+}

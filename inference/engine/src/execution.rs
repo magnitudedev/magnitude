@@ -815,7 +815,7 @@ fn admitted_sharded_drafter_method_for(
     }
 }
 
-fn admitted_sharded_drafter_method(
+pub(crate) fn admitted_sharded_drafter_method(
     manifest: &ExecutionManifest,
 ) -> (bool, magnitude_executor::PlannedMethod) {
     admitted_sharded_drafter_method_for(
@@ -1572,39 +1572,12 @@ fn load_sharded_rank(
     } else {
         None
     };
-    let drafter = if drafter_enabled {
-        let head_state_plan = state_plan
-            .head_state()
-            .ok_or_else(|| internal("rank 0 drafter enabled without head_state plan"))?;
-        let drafter_store = ResidencyStore::for_component(
-            Rc::new(device.clone()),
-            Rc::clone(&attested_rc),
-            execution_plan.clone(),
-            domain_id.clone(),
-            ledgers.changes().clone(),
-            pools.clone(),
-        )
-        .map_err(|e| internal(e.to_string()))?;
-        let loader = ComponentLoader::head_for_owned(
-            drafter_store,
-            Rc::new((*sharded_def).clone()),
-            Arc::clone(package),
-            owned_experts,
-        )
-        .map_err(|e| internal(e.to_string()))?;
+    let drafter_head_state_plan = if drafter_enabled {
         Some(
-            magnitude_executor::ShardedDrafterRuntime::new(
-                loader,
-                &device,
-                head_state_plan,
-                &attested_rc,
-                &sharded_def,
-                domain_id.clone(),
-                target_method,
-                execution_plan.policy().limits(),
-                max_seq_len,
-            )
-            .map_err(internal)?,
+            state_plan
+                .head_state()
+                .ok_or_else(|| internal("rank 0 drafter enabled without head_state plan"))?
+                .clone(),
         )
     } else {
         None
@@ -1628,7 +1601,7 @@ fn load_sharded_rank(
             )
         })
         .map_err(|short| refused("sharded host tables", short, &ledgers))?;
-    let resident = if let Some(bank) = execution_plan.load().expert_bank().cloned() {
+    let (resident, target_store) = if let Some(bank) = execution_plan.load().expert_bank().cloned() {
         device.release_formation_cache();
         let _ = seismic::return_freed_pages();
         let live_reading = reader.settled_read(&ledgers);
@@ -1770,7 +1743,7 @@ fn load_sharded_rank(
             Rc::new(device.clone()),
             Rc::clone(&attested_rc),
             execution_plan.clone(),
-            domain_id,
+            domain_id.clone(),
             &ledgers,
             &mut weights,
             pools,
@@ -1780,7 +1753,7 @@ fn load_sharded_rank(
             store.keep_table_rows(cache.join("table-rows"));
             store.keep_cpu_site(stored_cpu_site(cache, &device, &site_requests).map_err(internal)?);
         }
-        weights
+        let target = weights
             .allocate(&device, |bank_charges| {
                 store.load_target_with_placement(
                     bank_charges,
@@ -1791,18 +1764,19 @@ fn load_sharded_rank(
                     rank == 0,
                 )
             })
-            .map_err(|e| import_refused(&e, &device, &ledgers))?
+            .map_err(|e| import_refused(&e, &device, &ledgers))?;
+        (target, store)
     } else {
         let mut store = ResidencyStore::for_component(
             Rc::new(device.clone()),
             Rc::clone(&attested_rc),
             execution_plan.clone(),
-            domain_id,
+            domain_id.clone(),
             ledgers.changes().clone(),
             pools,
         )
         .map_err(|e| import_refused(&e.into(), &device, &ledgers))?;
-        store
+        let target = store
             .load_target_without_bank_for_owned_experts(
                 &charges,
                 &sharded_def,
@@ -1811,7 +1785,37 @@ fn load_sharded_rank(
                 Box::new(|_, _| {}),
                 owned_experts,
             )
-            .map_err(|e| import_refused(&e, &device, &ledgers))?
+            .map_err(|e| import_refused(&e, &device, &ledgers))?;
+        (target, store)
+    };
+    // Share rank 0's populated target `ResidencyStore` with `ComponentLoader::head`
+    // (identical to single-device `assemble_domain`) so drafters sharing
+    // `Target::Embedding` / `Target::Output` reuse the resident target tensors
+    // with zero VRAM duplication instead of re-importing a second full copy.
+    let drafter = if let Some(head_state_plan) = drafter_head_state_plan.as_ref() {
+        let loader = ComponentLoader::head_for_owned(
+            target_store,
+            Rc::new((*sharded_def).clone()),
+            Arc::clone(package),
+            owned_experts,
+        )
+        .map_err(|e| internal(e.to_string()))?;
+        Some(
+            magnitude_executor::ShardedDrafterRuntime::new(
+                loader,
+                &device,
+                head_state_plan,
+                &attested_rc,
+                &sharded_def,
+                domain_id,
+                target_method,
+                execution_plan.policy().limits(),
+                max_seq_len,
+            )
+            .map_err(internal)?,
+        )
+    } else {
+        None
     };
     let rank_pricing = if let Some(bank_lines) = resident.expert_bank_lines() {
         let mut rank_manifest = manifest.clone();

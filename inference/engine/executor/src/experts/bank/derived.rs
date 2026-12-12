@@ -238,13 +238,52 @@ pub fn clamped_host_slots(
     host_estimate: &Estimate,
     plan: &crate::planning::ExpertBankPlan,
 ) -> u64 {
+    clamped_host_slots_for_share(host_estimate, plan, 1, 0)
+}
+
+/// Like [`clamped_host_slots`], partitioning live `HostRam` pinned import room
+/// evenly across `shared_host_ranks` concurrent ranks in one process while
+/// withholding `extra_host_reserve` (e.g. unbound lazy drafter/vision host
+/// upload staging) and one host-slot margin per concurrent peer so `P >= 2`
+/// parallel host-backing threads never oversubscribe cgroup / physical RAM.
+pub fn clamped_host_slots_for_share(
+    host_estimate: &Estimate,
+    plan: &crate::planning::ExpertBankPlan,
+    shared_host_ranks: usize,
+    extra_host_reserve: u64,
+) -> u64 {
     if plan.host_slots == 0 || !plan.tiered() {
         return 0;
     }
     let shape = BankShape::new(plan.tier_block_bytes(BankTier::Host), 0, plan.host_slots, plan.host_slots);
     let charge = |slots| plan.host_charge(slots).expect("invariant violated: a bank plan charges every host size within its ceiling");
-    let reserve = host_estimate.unallocated_prefill_reserve(plan.prefill_idle_host_bytes);
-    target_slots(host_estimate.pinned_import_room().saturating_sub(reserve), &shape, &charge)
+    let share = shared_host_import_room(
+        host_estimate,
+        plan.prefill_idle_host_bytes,
+        plan.host_charge(1).unwrap_or(0),
+        shared_host_ranks,
+        extra_host_reserve,
+    );
+    target_slots(share, &shape, &charge)
+}
+
+pub(crate) fn shared_host_import_room(
+    host_estimate: &Estimate,
+    prefill_idle_host_bytes: u64,
+    slot_bytes: u64,
+    shared_host_ranks: usize,
+    extra_host_reserve: u64,
+) -> u64 {
+    let reserve = host_estimate
+        .unallocated_prefill_reserve(prefill_idle_host_bytes)
+        .saturating_add(extra_host_reserve);
+    let room = host_estimate.pinned_import_room().saturating_sub(reserve);
+    if shared_host_ranks > 1 {
+        let concurrent_margin = slot_bytes.saturating_mul((shared_host_ranks - 1) as u64);
+        room.saturating_sub(concurrent_margin) / shared_host_ranks as u64
+    } else {
+        room
+    }
 }
 
 /// The experts' target a load's import holds, `beside` the bytes the

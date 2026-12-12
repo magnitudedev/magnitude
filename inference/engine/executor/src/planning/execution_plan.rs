@@ -228,6 +228,10 @@ pub struct ExecutionPlanDraft {
     programs: Box<ProgramPlan>,
     capabilities: CapabilityPlan,
     policy: ResolvedPolicy,
+    /// Sharded multi-GPU ranks (`ShardedMeshExecutor`) do not park a drafter
+    /// in host RAM during prefill, so `settle_bank` must never size `pass`
+    /// assuming `parks_drafter_for_prefill`.
+    forbid_drafter_parking: bool,
 }
 
 impl ExecutionPlanDraft {
@@ -265,6 +269,7 @@ impl ExecutionPlanDraft {
     ) -> Result<Self, PlanError> {
         *self.programs = sharded_load.program_plan(sharded_definition, self.policy.codec)?;
         self.load = Box::new(sharded_load);
+        self.forbid_drafter_parking = true;
         Ok(self)
     }
 
@@ -1324,6 +1329,7 @@ impl ExecutionPlanDraft {
             programs: Box::new(programs),
             capabilities: self.capabilities,
             policy: self.policy.clone(),
+            forbid_drafter_parking: self.forbid_drafter_parking,
         }
     }
 
@@ -1337,6 +1343,7 @@ impl ExecutionPlanDraft {
             programs: self.programs.clone(),
             capabilities: self.capabilities,
             policy: self.policy.clone(),
+            forbid_drafter_parking: self.forbid_drafter_parking,
         }
     }
 
@@ -1832,6 +1839,7 @@ impl ExecutionPlanDraft {
             // unique device weight bytes (`head_device`) while requiring
             // `head_device` additional host RAM.
             let head_parkable = linked_host
+                && !candidate.forbid_drafter_parking
                 && candidate
                     .load()
                     .head()
@@ -2826,6 +2834,7 @@ impl ExecutionPlanDraft {
                 },
                 limits: self.policy.limits,
             },
+            forbid_drafter_parking: self.forbid_drafter_parking,
         })
     }
 
@@ -3802,6 +3811,50 @@ impl<T> BankForm<T> {
     ) -> Result<Result<ExecutionPlanDraft, crate::CapacityError>, PlanError> {
         self.at_slots(slots)?.with_host_tier(charge, budget)
     }
+
+    /// Minimum mandatory bank floor (`floor_allocation_bytes`) and paired
+    /// banked device overhead (`device_overhead_bytes`) across the primary
+    /// bank form and its smaller `window_slots` rungs (`self.windowed`),
+    /// minimizing `floor_bytes + banked_overhead` — matching the tightest
+    /// rung [`ExecutionPlanDraft::settle_with_ladder`] can step down to at
+    /// load time.
+    pub fn minimum_floor_and_overhead(
+        &self,
+        definition: &ModelDefinition,
+        context_limit: u64,
+        topology: &seismic::DeviceTopology,
+        executor: &seismic::Executor,
+        pricing: crate::platform::GraphPricing,
+    ) -> Option<(u64, u64)> {
+        let eval = |draft: &ExecutionPlanDraft,
+                    structure: &crate::assessment::StructuralCharge|
+         -> Option<(u64, u64)> {
+            let bank = draft.load().expert_bank()?;
+            let floor = bank.floor_allocation_bytes(topology, executor).ok()?;
+            let overhead = structure
+                .charge_at_context_with_pricing(context_limit, draft, pricing)
+                .ok()
+                .and_then(|charge| charge.device_overhead_bytes(topology, executor).ok())?;
+            Some((floor, overhead))
+        };
+        let mut best = eval(&self.form.draft, &self.form.structure)?;
+        let mut best_total = best.0.saturating_add(best.1);
+        for win in &self.windowed {
+            let Ok(Some((rung, structure))) =
+                win.structure(&self.form.draft, self.experts, definition, &self.form.structure)
+            else {
+                continue;
+            };
+            if let Some(cand) = eval(&rung.draft, structure) {
+                let total = cand.0.saturating_add(cand.1);
+                if total < best_total {
+                    best = cand;
+                    best_total = total;
+                }
+            }
+        }
+        Some(best)
+    }
 }
 
 impl<T> FloorForms<T> {
@@ -4639,6 +4692,7 @@ impl ExecutionPlanner {
             programs: Box::new(programs),
             capabilities,
             policy,
+            forbid_drafter_parking: false,
         })
     }
 

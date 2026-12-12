@@ -1343,6 +1343,19 @@ impl ExpertBank {
         &self,
         ledgers: &crate::memory::ledger::DeviceLedgers,
     ) -> Result<(), DomainError> {
+        self.begin_host_backing_shared(ledgers, 1, 0)
+    }
+
+    /// Start background backing of the linked host tier, partitioning live
+    /// pinned `HostRam` across `shared_host_ranks` concurrent mesh ranks in
+    /// the same process and reserving `extra_host_reserve` for unbound lazy
+    /// components.
+    pub(crate) fn begin_host_backing_shared(
+        &self,
+        ledgers: &crate::memory::ledger::DeviceLedgers,
+        shared_host_ranks: usize,
+        extra_host_reserve: u64,
+    ) -> Result<(), DomainError> {
         if !self.is_serving() {
             return Err(DomainError::invariant(
                 "elastic host-tier backing is forbidden during BankPhase::Loading; call seal_load(LoadComplete) after load and warmup complete",
@@ -1362,7 +1375,12 @@ impl ExpertBank {
         let planned = self.plan.host_slots;
         let prefill_host = host_estimate.unallocated_prefill_reserve(self.plan.prefill_idle_host_bytes);
         let device_room = self.device.host_tier_headroom();
-        let mut clamped = crate::experts::derived::clamped_host_slots(&host_estimate, &self.plan);
+        let mut clamped = crate::experts::derived::clamped_host_slots_for_share(
+            &host_estimate,
+            &self.plan,
+            shared_host_ranks.max(1),
+            extra_host_reserve,
+        );
         if let Some(device_room) = device_room {
             clamped = clamped.min(self.device_host_slots(planned, device_room, prefill_host));
         }
