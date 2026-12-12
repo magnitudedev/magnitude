@@ -12,7 +12,7 @@
     "packages/*"
   ],
   "scripts": {
-    "bootstrap": "bun scripts/bootstrap.ts",
+    "bootstrap": "bun install --frozen-lockfile",
     "dev": "bun run scripts/dev.ts",
     "devl": "bun run dev:version && bun run dev:client:local",
     "dev:version": "bun run packages/version/scripts/generate-version.ts --dev",
