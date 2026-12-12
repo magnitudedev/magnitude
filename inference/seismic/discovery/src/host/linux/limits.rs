@@ -139,9 +139,15 @@ impl Cgroups {
     /// in the one it is in; none where either is missing (a kernel without
     /// cgroups, a sandbox's `/proc`) or the hierarchy is not mounted.
     pub(super) fn of_process(sys: &impl Sys) -> Self {
+        let mountinfo = sys.text(Path::new("/proc/self/mountinfo"));
+        Self::of_process_with_mountinfo(sys, mountinfo.as_deref())
+    }
+
+    /// [`Self::of_process`] reusing an already-read `/proc/self/mountinfo` text.
+    pub(super) fn of_process_with_mountinfo(sys: &impl Sys, mountinfo: Option<&str>) -> Self {
         let (Some(membership), Some(mountinfo)) = (
             sys.text(Path::new("/proc/self/cgroup")),
-            sys.text(Path::new("/proc/self/mountinfo")),
+            mountinfo,
         ) else {
             return Self { v1: None, v2: None };
         };
@@ -158,12 +164,12 @@ impl Cgroups {
         };
         Self {
             v1: listed(true).and_then(|path| {
-                cgroup_mount(&mountinfo, path, |filesystem, options| {
+                cgroup_mount(mountinfo, path, |filesystem, options| {
                     filesystem == "cgroup" && options.split(',').any(|option| option == "memory")
                 })
             }),
             v2: listed(false)
-                .and_then(|path| cgroup_mount(&mountinfo, path, |filesystem, _| filesystem == "cgroup2")),
+                .and_then(|path| cgroup_mount(mountinfo, path, |filesystem, _| filesystem == "cgroup2")),
         }
     }
 
@@ -458,10 +464,12 @@ fn allowed_nodes(sys: &impl Sys, status: &str) -> Option<Limit> {
     let (zone_floor, _, cma_total, cma_free) = super::memory::nodes_info(sys, &nodes, total);
     let cma_total = cma_total.max(cma_free);
     let cma_used = cma_total.saturating_sub(cma_free);
-    let free = free.saturating_sub(cma_free);
+    let raw_free = free.min(total);
+    let free = raw_free.saturating_sub(cma_free);
     let cache = cache
         .saturating_sub(cma_used)
-        .saturating_add(misc_reclaimable);
+        .saturating_add(misc_reclaimable)
+        .min(total.saturating_sub(raw_free));
     let swap_disabled = sys
         .text(Path::new("/proc/meminfo"))
         .and_then(|meminfo| kib_field(&meminfo, "SwapTotal:"))

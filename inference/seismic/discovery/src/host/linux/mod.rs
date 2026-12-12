@@ -105,18 +105,7 @@ impl Sys for LiveSys {
     }
 
     fn affinity(&self) -> Option<BTreeSet<usize>> {
-        // SAFETY: a zeroed set the kernel fills for the calling thread.
-        unsafe {
-            let mut set: libc::cpu_set_t = std::mem::zeroed();
-            if libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mut set) != 0 {
-                return last_error("sched_getaffinity");
-            }
-            Some(
-                (0..libc::CPU_SETSIZE as usize)
-                    .filter(|cpu| libc::CPU_ISSET(*cpu, &set))
-                    .collect(),
-            )
-        }
+        read("sched_getaffinity", seismic_threads::affinity::allowed_cpus())
     }
 
     fn parallelism(&self) -> NonZeroUsize {

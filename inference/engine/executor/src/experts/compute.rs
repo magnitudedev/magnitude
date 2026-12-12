@@ -314,9 +314,13 @@ impl Machine {
     /// CPU device's pool) and the memory node it is attached to
     /// (`Device::host_node`).
     pub(crate) fn discover(device: &seismic::Device, read_cores: f64) -> Result<Self, String> {
-        let processors = &device.topology().host().processors;
+        // Refresh allowed CPUs live when no `ProcessPlacement` is active so
+        // dynamic container `cpuset` rebalancing (e.g. Proxmox LXC) never leaves
+        // model load pinning onto stale startup CPU IDs; while a placement is
+        // active (multi-GPU ranks 1..P), reuse the pre-placement snapshot.
+        let processors = seismic::unplaced_processors();
         Ok(Self::of(
-            processors,
+            &processors,
             processors.quota().get(),
             busy_threads(device.host_threads(), read_cores),
             device.host_node(),
@@ -598,29 +602,31 @@ impl HostCompute {
             stop: AtomicBool::new(false),
         });
         let mut compute = Self { inner, workers: Vec::with_capacity(count), placed: None };
-        // Each worker's placement, before it serves: a failed one fails the
-        // start (the executor drops, which stops the workers started).
+        // Each worker pins itself before serving. If `sched_setaffinity` is
+        // rejected (e.g. a container's `cpuset` was dynamically rebalanced
+        // between discovery and spawn, or seccomp blocks pinning), continue
+        // unpinned rather than failing model load.
         let (placed, placements) = std::sync::mpsc::channel();
         for (worker, cpu) in threads.nodes.iter().flatten().copied().enumerate() {
             let (shared, placed) = (compute.inner.clone(), placed.clone());
             let spawned = seismic::threads::spawn(format!("expert-compute-{cpu}"), move || {
                 seismic_io::waited_on();
-                let placement = seismic::pin(&[cpu]);
-                let serves = placement.is_ok();
-                // A send fails only where the start failed already, which
-                // then reads no placement.
-                let _ = placed.send(placement);
-                drop(placed);
-                if serves {
-                    work(&shared, worker)
+                if let Err(error) = seismic::pin(&[cpu]) {
+                    tracing::warn!(
+                        worker,
+                        cpu,
+                        %error,
+                        "continuing expert compute worker without CPU pin (cpuset may have changed dynamically)"
+                    );
                 }
+                let _ = placed.send(());
+                drop(placed);
+                work(&shared, worker)
             });
             compute.workers.push(spawned.map_err(|error| format!("an expert compute worker: {error}"))?);
         }
         drop(placed);
-        for placement in placements {
-            placement.map_err(|error| format!("an expert compute worker's placement: {error}"))?;
-        }
+        for () in placements {}
         Ok(compute)
     }
 
@@ -650,11 +656,17 @@ impl HostCompute {
         let placed = if place {
             match &*threads.runtime {
                 [] => None,
-                runtime => Some(
-                    seismic::place_process(runtime).map_err(|error| {
-                        format!("the process's threads off the workers' cores: {error}")
-                    })?,
-                ),
+                runtime => match seismic::place_process(runtime) {
+                    Ok(placement) => Some(placement),
+                    Err(error) => {
+                        tracing::warn!(
+                            ?runtime,
+                            %error,
+                            "skipping process CPU placement (cpuset may have changed dynamically)"
+                        );
+                        None
+                    }
+                },
             }
         } else {
             None

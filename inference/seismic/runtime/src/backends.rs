@@ -695,7 +695,7 @@ impl DeviceInner {
 }
 
 pub(crate) fn host_cores() -> Result<std::num::NonZeroUsize, String> {
-    seismic_discovery::discover_processors().cores()
+    seismic_discovery::unplaced_processors().cores()
 }
 
 fn open_error(error: ExecutionError) -> OpenError {

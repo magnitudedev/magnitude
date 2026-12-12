@@ -71,19 +71,34 @@ impl StorageThread {
     /// (one alternated pair); spread, 7.6%; on the workers' own nodes, 21.9
     /// ms against 11.9.
     pub(crate) fn start(name: &str) -> Result<Self, String> {
-        let every = seismic::discover_processors().allowed().iter().copied().collect::<Vec<_>>();
+        let every = seismic::unplaced_processors().allowed().iter().copied().collect::<Vec<_>>();
         let (work, received) = std::sync::mpsc::channel::<Work>();
         let (placed, placement) = std::sync::mpsc::sync_channel(1);
+        let thread_name = name.to_owned();
         let thread = seismic::threads::spawn(name, move || {
-            let pinned = seismic::pin(&every);
-            let serves = pinned.is_ok();
-            placed.send(pinned).expect("a storage thread's start waits for its placement");
-            if serves {
-                received.iter().for_each(|work| work());
+            if let Err(error) = seismic::pin(&every) {
+                // If the container's cpuset shifted between reading `every` and
+                // pinning, retry once with the live allowed CPUs before
+                // continuing unpinned.
+                let fresh: Vec<usize> = seismic::discover_processors()
+                    .allowed()
+                    .iter()
+                    .copied()
+                    .collect();
+                if let Err(retry_error) = seismic::pin(&fresh) {
+                    tracing::warn!(
+                        thread = %thread_name,
+                        initial_error = %error,
+                        error = %retry_error,
+                        "continuing storage thread without CPU pin"
+                    );
+                }
             }
+            let _ = placed.send(());
+            received.iter().for_each(|work| work());
         })
         .map_err(|error| format!("the {name} thread: {error}"))?;
-        placement.recv().map_err(|error| format!("the {name} thread: {error}"))?.map_err(|error| format!("the {name} thread's placement: {error}"))?;
+        placement.recv().map_err(|error| format!("the {name} thread: {error}"))?;
         Ok(Self {
             work: Some(work),
             thread: Some(thread),

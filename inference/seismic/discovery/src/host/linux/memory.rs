@@ -51,38 +51,79 @@ pub(crate) fn sample(sys: &impl Sys) -> HostSample {
     let meminfo = sys.text(Path::new("/proc/meminfo"));
     let field = |name: &str| meminfo_field(meminfo.as_deref(), name);
     let total = total_of(sys, meminfo.as_deref()).value;
-    let free = resolve(&[((), &|| field("MemFree:"))], (), || sys.sysinfo().1).0;
-    let cgroups = Cgroups::of_process(sys);
+    let raw_free = resolve(&[((), &|| field("MemFree:"))], (), || sys.sysinfo().1)
+        .0
+        .min(total);
+    let mountinfo = sys.text(Path::new("/proc/self/mountinfo"));
+    let virtualized_meminfo = is_meminfo_virtualized(mountinfo.as_deref());
+    let cgroups = Cgroups::of_process_with_mountinfo(sys, mountinfo.as_deref());
     let limits = limits::process_limits(sys, &cgroups);
     let cold_machine = resolve(&[((), &|| field("Inactive(anon):"))], (), || 0).0;
-    let clean_cache = clean_cache(
+    let file_clean = clean_cache(
         ["Active(file):", "Inactive(file):", "Dirty:", "Writeback:"].map(field),
         field("Mapped:")
             .unwrap_or(0)
             .saturating_sub(field("Shmem:").unwrap_or(0)),
     );
-    let (zone_floor, host_reclaim_band, zone_cma_total, zone_cma_free) =
-        reclaim_watermarks_and_cma(sys, total, page);
-    // Linux includes `MIGRATE_CMA` pages (`CmaFree:` / `nr_free_cma`) in
-    // `MemFree`, yet `mm/page_alloc.c:__zone_watermark_ok` excludes them from
-    // unmovable kernel allocations (`GFP_KERNEL`, vmalloc, slab, page tables)
-    // and long-term DMA-pinned user pages (`FOLL_LONGTERM` / `pin_user_pages`
-    // / CUDA `cuMemHostAlloc` migrates pages out of CMA before pinning).
-    // Clean file-cache pages residing inside CMA likewise evict into `CmaFree`
-    // rather than freeing non-CMA RAM; excluding `cma_free` from `free` and
-    // `cma_used = cma_total - cma_free` from `clean_cache` keeps non-CMA
-    // immediate supply exact and invariant as file cache moves into or out of
-    // CMA. Some kernels (e.g. Linux 7.0 AWS) report `CmaTotal: 0 kB` while
-    // `/proc/zoneinfo` still holds multi-GiB per-zone `cma`, so take the max.
-    let cma_free = field("CmaFree:").unwrap_or(zone_cma_free);
-    let cma_total = zone_cma_total
-        .max(field("CmaTotal:").unwrap_or(0))
-        .max(cma_free);
-    let cma_used = cma_total.saturating_sub(cma_free);
-    let free = free.saturating_sub(cma_free);
-    let clean_cache = clean_cache
+    // When `/proc/meminfo` is virtualized by a container filesystem such as
+    // `fuse.lxcfs` (Proxmox/LXC), `MemTotal`, `MemFree`, file LRU counts, and
+    // `SReclaimable` are container-scoped while `/proc/zoneinfo`,
+    // `CmaTotal`/`CmaFree`, and `KReclaimable` still pass through host-wide
+    // counters. Mixing host-wide `KReclaimable` with container `SReclaimable`
+    // inflates `clean_cache` past container `MemTotal` (and host CMA would
+    // subtract unrelated host reserves from container `MemFree`), so derive
+    // watermarks from container `total` with zero host CMA and exclude
+    // host-wide `kernel_misc_reclaimable` there.
+    let (zone_floor, host_reclaim_band, cma_free, cma_used) = if virtualized_meminfo {
+        let (low, band) = watermark_formula(sys, total);
+        (low, band, 0, 0)
+    } else {
+        let (zone_floor, host_reclaim_band, zone_cma_total, zone_cma_free) =
+            reclaim_watermarks_and_cma(sys, total, page);
+        // Linux includes `MIGRATE_CMA` pages (`CmaFree:` / `nr_free_cma`) in
+        // `MemFree`, yet `mm/page_alloc.c:__zone_watermark_ok` excludes them from
+        // unmovable kernel allocations (`GFP_KERNEL`, vmalloc, slab, page tables)
+        // and long-term DMA-pinned user pages (`FOLL_LONGTERM` / `pin_user_pages`
+        // / CUDA `cuMemHostAlloc` migrates pages out of CMA before pinning).
+        // Clean file-cache pages residing inside CMA likewise evict into `CmaFree`
+        // rather than freeing non-CMA RAM; excluding `cma_free` from `free` and
+        // `cma_used = cma_total - cma_free` from `clean_cache` keeps non-CMA
+        // immediate supply exact and invariant as file cache moves into or out of
+        // CMA. Some kernels (e.g. Linux 7.0 AWS) report `CmaTotal: 0 kB` while
+        // `/proc/zoneinfo` still holds multi-GiB per-zone `cma`, so take the max.
+        let cma_free = field("CmaFree:").unwrap_or(zone_cma_free);
+        let cma_total = zone_cma_total
+            .max(field("CmaTotal:").unwrap_or(0))
+            .max(cma_free);
+        (zone_floor, host_reclaim_band, cma_free, cma_total.saturating_sub(cma_free))
+    };
+    let free = raw_free.saturating_sub(cma_free);
+    let misc_reclaimable = if virtualized_meminfo {
+        0
+    } else {
+        // `NR_KERNEL_MISC_RECLAIMABLE` (`KReclaimable - SReclaimable`) occupies
+        // non-LRU, non-slab kernel pages disjoint from free, LRU, and slab
+        // buckets inside `MemTotal`. Bounding by `total - accounted_elsewhere`
+        // preserves bare-metal pools (NVIDIA `EnableSystemMemoryPools`, DRM/TTM,
+        // ZFS ARC) while rejecting host-wide `KReclaimable` leaked into a
+        // container `/proc/meminfo` even when `/proc/self/mountinfo` is absent.
+        let accounted_elsewhere = raw_free
+            .saturating_add(field("Active(file):").unwrap_or(0))
+            .saturating_add(field("Inactive(file):").unwrap_or(0))
+            .saturating_add(field("Active(anon):").unwrap_or(0))
+            .saturating_add(field("Inactive(anon):").unwrap_or(0))
+            .saturating_add(field("Unevictable:").unwrap_or(0))
+            .saturating_add(field("SReclaimable:").unwrap_or(0))
+            .saturating_add(field("SUnreclaim:").unwrap_or(0));
+        kernel_misc_reclaimable(meminfo.as_deref()).min(total.saturating_sub(accounted_elsewhere))
+    };
+    // Reclaimable cache occupies non-free pages within `total`: capping at
+    // `total - raw_free` guarantees `supply.total() <= total` by construction
+    // even under per-CPU vmstat counter skew or inconsistent virtualized procfs.
+    let clean_cache = file_clean
         .saturating_sub(cma_used)
-        .saturating_add(kernel_misc_reclaimable(meminfo.as_deref()));
+        .saturating_add(misc_reclaimable)
+        .min(total.saturating_sub(raw_free));
     // When host swap is explicitly disabled (`SwapTotal: 0 kB`), kswapd has no
     // anonymous escape valve once clean file cache drains: reserve the same
     // swapless OOM-safety floor as a swapless cgroup (`min(total / 12, 4 GiB)`).
@@ -584,6 +625,28 @@ pub(super) fn clean_cache(
         || 0,
     )
     .0
+}
+
+/// Whether `/proc/meminfo` is mounted from a non-`proc` filesystem (such as
+/// `fuse.lxcfs` in LXC/Proxmox containers), where `MemTotal`/`MemFree`/LRU/slab
+/// counters are container-scoped while host-global fields (`KReclaimable`,
+/// `CmaFree`, `/proc/zoneinfo`) pass through from the physical host.
+fn is_meminfo_virtualized(mountinfo: Option<&str>) -> bool {
+    let Some(mountinfo) = mountinfo else {
+        return false;
+    };
+    mountinfo.lines().any(|line| {
+        let Some((mount, filesystem)) = line.split_once(" - ") else {
+            return false;
+        };
+        let Some(kind) = filesystem.split_whitespace().next() else {
+            return false;
+        };
+        let Some(point) = mount.split_whitespace().nth(4) else {
+            return false;
+        };
+        super::unescape(point) == "/proc/meminfo" && kind != "proc"
+    })
 }
 
 /// Shrinker-reclaimable non-slab kernel pools (`NR_KERNEL_MISC_RECLAIMABLE`),
