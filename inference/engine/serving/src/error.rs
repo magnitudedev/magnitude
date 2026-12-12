@@ -172,6 +172,20 @@ impl ApiError {
         )
     }
 
+    /// The transient overload refusal: the same classification the engine's
+    /// exhausted request capacity reports (`RequestError::Overloaded`), so a
+    /// request shed before it reaches the engine is retried exactly like one
+    /// the engine itself refused.
+    pub fn overloaded() -> Self {
+        Self::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            SERVER,
+            "overloaded",
+            true,
+            TRANSIENT_UNAVAILABLE.into(),
+        )
+    }
+
     pub fn shutting_down() -> Self {
         Self::new(
             StatusCode::SERVICE_UNAVAILABLE,
