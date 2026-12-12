@@ -277,6 +277,17 @@ impl SlabTensor {
         self.store.free_slab(index)
     }
 
+    /// Free every backed slot in `indices` in one batched table repoint: each
+    /// slot's entries name the pool's zero slab and its granule returns to the
+    /// pool once no view of it remains and the device work submitted by then
+    /// completes. Never fails due to transient device/driver refusal (defers
+    /// absent-table repoint until the next repoint or compute submission while
+    /// releasing the granules immediately). Refused (`SlabLayout`) if any
+    /// index is a lent slot.
+    pub fn free_slabs(&self, indices: &[usize]) -> Result<usize, TensorError> {
+        self.store.free_slabs(indices)
+    }
+
     /// Region `region`'s address table: `[capacity, 2]` u32, entry `i` the
     /// 64-bit device address of slot `i`'s rows of the region. A record port
     /// binds a one-row-a-slab region's records through it.

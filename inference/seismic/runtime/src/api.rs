@@ -824,6 +824,9 @@ pub mod device {
         pub(crate) artifacts: Arc<crate::artifacts::ProgramStore>,
         /// Native submission order and CUDA graph replays.
         pub(crate) native: crate::native::NativeState,
+        /// Slab stores whose freed slots deferred absent-table repoints after a
+        /// device error, flushed before subsequent compute submissions.
+        pub(crate) pending_slab_repairs: crate::pool::PendingSlabRepairs,
         /// What the device's recorded graphs hold for their census,
         /// measured on opening where the driver takes it.
         pub(crate) graph_cost: seismic_compiler::graph_cost::GraphCost,

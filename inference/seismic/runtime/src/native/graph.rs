@@ -8761,6 +8761,10 @@ impl CompiledWholeStep {
                 )));
             }
         }
+        self.device
+            .pending_slab_repairs
+            .flush()
+            .map_err(CallError::Execution)?;
         let permit = self
             .tracker
             .acquire_for_launch(self.has_writes)

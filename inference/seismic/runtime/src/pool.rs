@@ -583,6 +583,14 @@ impl Pool {
         bytes
     }
 
+    /// Return every block whose granules are currently all free to the OS or
+    /// driver without vacating partially-occupied blocks (infallible: submits
+    /// no GPU work). Used after rolling back partial multi-group slab claims
+    /// so freshly allocated empty blocks do not stay pinned under pressure.
+    pub fn return_empty_blocks(&self) -> u64 {
+        self.return_empty(true)
+    }
+
     fn return_freed_inner(&self, freed: u64, spawn_waiter: bool) -> Result<u64, TensorError> {
         self.0.state().granules.owe(freed);
         let mut returned = self.return_empty(spawn_waiter);
@@ -592,10 +600,26 @@ impl Pool {
             if !owed {
                 break;
             }
-            match self.vacate_emptiest(&mut skip)? {
-                VacateStep::Vacated(bytes) => returned += bytes,
-                VacateStep::Skipped => continue,
-                VacateStep::None => break,
+            match self.vacate_emptiest(&mut skip) {
+                Ok(VacateStep::Vacated(bytes)) => returned += bytes,
+                Ok(VacateStep::Skipped) => continue,
+                Ok(VacateStep::None) => break,
+                Err(TensorError::Execution(
+                    error @ (ExecutionError::DeviceRefused { .. }
+                    | ExecutionError::AllocationCapacity { .. }
+                    | ExecutionError::AllocationFailed(_)),
+                )) => {
+                    // Under memory pressure, keep any empty blocks already
+                    // returned and leave remaining owed bytes queued for later
+                    // drain rather than poisoning shrink/reclaim as broken.
+                    tracing::warn!(
+                        returned,
+                        owed = self.0.state().granules.owed(),
+                        "pool block vacation deferred after device capacity refusal: {error}"
+                    );
+                    break;
+                }
+                Err(error) => return Err(error),
             }
         }
         // What emptied meanwhile: a vacated block whose copies completed as
@@ -1145,6 +1169,66 @@ enum Adopted {
     Viewed,
 }
 
+/// Device-wide registry of slab stores whose [`SlabStore::free_slabs`] deferred
+/// repointing freed slots' device address-table entries to `pool.absent` after
+/// a device execution/capacity error.
+///
+/// Fast path: one `AtomicBool` load (`false` whenever no free encountered a
+/// device error — zero lock overhead). Whenever `true`, device compute
+/// submission paths call [`Self::flush`] before acquiring submission permits or
+/// encoding GPU work so no kernel can ever execute while a freed slot's table
+/// entry still holds a stale granule address.
+#[derive(Default)]
+pub(crate) struct PendingSlabRepairs {
+    has_pending: AtomicBool,
+    stores: Mutex<Vec<Weak<Slots>>>,
+}
+
+impl PendingSlabRepairs {
+    pub(crate) fn register(&self, slots: Weak<Slots>) {
+        let mut list = self.stores.lock().expect("pending slab repairs lock poisoned");
+        list.retain(|existing| existing.strong_count() > 0);
+        if !list.iter().any(|existing| Weak::ptr_eq(existing, &slots)) {
+            list.push(slots);
+        }
+        self.has_pending.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn flush(&self) -> Result<(), ExecutionError> {
+        if !self.has_pending.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        // Snapshot live stores without clearing `has_pending` yet so concurrent
+        // submitters also serialize through `Slots::flush_pending_absent()`
+        // (`slots.mutate()`) and never submit ahead of the absent repoint.
+        let snapshot: Vec<Weak<Slots>> = {
+            let mut list = self.stores.lock().expect("pending slab repairs lock poisoned");
+            list.retain(|weak| weak.strong_count() > 0);
+            if list.is_empty() {
+                self.has_pending.store(false, Ordering::Release);
+                return Ok(());
+            }
+            list.clone()
+        };
+        for weak in &snapshot {
+            if let Some(slots) = weak.upgrade() {
+                slots.flush_pending_absent()?;
+            }
+        }
+        let mut list = self.stores.lock().expect("pending slab repairs lock poisoned");
+        list.retain(|weak| weak.upgrade().is_some_and(|slots| slots.has_pending_absent()));
+        if list.is_empty() {
+            self.has_pending.store(false, Ordering::Release);
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_pending(&self) -> bool {
+        self.has_pending.load(Ordering::Acquire)
+    }
+}
+
 /// A store's slots and its address table, shared by the store, the views of
 /// its regions and its pool.
 pub(crate) struct Slots {
@@ -1200,6 +1284,17 @@ pub(crate) struct Slots {
     /// `add_slabs` deferred table visibility behind already-submitted GPU work
     /// without touching driver queries.
     device_repoints: AtomicU64,
+    /// Fast-path mirror of `!pending_absent.is_empty()`.
+    has_pending_absent: AtomicBool,
+    /// Unbacked slots freed while `point_many` hit a device error (e.g. Vulkan
+    /// `DeviceRefused` under memory pressure). Piggybacked onto the next
+    /// `point_many` / `add_slabs` / `adopt`, or flushed before any compute
+    /// submission or table inspection via [`PendingSlabRepairs::flush`].
+    pending_absent: Mutex<BTreeSet<usize>>,
+    /// Test-only fault injection hook forcing `point_many` / `moves::submit`
+    /// repoints on this store to fail with the stored `ExecutionError`.
+    #[cfg(test)]
+    inject_point_error: Mutex<Option<ExecutionError>>,
 }
 
 impl Slots {
@@ -1309,15 +1404,73 @@ impl Slots {
     /// submission to the device's one queue (Vulkan), the host would wait
     /// behind every flight in flight, and behind a flight parked on a gate, for
     /// the gate, which the writing thread may be the one to answer.
+    pub(crate) fn has_pending_absent(&self) -> bool {
+        self.has_pending_absent.load(Ordering::Acquire)
+    }
+
+    fn pending_absent_excluding(&self, exclude: impl Fn(usize) -> bool) -> Vec<usize> {
+        if !self.has_pending_absent() {
+            return Vec::new();
+        }
+        let pending = self.pending_absent.lock().expect("slab pending absent lock poisoned");
+        pending
+            .iter()
+            .copied()
+            .filter(|&slot| !exclude(slot) && !self.is_backed(slot))
+            .collect()
+    }
+
+    fn clear_pending_absent(&self, cleared: impl IntoIterator<Item = usize>) {
+        if !self.has_pending_absent() {
+            return;
+        }
+        let mut pending = self.pending_absent.lock().expect("slab pending absent lock poisoned");
+        for slot in cleared {
+            pending.remove(&slot);
+        }
+        // Also prune any slot that is currently backed (defensive).
+        pending.retain(|&slot| !self.is_backed(slot));
+        self.has_pending_absent.store(!pending.is_empty(), Ordering::Release);
+    }
+
+    fn defer_absent_repoints(self: &Arc<Self>, slots: &[usize]) {
+        if slots.is_empty() {
+            return;
+        }
+        {
+            let mut pending = self.pending_absent.lock().expect("slab pending absent lock poisoned");
+            pending.extend(slots.iter().copied());
+            self.has_pending_absent.store(true, Ordering::Release);
+        }
+        self.device.pending_slab_repairs.register(Arc::downgrade(self));
+    }
+
+    pub(crate) fn flush_pending_absent(&self) -> Result<(), ExecutionError> {
+        if !self.has_pending_absent() {
+            return Ok(());
+        }
+        let _mutate = self.mutate();
+        if !self.has_pending_absent() {
+            return Ok(());
+        }
+        self.point_many(&[])
+    }
+
     fn point_many(&self, updates: &[(usize, u64)]) -> Result<(), ExecutionError> {
-        if updates.is_empty() {
+        #[cfg(test)]
+        if let Some(error) = self.inject_point_error.lock().expect("inject lock").clone() {
+            return Err(error);
+        }
+        let dirty = self.pending_absent_excluding(|slot| updates.iter().any(|&(u, _)| u == slot));
+        if updates.is_empty() && dirty.is_empty() {
+            self.clear_pending_absent(std::iter::empty());
             return Ok(());
         }
         let mut repointed = self.repointed();
         let pending = repointed.as_ref().is_some_and(|written| matches!(written.completed(), Ok(false)));
         match self.table.storage().host_address().filter(|_| !pending) {
             Some(base) => {
-                for &(slot, base_address) in updates {
+                let write_slot = |slot: usize, base_address: u64| {
                     for (region, &region_offset) in self.offsets.iter().enumerate() {
                         let offset = self.entry(region, slot);
                         // SAFETY: an 8-byte-aligned entry inside the table,
@@ -1327,16 +1480,31 @@ impl Slots {
                                 .store(base_address + region_offset, Ordering::Release);
                         }
                     }
+                };
+                for &(slot, base_address) in updates {
+                    write_slot(slot, base_address);
+                }
+                for &slot in &dirty {
+                    write_slot(slot, self.absent);
                 }
             }
             None => {
-                let mut words = Vec::with_capacity(updates.len() * self.offsets.len());
+                let mut words = Vec::with_capacity((updates.len() + dirty.len()) * self.offsets.len());
                 for &(slot, base_address) in updates {
                     for (region, &region_offset) in self.offsets.iter().enumerate() {
                         words.push(MoveStep::Word {
                             destination: &self.table,
                             offset: self.entry(region, slot),
                             value: base_address + region_offset,
+                        });
+                    }
+                }
+                for &slot in &dirty {
+                    for (region, &region_offset) in self.offsets.iter().enumerate() {
+                        words.push(MoveStep::Word {
+                            destination: &self.table,
+                            offset: self.entry(region, slot),
+                            value: self.absent + region_offset,
                         });
                     }
                 }
@@ -1347,6 +1515,7 @@ impl Slots {
                 *repointed = completion;
             }
         }
+        self.clear_pending_absent(updates.iter().map(|&(slot, _)| slot).chain(dirty));
         Ok(())
     }
 
@@ -1607,8 +1776,10 @@ impl Slots {
         }
         let guard = AdoptRollbackGuard { slots: self, fence: fence.clone(), previous };
         // Phase 4 (no `slabs` lock held): repoint `self.table` for confirmed
-        // slots only, ordered after `copy_written` on the same queue.
-        let words: Vec<MoveStep<'_>> = confirmed
+        // slots only, ordered after `copy_written` on the same queue, and
+        // piggyback any deferred absent-slab repoints.
+        let dirty = self.pending_absent_excluding(|slot| confirmed.iter().any(|&i| moved[i].holder.slot == slot));
+        let mut words: Vec<MoveStep<'_>> = confirmed
             .iter()
             .flat_map(|&i| {
                 let m = &moved[i];
@@ -1619,6 +1790,15 @@ impl Slots {
                 })
             })
             .collect();
+        for &slot in &dirty {
+            for (region, &offset) in self.offsets.iter().enumerate() {
+                words.push(MoveStep::Word {
+                    destination: &self.table,
+                    offset: self.entry(region, slot),
+                    value: self.absent + offset,
+                });
+            }
+        }
         let submitted = {
             let mut repointed = self.repointed();
             match moves::submit(&self.device, &self.table, &words) {
@@ -1633,6 +1813,7 @@ impl Slots {
             guard.rollback(error.to_string());
             return Err((error.into(), owned));
         }
+        self.clear_pending_absent(confirmed.iter().map(|&i| moved[i].holder.slot).chain(dirty));
         // Phase 5 (outside `slabs` and `repointed`): disarm rollback, publish
         // `copy_written` on the `AdoptFence` so unordered consumers await the
         // copy, and drop old `SlabHold`s so each old granule releases behind
@@ -1711,6 +1892,10 @@ impl Slots {
             backed_count,
             repointed: Mutex::new(None),
             device_repoints: AtomicU64::new(0),
+            has_pending_absent: AtomicBool::new(false),
+            pending_absent: Mutex::new(BTreeSet::new()),
+            #[cfg(test)]
+            inject_point_error: Mutex::new(None),
         }))
     }
 }
@@ -1882,6 +2067,10 @@ impl SlabStore {
             backed_count: AtomicUsize::new(lent_slabs),
             repointed: Mutex::new(None),
             device_repoints: AtomicU64::new(0),
+            has_pending_absent: AtomicBool::new(false),
+            pending_absent: Mutex::new(BTreeSet::new()),
+            #[cfg(test)]
+            inject_point_error: Mutex::new(None),
         });
         let words = seismic_lang::registry::record_table((0..slots.offsets.len()).flat_map(|region| {
             let slots = &slots;
@@ -1942,6 +2131,7 @@ impl SlabStore {
         if region >= self.slots.offsets.len() {
             return Err(TensorError::SlabLayout("unknown slab region".into()));
         }
+        self.slots.flush_pending_absent()?;
         let u32 = seismic_lang::registry::dense(seismic_lang::types::DType::U32);
         let capacity = self.slots.capacity as u64;
         let layout = crate::layout::canonical(u32, &[capacity, 2])?;
@@ -2106,7 +2296,8 @@ impl SlabStore {
             // Batch the zeroing copies before the table word writes in one
             // ordered submission and record its completion in `repointed` so
             // later host table writes cannot overtake it.
-            copies.reserve(claimed.len() * slots.offsets.len());
+            let dirty = slots.pending_absent_excluding(|slot| claimed.iter().any(|item| item.slot == slot));
+            copies.reserve((claimed.len() + dirty.len()) * slots.offsets.len());
             for item in &claimed {
                 for (region, &region_offset) in slots.offsets.iter().enumerate() {
                     copies.push(MoveStep::Word {
@@ -2116,12 +2307,22 @@ impl SlabStore {
                     });
                 }
             }
+            for &slot in &dirty {
+                for (region, &region_offset) in slots.offsets.iter().enumerate() {
+                    copies.push(MoveStep::Word {
+                        destination: &slots.table,
+                        offset: slots.entry(region, slot),
+                        value: slots.absent + region_offset,
+                    });
+                }
+            }
             let mut repointed = slots.repointed();
             let completion = moves::submit(&slots.device, &slots.table, &copies)?;
             if completion.is_some() {
                 slots.device_repoints.fetch_add(1, Ordering::Release);
             }
             *repointed = completion;
+            slots.clear_pending_absent(claimed.iter().map(|item| item.slot).chain(dirty));
         } else {
             let updates: Vec<(usize, u64)> = claimed.iter().map(|item| (item.slot, item.address)).collect();
             slots.point_many(&updates)?;
@@ -2513,28 +2714,72 @@ impl SlabStore {
     /// work; work in flight may still read the slab, which stays whole until
     /// it completes. False for a free slot; refused for a lent one.
     pub fn free_slab(&self, slot: usize) -> Result<bool, TensorError> {
+        self.free_slabs(&[slot]).map(|freed| freed > 0)
+    }
+
+    /// Free every backed slot in `indices` in one batched table repoint: each
+    /// slot's entries name the absent slab and its granule leaves the store
+    /// once no view of it remains, claimable once the pool's work submitted by
+    /// then completes.
+    ///
+    /// If repointing the device address table fails with a device/driver error
+    /// (for example a Vulkan `DeviceRefused` under memory pressure), the
+    /// absent-slab table repoint is deferred onto `Slots::pending_absent` and
+    /// registered with `DeviceInner::pending_slab_repairs` (flushed before the
+    /// next device compute submission, table read, or table repoint), while the
+    /// slabs and their granules are freed immediately so empty pool blocks can
+    /// be returned to relieve memory pressure. Refused (`SlabLayout`) if any
+    /// index is a lent slot.
+    pub fn free_slabs(&self, indices: &[usize]) -> Result<usize, TensorError> {
         let slots = &self.slots;
-        if slot < slots.lent {
-            return Err(TensorError::SlabLayout(format!("slab {slot} is lent, never freed")));
+        for &slot in indices {
+            if slot < slots.lent {
+                return Err(TensorError::SlabLayout(format!("slab {slot} is lent, never freed")));
+            }
+        }
+        if indices.is_empty() {
+            return Ok(0);
         }
         let _mutate = slots.mutate();
-        let present = slots.slabs().slots.contains_key(&slot);
-        if !present {
-            return Ok(false);
-        }
-        slots.point_many(&[(slot, slots.absent)])?;
-        let slab = {
-            let mut slabs = slots.slabs();
-            let slab = slabs.take(slot);
-            if slab.is_some() {
-                slots.backed[slot].store(false, Ordering::Release);
-                slots.backed_count.fetch_sub(1, Ordering::Release);
+        let present: Vec<usize> = {
+            let slabs = slots.slabs();
+            let mut unique = BTreeSet::new();
+            for &slot in indices {
+                if slabs.slots.contains_key(&slot) {
+                    unique.insert(slot);
+                }
             }
-            slots.generation.fetch_add(1, Ordering::AcqRel);
-            slab
+            unique.into_iter().collect()
         };
-        drop(slab);
-        Ok(true)
+        if present.is_empty() {
+            return Ok(0);
+        }
+        let updates: Vec<(usize, u64)> = present.iter().map(|&slot| (slot, slots.absent)).collect();
+        if let Err(error) = slots.point_many(&updates) {
+            tracing::warn!(
+                slots = present.len(),
+                "deferring absent-slab table repoint for freed slots after device error: {error}"
+            );
+            slots.defer_absent_repoints(&present);
+        }
+        let removed: Vec<Slab> = {
+            let mut slabs = slots.slabs();
+            let mut removed = Vec::with_capacity(present.len());
+            for &slot in &present {
+                if let Some(slab) = slabs.take(slot) {
+                    slots.backed[slot].store(false, Ordering::Release);
+                    removed.push(slab);
+                }
+            }
+            if !removed.is_empty() {
+                slots.backed_count.fetch_sub(removed.len(), Ordering::Release);
+                slots.generation.fetch_add(1, Ordering::AcqRel);
+            }
+            removed
+        };
+        let count = removed.len();
+        drop(removed);
+        Ok(count)
     }
 }
 
@@ -3759,5 +4004,250 @@ mod tests {
                 assert_eq!(read_tag(dst, region), expected, "case3 slot {dst} region {region}");
             }
         }
+    }
+
+    /// Issue #529 regression: when `point_many` fails with `DeviceRefused`
+    /// (such as Windows WDDM Vulkan `vkQueueSubmit2` returning
+    /// `ERROR_OUT_OF_DEVICE_MEMORY` with `required: 0` during cleanup/shrink),
+    /// `free_slab` / `free_slabs` must defer the absent-table repoint instead
+    /// of failing and trapping granules. Granules and empty blocks return
+    /// immediately to relieve pressure, subsequent compute flushes block until
+    /// pressure clears, and once cleared the device table is repaired to
+    /// `pool.absent`.
+    #[test]
+    fn free_slabs_defers_absent_repoint_on_device_refused_and_releases_granules_and_blocks() {
+        use seismic_compiler::errors::RefusalReading;
+        let catalog = crate::devices::Devices::discover(&[]).unwrap();
+        let id = catalog.resolve(seismic_topology::ExecutorSelector::HostCpu).unwrap();
+        let device = catalog.open(id).unwrap();
+        let topology = catalog.topology();
+        let store = topology.first_store(topology.executor(id).unwrap(), Contract::DeviceOnly).unwrap();
+        let tally = crate::memory::Tally::unbounded(topology.store_identity(store).unwrap());
+        let (granule, block) = (1 << 16, 1 << 18); // 4 granules per block
+        let charges = PoolCharges::one(&Charges::in_store(&device, Contract::DeviceOnly, Arc::new(tally.clone())));
+        let pool = Pool::open(&charges, Contract::DeviceOnly, granule, block).unwrap();
+        let absent_bytes = tally.held();
+        let i32s = seismic_lang::registry::dense(seismic_lang::types::DType::I32);
+        let geometry = SlabGeometry {
+            rows_per_slab: 4,
+            logical_rows: 8 * 4,
+            capacity: 8,
+            slab_bytes: BLOCK_ALIGNMENT,
+            slab_alignment: BLOCK_ALIGNMENT,
+            regions: vec![(i32s, vec![2], 0)],
+        };
+        let slabs = SlabStore::in_pool(&crate::memory::Charges::tally(&device), &pool, geometry, &[]).unwrap();
+        assert_eq!(slabs.add_slabs(4, SlabFill::Unwritten).unwrap(), vec![0, 1, 2, 3]);
+        assert_eq!(tally.held(), absent_bytes + block);
+        assert_eq!(slabs.backed_count(), 4);
+
+        let refusal = ExecutionError::DeviceRefused {
+            required: 0,
+            reading: RefusalReading::HeapBudget {
+                budget: 17_911_598_592,
+                usage: 15_427_570_728,
+            },
+        };
+        *slabs.slots.inject_point_error.lock().unwrap() = Some(refusal.clone());
+
+        // Single-slot free (as in expert-bank rollback) and batched free both
+        // succeed under `DeviceRefused`, immediately freeing granules.
+        assert!(slabs.free_slab(3).unwrap());
+        assert_eq!(slabs.backed_count(), 3);
+        assert_eq!(slabs.free_slabs(&[0, 1, 2, 2]).unwrap(), 3);
+        assert_eq!(slabs.backed_count(), 0);
+        assert_eq!(pool.free_granules(), 4);
+        assert!(slabs.slots.has_pending_absent());
+        assert!(device.pending_slab_repairs.has_pending());
+
+        // Empty block returns to the tally immediately even while `DeviceRefused` persists.
+        assert_eq!(pool.return_freed_sync(block).unwrap(), block);
+        assert_eq!(tally.held(), absent_bytes, "empty block returned despite ongoing DeviceRefused");
+
+        // While `DeviceRefused` persists, flushing before a compute submission
+        // or table read fails cleanly rather than exposing stale entries.
+        assert!(matches!(
+            device.pending_slab_repairs.flush(),
+            Err(ExecutionError::DeviceRefused { required: 0, .. })
+        ));
+        assert!(slabs.table(0).is_err());
+        assert!(slabs.slots.has_pending_absent());
+        assert!(device.pending_slab_repairs.has_pending());
+
+        // Once pressure clears, flush repairs every freed slot's table entry to `pool.absent`.
+        *slabs.slots.inject_point_error.lock().unwrap() = None;
+        device.pending_slab_repairs.flush().unwrap();
+        assert!(!slabs.slots.has_pending_absent());
+        assert!(!device.pending_slab_repairs.has_pending());
+
+        let table = slabs.table(0).unwrap().read_to_host().unwrap();
+        for slot in 0..4 {
+            let word = u64::from_le_bytes(table[slot * 8..(slot + 1) * 8].try_into().unwrap());
+            assert_eq!(word, slabs.slots.absent, "slot {slot} repaired to pool.absent");
+        }
+    }
+
+    /// Deferred absent repoints are piggybacked onto the next `add_slabs`
+    /// (`point_many`), clearing reclaimed slots with their new granule address
+    /// and remaining unbacked dirty slots with `pool.absent`.
+    #[test]
+    fn free_slabs_piggybacks_deferred_absent_repoints_on_add_slabs_and_reclaim() {
+        use seismic_compiler::errors::RefusalReading;
+        let catalog = crate::devices::Devices::discover(&[]).unwrap();
+        let id = catalog.resolve(seismic_topology::ExecutorSelector::HostCpu).unwrap();
+        let device = catalog.open(id).unwrap();
+        let charges = crate::memory::Charges::tally(&device);
+        let (granule, block) = (1 << 16, 1 << 18);
+        let pool = Pool::open(&PoolCharges::one(&charges), Contract::DeviceOnly, granule, block).unwrap();
+        let i32s = seismic_lang::registry::dense(seismic_lang::types::DType::I32);
+        let geometry = SlabGeometry {
+            rows_per_slab: 4,
+            logical_rows: 4 * 4,
+            capacity: 4,
+            slab_bytes: BLOCK_ALIGNMENT,
+            slab_alignment: BLOCK_ALIGNMENT,
+            regions: vec![(i32s, vec![2], 0)],
+        };
+        let slabs = SlabStore::in_pool(&charges, &pool, geometry, &[]).unwrap();
+        assert_eq!(slabs.add_slabs(4, SlabFill::Unwritten).unwrap(), vec![0, 1, 2, 3]);
+
+        // Defer absent repoints for slots 1 and 2 while `DeviceRefused` is active.
+        *slabs.slots.inject_point_error.lock().unwrap() = Some(ExecutionError::DeviceRefused {
+            required: 0,
+            reading: RefusalReading::Host,
+        });
+        assert_eq!(slabs.free_slabs(&[1, 2]).unwrap(), 2);
+        assert!(slabs.slots.has_pending_absent());
+
+        // Clear pressure and reclaim slot 1 via `add_slabs`: slot 1 receives its
+        // new granule address and slot 2 is piggybacked to `pool.absent`.
+        *slabs.slots.inject_point_error.lock().unwrap() = None;
+        assert_eq!(slabs.add_slabs(1, SlabFill::Unwritten).unwrap(), vec![1]);
+        assert!(!slabs.slots.has_pending_absent());
+        device.pending_slab_repairs.flush().unwrap();
+        assert!(!device.pending_slab_repairs.has_pending());
+
+        let table = slabs.table(0).unwrap().read_to_host().unwrap();
+        let slot1 = u64::from_le_bytes(table[8..16].try_into().unwrap());
+        let slot2 = u64::from_le_bytes(table[16..24].try_into().unwrap());
+        assert_ne!(slot1, slabs.slots.absent, "reclaimed slot 1 points to its new granule");
+        assert_eq!(slot2, slabs.slots.absent, "still-free slot 2 was piggybacked to pool.absent");
+    }
+
+    /// `free_slabs` rejects any batch containing a lent slot with `SlabLayout`
+    /// before mutating or freeing any other slot in the batch.
+    #[test]
+    fn free_slabs_rejects_lent_slot_without_mutating_store() {
+        let catalog = crate::devices::Devices::discover(&[]).unwrap();
+        let id = catalog.resolve(seismic_topology::ExecutorSelector::HostCpu).unwrap();
+        let device = catalog.open(id).unwrap();
+        let charges = crate::memory::Charges::tally(&device);
+        let (granule, block) = (1 << 16, 1 << 18);
+        let pool = Pool::open(&PoolCharges::one(&charges), Contract::DeviceOnly, granule, block).unwrap();
+        let i32s = seismic_lang::registry::dense(seismic_lang::types::DType::I32);
+        let lent = Arc::new(TensorInner::zeros(&charges, i32s, &[4, 2]).unwrap());
+        let geometry = SlabGeometry {
+            rows_per_slab: 4,
+            logical_rows: 4 * 4,
+            capacity: 4,
+            slab_bytes: BLOCK_ALIGNMENT,
+            slab_alignment: BLOCK_ALIGNMENT,
+            regions: vec![(i32s, vec![2], 0)],
+        };
+        let slabs = SlabStore::in_pool(&charges, &pool, geometry, &[lent]).unwrap();
+        assert_eq!(slabs.add_slabs(2, SlabFill::Unwritten).unwrap(), vec![1, 2]);
+        let err = slabs.free_slabs(&[2, 0]).expect_err("lent slot 0 must be refused");
+        assert!(matches!(err, TensorError::SlabLayout(_)), "expected SlabLayout, got {err}");
+        assert_eq!(slabs.backed(), vec![0, 1, 2], "slot 2 must not be mutated when batch contains a lent slot");
+    }
+
+    /// Live discrete Vulkan test reproducing Issue #529: on a `DeviceOnly`
+    /// Vulkan pool whose slab address table is not host-addressed, batched
+    /// `free_slabs` submits one device repoint in the healthy path, and under
+    /// `DeviceRefused { required: 0, HeapBudget }` defers absent repoints,
+    /// releases empty blocks immediately, and repairs the GPU table on flush.
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    #[ignore = "requires a Vulkan host"]
+    fn vulkan_free_slabs_under_device_refused_releases_blocks_and_repairs_table() {
+        use seismic_compiler::errors::RefusalReading;
+        let catalog = crate::devices::Devices::discover(&[]).unwrap();
+        let id = catalog
+            .topology()
+            .executors()
+            .iter()
+            .find(|e| e.backend() == seismic_lang::registry::BackendName::Vulkan)
+            .expect("Vulkan device required")
+            .id();
+        let device = catalog.open(id).unwrap();
+        let topology = catalog.topology();
+        let store = topology.first_store(topology.executor(id).unwrap(), Contract::DeviceOnly).unwrap();
+        let tally = crate::memory::Tally::unbounded(topology.store_identity(store).unwrap());
+        let (granule, block) = (1 << 16, 1 << 18); // 4 granules per block
+        let pool_charges = PoolCharges::one(&Charges::in_store(&device, Contract::DeviceOnly, Arc::new(tally.clone())));
+        let charges = crate::memory::Charges::tally(&device);
+        let pool = Pool::open(&pool_charges, Contract::DeviceOnly, granule, block).unwrap();
+        let absent_bytes = tally.held();
+        let i32s = seismic_lang::registry::dense(seismic_lang::types::DType::I32);
+        let geometry = SlabGeometry {
+            rows_per_slab: 4,
+            logical_rows: 256 * 4,
+            capacity: 256,
+            slab_bytes: BLOCK_ALIGNMENT,
+            slab_alignment: BLOCK_ALIGNMENT,
+            regions: vec![(i32s, vec![2], 0)],
+        };
+        let slabs = SlabStore::in_pool(&charges, &pool, geometry, &[]).unwrap();
+        assert!(
+            slabs.slots.table.storage().host_address().is_none(),
+            "discrete Vulkan DeviceOnly slab table uses device repoints"
+        );
+
+        // Claim 232 slots (58 blocks), then test healthy batched `free_slabs`
+        // uses a single `moves::submit` device repoint for multiple slots.
+        let added = slabs.add_slabs(232, SlabFill::Unwritten).unwrap();
+        assert_eq!(added.len(), 232);
+        let repoints_before = slabs.device_repoints();
+        assert_eq!(slabs.free_slabs(&[229, 230, 231]).unwrap(), 3);
+        assert_eq!(
+            slabs.device_repoints(),
+            repoints_before + 1,
+            "batched free_slabs issues a single Vulkan table repoint submission"
+        );
+
+        // Now inject the exact Issue #529 `DeviceRefused { required: 0, HeapBudget }`
+        // and free record 228 (and the remaining slots of block 57: 228..232 are now all free).
+        *slabs.slots.inject_point_error.lock().unwrap() = Some(ExecutionError::DeviceRefused {
+            required: 0,
+            reading: RefusalReading::HeapBudget {
+                budget: 17_911_598_592,
+                usage: 15_427_570_728,
+            },
+        });
+        assert!(slabs.free_slab(228).unwrap(), "free_slab(228) must succeed under DeviceRefused");
+        assert_eq!(slabs.backed_count(), 228);
+        assert!(slabs.slots.has_pending_absent());
+        assert!(device.pending_slab_repairs.has_pending());
+
+        // Block 57 (holding slots 228..232) is now empty and returns cleanly despite DeviceRefused.
+        // Vulkan rounds each block allocation up to at least the device's minimum
+        // memory object size, so the returned held bytes are `>= block`.
+        let held_before_return = tally.held();
+        let returned = pool.return_freed_sync(block).unwrap();
+        assert!(returned >= block, "expected at least one block ({block} B) returned, got {returned}");
+        assert_eq!(tally.held(), held_before_return - returned);
+        assert!(tally.held() > absent_bytes);
+
+        // Clear pressure and flush repairs to Vulkan VRAM, verifying slot 228 points to pool.absent.
+        *slabs.slots.inject_point_error.lock().unwrap() = None;
+        let repoints_before_flush = slabs.device_repoints();
+        device.pending_slab_repairs.flush().unwrap();
+        assert_eq!(slabs.device_repoints(), repoints_before_flush + 1);
+        assert!(!slabs.slots.has_pending_absent());
+        assert!(!device.pending_slab_repairs.has_pending());
+
+        let table = slabs.table(0).unwrap().read_to_host().unwrap();
+        let word_228 = u64::from_le_bytes(table[228 * 8..229 * 8].try_into().unwrap());
+        assert_eq!(word_228, slabs.slots.absent, "Vulkan table entry 228 repaired to pool.absent");
     }
 }

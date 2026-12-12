@@ -139,6 +139,12 @@ impl Pool {
         self.inner.return_freed(freed)
     }
 
+    /// Return every currently empty block to the OS or driver without vacating
+    /// partially-occupied blocks (infallible: submits no GPU work).
+    pub fn return_empty_blocks(&self) -> u64 {
+        self.inner.return_empty_blocks()
+    }
+
     /// Synchronously return `freed` bytes to the OS or driver, waiting on any
     /// in-flight fences so every returned block is physically freed before
     /// returning.

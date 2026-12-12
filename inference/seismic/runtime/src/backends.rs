@@ -414,6 +414,7 @@ pub(crate) fn open(
         trace: std::sync::Mutex::new(None),
         artifacts: store,
         native: crate::native::NativeState::default(),
+        pending_slab_repairs: crate::pool::PendingSlabRepairs::default(),
         graph_cost,
         chosen: std::sync::Mutex::new(std::collections::HashMap::new()),
     }))

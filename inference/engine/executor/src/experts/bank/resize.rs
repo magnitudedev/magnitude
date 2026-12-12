@@ -264,30 +264,42 @@ impl Stores {
         Ok(aliased)
     }
 
-    /// Free `claimed` of group `group`, which nothing read: a refusal
-    /// breaks the pool's invariant.
+    /// Free `claimed` of group `group`, which nothing read: a lent-slot
+    /// layout refusal breaks the pool's invariant. Device execution/capacity
+    /// refusals during absent-table repoint are deferred inside `SlabStore`
+    /// while granules release immediately, so rollback never panics under
+    /// memory pressure or device loss.
     fn unclaim(&self, group: usize, claimed: &[usize]) {
         Self::unclaim_in(self.group(group), group, claimed);
     }
 
     fn unclaim_in(store: &SlabTensor, group: usize, claimed: &[usize]) {
-        for &record in claimed {
-            if let Err(error) = store.free_slab(record) {
-                if matches!(error, TensorError::Execution(seismic::ExecutionError::DeviceLost(_))) {
-                    tracing::warn!("bank rollback stopped freeing claimed slabs of group {group} after device loss: {error}");
-                    return;
-                }
-                panic!("invariant violated: the bank's pool refused to free record {record} of group {group}, claimed and never read: {error}");
-            }
+        if let Err(error) = store.free_slabs(claimed) {
+            panic!("invariant violated: the bank's pool refused to free records {claimed:?} of group {group}, claimed and never read: {error}");
         }
     }
 
-    /// Return `records` of group `group` to the pool: each granule free
-    /// once the last flight that read it completes. Never waits.
+    /// Return `records` of group `group` to the pool in one batched repoint:
+    /// each granule free once the last flight that read it completes. Never
+    /// waits.
     pub(super) fn free(&self, group: usize, records: &[u32]) -> Result<(), TensorError> {
         seismic::memory::assert_blocking_allocation_allowed("Stores::free");
         let store = self.group(group);
-        records.iter().try_for_each(|&record| store.free_slab(record as usize).map(drop))
+        let slots: Vec<usize> = records.iter().map(|&record| record as usize).collect();
+        store.free_slabs(&slots).map(drop)
+    }
+
+    /// Return any completely empty pool blocks to the OS/driver without
+    /// submitting GPU compaction work (infallible). Called after rolling back
+    /// partial multi-group growth claims so newly allocated empty blocks do
+    /// not remain pinned under memory pressure.
+    fn return_empty_blocks(&self) -> u64 {
+        seismic::memory::assert_blocking_allocation_allowed("Stores::return_empty_blocks");
+        let mut returned = 0u64;
+        for (pool, _) in &self.pools {
+            returned = returned.saturating_add(pool.return_empty_blocks());
+        }
+        returned
     }
 
     /// Return each pool's freed bytes to the OS, what a shrink freed per pool:
@@ -788,9 +800,14 @@ fn grow_by_slots_gated<S>(
                         }
                         Err(refusal) => {
                             // The slot joins nothing: what its groups claimed
-                            // before returns at once, never read.
+                            // before returns at once, never read, and any
+                            // freshly emptied pool block returns immediately
+                            // without submitting GPU work.
                             for (group, records) in claimed.iter().enumerate() {
                                 stores.unclaim(group, records);
+                            }
+                            if !claimed.is_empty() {
+                                let _ = stores.return_empty_blocks();
                             }
                             return Err(refusal);
                         }

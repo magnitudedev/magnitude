@@ -4334,6 +4334,15 @@ fn submit_after_transfers_inner(
             lease.push(stamp.stamps.clone());
         }
     }
+    let first = list.dispatch(0, &mut Vec::new()).kernel;
+    // Flush any deferred absent-slab address-table repoints before acquiring
+    // allocation permits or submission order so no kernel can execute while a
+    // freed slot's table entry still holds a stale granule address.
+    first
+        .public_device
+        .pending_slab_repairs
+        .flush()
+        .map_err(CallError::Execution)?;
     // Owns retirement until the submission takes it. Declared after `lease`
     // and before the submission's permits and order lock so that unwinding
     // releases permits before retiring work, and retires work before dropping
@@ -4349,7 +4358,6 @@ fn submit_after_transfers_inner(
         }
         permits.push(allocation.acquire_for_device(*write));
     }
-    let first = list.dispatch(0, &mut Vec::new()).kernel;
     for sync in after_transfers {
         sync.validate_for_device(&first.public_device)
             .map_err(CallError::Execution)?;
