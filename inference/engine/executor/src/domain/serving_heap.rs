@@ -412,8 +412,80 @@ const COUNTERFACTUAL_MARGIN: f64 = 0.95;
 struct CounterfactualTrial {
     baseline_draft_tps: f64,
     slots_before: u64,
+    target_slots: u64,
     plain_samples: u64,
     plain_seconds_sum: f64,
+}
+
+/// Persisted outcome of a reverted Trigger B counterfactual trial, keyed on the
+/// structural service-path regime epoch (never `bank_regime_epoch`, which bumps
+/// on every drafter park/restore and would otherwise immediately invalidate the
+/// rejection on the very next request).
+#[derive(Clone, Copy, Debug)]
+struct CounterfactualRejection {
+    structural_epoch: u64,
+    slots_before: u64,
+    target_slots: u64,
+    measured_plain_seconds: f64,
+}
+
+/// Pure single-owner admission rule for Trigger B (memory-rent counterfactual):
+/// returns `Some(pred_plain_tps)` iff growing the expert bank from
+/// `current_slots` to `s_without` is predicted to beat active drafting by at
+/// least `COUNTERFACTUAL_MARGIN` and has not already been rejected in the same
+/// `structural_epoch` for a dominated `(slots_before, target_slots)` envelope.
+#[allow(clippy::too_many_arguments)]
+fn counterfactual_predicted_plain_tps(
+    structural_epoch: u64,
+    current_slots: u64,
+    s_without: u64,
+    draft_tps: f64,
+    signal_plain_seconds: Option<f64>,
+    t_model_with: f64,
+    t_model_without: f64,
+    rejected: Option<CounterfactualRejection>,
+) -> Option<f64> {
+    if s_without <= current_slots
+        || !(draft_tps.is_finite() && draft_tps > 0.0)
+        || !(t_model_with.is_finite() && t_model_with > 0.0)
+        || !(t_model_without.is_finite() && t_model_without > 0.0)
+    {
+        return None;
+    }
+    if rejected.is_some_and(|r| {
+        r.structural_epoch == structural_epoch
+            && current_slots >= r.slots_before
+            && s_without <= r.target_slots
+    }) {
+        return None;
+    }
+    let t_draft_tok = 1.0 / draft_tps;
+    let measured_plain = signal_plain_seconds
+        .filter(|&s| s.is_finite() && s > 0.0)
+        .or_else(|| {
+            rejected
+                .filter(|r| {
+                    r.structural_epoch == structural_epoch
+                        && r.measured_plain_seconds.is_finite()
+                        && r.measured_plain_seconds > 0.0
+                })
+                .map(|r| r.measured_plain_seconds)
+        });
+    // While drafting is actively winning (`draft_streak >= RUNTIME_YIELD_DRAFT_STREAK`),
+    // Trigger B tests strictly whether the extra bank slots (`s_without - current_slots`)
+    // save enough time to beat active drafting. Never fall back to uncalibrated
+    // `t_model_with` below `t_draft_tok` (which can hallucinate faster plain decode
+    // for a negligible +1 slot gain); anchor `t_plain_with` at least at `t_draft_tok`
+    // so Trigger B fires only when the modeled bank-growth speedup alone overcomes
+    // both any empirical drafting advantage and `COUNTERFACTUAL_MARGIN`.
+    let t_plain_with = measured_plain.unwrap_or(t_draft_tok).max(t_draft_tok);
+    // Growing the bank from `current_slots` to `s_without` can at most
+    // eliminate the modeled streaming stall; floor at
+    // `min(t_plain_with, t_model_without)` so a low-miss or prior-epoch
+    // `plain_seconds` never predicts faster than resident compute.
+    let t_plain_pred = (t_plain_with * (t_model_without / t_model_with))
+        .max(t_plain_with.min(t_model_without));
+    (t_plain_pred < t_draft_tok * COUNTERFACTUAL_MARGIN).then_some(1.0 / t_plain_pred)
 }
 
 /// Single-owner runtime drafter memory yield state on [`ExecutorDomain`].
@@ -427,7 +499,7 @@ pub(super) struct RuntimeDrafterYield {
     backoff: u32,
     pending_restore_at_idle: bool,
     counterfactual: Option<CounterfactualTrial>,
-    counterfactual_rejected_epoch: Option<u64>,
+    counterfactual_rejected: Option<CounterfactualRejection>,
 }
 
 impl RuntimeDrafterYield {
@@ -2421,7 +2493,6 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         }
         let bank_info = self.family.expert_bank().zip(self.expert_bank_plan());
         let current_slots = bank_info.map_or(0, |(bank, _)| bank.slots());
-        let bank_regime_epoch = bank_info.map_or(0, |(bank, _)| bank.regime_epoch());
         let structural_epoch = bank_info.map_or(0, |(bank, _)| bank.structural_regime_epoch());
         let cover_reading = bank_info.is_some_and(|(bank, _)| bank.cover().reading);
         let partial_bank = bank_info.is_some_and(|(bank, plan)| !plan.whole_at(bank.slots()));
@@ -2462,13 +2533,20 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                                 "runtime drafter yield counterfactual confirmed: plain with larger bank beats drafting"
                             );
                         } else {
+                            let measured_plain_seconds = trial.plain_seconds_sum / trial.plain_samples as f64;
                             self.drafter_yield.counterfactual = None;
-                            self.drafter_yield.counterfactual_rejected_epoch = Some(bank_regime_epoch);
+                            self.drafter_yield.counterfactual_rejected = Some(CounterfactualRejection {
+                                structural_epoch,
+                                slots_before: trial.slots_before,
+                                target_slots: trial.target_slots,
+                                measured_plain_seconds,
+                            });
                             self.drafter_yield.pending_restore_at_idle = true;
                             tracing::info!(
                                 measured_plain_tps,
                                 baseline_draft_tps = trial.baseline_draft_tps,
                                 slots_before = trial.slots_before,
+                                target_slots = trial.target_slots,
                                 current_slots,
                                 "runtime drafter yield counterfactual reverted: drafting beats larger bank; restoring at idle"
                             );
@@ -2564,9 +2642,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         let Some((bank, plan)) = bank_info.filter(|_| partial_bank) else {
             return Ok(false);
         };
-        if signal.draft_streak >= RUNTIME_YIELD_DRAFT_STREAK
-            && self.drafter_yield.counterfactual_rejected_epoch != Some(bank_regime_epoch)
-        {
+        if signal.draft_streak >= RUNTIME_YIELD_DRAFT_STREAK {
             if let Some(draft_tps) = signal.draft_tps.filter(|&r| r.is_finite() && r > 0.0) {
                 let draft_bytes = self.head_component.own_bytes().unwrap_or(0);
                 if draft_bytes > 0 {
@@ -2587,40 +2663,37 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                         if let Some(price) = self.decode_price()? {
                             let t_model_with = price.step(&held_with).total_seconds;
                             let t_model_without = price.step(&held_without).total_seconds;
-                            if t_model_with > 0.0 && t_model_without > 0.0 {
-                                let t_plain_with = signal
-                                    .plain_seconds
-                                    .filter(|&s| s.is_finite() && s > 0.0)
-                                    .unwrap_or(t_model_with);
-                                // Growing the bank from `current_slots` to `s_without` can at most
-                                // eliminate the modeled streaming stall; floor at
-                                // `min(t_plain_with, t_model_without)` so a low-miss or prior-epoch
-                                // `plain_seconds` never predicts faster than resident compute.
-                                let t_plain_pred = (t_plain_with * (t_model_without / t_model_with))
-                                    .max(t_plain_with.min(t_model_without));
-                                let t_draft_tok = 1.0 / draft_tps;
-                                if t_plain_pred < t_draft_tok * COUNTERFACTUAL_MARGIN {
-                                    if self.yield_drafter_for_bank(bindings)? {
-                                        self.drafter_yield.yielded = true;
-                                        self.drafter_yield.yielded_at_steps = decode_steps;
-                                        self.drafter_yield.yielded_structural_epoch = structural_epoch;
-                                        self.drafter_yield.pending_restore_at_idle = false;
-                                        self.drafter_yield.counterfactual = Some(CounterfactualTrial {
-                                            baseline_draft_tps: draft_tps,
-                                            slots_before: current_slots,
-                                            plain_samples: 0,
-                                            plain_seconds_sum: 0.0,
-                                        });
-                                        tracing::info!(
-                                            slots_before = current_slots,
-                                            target_slots = s_without,
-                                            draft_bytes,
-                                            draft_tps,
-                                            pred_plain_tps = 1.0 / t_plain_pred,
-                                            "runtime-yielded drafter for memory-rent counterfactual trial"
-                                        );
-                                        return Ok(true);
-                                    }
+                            if let Some(pred_plain_tps) = counterfactual_predicted_plain_tps(
+                                structural_epoch,
+                                current_slots,
+                                s_without,
+                                draft_tps,
+                                signal.plain_seconds,
+                                t_model_with,
+                                t_model_without,
+                                self.drafter_yield.counterfactual_rejected,
+                            ) {
+                                if self.yield_drafter_for_bank(bindings)? {
+                                    self.drafter_yield.yielded = true;
+                                    self.drafter_yield.yielded_at_steps = decode_steps;
+                                    self.drafter_yield.yielded_structural_epoch = structural_epoch;
+                                    self.drafter_yield.pending_restore_at_idle = false;
+                                    self.drafter_yield.counterfactual = Some(CounterfactualTrial {
+                                        baseline_draft_tps: draft_tps,
+                                        slots_before: current_slots,
+                                        target_slots: s_without,
+                                        plain_samples: 0,
+                                        plain_seconds_sum: 0.0,
+                                    });
+                                    tracing::info!(
+                                        slots_before = current_slots,
+                                        target_slots = s_without,
+                                        draft_bytes,
+                                        draft_tps,
+                                        pred_plain_tps,
+                                        "runtime-yielded drafter for memory-rent counterfactual trial"
+                                    );
+                                    return Ok(true);
                                 }
                             }
                         }

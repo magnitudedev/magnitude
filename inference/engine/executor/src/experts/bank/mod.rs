@@ -265,6 +265,9 @@ pub(crate) struct ExpertBank {
     mirror: Option<Arc<super::mirror::DeviceTableMirror>>,
     /// Bounded disk importer for elastic `may_hold_homes()` banks (`!plan.resident`).
     home_importer: Option<Arc<HomeImporter>>,
+    /// Ledger reclaimer holding the `CacheKind::Table` claim for pageable
+    /// `HostOverflow` RAM beyond the driver's pinned host-tier aperture.
+    overflow_reclaimer: Mutex<Option<Arc<super::overflow::HostOverflowReclaimer>>>,
     /// Hard load-phase barrier (`PHASE_LOADING` until [`Self::seal_load`] is
     /// called with [`LoadComplete`], then `PHASE_SERVING`).
     phase: std::sync::atomic::AtomicU8,
@@ -280,6 +283,9 @@ impl Drop for ExpertBank {
     /// the bank's fields join as they drop, backs nothing more for a bank
     /// that is gone.
     fn drop(&mut self) {
+        if let Some(reclaimer) = self.overflow_reclaimer.lock().expect("overflow reclaimer").take() {
+            reclaimer.release_claim();
+        }
         for tier in BankTier::ALL {
             self.stop_growth(tier);
         }

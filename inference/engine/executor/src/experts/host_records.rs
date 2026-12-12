@@ -1377,6 +1377,39 @@ impl HostRecords {
         self.lacking.iter().copied().filter(move |&staged| !skip(staged))
     }
 
+    /// Up to `count` experts the tier lacks that `skip` does not pass over,
+    /// ordered round-robin across layers so partial-tier and overflow idle
+    /// warming distributes coverage evenly across all layers rather than
+    /// saturating early layers while leaving later layers cold.
+    pub fn lacking_round_robin(&self, count: usize, skip: impl Fn(Staged) -> bool) -> Vec<Staged> {
+        if count == 0 || self.lacking.is_empty() {
+            return Vec::new();
+        }
+        let mut by_layer: Vec<std::collections::btree_set::Range<'_, Staged>> = (0..self.maps.len())
+            .map(|layer| self.lacking.range((layer, 0)..=(layer, usize::MAX)))
+            .collect();
+        let mut out = Vec::with_capacity(count.min(self.lacking.len()));
+        while out.len() < count {
+            let mut progressed = false;
+            for iter in &mut by_layer {
+                for &staged in iter.by_ref() {
+                    if !skip(staged) {
+                        out.push(staged);
+                        progressed = true;
+                        break;
+                    }
+                }
+                if out.len() >= count {
+                    break;
+                }
+            }
+            if !progressed {
+                break;
+            }
+        }
+        out
+    }
+
     /// Whether every expert of the group is kept, mapped for every step
     /// from now: none lacked, landing, or graced (unmapped from a step on,
     /// though its record holds it). No miss of it reads the file until a

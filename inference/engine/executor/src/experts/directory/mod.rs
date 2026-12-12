@@ -1544,7 +1544,7 @@ impl Directory {
     /// Whether `(layer, expert)` is held in or being placed into the bank
     /// (`VRAM`, including `0..lent` decode slots) on `Placer::Tier`, so a
     /// non-covering host tier must not duplicate it (`VRAM ∩ HostTier = ∅`).
-    fn in_bank(&self, layer: usize, expert: usize) -> bool {
+    pub(crate) fn in_bank(&self, layer: usize, expert: usize) -> bool {
         self.placer == crate::planning::Placer::Tier
             && (self.bank.held(layer, expert).is_some() || self.bank.placing((layer, expert)))
     }
@@ -1631,10 +1631,10 @@ impl Directory {
         };
         let cand_uses = candidate.expected().uses() * cal;
         let admit = (store_rank(ranker, &self.prompt_reads, &self.prompt_layer_total, &self.token_reads, &self.last_visits, at), move |kept: Kept, victim: Rank| {
-            if kept == Kept::Banked {
-                return true;
-            }
-            let victim_uses = victim.expected().uses();
+            let victim_uses = match kept {
+                Kept::Banked => 0.0,
+                Kept::Alone => victim.expected().uses(),
+            };
             cand_uses > victim_uses + path_cost
         });
         self.host[group].claim((layer, expert), keep, taking, admit)
@@ -1737,14 +1737,58 @@ impl Directory {
     /// The experts the tier's cover reads next, at most `count`: of each
     /// group whose store covers its experts outside lent records
     /// ([`HostRecords::covers`]), those it lacks that `skip` does not pass
-    /// over (another read carries them), by group, layer, then expert: the
-    /// order the steps need them. None where covering is disabled or no group
-    /// covers its experts.
+    /// over (another read carries them), round-robin across layers so early
+    /// requests benefit across every layer even while cover is in progress.
     pub fn cover_order(&self, count: usize, skip: impl Fn(Staged) -> bool) -> Vec<Staged> {
-        if !self.should_cover() {
+        if !self.should_cover() || count == 0 {
             return Vec::new();
         }
-        self.host.iter().filter(|tier| tier.covers()).flat_map(|tier| tier.lacking_unskipped(&skip)).take(count).collect()
+        let mut out = Vec::with_capacity(count);
+        for tier in self.host.iter().filter(|tier| tier.covers()) {
+            let need = count.saturating_sub(out.len());
+            if need == 0 {
+                break;
+            }
+            out.extend(tier.lacking_round_robin(need, &skip));
+        }
+        out
+    }
+
+    /// Idle background warmup candidates for the pageable `HostOverflow` cache
+    /// on partial `Placer::Tier` groups: returns `(group, staged)` pairs for
+    /// experts absent from VRAM, pinned `HostTier`, `HostOverflow`, and `skip`,
+    /// bounded by `overflow_free(group)` and ordered round-robin across layers.
+    ///
+    /// Warming strictly into `HostOverflow` (never filling pinned `HostTier`'s
+    /// empty slots with unrouted experts) preserves full empty-slot prefill
+    /// seeding and prefetch admission on `HostTier` while still populating
+    /// unused pageable RAM beyond the driver's pinned aperture (#460, #377).
+    pub fn overflow_idle_warm_order(
+        &self,
+        count: usize,
+        overflow_free: impl Fn(usize) -> usize,
+        skip: impl Fn(Staged) -> bool,
+    ) -> Vec<(usize, Staged)> {
+        if self.placer != crate::planning::Placer::Tier || count == 0 {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity(count);
+        for (group, tier) in self.host.iter().enumerate() {
+            if tier.covers() {
+                continue;
+            }
+            let free = overflow_free(group);
+            let need = count.saturating_sub(out.len()).min(free);
+            if need == 0 {
+                continue;
+            }
+            for staged in tier.lacking_round_robin(need, |staged| {
+                self.in_bank(staged.0, staged.1) || skip(staged)
+            }) {
+                out.push((group, staged));
+            }
+        }
+        out
     }
 
     /// Whether a group whose store covers its experts outside lent records

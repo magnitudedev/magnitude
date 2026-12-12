@@ -1385,12 +1385,13 @@ impl ExpertBank {
         let planned = self.plan.host_slots;
         let prefill_host = host_estimate.unallocated_prefill_reserve(self.plan.prefill_idle_host_bytes);
         let device_room = self.device.host_tier_headroom();
-        let mut clamped = crate::experts::derived::clamped_host_slots_for_share(
+        let unclamped = crate::experts::derived::clamped_host_slots_for_share(
             &host_estimate,
             &self.plan,
             shared_host_ranks.max(1),
             extra_host_reserve,
         );
+        let mut clamped = unclamped;
         if let Some(device_room) = device_room {
             clamped = clamped.min(self.device_host_slots(planned, device_room, prefill_host));
         }
@@ -1419,6 +1420,9 @@ impl ExpertBank {
                 device_room,
             );
         }
+        if unclamped > clamped {
+            self.configure_host_overflow(ledgers, clamped, unclamped);
+        }
         if clamped > 0 {
             if let Err(error) = self.back_host_to(clamped, ledgers.host().clone()) {
                 self.cache.fit(BankHolding::Host, 0);
@@ -1426,6 +1430,65 @@ impl ExpertBank {
             }
         }
         Ok(())
+    }
+
+    /// Activate the pageable RAM `HostOverflow` cache for the remaining
+    /// `HostRam` headroom `(clamped..unclamped]` that the driver's pinned
+    /// host-tier aperture (Windows WDDM 50% `SharedSystemMemory`, Vulkan 50%
+    /// GTT) refused to pin (#460, #377), registered on `ledgers.host()` as
+    /// `CacheKind::Table` so it yields synchronously before pinned `HostTier`
+    /// under memory pressure.
+    fn configure_host_overflow(
+        &self,
+        ledgers: &crate::memory::ledger::DeviceLedgers,
+        clamped: u64,
+        unclamped: u64,
+    ) {
+        use crate::memory::ledger::{CacheKind, Reclaim};
+
+        let overflow = self.watcher.shared().overflow().clone();
+        let groups = self.plan.groups().len();
+        let caps_for = |target: u64| -> Vec<usize> {
+            (0..groups)
+                .map(|g| {
+                    self.counts
+                        .host_records(g, target)
+                        .saturating_sub(self.counts.host_records(g, clamped)) as usize
+                })
+                .collect()
+        };
+        let reclaimer = Arc::new(crate::experts::overflow::HostOverflowReclaimer::new(
+            overflow.clone(),
+        ));
+        let ledger = ledgers.host();
+        let mut target = unclamped;
+        while target > clamped {
+            let caps = caps_for(target);
+            let bytes = overflow.bytes_for_capacities(&caps);
+            if bytes == 0 {
+                break;
+            }
+            let dyn_reclaimer: Arc<dyn CacheReclaimer> = reclaimer.clone();
+            match ledger.cache(
+                CacheKind::Table,
+                bytes,
+                Reclaim::Backed(Arc::downgrade(&dyn_reclaimer)),
+            ) {
+                Ok(cached) => {
+                    reclaimer.attach_claim(cached);
+                    overflow.set_capacities(&caps);
+                    *self.overflow_reclaimer.lock().expect("overflow reclaimer") = Some(reclaimer);
+                    tracing::info!(
+                        "host overflow pageable RAM cache enabled: {} overflow slots ({bytes} bytes) \
+                         beyond {clamped} pinned host slots (total host coverage {target}/{})",
+                        target - clamped,
+                        self.plan.host_slots,
+                    );
+                    return;
+                }
+                Err(_) => target -= 1,
+            }
+        }
     }
 
     /// Back the host tier from the floor it opens at up to `to` host slots

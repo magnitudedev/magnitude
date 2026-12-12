@@ -3971,3 +3971,60 @@ fn partial_table_growth_requires_store_block_unit_while_saturation_admits() {
         "full table saturation must admit at idle even when remaining gap < store block_unit"
     );
 }
+
+/// Regression test (#413): Trigger B memory-rent counterfactual must NEVER
+/// hallucinate faster plain decode from an uncalibrated `t_model_with` below
+/// `1 / draft_tps` for a negligible `+1 slot` growth (`192 -> 193`), must
+/// persist rejections across `bank_regime_epoch` changes caused by drafter
+/// park/restore (keying on `structural_epoch` + slot envelope), and must still
+/// admit genuine large bank-growth wins.
+#[test]
+fn counterfactual_rejects_uncalibrated_tiny_growth_and_persists_rejection() {
+    use super::{CounterfactualRejection, counterfactual_predicted_plain_tps};
+
+    // Exact #413 Req 5 failure: drafting at 85.4 tok/s (`t_draft = 11.71 ms`),
+    // `signal_plain_seconds = None`, uncalibrated `t_model_with = 10.98 ms`,
+    // `+1 slot` (`192 -> 193`) gives `t_model_without = 10.95 ms` (0.3% gain).
+    assert!(
+        counterfactual_predicted_plain_tps(1, 192, 193, 85.4, None, 0.01098, 0.01095, None).is_none(),
+        "tiny +1 slot modeled gain must never fire counterfactual when plain_seconds is unmeasured"
+    );
+
+    // Even with a stale `plain_seconds` faster than `t_draft_tok` from another
+    // workload, a tiny +1 slot modeled gain must not fire Trigger B (Trigger A
+    // owns plain-beats-draft at current_slots).
+    assert!(
+        counterfactual_predicted_plain_tps(1, 192, 193, 85.4, Some(0.0105), 0.01098, 0.01095, None).is_none(),
+        "tiny +1 slot modeled gain must not fire Trigger B even with stale plain_seconds"
+    );
+
+    // Genuine tight partial bank: freeing the drafter grows `20 -> 60` slots
+    // and cuts modeled step time by 30% (`0.050 -> 0.035`). Must fire!
+    let pred = counterfactual_predicted_plain_tps(1, 20, 60, 25.0, None, 0.050, 0.035, None);
+    assert!(pred.is_some(), "genuine 30% modeled bank-growth win must trigger counterfactual");
+    assert!(pred.unwrap() > 25.0 / 0.95);
+
+    // After a trial for `(structural_epoch=1, slots_before=20, target_slots=60)`
+    // reverts with measured plain = 20 tok/s (0.050 s), the same or smaller
+    // envelope MUST stay rejected in `structural_epoch = 1` (regardless of
+    // bank_regime_epoch bumps from park/restore).
+    let rejected = Some(CounterfactualRejection {
+        structural_epoch: 1,
+        slots_before: 20,
+        target_slots: 60,
+        measured_plain_seconds: 0.050,
+    });
+    assert!(
+        counterfactual_predicted_plain_tps(1, 20, 60, 25.0, None, 0.050, 0.035, rejected).is_none(),
+        "rejected counterfactual envelope must not re-fire in the same structural_epoch"
+    );
+    assert!(
+        counterfactual_predicted_plain_tps(1, 22, 60, 25.0, None, 0.050, 0.035, rejected).is_none(),
+        "narrower envelope within rejected structural_epoch must stay rejected"
+    );
+    // A structural regime transition (e.g. cold SSD -> warm RAM) clears the rejection.
+    assert!(
+        counterfactual_predicted_plain_tps(2, 20, 60, 25.0, None, 0.050, 0.035, rejected).is_some(),
+        "new structural_epoch must allow re-evaluation"
+    );
+}

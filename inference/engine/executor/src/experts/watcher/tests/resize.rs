@@ -1210,7 +1210,7 @@ fn unmapped_bank_handles_join_cover_and_shrink_without_tier_views() {
         }
         assert!(!state.core.has_tier());
         assert!(!state.prefetch.covering(&state.core));
-        state.prefetch.cover(&mut state.core, &state.shared, |_| false);
+        state.prefetch.cover(&mut state.core, &state.shared, true, |_| false);
         assert!(!state.prefetch.covering(&state.core));
     }
 

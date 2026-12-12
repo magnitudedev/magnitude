@@ -340,6 +340,27 @@ pub(in crate::experts) enum Conversion {
     Rows { conversion: &'static RowConversion, rows: usize, k: usize },
 }
 
+impl Conversion {
+    /// Convert a complete stored record `stored` into the resident byte slice
+    /// `into`, byte-identical to [`LandedRecord::convert`].
+    pub(in crate::experts) fn convert_into(self, stored: &[u8], into: &mut [u8]) {
+        match self {
+            Conversion::Stored => into[..stored.len()].copy_from_slice(stored),
+            Conversion::Rows { conversion, rows, k } => {
+                let row = conversion.source_bytes(conversion.tile(), k);
+                let piece_bytes = conversion_piece_bytes(stored.len(), 1, row);
+                let tiles = std::num::NonZeroUsize::new((piece_bytes / row).max(1))
+                    .expect("at least one tile a piece");
+                for (from, to) in conversion.pieces(k, rows, tiles).expect("a tier tensor's rows convert") {
+                    conversion
+                        .piece(k, rows, from, stored, &mut into[to])
+                        .expect("a tier tensor's pieces convert");
+                }
+            }
+        }
+    }
+}
+
 /// One routed tensor of a group's host tier: its records, and how a stored
 /// record of it converts into one.
 #[derive(Clone)]
