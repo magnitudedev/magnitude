@@ -2,10 +2,12 @@ import { Fragment, useEffect, useRef, useState, type ReactNode } from "react"
 import {
   ArrowRightIcon,
   ArrowUpRightIcon,
+  ArrowsDownUpIcon,
   CaretDownIcon,
   CaretRightIcon,
   CheckIcon,
   CircleNotchIcon,
+  GaugeIcon,
   InfoIcon,
   LightningIcon,
   MagnifyingGlassIcon,
@@ -195,6 +197,172 @@ export type ExploreMore =
   | null
 
 export type PopularHuggingFaceTab = "popular" | "uncensored" | "finetunes"
+
+export type ExploreSort = "default" | "fastest" | "smallest"
+
+export interface ExploreSelection {
+  readonly sort: ExploreSort
+  readonly minSpeed: number | null
+  readonly fitsOnly: boolean
+}
+
+export const DEFAULT_EXPLORE_SELECTION: ExploreSelection = {
+  sort: "default",
+  minSpeed: null,
+  fitsOnly: false,
+}
+
+const EXPLORE_SORTS: readonly { readonly id: ExploreSort; readonly label: string }[] = [
+  { id: "default", label: "Default" },
+  { id: "fastest", label: "Fastest" },
+  { id: "smallest", label: "Smallest" },
+]
+
+const MIN_SPEED_PRESETS: readonly { readonly value: number | null; readonly label: string }[] = [
+  { value: null, label: "Any speed" },
+  { value: 20, label: "20+ tok/s" },
+  { value: 40, label: "40+ tok/s" },
+  { value: 60, label: "60+ tok/s" },
+]
+
+const offeredRowQuant = (row: Extract<ExploreRow, { readonly _tag: "Offered" }>): QuantView | null =>
+  row.model.quants.find(quant => quant.key === row.model.recommended) ?? row.model.quants[0] ?? null
+
+const offeredRowSpeed = (row: Extract<ExploreRow, { readonly _tag: "Offered" }>): number | null => {
+  const quant = offeredRowQuant(row)
+  return quant && quant.fits && !quant.measuring ? quant.speed : null
+}
+
+/** Filters and orders Hugging Face Explore rows by estimated decode speed, fit, or download size. */
+export const selectExploreRows = (
+  rows: readonly ExploreRow[],
+  selection: ExploreSelection,
+): readonly ExploreRow[] => {
+  const filtered = rows.filter(row => {
+    if (selection.minSpeed === null && !selection.fitsOnly) return true
+    if (row._tag !== "Offered") return false
+    const quant = offeredRowQuant(row)
+    if (!quant || !quant.fits) return false
+    if (selection.minSpeed !== null) {
+      return !quant.measuring && quant.speed !== null && quant.speed >= selection.minSpeed
+    }
+    return true
+  })
+
+  if (selection.sort === "default" || filtered.length <= 1) return filtered
+
+  const indexed = filtered.map((row, index) => ({ row, index }))
+  indexed.sort((left, right) => {
+    if (left.row._tag !== "Offered" && right.row._tag !== "Offered") return left.index - right.index
+    if (left.row._tag !== "Offered") return 1
+    if (right.row._tag !== "Offered") return -1
+
+    if (selection.sort === "fastest") {
+      const leftSpeed = offeredRowSpeed(left.row)
+      const rightSpeed = offeredRowSpeed(right.row)
+      if (leftSpeed !== null && rightSpeed !== null && leftSpeed !== rightSpeed) return rightSpeed - leftSpeed
+      if (leftSpeed !== null && rightSpeed === null) return -1
+      if (leftSpeed === null && rightSpeed !== null) return 1
+      return left.index - right.index
+    }
+
+    const leftSize = offeredRowQuant(left.row)?.sizeBytes ?? Number.POSITIVE_INFINITY
+    const rightSize = offeredRowQuant(right.row)?.sizeBytes ?? Number.POSITIVE_INFINITY
+    return leftSize !== rightSize ? leftSize - rightSize : left.index - right.index
+  })
+  return indexed.map(entry => entry.row)
+}
+
+/** Compact toolbar for sorting and speed-filtering Hugging Face Explore rows. */
+function ExploreSelectionControls({
+  selection,
+  onChange,
+  shownCount,
+  totalCount,
+}: {
+  selection: ExploreSelection
+  onChange: (next: ExploreSelection) => void
+  shownCount: number
+  totalCount: number
+}) {
+  const isFiltered = selection.minSpeed !== null || selection.fitsOnly
+  const isCustomized = isFiltered || selection.sort !== "default"
+  const pill = (active: boolean) =>
+    cn(
+      "cursor-pointer rounded-full px-2 py-0.5 text-xs tabular-nums transition-colors focus-visible:outline-2 focus-visible:outline-blue-500",
+      active
+        ? "bg-blue-50 font-medium text-blue-700 dark:bg-blue-900/35 dark:text-blue-300"
+        : "text-slate-500 hover:bg-slate-100 hover:text-slate-800 dark:hover:bg-slate-800 dark:hover:text-slate-200",
+    )
+
+  return (
+    <div
+      aria-label="Sort and filter results"
+      className="mb-2.5 flex flex-wrap items-center justify-between gap-x-4 gap-y-2 rounded-lg border border-slate-200/80 bg-slate-50/70 px-3 py-1.5 text-xs dark:border-slate-750/80 dark:bg-slate-900/40"
+    >
+      <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
+        <div role="group" aria-label="Sort results" className="flex items-center gap-1">
+          <ArrowsDownUpIcon aria-hidden="true" className="mr-0.5 size-3.5 text-slate-400" />
+          {EXPLORE_SORTS.map(option => (
+            <button
+              key={option.id}
+              type="button"
+              aria-pressed={selection.sort === option.id}
+              onClick={() => onChange({ ...selection, sort: option.id })}
+              className={pill(selection.sort === option.id)}
+            >
+              {option.label}
+            </button>
+          ))}
+        </div>
+
+        <span aria-hidden="true" className="hidden h-3.5 w-px bg-slate-200 sm:block dark:bg-slate-750" />
+
+        <div role="group" aria-label="Minimum estimated speed" className="flex flex-wrap items-center gap-1">
+          <GaugeIcon aria-hidden="true" className="mr-0.5 size-3.5 text-slate-400" />
+          {MIN_SPEED_PRESETS.map(preset => (
+            <button
+              key={preset.label}
+              type="button"
+              aria-pressed={selection.minSpeed === preset.value}
+              onClick={() => onChange({
+                ...selection,
+                minSpeed: preset.value,
+                fitsOnly: preset.value !== null ? false : selection.fitsOnly,
+              })}
+              className={pill(selection.minSpeed === preset.value)}
+            >
+              {preset.label}
+            </button>
+          ))}
+          {selection.minSpeed === null && (
+            <button
+              type="button"
+              aria-pressed={selection.fitsOnly}
+              onClick={() => onChange({ ...selection, fitsOnly: !selection.fitsOnly })}
+              className={pill(selection.fitsOnly)}
+            >
+              Fits here
+            </button>
+          )}
+        </div>
+      </div>
+
+      {isCustomized && (
+        <div className="flex items-center gap-2 text-slate-500">
+          {isFiltered && <span className="tabular-nums">Showing {shownCount} of {totalCount}</span>}
+          <button
+            type="button"
+            onClick={() => onChange(DEFAULT_EXPLORE_SELECTION)}
+            className="cursor-pointer font-medium text-blue-600 hover:underline dark:text-blue-400"
+          >
+            Reset
+          </button>
+        </div>
+      )}
+    </div>
+  )
+}
 
 export type PopularHuggingFaceState =
   | { readonly _tag: "Loading" }
@@ -743,6 +911,7 @@ export function ExploreView({
   const [showAllPickQuants, setShowAllPickQuants] = useState(false)
   const [quantChoices, setQuantChoices] = useState<Readonly<Record<string, string>>>({})
   const [signInSource, setSignInSource] = useState<string | null>(null)
+  const [selection, setSelection] = useState<ExploreSelection>(DEFAULT_EXPLORE_SELECTION)
   const expanded = chosen ?? null
   const toggleExpanded = (model: OfferedModel) => {
     const next = expanded === model.key ? null : model.key
@@ -852,18 +1021,36 @@ export function ExploreView({
         ) : popular._tag === "Failed" ? (
           <p className="text-[13px] text-slate-500">{popular.message}</p>
         ) : popular.rows.length > 0 ? (
-          <>
-            {renderRows(popular.rows)}
-            {popular.more?._tag === "Loading" ? (
-              <div className="mt-2"><SearchStatus className="mt-4">Loading more models…</SearchStatus><OfferedModelsSkeleton count={2} /></div>
-            ) : popular.more?._tag === "Checking" ? (
-              <div className="mt-2"><SearchStatus className="mt-3">Checking more models…</SearchStatus></div>
-            ) : popular.more?._tag === "Auto" || popular.more?._tag === "Manual" ? (
-              <div className="mt-3 flex justify-center">
-                <Button variant="ghost" size="sm" onClick={popular.more.onMore}>More models</Button>
-              </div>
-            ) : null}
-          </>
+          (() => {
+            const visibleRows = selectExploreRows(popular.rows, selection)
+            return <>
+              <ExploreSelectionControls
+                selection={selection}
+                onChange={setSelection}
+                shownCount={visibleRows.length}
+                totalCount={popular.rows.length}
+              />
+              {visibleRows.length > 0 ? (
+                renderRows(visibleRows)
+              ) : (
+                <div className={cn(cardClass, "flex flex-wrap items-center justify-between gap-3 px-4 py-3 text-[13px] text-slate-500")}>
+                  <span>No loaded models match the current speed filter.</span>
+                  <Button variant="outline" size="xs" onClick={() => setSelection(DEFAULT_EXPLORE_SELECTION)}>
+                    Clear filters
+                  </Button>
+                </div>
+              )}
+              {popular.more?._tag === "Loading" ? (
+                <div className="mt-2"><SearchStatus className="mt-4">Loading more models…</SearchStatus><OfferedModelsSkeleton count={2} /></div>
+              ) : popular.more?._tag === "Checking" ? (
+                <div className="mt-2"><SearchStatus className="mt-3">Checking more models…</SearchStatus></div>
+              ) : popular.more?._tag === "Auto" || popular.more?._tag === "Manual" ? (
+                <div className="mt-3 flex justify-center">
+                  <Button variant="ghost" size="sm" onClick={popular.more.onMore}>More models</Button>
+                </div>
+              ) : null}
+            </>
+          })()
         ) : popular.checking ? (
           <>
             <SearchStatus>Checking Hugging Face models…</SearchStatus>
@@ -919,14 +1106,32 @@ export function ExploreView({
     </>}
     {results._tag === "Results" && <>
       {searchPickCards && <div className={results.rows.length > 0 ? "mb-2" : "mb-4"}>{searchPickCards}</div>}
-      {results.rows.length > 0 ? <>
-        {renderRows(results.rows)}
-        {results.more?._tag === "Loading" ? <div className="mt-2"><SearchStatus className="mt-4">Loading more results…</SearchStatus><OfferedModelsSkeleton count={2} /></div>
-          : results.more?._tag === "Checking" ? <div className="mt-2"><SearchStatus className="mt-4">Checking more models…</SearchStatus><OfferedModelsSkeleton count={2} /></div>
-          : results.more?._tag === "Auto" ? <NextPage onReach={results.more.onMore} />
-          : results.more?._tag === "Manual" ? <div className="mt-2 flex justify-center"><Button variant="ghost" size="sm" onClick={results.more.onMore}>More results</Button></div>
-          : null}
-      </> : results.more?._tag === "Loading" || results.more?._tag === "Checking" ? <>
+      {results.rows.length > 0 ? (() => {
+        const visibleRows = selectExploreRows(results.rows, selection)
+        return <>
+          <ExploreSelectionControls
+            selection={selection}
+            onChange={setSelection}
+            shownCount={visibleRows.length}
+            totalCount={results.rows.length}
+          />
+          {visibleRows.length > 0 ? (
+            renderRows(visibleRows)
+          ) : (
+            <div className={cn(cardClass, "flex flex-wrap items-center justify-between gap-3 px-4 py-3 text-[13px] text-slate-500")}>
+              <span>No loaded results match the current speed filter.</span>
+              <Button variant="outline" size="xs" onClick={() => setSelection(DEFAULT_EXPLORE_SELECTION)}>
+                Clear filters
+              </Button>
+            </div>
+          )}
+          {results.more?._tag === "Loading" ? <div className="mt-2"><SearchStatus className="mt-4">Loading more results…</SearchStatus><OfferedModelsSkeleton count={2} /></div>
+            : results.more?._tag === "Checking" ? <div className="mt-2"><SearchStatus className="mt-4">Checking more models…</SearchStatus><OfferedModelsSkeleton count={2} /></div>
+            : results.more?._tag === "Auto" ? <NextPage onReach={results.more.onMore} />
+            : results.more?._tag === "Manual" ? <div className="mt-2 flex justify-center"><Button variant="ghost" size="sm" onClick={results.more.onMore}>More results</Button></div>
+            : null}
+        </>
+      })() : results.more?._tag === "Loading" || results.more?._tag === "Checking" ? <>
         <SearchStatus>{searchPickCards ? "Checking Hugging Face models…" : "Checking models…"}</SearchStatus>
         <OfferedModelsSkeleton count={searchPickCards ? 2 : 3} />
       </> : results.more?._tag === "Manual" ? <div>
