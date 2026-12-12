@@ -1,6 +1,5 @@
 ---
 "@magnitudedev/cli": patch
-"@magnitudedev/desktop": patch
 ---
 
 Fix concurrent `"0 bytes are required but 0 are available"` request failures under GPU memory pressure (#516):
