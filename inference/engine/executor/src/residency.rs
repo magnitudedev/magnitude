@@ -1550,7 +1550,7 @@ impl ResidencyStore {
         };
         // The bank allocates its plan's layout, which the plan charges.
         let sites = self.programs.expert_bank_sites(plan).map_err(invalid)?;
-        let rounds = if plan.tier_copy_dma() && charges.device().backend() == seismic::BackendName::Cuda && !plan.whole() {
+        let rounds = if plan.prefill_gpu_rounds() {
             Some(self.programs.expert_bank_rounds(plan).map_err(invalid)?)
         } else {
             None

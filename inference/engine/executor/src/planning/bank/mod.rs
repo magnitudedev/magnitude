@@ -1241,6 +1241,30 @@ impl ExpertBankPlan {
         self.tiered() && self.backend.fills_beside_compute() && self.has_side_queue
     }
 
+    /// Whether this bank plan ever launches `routed_round` on the device at
+    /// runtime (single owner consulted by both bank qualification and
+    /// residency):
+    /// - A whole bank (`self.whole()`) streams no scratch rounds.
+    /// - Under `tier_copy_dma`, `OnceStage::Fill` is replaced by async DMA
+    ///   (`native_target.rs`), and only CUDA launches non-spinning GPU
+    ///   `routed_round` (`PrefillConverter`); Vulkan repacks cold reads on the
+    ///   host into `HostTier` and never launches `routed_round`.
+    /// - Without `tier_copy_dma`, `OnceStage::Fill` (`fill_scratch`) launches
+    ///   `routed_round` during prefill.
+    pub fn launches_routed_round(&self) -> bool {
+        if self.whole() {
+            return false;
+        }
+        !self.tier_copy_dma() || self.backend == seismic::BackendName::Cuda
+    }
+
+    /// Whether this bank plan runs non-spinning GPU `routed_round`
+    /// (`PrefillConverter` on `NativeQueue::Fill`) alongside async
+    /// `tier_copy_dma`.
+    pub fn prefill_gpu_rounds(&self) -> bool {
+        self.tier_copy_dma() && self.launches_routed_round()
+    }
+
     /// The slab regions of group `group`'s store, a record a slab: each
     /// routed tensor's resident record, in [`RecordTensors::iter`]'s order
     /// (a host tier's store has the same).
