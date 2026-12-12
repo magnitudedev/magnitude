@@ -2843,3 +2843,286 @@ fn shared_host_import_room_partitions_pinned_room_across_sharded_ranks() {
         "clamping should pack as tightly as safely possible"
     );
 }
+
+/// Regression for #383 / #532: when `Boundary::admits_growth()` is false (e.g.
+/// an open 1 s macOS `host_statistics64` growth step window), `Experts` must
+/// never steal `CacheKind::Table` bytes from the shared `gate_growth` pool to
+/// ratchet forward while growth is gated.
+#[test]
+fn gated_growth_never_lets_experts_steal_table_cache() {
+    use crate::memory::ledger::{
+        CacheKind, CommittedKind, DeviceGrant, DeviceLedgers, Ledgers, LoadShape, PoolClass, Sample,
+    };
+    use std::num::NonZeroU64;
+    use std::time::{Duration, Instant};
+
+    const MIB: u64 = 1 << 20;
+    const GIB: u64 = 1 << 30;
+    const TOTAL: u64 = 32 * GIB;
+    const WIRED_LIMIT: u64 = 24 * GIB;
+    const SLOT_BYTES: u64 = 72 * MIB;
+    const TABLE_BLOCK: u64 = 2 * MIB;
+    const TABLE_SLOTS: u64 = 192; // 384 MiB resident StoredTable
+    const EXPERTS_AT: u64 = 100;
+    const EXPERTS_SAT: u64 = 256;
+
+    let t0 = Instant::now();
+    let mac_lag = Duration::from_secs(1);
+    let mk_host = |counted_at: Instant, live_at: Instant, free: u64, wired: u64| seismic::HostSample {
+        at: live_at,
+        page_bytes: 16384,
+        total: TOTAL,
+        supply: seismic::Supply {
+            free_beyond_target: free as i64,
+            clean_cache: 0,
+            cold_reclaimable: 0,
+        },
+        reclaim_band: 512 * MIB,
+        counted: seismic::Counted { at: counted_at, lag: mac_lag },
+        cold: seismic::ColdPages { machine: 0, own: None },
+        evicted_anon: 0,
+        own_reclaimed: None,
+        wired: Some(seismic::WiredFigures {
+            limit: seismic::WiredLimit::Set(WIRED_LIMIT),
+            wire_count: wired,
+            at: live_at,
+        }),
+        harm: Some(seismic::Harm { machine: 0, own: 0 }),
+        pressure: Some(seismic::PressureLevel::Normal),
+        lag: seismic::Lag { release: Duration::ZERO, growth: Duration::ZERO },
+    };
+
+    let scope = Ledgers::new();
+    let shape = std::sync::Arc::new(LoadShape { stores: Vec::new() });
+    let s0 = Sample::scripted(scope.changes(), mk_host(t0, t0, 22 * GIB, 2 * GIB));
+    let (ledgers, _) = DeviceLedgers::unified_in(&scope, shape).read_granted(
+        &s0,
+        DeviceGrant::Wired { working_set: WIRED_LIMIT, left: Some(20 * GIB) },
+    );
+    let ledger = ledgers.device().clone();
+    let _pool = ledger.pool_block(PoolClass::PRIMARY_RECORDS, NonZeroU64::new(SLOT_BYTES).unwrap());
+
+    let committed = ledger
+        .change(|keeping| ledger.claim_at(&keeping.claims(), None, CommittedKind::Load, 4 * GIB))
+        .expect("committed fits");
+    ledger
+        .change(|_| committed.entry().take(&committed.entry().change(), 4 * GIB, seismic::memory::Wiring::Wired))
+        .expect("committed wired");
+
+    let experts_bytes = EXPERTS_AT * SLOT_BYTES;
+    let table_bytes = TABLE_SLOTS * TABLE_BLOCK;
+    let bank_entry = ledger.cached(CacheKind::Bank, experts_bytes).expect("bank fits");
+    let table_entry = ledger.cached(CacheKind::Table, table_bytes).expect("table fits");
+
+    // Take one reading with live_allocated > previous to open `Boundary::step`,
+    // flipping `admits_growth()` to false inside the 1 s counter cache window.
+    let s1 = Sample::scripted(
+        scope.changes(),
+        mk_host(t0, t0 + Duration::from_millis(50), 14 * GIB, 10 * GIB),
+    );
+    ledgers.read_granted(&s1, DeviceGrant::Wired { working_set: WIRED_LIMIT, left: Some(12 * GIB) });
+    let est = ledger.estimate();
+    assert!(!est.admits_growth(), "precondition: growth must be gated while step window is open");
+
+    let targets = [
+        HoldingTarget {
+            holding: BankHolding::Experts,
+            tier: BankTier::Bank,
+            at: EXPERTS_AT,
+            owed: 0,
+            prefill_reserve: 0,
+            device_headroom: None,
+            shape: BankShape::new(SLOT_BYTES, 6, EXPERTS_SAT, EXPERTS_SAT),
+            charge: Box::new(|slots| slots * SLOT_BYTES),
+        },
+        HoldingTarget {
+            holding: BankHolding::Table { table: 0 },
+            tier: BankTier::Bank,
+            at: TABLE_SLOTS,
+            owed: 0,
+            prefill_reserve: 0,
+            device_headroom: None,
+            shape: BankShape::new(TABLE_BLOCK, 6, TABLE_SLOTS, TABLE_SLOTS),
+            charge: Box::new(|slots| slots * TABLE_BLOCK),
+        },
+    ];
+    let derived = derive(&ledgers, &targets);
+    assert_eq!(
+        derived[0].1, EXPERTS_AT,
+        "Experts must not steal CacheKind::Table (384 MiB) while Boundary::admits_growth() is false"
+    );
+    assert_eq!(derived[1].1, TABLE_SLOTS);
+
+    drop(table_entry);
+    drop(bank_entry);
+    drop(committed);
+}
+
+/// Regression for #532 / #383 on Apple Silicon Metal (`WiredUnified`):
+/// 1. `Estimate::startup_bank_room` reserves both `prefill_idle_class_bytes`
+///    and already-claimed `CacheKind::Table` records so startup settlement never
+///    overshoots into Request 1's prefill arena.
+/// 2. Small-granularity holdings (`Table`, 2 MiB block) packed near
+///    `bank_budget` stay completely stable under ±20 MiB macOS `others_wired`
+///    jitter inside the `unit`-wide `[bank_budget, bank_hold_ceiling]`
+///    hysteresis band, while genuine external pressure past `bank_hold_ceiling`
+///    shrinks cleanly back down to `bank_budget`.
+#[test]
+fn wired_unified_hold_ceiling_absorbs_wired_jitter_for_small_tables_and_startup_reserves_prefill() {
+    use crate::memory::ledger::{
+        CacheKind, CommittedKind, DeviceGrant, DeviceLedgers, Ledgers, LoadShape, PoolClass, Sample,
+    };
+    use std::num::NonZeroU64;
+    use std::time::{Duration, Instant};
+
+    const MIB: u64 = 1 << 20;
+    const GIB: u64 = 1 << 30;
+    const TOTAL: u64 = 32 * GIB;
+    const WIRED_LIMIT: u64 = 24 * GIB;
+    const RECLAIM_BAND: u64 = 512 * MIB;
+    const SLOT_BYTES: u64 = 72 * MIB;
+    const TABLE_BLOCK: u64 = 2 * MIB;
+    const EXPERTS_FLOOR: u64 = 6;
+    const TABLE_FLOOR: u64 = 6;
+    const PREFILL_IDLE: u64 = 440 * MIB;
+    const COMMITTED_BYTES: u64 = 3 * GIB + EXPERTS_FLOOR * SLOT_BYTES + TABLE_FLOOR * TABLE_BLOCK;
+
+    let t0 = Instant::now();
+    let mk_host = |at: Instant, free: u64, wired: u64| seismic::HostSample {
+        at,
+        page_bytes: 16384,
+        total: TOTAL,
+        supply: seismic::Supply {
+            free_beyond_target: free as i64,
+            clean_cache: 0,
+            cold_reclaimable: 0,
+        },
+        reclaim_band: RECLAIM_BAND,
+        counted: seismic::Counted { at, lag: Duration::ZERO },
+        cold: seismic::ColdPages { machine: 0, own: None },
+        evicted_anon: 0,
+        own_reclaimed: None,
+        wired: Some(seismic::WiredFigures {
+            limit: seismic::WiredLimit::Set(WIRED_LIMIT),
+            wire_count: wired,
+            at,
+        }),
+        harm: Some(seismic::Harm { machine: 0, own: 0 }),
+        pressure: Some(seismic::PressureLevel::Normal),
+        lag: seismic::Lag { release: Duration::ZERO, growth: Duration::ZERO },
+    };
+
+    let scope = Ledgers::new();
+    let shape = std::sync::Arc::new(LoadShape { stores: Vec::new() });
+    let s0 = Sample::scripted(scope.changes(), mk_host(t0, 22 * GIB, 2 * GIB));
+    let (ledgers, _) = DeviceLedgers::unified_in(&scope, shape).read_granted(
+        &s0,
+        DeviceGrant::Wired { working_set: WIRED_LIMIT, left: None },
+    );
+    let ledger = ledgers.device().clone();
+    let _pool = ledger.pool_block(PoolClass::PRIMARY_RECORDS, NonZeroU64::new(SLOT_BYTES).unwrap());
+
+    let committed = ledger
+        .change(|keeping| ledger.claim_at(&keeping.claims(), None, CommittedKind::Load, COMMITTED_BYTES))
+        .expect("committed fits");
+    ledger
+        .change(|_| committed.entry().take(&committed.entry().change(), COMMITTED_BYTES, seismic::memory::Wiring::Wired))
+        .expect("committed wired");
+
+    let table_slots: u64 = 192;
+    let table_above_floor = (table_slots - TABLE_FLOOR) * TABLE_BLOCK;
+    let table_entry = ledger.cached(CacheKind::Table, table_above_floor).expect("table fits");
+
+    // 1. `startup_bank_room` reserves both `CacheKind::Table` and `PREFILL_IDLE` on WiredUnified.
+    let est0 = ledger.estimate();
+    assert!(est0.is_wired_unified_host());
+    assert_eq!(
+        est0.startup_bank_room(PREFILL_IDLE, 0),
+        est0.import_room()
+            .saturating_sub(table_above_floor)
+            .saturating_sub(PREFILL_IDLE),
+        "startup_bank_room on WiredUnified must reserve Table + unallocated prefill_idle_class_bytes"
+    );
+
+    // 2. Pack `Experts` + `Table` cleanly within the initial grant, then shift
+    //    macOS `others_wired` so `bank_budget = held_total - 24 MiB` while
+    //    `bank_hold_ceiling = held_total + 48 MiB`: `held_total` sits 24 MiB
+    //    above `bank_budget` yet inside the `SLOT_BYTES`-wide Schmitt-trigger
+    //    hysteresis band, so neither `Experts` nor tiny 2 MiB `Table` shrinks.
+    let experts_at = 200u64;
+    let experts_above_floor = (experts_at - EXPERTS_FLOOR) * SLOT_BYTES;
+    let bank_entry = ledger.cached(CacheKind::Bank, experts_above_floor).expect("bank fits");
+    let held_total = COMMITTED_BYTES + experts_above_floor + table_above_floor;
+
+    let t1 = t0 + Duration::from_secs(1);
+    let jitter_ceiling = held_total + SLOT_BYTES - 24 * MIB;
+    let jitter_wire_count = COMMITTED_BYTES + (WIRED_LIMIT - RECLAIM_BAND - jitter_ceiling);
+    let s1 = Sample::scripted(scope.changes(), mk_host(t1, 18 * GIB, jitter_wire_count));
+    ledgers.read_granted(&s1, DeviceGrant::Wired { working_set: WIRED_LIMIT, left: None });
+    let t2 = t0 + Duration::from_secs(2);
+    let s2 = Sample::scripted(scope.changes(), mk_host(t2, 18 * GIB, jitter_wire_count));
+    ledgers.read_granted(&s2, DeviceGrant::Wired { working_set: WIRED_LIMIT, left: None });
+    let est_jitter = ledger.estimate();
+    assert!(
+        held_total > est_jitter.bank_budget(),
+        "precondition: held ({held_total}) exceeds bank_budget ({}) under jitter",
+        est_jitter.bank_budget()
+    );
+    assert!(
+        held_total <= est_jitter.bank_hold_ceiling(),
+        "precondition: held ({held_total}) stays inside bank_hold_ceiling ({}) Schmitt band",
+        est_jitter.bank_hold_ceiling()
+    );
+
+    let targets = [
+        HoldingTarget {
+            holding: BankHolding::Experts,
+            tier: BankTier::Bank,
+            at: experts_at,
+            owed: 0,
+            prefill_reserve: PREFILL_IDLE,
+            device_headroom: None,
+            shape: BankShape::new(SLOT_BYTES, 6, 256, 256),
+            charge: Box::new(|slots| slots * SLOT_BYTES),
+        },
+        HoldingTarget {
+            holding: BankHolding::Table { table: 0 },
+            tier: BankTier::Bank,
+            at: table_slots,
+            owed: 0,
+            prefill_reserve: 0,
+            device_headroom: None,
+            shape: BankShape::new(TABLE_BLOCK, 6, 224, 224),
+            charge: Box::new(|slots| slots * TABLE_BLOCK),
+        },
+    ];
+    let derived_jitter = derive(&ledgers, &targets);
+    assert_eq!(derived_jitter[0].1, experts_at, "Experts must stay at rest under 24 MiB wired jitter");
+    assert_eq!(
+        derived_jitter[1].1, table_slots,
+        "2 MiB Table must stay at rest under 24 MiB wired jitter inside bank_hold_ceiling band"
+    );
+
+    // 3. Genuine external wired spike past `bank_hold_ceiling`:
+    //    `held_total > bank_hold_ceiling` -> shrinks cleanly back down to `bank_budget`.
+    let t3 = t0 + Duration::from_secs(3);
+    let pressure_ceiling = held_total - 48 * MIB;
+    let pressure_wire_count = COMMITTED_BYTES + (WIRED_LIMIT - RECLAIM_BAND - pressure_ceiling);
+    let s3 = Sample::scripted(scope.changes(), mk_host(t3, 18 * GIB, pressure_wire_count));
+    ledgers.read_granted(&s3, DeviceGrant::Wired { working_set: WIRED_LIMIT, left: None });
+    let est_pressure = ledger.estimate();
+    assert!(
+        held_total > est_pressure.bank_hold_ceiling(),
+        "precondition: genuine external spike exceeds bank_hold_ceiling"
+    );
+    let derived_pressure = derive(&ledgers, &targets);
+    assert!(
+        derived_pressure[1].1 < table_slots,
+        "genuine external wired pressure past bank_hold_ceiling must shrink Table cleanly (got {})",
+        derived_pressure[1].1
+    );
+
+    drop(bank_entry);
+    drop(table_entry);
+    drop(committed);
+}

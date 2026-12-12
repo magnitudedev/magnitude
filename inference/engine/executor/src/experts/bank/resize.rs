@@ -1027,14 +1027,7 @@ impl ExpertBank {
         );
         let charge = |slots: u64| self.counts.resident_charge(slots);
         let est = ledger.estimate();
-        let grow_room = if est.is_unwired_unified_host() {
-            est.unwired_uma_grow_room(
-                self.plan.prefill_idle_class_bytes.max(device_growth_reserve),
-                0,
-            )
-        } else {
-            est.grow_room().saturating_sub(device_growth_reserve)
-        };
+        let grow_room = est.startup_bank_room(self.plan.prefill_idle_class_bytes, device_growth_reserve);
         let target = crate::experts::derived::target_slots(grow_room, &shape, &charge);
         if target <= from {
             return Ok(from);

@@ -1072,10 +1072,15 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             let allow_disk_fill = self.requests.is_empty();
             let _ = bank.settle_homes(self.resources.ledgers(), allow_disk_fill)?;
         }
-        let next = self.next_bank_move(bank)?;
+        let mut next = self.next_bank_move(bank)?;
+        if matches!(next, Some((_, BankMove::Shrink { .. })))
+            && self.reclaim_over_bank_ceiling() > 0
+        {
+            next = self.next_bank_move(bank)?;
+        }
         match next {
             None => {
-                self.reclaim_over_bank_ceiling();
+                let _ = self.reclaim_over_bank_ceiling();
                 Ok(Followed::Holds)
             }
             Some((holding, BankMove::Shrink { to })) => self.shrink_expert_bank_to(bindings, holding, to, wake).map(Followed::Shrank),
@@ -1084,24 +1089,26 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
     }
 
     /// Synchronously reclaim yielding caches (`GraphSlots`, `Prefix`) through
-    /// the uniform ledger reclaimer when the expert bank already holds its
-    /// target yet total store holdings sit above the elastic bank ceiling
-    /// (`min(bank_budget, cap)` / `min(pinned_budget, cap)`).
-    fn reclaim_over_bank_ceiling(&self) {
+    /// the uniform ledger reclaimer when total store holdings sit above the
+    /// elastic bank hold ceiling (`min(bank_hold_ceiling, cap)` /
+    /// `min(pinned_budget, cap)`). Returns the total bytes reclaimed.
+    fn reclaim_over_bank_ceiling(&self) -> u64 {
+        let mut reclaimed = 0u64;
         let ledgers = self.resources.ledgers();
         let device = ledgers.device();
         let dev_est = device.estimate();
-        let dev_limit = dev_est.cap().map_or(dev_est.bank_budget(), |cap| dev_est.bank_budget().min(cap));
+        let dev_ceiling = dev_est.bank_hold_ceiling();
+        let dev_limit = dev_est.cap().map_or(dev_ceiling, |cap| dev_ceiling.min(cap));
         let dev_over = dev_est.held_now().saturating_sub(dev_limit);
         if dev_over > 0 {
             let gs_yields = dev_est.graph_slots_yield_to_bank();
             let prefix_yields = dev_est.prefix_yields_to_bank();
             if gs_yields || prefix_yields {
-                let _ = device.reclaim_kinds(
+                reclaimed = reclaimed.saturating_add(device.reclaim_kinds(
                     dev_over,
                     crate::memory::ledger::ReliefBoundary::Idle,
                     |ck| (gs_yields && ck == CacheKind::GraphSlots) || (prefix_yields && ck == CacheKind::Prefix),
-                );
+                ));
             }
         }
         let host = ledgers.host();
@@ -1114,13 +1121,14 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                 .map_or(host_est.pinned_budget(), |cap| host_est.pinned_budget().min(cap));
             let host_over = host_est.held_now().saturating_sub(host_limit);
             if host_over > 0 && host_est.graph_slots_yield_to_bank() {
-                let _ = host.reclaim_kinds(
+                reclaimed = reclaimed.saturating_add(host.reclaim_kinds(
                     host_over,
                     crate::memory::ledger::ReliefBoundary::Idle,
                     |ck| ck == CacheKind::GraphSlots,
-                );
+                ));
             }
         }
+        reclaimed
     }
 
     /// Shrink the state stores and return vacated physical state-pool blocks to
@@ -2701,37 +2709,46 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             return Ok(());
         }
         self.memory.borrow().settled_read_after(self.resources.ledgers(), true);
-        loop {
+        let target_to = {
             let Some(bank) = self.family.expert_bank() else {
                 return Ok(());
             };
-            let Some((BankHolding::Experts, BankMove::Grow { to })) = self.next_bank_move(bank)? else {
-                break;
-            };
+            let targets = bank.targets()?;
+            let parked = self.head_component.parked_bytes();
+            targets
+                .iter()
+                .find(|t| t.holding == BankHolding::Experts)
+                .and_then(|t| {
+                    let est = self.resources.ledgers().of(t.tier).estimate();
+                    let room = est.startup_bank_room(t.prefill_reserve, parked);
+                    let to = crate::experts::derived::target_slots(room, &t.shape, &*t.charge);
+                    let gained = (t.charge)(to).saturating_sub((t.charge)(t.at));
+                    (to > t.at && gained >= t.shape.block_bytes()).then_some(to)
+                })
+        };
+        if let Some(to) = target_to {
             let (tx, rx) = std::sync::mpsc::channel();
             let wake = crate::CompletionWake::new(move || {
                 let _ = tx.send(());
             });
-            let BankStep::Begun(_) = self.grow_expert_bank(BankHolding::Experts, to, wake, crate::CompletionWake::new(|| {}))? else {
-                break;
-            };
-            let mut current_rx = rx;
-            let finished = loop {
-                let _ = current_rx.recv_timeout(std::time::Duration::from_millis(10));
-                let (next_tx, next_rx) = std::sync::mpsc::channel();
-                let next_wake = crate::CompletionWake::new(move || {
-                    let _ = next_tx.send(());
-                });
-                if let Some((done, _)) = self.advance_expert_bank(next_wake)? {
-                    break done;
-                }
-                current_rx = next_rx;
-            };
-            match finished {
-                super::BankResized::Grown { refused: None, .. } => {
+            if let BankStep::Begun(_) =
+                self.grow_expert_bank(BankHolding::Experts, to, wake, crate::CompletionWake::new(|| {}))?
+            {
+                let mut current_rx = rx;
+                let finished = loop {
+                    let _ = current_rx.recv_timeout(std::time::Duration::from_millis(10));
+                    let (next_tx, next_rx) = std::sync::mpsc::channel();
+                    let next_wake = crate::CompletionWake::new(move || {
+                        let _ = next_tx.send(());
+                    });
+                    if let Some((done, _)) = self.advance_expert_bank(next_wake)? {
+                        break done;
+                    }
+                    current_rx = next_rx;
+                };
+                if matches!(finished, super::BankResized::Grown { .. }) {
                     self.memory.borrow().settled_read_after(self.resources.ledgers(), true);
                 }
-                _ => break,
             }
         }
         if let Some(bank) = self.family.expert_bank() {
@@ -2839,10 +2856,12 @@ fn select_bank_move<'a>(
 }
 
 /// Whether a derived growth of `target` to `to` is worth taking:
-/// - Defers `BankHolding::Host` growth while requests are active (`serving`),
-///   so a yielding host-tier growth never sleeps across active decode or
-///   starves `BankHolding::Experts` growth.
-/// - Requires at least one pool block (`gained >= block_bytes`).
+/// - Defers `BankHolding::Table` growth while requests are active (`serving`),
+///   because `resize_table` runs synchronously on the serving thread (stalling
+///   active decode) and regrows cleanly at idle (`!serving`) instead.
+/// - Requires at least one pool block (`gained >= block_bytes`), and for
+///   partial `BankHolding::Table` growth (`to < sat`), at least the store's
+///   `block_unit` so small wired jitter never fires tiny partial table resizes.
 /// - For partial growth (`to < sat`), when both a live ledger `CacheKind::Bank`
 ///   valuation (`saved_seconds_per_byte > 0`) and an observed one-time resize
 ///   pause (`grow_pause_seconds > 0`) are known, admits iff the gained bytes'
@@ -2864,13 +2883,19 @@ fn allow_bank_grow(
     serving: bool,
     now: Instant,
 ) -> bool {
-    let _ = serving;
-    let sat = target.shape.saturation_slots();
-    let gained = (target.charge)(to).saturating_sub((target.charge)(target.at));
-    if gained < target.shape.block_bytes() {
+    if serving && matches!(target.holding, BankHolding::Table { .. }) {
         return false;
     }
+    let sat = target.shape.saturation_slots();
+    let gained = (target.charge)(to).saturating_sub((target.charge)(target.at));
     let est = ledger.estimate();
+    let min_gain = match target.holding {
+        BankHolding::Table { .. } if to < sat => target.shape.block_bytes().max(est.block_unit()),
+        _ => target.shape.block_bytes(),
+    };
+    if gained < min_gain {
+        return false;
+    }
     if to < sat {
         let saved_per_byte = est.bank_value().seconds_per_byte();
         if saved_per_byte > 0.0 && grow_pause_seconds > 0.0 {

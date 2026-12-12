@@ -321,6 +321,20 @@ pub fn held_target_with_pressure(
     shape: &BankShape,
     charge: &dyn Fn(u64) -> u64,
 ) -> u64 {
+    held_target_with_pressure_gated(hold_room, grow_room, at, owed, external_over, true, shape, charge)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn held_target_with_pressure_gated(
+    hold_room: u64,
+    grow_room: u64,
+    at: u64,
+    owed: u64,
+    external_over: u64,
+    allow_grow: bool,
+    shape: &BankShape,
+    charge: &dyn Fn(u64) -> u64,
+) -> u64 {
     let block = shape.block_bytes.max(1);
     let floor_charge = charge(shape.floor_slots);
     let above_floor = charge(at).saturating_sub(floor_charge);
@@ -329,7 +343,7 @@ pub fn held_target_with_pressure(
     let pressure_shrink = external_over > 0 && fits_hold < at && above_floor.saturating_sub(hold_room) >= block;
     let should_shrink = at > shape.saturation_slots || pressure_shrink;
     let gain = charge(fits_grow).saturating_sub(charge(at));
-    let should_grow = owed == 0 && external_over == 0 && !should_shrink && fits_grow > at && gain >= block;
+    let should_grow = allow_grow && owed == 0 && external_over == 0 && !should_shrink && fits_grow > at && gain >= block;
     let held = if at > shape.saturation_slots {
         shape.saturation_slots.min(if pressure_shrink { fits_hold } else { shape.saturation_slots })
     } else if pressure_shrink {
@@ -379,11 +393,22 @@ pub fn shared_targets_with_pressure(
     external_over: u64,
     holdings: &[(BankShape, u64, u64, &dyn Fn(u64) -> u64)],
 ) -> Vec<u64> {
+    shared_targets_with_pressure_gated(hold_room, grow_room, external_over, true, holdings)
+}
+
+fn shared_targets_with_pressure_gated(
+    hold_room: u64,
+    grow_room: u64,
+    external_over: u64,
+    allow_grow: bool,
+    holdings: &[(BankShape, u64, u64, &dyn Fn(u64) -> u64)],
+) -> Vec<u64> {
     let (mut left_hold, mut left_grow) = (hold_room, grow_room);
     holdings
         .iter()
         .map(|(shape, at, owed, charge)| {
-            let target = held_target_with_pressure(left_hold, left_grow, *at, *owed, external_over, shape, *charge);
+            let target =
+                held_target_with_pressure_gated(left_hold, left_grow, *at, *owed, external_over, allow_grow, shape, *charge);
             let used = charge(target) - charge(shape.floor_slots);
             left_hold = left_hold.saturating_sub(used);
             left_grow = left_grow.saturating_sub(used);
@@ -480,8 +505,8 @@ pub fn derive_with_device_reserve<'t>(
                 }
                 (hold_room, grow_room, external_over)
             } else {
-                let budget = estimate.bank_budget();
-                let limit = estimate.cap().map_or(budget, |cap| budget.min(cap));
+                let hold_ceiling = estimate.bank_hold_ceiling();
+                let limit = estimate.cap().map_or(hold_ceiling, |cap| hold_ceiling.min(cap));
                 let grow_room = if estimate.is_unwired_unified_host() {
                     let planned = members.iter().map(|target| target.prefill_reserve).max().unwrap_or(0);
                     estimate.unwired_uma_grow_room(planned, 0)
@@ -506,7 +531,13 @@ pub fn derive_with_device_reserve<'t>(
                     (target.shape, target.at, owed, &*target.charge)
                 })
                 .collect();
-            let slots = shared_targets_with_pressure(hold_room, grow_room, external_over, &shapes);
+            let slots = shared_targets_with_pressure_gated(
+                hold_room,
+                grow_room,
+                external_over,
+                estimate.admits_growth(),
+                &shapes,
+            );
             members.into_iter().zip(slots).collect::<Vec<_>>()
         })
         .collect()

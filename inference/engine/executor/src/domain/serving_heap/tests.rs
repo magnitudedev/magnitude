@@ -3884,3 +3884,90 @@ fn dense_model_trigger_a_yields_drafter_and_reprobes_at_idle() {
     drop(domain);
     let _ = std::fs::remove_dir_all(directory);
 }
+
+/// Regression for #532 / #383: partial `BankHolding::Table` growth (`to < sat`)
+/// must gain at least `max(table_block_bytes, est.block_unit())` so ±2–20 MiB
+/// wired jitter never fires synchronous `resize_table` calls (`28 -> 29`),
+/// while full table saturation (`to == sat`) or gains `>= block_unit` admit
+/// immediately.
+#[test]
+fn partial_table_growth_requires_store_block_unit_while_saturation_admits() {
+    use crate::domain::BankHolding;
+    use crate::experts::derived::{BankMove, BankShape, HoldingTarget};
+    use crate::memory::ledger::PoolClass;
+    use crate::planning::BankTier;
+
+    const MIB: u64 = 1 << 20;
+    const TABLE_BLOCK: u64 = 2 * MIB;
+    const STORE_UNIT: u64 = 72 * MIB;
+
+    let t0 = Instant::now();
+    let (device, host) = discrete_ledgers(t0);
+    let _pool = device.pool_block(
+        PoolClass::PRIMARY_RECORDS,
+        std::num::NonZeroU64::new(STORE_UNIT).unwrap(),
+    );
+    let t1 = t0 + Duration::from_millis(50);
+    device.read(device.sampled(t1), Reading::device(TOTAL, TOTAL / 2, NO_LAG));
+    assert_eq!(device.estimate().block_unit(), STORE_UNIT);
+
+    let ledger_of = |tier| match tier {
+        BankTier::Bank => &device,
+        BankTier::Host => &host,
+    };
+    let table_partial = HoldingTarget {
+        holding: BankHolding::Table { table: 0 },
+        tier: BankTier::Bank,
+        at: 28,
+        owed: 0,
+        prefill_reserve: 0,
+        device_headroom: None,
+        shape: BankShape::new(TABLE_BLOCK, 6, 224, 224),
+        charge: Box::new(|slots| slots * TABLE_BLOCK),
+    };
+    let no_refusal = [None; BankTier::COUNT];
+    let no_pause = [0.0; BankTier::COUNT];
+
+    // Active serving defers synchronous `Table` growth even when >= block_unit or saturating.
+    assert_eq!(
+        super::select_bank_move(&[(&table_partial, 64)], ledger_of, &no_refusal, &no_pause, 0, true, t1),
+        None,
+        "synchronous Table growth must be deferred while requests are actively serving"
+    );
+
+    // At idle (`serving = false`), sub-unit partial table growth (`28 -> 29`, `28 -> 35`) is suppressed.
+    assert_eq!(
+        super::select_bank_move(&[(&table_partial, 29)], ledger_of, &no_refusal, &no_pause, 0, false, t1),
+        None,
+        "2 MiB partial table growth below store block_unit must be suppressed"
+    );
+    assert_eq!(
+        super::select_bank_move(&[(&table_partial, 35)], ledger_of, &no_refusal, &no_pause, 0, false, t1),
+        None,
+        "14 MiB partial table growth below store block_unit must be suppressed"
+    );
+
+    // Partial table growth >= store block_unit (`28 -> 64` = 72 MiB) admits cleanly at idle.
+    assert_eq!(
+        super::select_bank_move(&[(&table_partial, 64)], ledger_of, &no_refusal, &no_pause, 0, false, t1),
+        Some((BankHolding::Table { table: 0 }, BankMove::Grow { to: 64 })),
+        "partial table growth >= store block_unit must admit at idle"
+    );
+
+    // Full saturation (`to == sat`, even with < block_unit remaining) admits cleanly at idle.
+    let table_near_sat = HoldingTarget {
+        holding: BankHolding::Table { table: 0 },
+        tier: BankTier::Bank,
+        at: 220,
+        owed: 0,
+        prefill_reserve: 0,
+        device_headroom: None,
+        shape: BankShape::new(TABLE_BLOCK, 6, 224, 224),
+        charge: Box::new(|slots| slots * TABLE_BLOCK),
+    };
+    assert_eq!(
+        super::select_bank_move(&[(&table_near_sat, 224)], ledger_of, &no_refusal, &no_pause, 0, false, t1),
+        Some((BankHolding::Table { table: 0 }, BankMove::Grow { to: 224 })),
+        "full table saturation must admit at idle even when remaining gap < store block_unit"
+    );
+}
