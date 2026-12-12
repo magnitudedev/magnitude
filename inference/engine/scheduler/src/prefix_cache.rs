@@ -512,6 +512,13 @@ pub struct PrefixCache<S> {
     /// recomputed only on `push_entry`, `remove_entry`, and `evict_all`.
     checkpoints: [u64; 3],
     checkpoints_len: usize,
+    /// Bumped on every [`Self::push_entry`]. A path's best match
+    /// ([`Self::best`]) can only ever deepen through a new entry (removal
+    /// never adds a match), so a caller that re-polls [`Self::deepest`]
+    /// every round for a path whose inputs are otherwise unchanged (for
+    /// example a request parked on a peer's in-flight prefix) may skip the
+    /// rescan while this stays the same as its last, insufficient read.
+    insertion_epoch: u64,
 }
 
 impl<S> PrefixCache<S> {
@@ -529,6 +536,7 @@ impl<S> PrefixCache<S> {
             entries: Vec::new(),
             checkpoints: [0; 3],
             checkpoints_len: 0,
+            insertion_epoch: 0,
         }
     }
 
@@ -550,6 +558,12 @@ impl<S> PrefixCache<S> {
 
     pub fn len(&self) -> usize {
         self.entries.len()
+    }
+
+    /// See the field doc: changed since a prior read means an entry was
+    /// inserted meanwhile, so a path's best match may have deepened.
+    pub const fn insertion_epoch(&self) -> u64 {
+        self.insertion_epoch
     }
 
     pub fn entry(&self, hit: PrefixHit) -> Result<&CachedPrefix<S>, String> {
@@ -984,6 +998,7 @@ impl<S> PrefixCache<S> {
         }
         self.entries.push(entry);
         self.refresh_checkpoints();
+        self.insertion_epoch = self.insertion_epoch.wrapping_add(1);
     }
 
     /// Remove `self.entries[index]` and re-parent any remaining entry whose
@@ -1450,6 +1465,29 @@ mod tests {
         assert_eq!(below(&mut cache, 81), Some(80));
         assert_eq!(below(&mut cache, 80), Some(64));
         assert_eq!(below(&mut cache, 64), None);
+    }
+
+    /// The scheduler skips re-scanning `deepest` for a parked request while
+    /// `insertion_epoch` is unchanged, which is sound only if a path's best
+    /// match can deepen exclusively through a new entry: refreshing an
+    /// existing entry must not move the epoch, and inserting one must.
+    #[test]
+    fn insertion_epoch_moves_only_when_an_entry_is_inserted() {
+        let mut cache = PrefixCache::new(capacity(8));
+        let target = text(96, "artifact");
+        let epoch = cache.insertion_epoch();
+        assert!(retain(&mut cache, &target, 64, rows(0..64)));
+        assert_ne!(cache.insertion_epoch(), epoch);
+        assert_eq!(cache.deepest(target.path(), usize::MAX), 64);
+
+        let epoch = cache.insertion_epoch();
+        assert!(!retain(&mut cache, &target, 64, rows(0..64)));
+        assert_eq!(cache.insertion_epoch(), epoch);
+        assert_eq!(cache.deepest(target.path(), usize::MAX), 64);
+
+        assert!(retain(&mut cache, &target, 80, rows(0..80)));
+        assert_ne!(cache.insertion_epoch(), epoch);
+        assert_eq!(cache.deepest(target.path(), usize::MAX), 80);
     }
 
     /// A finished turn's prefix covers its prompt and its reply; the next
