@@ -54,6 +54,8 @@ describe('shell-classifier', () => {
         'rsync --delete-during src/ dst/',
         'rsync --delete-delay src/ dst/',
         'rsync --delete-after src/ dst/',
+        'rsync -a --delete-excluded --exclude=*.tmp src/ dst/',
+        'rsync --delete-missing-args src/ dst/',
         'sudo rm -rf dir',
       ]) {
         expect(classifyShellCommand(cmd).tier).toBe('mass-destructive')

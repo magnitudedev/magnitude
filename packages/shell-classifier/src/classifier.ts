@@ -262,13 +262,12 @@ function isFindMassDestructive(args: string[]): boolean {
 }
 
 function isRsyncMassDestructive(args: string[]): boolean {
-  return args.some(arg =>
-    arg === '--delete' ||
-    arg === '--delete-before' ||
-    arg === '--delete-during' ||
-    arg === '--delete-delay' ||
-    arg === '--delete-after'
-  )
+  // Every rsync `--delete*` option deletes files on the destination: `--delete`,
+  // `--delete-before`, `--delete-during`, `--delete-delay`, `--delete-after`,
+  // `--delete-excluded`, and `--delete-missing-args` (rsync 3.x+). Match the
+  // prefix rather than an allowlist so new `--delete-*` variants cannot slip
+  // through unflagged.
+  return args.some(arg => arg.startsWith('--delete'))
 }
 
 function isReadOnly(cmd: string, args: string[]): boolean {
