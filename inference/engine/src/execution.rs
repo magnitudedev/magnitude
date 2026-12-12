@@ -5185,7 +5185,7 @@ fn refused(purpose: &str, short: Short, ledgers: &DeviceLedgers) -> LoadError {
             .saturating_add(estimate.shed())
             .max(estimate.allocated())
     });
-    let required = held.saturating_add(short.required);
+    let required = held.saturating_add(short.required).max(short.over);
     let available = required.saturating_sub(short.over);
     LoadError::InsufficientMemory {
         purpose: purpose.to_owned(),

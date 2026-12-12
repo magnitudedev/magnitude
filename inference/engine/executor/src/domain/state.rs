@@ -1562,7 +1562,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         let mut reclaimed_host_on_capacity = false;
         let mut parked_drafter = false;
         let mut places = chunks;
-        let mut last_refused: (ResourceKind, u64, u64) = (ResourceKind::DeviceMemory, 0, 0);
+        let mut last_refused: Option<(ResourceKind, u64, u64)> = None;
         let mut partial_idle: Vec<crate::memory::ledger::Claim> = Vec::new();
         let open_started = std::time::Instant::now();
         let outcome = 'try_places: {
@@ -1680,11 +1680,11 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                         host_bank_cache = host_est.cache_of(crate::memory::ledger::CacheKind::Bank),
                         "claim_group_class ledger admission refused"
                     );
-                    last_refused = if device_refused || !split_host {
+                    last_refused = Some(if device_refused || !split_host {
                         (ResourceKind::DeviceMemory, on_device, dev_est.free())
                     } else {
                         (ResourceKind::HostStaging, on_host, host_est.free())
-                    };
+                    });
                     places -= 1;
                     continue;
                 }
@@ -1761,7 +1761,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                                     continue;
                                 }
                             }
-                            last_refused = (capacity.resource, reclaim_need, capacity.available);
+                            last_refused = Some((capacity.resource, reclaim_need, capacity.available));
                             places -= 1;
                         }
                         error => break 'try_places Err(error),
@@ -1770,11 +1770,10 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                 }
             }
             if min_places == 1 {
-                Err(DomainError::Capacity(CapacityError::new(
-                    last_refused.0,
-                    last_refused.1,
-                    last_refused.2,
-                )))
+                Err(DomainError::Capacity(match last_refused {
+                    Some((resource, required, available)) => CapacityError::new(resource, required, available),
+                    None => CapacityError::unspecified(ResourceKind::DeviceMemory),
+                }))
             } else {
                 Ok(())
             }

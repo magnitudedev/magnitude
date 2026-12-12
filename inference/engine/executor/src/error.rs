@@ -208,19 +208,42 @@ pub struct CapacityError {
     pub required: u64,
     pub available: u64,
     /// Total units (or bytes) that must be freed to satisfy the refused claim.
-    /// Always `>= required.saturating_sub(available)`, and strictly larger
-    /// when a store was already past its budget or boundary cap before the
-    /// claim arrived.
+    /// Always `>= 1` by construction: for measured deficits this is at least
+    /// `required.saturating_sub(available)` (and strictly larger when a store
+    /// was already past its budget or boundary cap); for unsized driver
+    /// refusals (`required == 0`, e.g. `vkQueueSubmit2` OOM or Metal command
+    /// buffer OOM), this is `1` so ledger relief always reclaims at least one
+    /// cache entry or request instead of planning a vacuous 0-byte no-op.
     shortfall: u64,
 }
 
 impl CapacityError {
+    /// A capacity refusal whose exact byte/unit size was not supplied by the
+    /// refusing driver call (for example `vkQueueSubmit2` OOM,
+    /// `vkAllocateCommandBuffers` OOM, Metal command-buffer OOM, or an untyped
+    /// `AllocationFailed`). Keeps `required == 0, available == 0` so callers
+    /// never fabricate bogus byte counts (`"1 bytes"`), while guaranteeing
+    /// `lacks() >= 1` so relief always makes forward progress.
+    pub fn unspecified(resource: ResourceKind) -> Self {
+        Self {
+            resource,
+            required: 0,
+            available: 0,
+            shortfall: 1,
+        }
+    }
+
     /// A capacity deficit where `available` of `required` units are present.
-    /// When `required > 0` and `available >= required` (e.g. fragmentation or
-    /// a contiguous-allocation refusal), `available` is clamped to `0` so
+    /// When `required == 0`, constructs an unspecified refusal via
+    /// [`Self::unspecified`] so `lacks() >= 1` holds by construction. When
+    /// `required > 0` and `available >= required` (e.g. fragmentation or a
+    /// contiguous-allocation refusal), `available` is clamped to `0` so
     /// `available < required` holds by construction.
     pub fn new(resource: ResourceKind, required: u64, available: u64) -> Self {
-        let available = if required > 0 && available >= required { 0 } else { available };
+        if required == 0 {
+            return Self::unspecified(resource);
+        }
+        let available = if available >= required { 0 } else { available };
         Self {
             resource,
             required,
@@ -239,21 +262,34 @@ impl CapacityError {
             resource,
             required: short.required,
             available,
-            shortfall: short.over.max(short.required.saturating_sub(available)),
+            shortfall: short.over.max(short.required.saturating_sub(available)).max(1),
         }
     }
 
+    /// Whether the refusal carried no exact byte/unit count from the driver.
+    pub fn is_unspecified(&self) -> bool {
+        self.required == 0
+    }
+
     /// Units (or bytes) that must be freed to satisfy the refused claim.
-    /// Equals `required.saturating_sub(available)` normally, and the full
-    /// over-budget deficit `short.over` when the store was already past its
-    /// budget or boundary cap.
+    /// Always `>= 1` by construction: equals `required.saturating_sub(available)`
+    /// normally, the full over-budget deficit `short.over` when the store was
+    /// already past its budget or boundary cap, or `1` for an unsized driver
+    /// refusal.
     pub fn lacks(&self) -> u64 {
-        self.shortfall.max(self.required.saturating_sub(self.available))
+        self.shortfall.max(self.required.saturating_sub(self.available)).max(1)
     }
 }
 
 impl fmt::Display for CapacityError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.is_unspecified() {
+            return write!(
+                formatter,
+                "{:?} capacity exhausted under memory pressure",
+                self.resource
+            );
+        }
         let unit = self.resource.measure().label(self.required);
         write!(
             formatter,
@@ -305,15 +341,19 @@ impl SubmitError {
     /// [`Self::Capacity`] and terminal device loss as [`DeviceError::Lost`].
     pub fn from_execution(error: seismic::ExecutionError) -> Self {
         if let Some((required, available)) = error.capacity_refusal() {
-            return Self::Capacity(CapacityError::new(
-                ResourceKind::DeviceMemory,
-                required,
-                available,
-            ));
+            let resource = match &error {
+                seismic::ExecutionError::DeviceRefused {
+                    reading: seismic::RefusalReading::Host
+                        | seismic::RefusalReading::HeapReserve { .. },
+                    ..
+                } => ResourceKind::HostStaging,
+                _ => ResourceKind::DeviceMemory,
+            };
+            return Self::Capacity(CapacityError::new(resource, required, available));
         }
         match error {
             seismic::ExecutionError::AllocationFailed(_) => {
-                Self::Capacity(CapacityError::new(ResourceKind::DeviceMemory, 1, 0))
+                Self::Capacity(CapacityError::unspecified(ResourceKind::DeviceMemory))
             }
             seismic::ExecutionError::DeviceLost(reason) => Self::Device(DeviceError::Lost(reason)),
             other => Self::Device(DeviceError::Execution(other.to_string())),
@@ -605,5 +645,46 @@ mod tests {
             );
             assert!(!formatted.contains("bytes"), "must not say bytes: {formatted}");
         }
+    }
+
+    #[test]
+    fn unsized_driver_refusal_keeps_positive_shortfall_and_never_formats_zero_bytes() {
+        let vk_submit_oom = SubmitError::from_call(seismic::CallError::Execution(
+            seismic::ExecutionError::DeviceRefused {
+                required: 0,
+                reading: seismic::RefusalReading::HeapBudget {
+                    budget: 11_895_214_080,
+                    usage: 10_456_383_488,
+                },
+            },
+        ));
+        let SubmitError::Capacity(ref cap) = vk_submit_oom else {
+            panic!("expected Capacity for unsized vkQueueSubmit2 OOM, got {vk_submit_oom:?}");
+        };
+        assert_eq!(cap.resource, ResourceKind::DeviceMemory);
+        assert!(cap.is_unspecified());
+        assert!(cap.lacks() >= 1, "unsized refusal must still ask ledger relief for >= 1 byte");
+        let text = cap.to_string();
+        assert!(!text.contains("0 bytes"), "must not format 0 bytes: {text}");
+        assert!(!text.contains("1 bytes"), "must not fabricate 1 bytes: {text}");
+
+        let host_oom = SubmitError::from_execution(seismic::ExecutionError::DeviceRefused {
+            required: 0,
+            reading: seismic::RefusalReading::Host,
+        });
+        assert!(matches!(
+            host_oom,
+            SubmitError::Capacity(ref c)
+                if c.resource == ResourceKind::HostStaging && c.is_unspecified() && c.lacks() >= 1
+        ));
+
+        let alloc_failed = SubmitError::from_execution(
+            seismic::ExecutionError::AllocationFailed("pool exhausted".into()),
+        );
+        assert!(matches!(
+            alloc_failed,
+            SubmitError::Capacity(ref c)
+                if c.resource == ResourceKind::DeviceMemory && c.is_unspecified() && c.lacks() >= 1
+        ));
     }
 }

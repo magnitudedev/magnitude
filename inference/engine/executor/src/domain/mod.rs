@@ -176,7 +176,11 @@ impl DomainError {
             return Some(CapacityError::new(resource, required, available));
         }
         if matches!(execution, seismic::ExecutionError::AllocationFailed(_)) {
-            return Some(CapacityError::new(resource, fallback.max(1), 0));
+            return Some(if fallback > 0 {
+                CapacityError::new(resource, fallback, 0)
+            } else {
+                CapacityError::unspecified(resource)
+            });
         }
         None
     }
@@ -261,10 +265,8 @@ impl From<magnitude_state::Error> for DomainError {
         match error {
             magnitude_state::Error::Tensor(seismic::TensorError::Execution(
                 seismic::ExecutionError::AllocationFailed(_),
-            )) => Self::Capacity(crate::CapacityError::new(
+            )) => Self::Capacity(crate::CapacityError::unspecified(
                 crate::ResourceKind::DeviceMemory,
-                1,
-                0,
             )),
             magnitude_state::Error::Capacity {
                 required,
