@@ -516,10 +516,33 @@ impl Device {
         self.context.begin_host_gated_flight()
     }
 
+    /// Whether any compute-stream flight that may park on a host-signaled
+    /// `WAIT_VALUE_32` gate is currently active on this device. Lock-free on
+    /// the idle path; acquires no exclusive guard.
+    pub fn has_active_host_gated_flight(&self) -> bool {
+        self.context.has_active_host_gated_flight()
+    }
+
+    /// Lock-free check for whether any `Context::changing_memory()` call is
+    /// currently waiting or active on this device.
+    pub fn has_changing_memory_pending(&self) -> bool {
+        self.context.has_changing_memory_pending()
+    }
+
+    /// Wait (outside `device.native.order` and allocation permits) until all
+    /// active and waiting `Context::changing_memory()` calls have completed.
+    pub fn wait_for_changing_memory(&self) {
+        self.context.wait_for_changing_memory();
+    }
+
     /// Wait until every active host-gated `WAIT_VALUE_32` flight on the compute
-    /// stream has completed before submitting compute-stream slab moves
-    /// (`Slots::adopt` -> `encode_moves`), so an unordered transfer's
-    /// `wait_adopted()` can never block behind a parked `WAIT_VALUE_32` gate.
+    /// stream has completed, returning an exclusive [`HostGatedDrainGuard`].
+    ///
+    /// **Lock-ordering invariant**: `device.native.order` strictly precedes
+    /// `StackGrowth::memory_gate`. Callers MUST NEVER acquire
+    /// `device.native.order` while holding [`HostGatedDrainGuard`] (compute
+    /// submissions acquire `device.native.order` before
+    /// `begin_host_gated_flight()`, so reversing that order AB-BA deadlocks).
     pub fn drain_host_gated_flights(&self) -> HostGatedDrainGuard<'_> {
         HostGatedDrainGuard(self.context.changing_memory())
     }
@@ -527,8 +550,9 @@ impl Device {
     /// Non-blocking variant of [`Self::drain_host_gated_flights`]: acquires
     /// the exclusive drain guard iff no host-gated `WAIT_VALUE_32` flight and
     /// no concurrent memory change is active, otherwise returns `None`
-    /// immediately so non-blocking pool compaction (`Pool::return_freed`) can
-    /// defer cleanly without blocking or holding submission-order locks.
+    /// immediately. Safe to call *inside* `device.native.order` because it
+    /// never blocks; callers MUST drop the returned guard before acquiring
+    /// any outer lock (and never acquire `device.native.order` while holding it).
     pub fn try_drain_host_gated_flights(&self) -> Option<HostGatedDrainGuard<'_>> {
         self.context.try_changing_memory().map(HostGatedDrainGuard)
     }

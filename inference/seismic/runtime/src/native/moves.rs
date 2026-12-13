@@ -94,19 +94,39 @@ impl MoveStep<'_> {
     }
 }
 
+/// How ordered moves interact with a parked host-gated compute submission
+/// (`Slots::adopt` vs ordinary table repoints / copies). Single-owner policy
+/// shared by CUDA (`cuda::encode_moves_with`) and Vulkan
+/// (`vulkan::encode_moves_with`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum MoveSubmitMode {
+    /// Standard ordered submission (`Slots::point_many`, `add_slabs_from`,
+    /// `permute_slots`): enqueues asynchronously on the compute queue without
+    /// waiting on or acquiring the CUDA `memory_gate` (no `AdoptFence`).
+    Normal,
+    /// Atomic non-blocking check inside `device.native.order` (`Slots::adopt`
+    /// Phase 2 `MoveStep::Copy`): returns `Ok(None)` (`MoveOutcome::Deferred`)
+    /// immediately without blocking or enqueueing behind a parked host gate.
+    /// On CUDA, calls non-blocking `try_drain_host_gated_flights()` *inside*
+    /// `device.native.order` (strict lock order `native.order < memory_gate`);
+    /// on Vulkan, checks `queue.is_host_gated()` atomically under `Device::queue()`.
+    IfUnheld,
+    /// Phase 4 table-pointer repoint (`Slots::adopt` `MoveStep::Word`) while
+    /// `AdoptFence` is in `Pending`: skips Vulkan `wait_held_room` backpressure
+    /// and never touches CUDA `memory_gate`.
+    NoHeldWait,
+}
+
 /// Pre-acquired permit held outside `Slots::slabs` and `device.native.order`:
 /// - On Metal: host write permit draining device work on `domain` before
 ///   copying on the host.
-/// - On CUDA: exclusive `HostGatedDrainGuard` ensuring no host-gated
-///   `WAIT_VALUE_32` flight is active (or starts during `Slots::adopt`
-///   Phases 2–4), acquired outside `device.native.order` to preserve strict
-///   lock ordering.
-/// - On Vulkan / CPU: empty (Vulkan enforces host-gate checks atomically
-///   inside `Device::submit_with_if_unheld`).
-pub(crate) struct MovePermit<'a> {
+/// - On CUDA / Vulkan / CPU: empty. CUDA and Vulkan enforce host-gate deferral
+///   atomically *inside* `device.native.order` (`MoveSubmitMode::IfUnheld`) so
+///   no thread ever holds `StackGrowth::memory_gate` while locking
+///   `device.native.order` (strict lock hierarchy `native.order < memory_gate`).
+pub(crate) struct MovePermit {
     #[cfg(target_os = "macos")]
     host: Option<crate::driver::AllocationPermit>,
-    cuda_no_host_gated: Option<seismic_cuda::HostGatedDrainGuard<'a>>,
 }
 
 /// Outcome of a non-blocking move submission ([`try_submit_prepared`]).
@@ -122,61 +142,58 @@ pub(crate) enum MoveOutcome {
 /// Acquire any pre-submission permit needed before locking `Slots::slabs` or
 /// `device.native.order`:
 /// - Metal: drains device work on `domain` via `domain.acquire(true)`.
-/// - CUDA: waits for active host-gated `WAIT_VALUE_32` flights via
-///   `drain_host_gated_flights()`.
-pub(crate) fn prepare<'a>(
-    device: &'a Arc<DeviceInner>,
+/// - CUDA / Vulkan / CPU: no-op (never acquires CUDA `memory_gate` outside
+///   `device.native.order`).
+pub(crate) fn prepare(
+    device: &Arc<DeviceInner>,
     domain: &Arc<Allocation>,
-) -> Result<MovePermit<'a>, ExecutionError> {
+) -> Result<MovePermit, ExecutionError> {
     #[cfg(target_os = "macos")]
     if matches!(device.kind, OpenedKind::Metal(_)) {
-        return Ok(MovePermit { host: Some(domain.acquire(true)?), cuda_no_host_gated: None });
+        return Ok(MovePermit { host: Some(domain.acquire(true)?) });
     }
-    let _ = domain;
-    let cuda_no_host_gated = match &device.kind {
-        OpenedKind::Cuda(opened) => Some(opened.service().drain_host_gated_flights()),
-        _ => None,
-    };
+    let _ = (device, domain);
     Ok(MovePermit {
         #[cfg(target_os = "macos")]
         host: None,
-        cuda_no_host_gated,
     })
 }
 
-/// Non-blocking variant of [`prepare`] for `Slots::adopt`: returns `Ok(None)`
-/// immediately if a host-gated flight is currently parked/active on CUDA or
-/// Vulkan so non-blocking pool compaction (`Pool::return_freed`) defers
-/// cleanly without blocking or enqueueing behind a parked host gate.
-pub(crate) fn try_prepare<'a>(
-    device: &'a Arc<DeviceInner>,
+/// Non-blocking variant of [`prepare`] for `Slots::adopt`: performs a fast-path
+/// read-only check (holding no lock or `memory_gate` guard) and returns
+/// `Ok(None)` immediately if a host-gated flight is currently active on CUDA
+/// or parked on Vulkan so non-blocking pool compaction (`Pool::return_freed`)
+/// defers cleanly. Atomic enforcement happens inside `device.native.order` via
+/// [`try_submit_prepared`] (`MoveSubmitMode::IfUnheld`).
+pub(crate) fn try_prepare(
+    device: &Arc<DeviceInner>,
     domain: &Arc<Allocation>,
-) -> Result<Option<MovePermit<'a>>, ExecutionError> {
+) -> Result<Option<MovePermit>, ExecutionError> {
     #[cfg(target_os = "macos")]
     if matches!(device.kind, OpenedKind::Metal(_)) {
-        return Ok(Some(MovePermit { host: Some(domain.acquire(true)?), cuda_no_host_gated: None }));
+        return Ok(Some(MovePermit { host: Some(domain.acquire(true)?) }));
     }
     let _ = domain;
     match &device.kind {
-        OpenedKind::Cuda(opened) => match opened.service().try_drain_host_gated_flights() {
-            Some(guard) => Ok(Some(MovePermit {
+        OpenedKind::Cuda(opened) => {
+            if opened.service().has_active_host_gated_flight() {
+                return Ok(None);
+            }
+            Ok(Some(MovePermit {
                 #[cfg(target_os = "macos")]
                 host: None,
-                cuda_no_host_gated: Some(guard),
-            })),
-            None => Ok(None),
-        },
+            }))
+        }
         #[cfg(not(target_os = "macos"))]
         OpenedKind::Vulkan(opened) => {
             if opened.service().has_parked_host_gate() {
                 return Ok(None);
             }
-            Ok(Some(MovePermit { cuda_no_host_gated: None }))
+            Ok(Some(MovePermit {}))
         }
         OpenedKind::Cpu(_) => Ok(Some(MovePermit {
             #[cfg(target_os = "macos")]
             host: None,
-            cuda_no_host_gated: None,
         })),
         #[cfg(target_os = "macos")]
         OpenedKind::Metal(_) => unreachable!("handled above"),
@@ -210,62 +227,41 @@ pub(crate) fn submit_prepared(
     device: &Arc<DeviceInner>,
     domain: &Arc<Allocation>,
     steps: &[MoveStep<'_>],
-    permit: &MovePermit<'_>,
+    permit: &MovePermit,
 ) -> Result<Option<Arc<dyn DeviceCompletion>>, ExecutionError> {
-    #[cfg(not(target_os = "macos"))]
-    let mode = super::vulkan::MoveSubmitMode::Normal;
-    match submit_with_mode(
-        device,
-        domain,
-        steps,
-        permit,
-        #[cfg(not(target_os = "macos"))]
-        mode,
-    )? {
+    match submit_with_mode(device, domain, steps, permit, MoveSubmitMode::Normal)? {
         MoveOutcome::Submitted(completion) => Ok(completion),
         MoveOutcome::Deferred => unreachable!("MoveSubmitMode::Normal never defers"),
     }
 }
 
 /// Non-blocking submission for `Slots::adopt` Phase 2 (`MoveStep::Copy`),
-/// using a [`MovePermit`] obtained from [`try_prepare`]. On Vulkan, checks
-/// atomically under `Device::queue()` that no host-gated submission is parked
+/// using a [`MovePermit`] obtained from [`try_prepare`]. Atomically checks
+/// inside `device.native.order` that no host-gated submission is parked/active
+/// (CUDA `try_drain_host_gated_flights`, Vulkan `submit_with_if_unheld`)
 /// before committing; returns [`MoveOutcome::Deferred`] without touching
 /// `domain`'s recorded uses if a host gate parked concurrently.
 pub(crate) fn try_submit_prepared(
     device: &Arc<DeviceInner>,
     domain: &Arc<Allocation>,
     steps: &[MoveStep<'_>],
-    permit: &MovePermit<'_>,
+    permit: &MovePermit,
 ) -> Result<MoveOutcome, ExecutionError> {
-    submit_with_mode(
-        device,
-        domain,
-        steps,
-        permit,
-        #[cfg(not(target_os = "macos"))]
-        super::vulkan::MoveSubmitMode::IfUnheld,
-    )
+    submit_with_mode(device, domain, steps, permit, MoveSubmitMode::IfUnheld)
 }
 
 /// Submission for `Slots::adopt` Phase 4 (`MoveStep::Word` table repoint)
 /// under the same [`MovePermit`] acquired before Phase 2. On Vulkan, skips
 /// `wait_held_room` backpressure so table repoints never stall while
-/// `AdoptFence` is `Pending`.
+/// `AdoptFence` is `Pending`; on CUDA, enqueues asynchronously without
+/// touching `memory_gate`.
 pub(crate) fn submit_words_prepared(
     device: &Arc<DeviceInner>,
     domain: &Arc<Allocation>,
     steps: &[MoveStep<'_>],
-    permit: &MovePermit<'_>,
+    permit: &MovePermit,
 ) -> Result<Option<Arc<dyn DeviceCompletion>>, ExecutionError> {
-    match submit_with_mode(
-        device,
-        domain,
-        steps,
-        permit,
-        #[cfg(not(target_os = "macos"))]
-        super::vulkan::MoveSubmitMode::NoHeldWait,
-    )? {
+    match submit_with_mode(device, domain, steps, permit, MoveSubmitMode::NoHeldWait)? {
         MoveOutcome::Submitted(completion) => Ok(completion),
         MoveOutcome::Deferred => unreachable!("MoveSubmitMode::NoHeldWait never defers"),
     }
@@ -275,8 +271,8 @@ fn submit_with_mode(
     device: &Arc<DeviceInner>,
     domain: &Arc<Allocation>,
     steps: &[MoveStep<'_>],
-    permit: &MovePermit<'_>,
-    #[cfg(not(target_os = "macos"))] vulkan_mode: super::vulkan::MoveSubmitMode,
+    permit: &MovePermit,
+    mode: MoveSubmitMode,
 ) -> Result<MoveOutcome, ExecutionError> {
     device.ran_work();
     for step in steps {
@@ -295,12 +291,7 @@ fn submit_with_mode(
         }
         return Ok(MoveOutcome::Submitted(None));
     }
-    if matches!(device.kind, OpenedKind::Cuda(_)) {
-        assert!(
-            permit.cuda_no_host_gated.is_some(),
-            "invariant violated: CUDA moves require a pre-acquired host-gated drain guard outside native.order"
-        );
-    }
+    let _ = permit;
     // Owns retirement until the moves are recorded, as a native
     // submission's: unwinding waits for issued work before releasing.
     let mut issued = IssuedWork(None);
@@ -310,14 +301,7 @@ fn submit_with_mode(
     let _order = device.native.order.lock().expect("native submission order lock is never poisoned");
     let queue = NativeQueue::Compute;
     let after = domain.queue_order(queue, true)?;
-    let Some(committed) = encode_with_mode(
-        device,
-        &after,
-        steps,
-        #[cfg(not(target_os = "macos"))]
-        vulkan_mode,
-    )?
-    else {
+    let Some(committed) = encode_with_mode(device, &after, steps, mode)? else {
         drop(device_permit);
         return Ok(MoveOutcome::Deferred);
     };
@@ -391,10 +375,6 @@ pub(crate) fn submit_multi_domain(
         drop(permits);
         return Ok(None);
     }
-    let _cuda_no_host_gated = match &device.kind {
-        OpenedKind::Cuda(opened) => Some(opened.service().drain_host_gated_flights()),
-        _ => None,
-    };
     let mut issued = IssuedWork(None);
     let permits: Vec<_> = distinct.iter().map(|domain| domain.acquire_for_device(true)).collect();
     let _order = device.native.order.lock().expect("native submission order lock is never poisoned");
@@ -417,21 +397,15 @@ pub(crate) fn submit_multi_domain(
 /// native queue's work they follow): refused where none of them was
 /// issued.
 fn encode(device: &Arc<DeviceInner>, after: &[Arc<dyn DeviceCompletion>], steps: &[MoveStep<'_>]) -> Result<Committed, ExecutionError> {
-    encode_with_mode(
-        device,
-        after,
-        steps,
-        #[cfg(not(target_os = "macos"))]
-        super::vulkan::MoveSubmitMode::Normal,
-    )
-    .map(|committed| committed.expect("MoveSubmitMode::Normal always commits"))
+    encode_with_mode(device, after, steps, MoveSubmitMode::Normal)
+        .map(|committed| committed.expect("MoveSubmitMode::Normal always commits"))
 }
 
 fn encode_with_mode(
     device: &Arc<DeviceInner>,
     after: &[Arc<dyn DeviceCompletion>],
     steps: &[MoveStep<'_>],
-    #[cfg(not(target_os = "macos"))] vulkan_mode: super::vulkan::MoveSubmitMode,
+    mode: MoveSubmitMode,
 ) -> Result<Option<Committed>, ExecutionError> {
     match &device.kind {
         OpenedKind::Cpu(_) => {
@@ -444,13 +418,16 @@ fn encode_with_mode(
             }
             Ok(Some(Committed::Cpu { outcome: Ok(()), interval: (start, super::trace::host_seconds()), launches: None }))
         }
-        OpenedKind::Cuda(opened) => super::cuda::encode_moves(opened.service(), after, steps, |allocation, offset| {
-            device.allocation_address(allocation, offset)
-        })
-        .map(Some),
+        OpenedKind::Cuda(opened) => super::cuda::encode_moves_with(
+            opened.service(),
+            after,
+            steps,
+            mode,
+            |allocation, offset| device.allocation_address(allocation, offset),
+        ),
         #[cfg(not(target_os = "macos"))]
         OpenedKind::Vulkan(opened) => {
-            super::vulkan::encode_moves_with(opened.service(), device.device_id(), after, steps, vulkan_mode)
+            super::vulkan::encode_moves_with(opened.service(), device.device_id(), after, steps, mode)
         }
         #[cfg(target_os = "macos")]
         OpenedKind::Metal(_) => unreachable!("Metal's moves run on the host"),

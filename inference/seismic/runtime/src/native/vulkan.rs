@@ -1411,44 +1411,19 @@ impl QueueBatch {
     }
 }
 
-/// How [`encode_moves_with`] interacts with a parked Vulkan host gate
-/// (`vulkan::Queue::waiting` / `queue.held`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum MoveSubmitMode {
-    /// Standard submission (`DirectBatch::unmeasured` + `commit`).
-    Normal,
-    /// Atomic non-blocking check (`unmeasured_if_unheld` + `commit_if_unheld`):
-    /// returns `Ok(None)` without queueing behind a parked host gate.
-    IfUnheld,
-    /// Skip `wait_held_room` backpressure (`unmeasured_without_held_wait` +
-    /// `commit`) for `Slots::adopt` Phase 4 table repoints while `AdoptFence`
-    /// is in `Pending`.
-    NoHeldWait,
-}
-
 /// Encode ordered moves (`super::moves`) as one queue submission of
 /// copies and word writes (`DirectBatch::transfer`), which the queue runs
-/// after every earlier submission and any fill copies in `after`: refused,
+/// after every earlier submission and any fill copies in `after`, with
+/// explicit host-gate handling ([`super::moves::MoveSubmitMode`]): refused,
 /// nothing submitted, where a step is refused or the submission fails.
-pub(super) fn encode_moves(
-    device: &seismic_vulkan::Device,
-    device_id: u64,
-    after: &[Arc<dyn crate::completion::DeviceCompletion>],
-    steps: &[super::moves::MoveStep<'_>],
-) -> Result<Committed, ExecutionError> {
-    encode_moves_with(device, device_id, after, steps, MoveSubmitMode::Normal)
-        .map(|committed| committed.expect("MoveSubmitMode::Normal always commits"))
-}
-
-/// [`encode_moves`] with explicit host-gate handling ([`MoveSubmitMode`]).
 pub(super) fn encode_moves_with(
     device: &seismic_vulkan::Device,
     device_id: u64,
     after: &[Arc<dyn crate::completion::DeviceCompletion>],
     steps: &[super::moves::MoveStep<'_>],
-    mode: MoveSubmitMode,
+    mode: super::moves::MoveSubmitMode,
 ) -> Result<Option<Committed>, ExecutionError> {
-    use super::moves::MoveStep;
+    use super::moves::{MoveStep, MoveSubmitMode};
     use crate::backends::vulkan_transfer_end;
     let (mut copies, mut words) = (Vec::new(), Vec::new());
     for step in steps {

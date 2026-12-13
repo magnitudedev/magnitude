@@ -275,6 +275,13 @@ impl GraphBudget {
 }
 
 impl NativeState {
+    #[cfg(test)]
+    pub(crate) fn lock_order(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.order
+            .lock()
+            .expect("native submission order lock is never poisoned")
+    }
+
     /// What the device's graphs cost its submissions so far: graphs
     /// recorded (a submission during which one was paid its recording, not
     /// only its launches) and replays that updated their graph's parameters.
@@ -4343,6 +4350,32 @@ fn submit_after_transfers_inner(
         .pending_slab_repairs
         .flush()
         .map_err(CallError::Execution)?;
+    let queue = queue.on_compute(first.public_device.info().backend());
+    if queue == NativeQueue::Compute {
+        if let OpenedKind::Cuda(opened) = &first.public_device.kind {
+            // Yield outside allocation permits and `device.native.order` whenever
+            // a background CUDA memory operation (`changing_memory()`) is waiting
+            // or active, preserving writer priority without holding `native.order`
+            // (which `NativeQueue::Fill` / `submit_fill_copies` may need to answer
+            // an already-active host-gated flight).
+            if opened.service().has_changing_memory_pending()
+                && (list.has_timelines()
+                    || list.has_cuda_external_ops()
+                    || list.runs().is_some_and(|runs| {
+                        runs.iter().any(|run| {
+                            run.timelines.iter().any(|&(_, node)| {
+                                matches!(
+                                    node,
+                                    timeline::TimelineNode::Wait | timeline::TimelineNode::Park
+                                )
+                            })
+                        })
+                    }))
+            {
+                opened.service().wait_for_changing_memory();
+            }
+        }
+    }
     // Owns retirement until the submission takes it. Declared after `lease`
     // and before the submission's permits and order lock so that unwinding
     // releases permits before retiring work, and retires work before dropping
@@ -4370,7 +4403,6 @@ fn submit_after_transfers_inner(
         .order
         .lock()
         .expect("native submission order lock is never poisoned");
-    let queue = queue.on_compute(first.public_device.info().backend());
     // Each fence once: work touching several allocations another queue's
     // submission used waits for it once.
     let mut after: Vec<Arc<dyn DeviceCompletion>> = Vec::new();

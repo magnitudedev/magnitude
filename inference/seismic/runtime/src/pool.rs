@@ -4534,9 +4534,9 @@ mod tests {
 
         // Once the gate opens and the flight settles, draining owed bytes
         // vacates block 1 cleanly and preserves slot 7's contents.
-        assert_eq!(pool.return_freed(0).unwrap(), block, "drain_owed vacates block 1 once gate opens");
+        assert_eq!(pool.return_freed(0).unwrap(), one_block_held, "drain_owed vacates block 1 once gate opens");
         pool.wait_release_idle();
-        assert_eq!(tally.held(), absent + block);
+        assert_eq!(tally.held(), absent + one_block_held);
         let relocated = slabs.slab_region(7, 0).unwrap().unwrap();
         relocated.wait_adopted().unwrap();
         assert_eq!(relocated.read_to_host().unwrap(), image);
@@ -4546,7 +4546,7 @@ mod tests {
         // parked, `return_freed_sync` waits outside `native.order` until the
         // gate opens, then completes the compaction and drops the freed block.
         slabs.add_slabs(4, SlabFill::Zeroed).unwrap();
-        assert_eq!(tally.held(), absent + 2 * block);
+        assert_eq!(tally.held(), absent + 2 * one_block_held);
         let image2: Vec<u8> = (0..8i32).flat_map(|v| (v + 91).to_le_bytes()).collect();
         {
             let view = slabs.slab_region(6, 0).unwrap().unwrap();
@@ -4577,10 +4577,221 @@ mod tests {
             .expect("return_freed_sync must complete once host gate opens")
             .unwrap();
         sync_thread.join().unwrap();
-        assert_eq!(sync_returned, block);
-        assert_eq!(tally.held(), absent + block);
+        assert_eq!(sync_returned, one_block_held);
+        assert_eq!(tally.held(), absent + one_block_held);
         let relocated2 = slabs.slab_region(6, 0).unwrap().unwrap();
         assert!(relocated2.is_adopted(), "return_freed_sync settles pending adopts");
         assert_eq!(relocated2.read_to_host().unwrap(), image2);
+    }
+
+    /// Regression for BUG-002 AB-BA lock-order inversion between
+    /// `device.native.order` and CUDA `StackGrowth::memory_gate`:
+    ///
+    /// - Phase 1 (exact live BUG-002 repro): Thread A holds `device.native.order`
+    ///   (simulating `magnitude-executor` inside `submit_after_transfers_inner`)
+    ///   while Thread B (`expert-bank-resize`) enters `SlabStore::add_slabs` ->
+    ///   `Slots::point_many` -> `moves::submit`; Thread A then enters
+    ///   `DirectBatch::wait_word` -> `Context::begin_host_gated_flight()`.
+    ///   Previously, `moves::prepare()` acquired `changing_memory()` OUTSIDE
+    ///   `device.native.order` and then blocked on `device.native.order`,
+    ///   causing a 100% deterministic AB-BA deadlock.
+    /// - Phase 2 (exact `Slots::adopt` / `moves::try_prepare` AB-BA repro):
+    ///   Same rendezvous with `Pool::return_freed` (`Slots::adopt` ->
+    ///   `moves::try_prepare` -> `try_submit_prepared`). Previously,
+    ///   `try_prepare` held `try_changing_memory()` across `device.native.order`
+    ///   and AB-BA deadlocked identically. Now `IfUnheld` checks
+    ///   `try_drain_host_gated_flights()` atomically INSIDE `device.native.order`
+    ///   and defers cleanly without blocking.
+    /// - Phase 3: Concurrent stress loop combining `add_slabs`, `free_slabs`,
+    ///   `return_freed`, and host-gated compute submissions.
+    #[test]
+    fn cuda_point_many_and_adopt_never_deadlock_with_concurrent_host_gated_submissions() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let catalog = crate::devices::Devices::discover(&[]).unwrap();
+        let topology = catalog.topology();
+        let Some(id) = topology
+            .executors()
+            .iter()
+            .find(|executor| executor.backend() == seismic_lang::registry::BackendName::Cuda)
+            .map(|executor| executor.id())
+        else {
+            return;
+        };
+        let Ok(device) = catalog.open(id) else {
+            return;
+        };
+        let cuda_device = match &device.kind {
+            crate::backends::OpenedKind::Cuda(opened) => opened.service().clone(),
+            _ => unreachable!("selected CUDA executor"),
+        };
+        let store = topology.first_store(topology.executor(id).unwrap(), Contract::DeviceOnly).unwrap();
+        let tally = crate::memory::Tally::unbounded(topology.store_identity(store).unwrap());
+        let (granule, block) = (1 << 16, 1 << 18); // 4 granules per block
+        let charges = PoolCharges::one(&Charges::in_store(&device, Contract::DeviceOnly, Arc::new(tally.clone())));
+        let pool = Pool::open(&charges, Contract::DeviceOnly, granule, block).unwrap();
+        let absent = tally.held();
+        let i32s = seismic_lang::registry::dense(seismic_lang::types::DType::I32);
+        let geometry = SlabGeometry {
+            rows_per_slab: 4,
+            logical_rows: 32,
+            capacity: 8,
+            slab_bytes: BLOCK_ALIGNMENT,
+            slab_alignment: BLOCK_ALIGNMENT,
+            regions: vec![(i32s, vec![2], 0)],
+        };
+        let slabs = Arc::new(SlabStore::in_pool(&Charges::tally(&device), &pool, geometry, &[]).unwrap());
+        // Pre-allocate 2 blocks (8 granules) and free slots 4..8 so `add_slabs`
+        // hits `Slots::point_many` -> `moves::submit` directly without waiting
+        // on `pool.grow_once()`.
+        slabs.add_slabs(8, SlabFill::Unwritten).unwrap();
+        let one_block_held = (tally.held() - absent) / 2;
+        assert!(one_block_held >= block);
+        slabs.free_slabs(&[4, 5, 6, 7]).unwrap();
+
+        // --- Phase 1: deterministic AB-BA repro for `Slots::point_many` (`moves::submit`) ---
+        {
+            let order_guard = device.native.lock_order();
+            let (entered_tx, entered_rx) = mpsc::channel();
+            let (done_tx, done_rx) = mpsc::channel();
+            let slabs_bg = Arc::clone(&slabs);
+            let resizer = std::thread::spawn(move || {
+                let _ = entered_tx.send(());
+                let res = slabs_bg.add_slabs(2, SlabFill::Unwritten);
+                let _ = done_tx.send(res);
+            });
+            entered_rx.recv().unwrap();
+            // Give `resizer` time to enter `moves::submit` and contend on `device.native.order`.
+            std::thread::sleep(Duration::from_millis(20));
+
+            // While STILL holding `device.native.order`, enter `begin_host_gated_flight()`
+            // via `DirectBatch::wait_word`, mirroring `submit_after_transfers_inner` ->
+            // `DirectBatch::replay`.
+            let gate = seismic_cuda::direct::HostWord::new(&cuda_device).unwrap();
+            let mut batch = seismic_cuda::direct::DirectBatch::unobserved(
+                &cuda_device,
+                seismic_cuda::NativeStream::Compute,
+            )
+            .unwrap();
+            batch.wait_word(&gate, 1).unwrap();
+            let sub = batch.commit_no_sync().unwrap();
+            drop(order_guard);
+
+            // `resizer` MUST complete `add_slabs` (`point_many`) immediately even
+            // while `sub` is still parked on `gate`!
+            let added = done_rx
+                .recv_timeout(Duration::from_secs(3))
+                .expect("BUG-002 AB-BA deadlock: Slots::point_many stalled against host-gated submission")
+                .unwrap();
+            assert_eq!(added, vec![4, 5]);
+            gate.store(1);
+            sub.finish().unwrap();
+            resizer.join().unwrap();
+        }
+
+        // --- Phase 2: deterministic AB-BA repro for `Slots::adopt` (`moves::try_prepare`) ---
+        {
+            slabs.add_slabs(2, SlabFill::Unwritten).unwrap(); // slots 6, 7 backed
+            let image: Vec<u8> = (0..8i32).flat_map(|v| (v + 313).to_le_bytes()).collect();
+            {
+                let view = slabs.slab_region(7, 0).unwrap().unwrap();
+                view.write_from_host(&image).unwrap();
+            }
+            // Free 4 granules across the two blocks so block 1 has only slot 7 live
+            // and `return_freed` enters `vacate_emptiest` -> `Slots::adopt`.
+            slabs.free_slabs(&[1, 4, 5, 6]).unwrap();
+
+            let order_guard = device.native.lock_order();
+            let (entered_tx, entered_rx) = mpsc::channel();
+            let (done_tx, done_rx) = mpsc::channel();
+            let pool_bg = pool.clone();
+            let compactor = std::thread::spawn(move || {
+                let _ = entered_tx.send(());
+                let res = pool_bg.return_freed(4 * granule);
+                let _ = done_tx.send(res);
+            });
+            entered_rx.recv().unwrap();
+            // Give `compactor` time to pass `moves::try_prepare` and contend on `device.native.order`.
+            std::thread::sleep(Duration::from_millis(20));
+
+            let gate = seismic_cuda::direct::HostWord::new(&cuda_device).unwrap();
+            let mut batch = seismic_cuda::direct::DirectBatch::unobserved(
+                &cuda_device,
+                seismic_cuda::NativeStream::Compute,
+            )
+            .unwrap();
+            batch.wait_word(&gate, 1).unwrap();
+            let sub = batch.commit_no_sync().unwrap();
+            drop(order_guard);
+
+            let returned = done_rx
+                .recv_timeout(Duration::from_secs(3))
+                .expect("BUG-002 AB-BA deadlock: Slots::adopt stalled against host-gated submission")
+                .unwrap();
+            assert_eq!(
+                returned, 0,
+                "Slots::adopt must defer atomically inside native.order once host-gated flight started"
+            );
+            gate.store(1);
+            sub.finish().unwrap();
+            compactor.join().unwrap();
+
+            // Drain owed bytes after the gate opens and verify slot 7's data survived.
+            assert_eq!(pool.return_freed(0).unwrap(), one_block_held);
+            pool.wait_release_idle();
+            let relocated = slabs.slab_region(7, 0).unwrap().unwrap();
+            relocated.wait_adopted().unwrap();
+            assert_eq!(relocated.read_to_host().unwrap(), image);
+        }
+
+        // --- Phase 3: concurrent stress between resize/point_many and host-gated flights ---
+        {
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_bg = Arc::clone(&stop);
+            let slabs_bg = Arc::clone(&slabs);
+            let pool_bg = pool.clone();
+            let resizer = std::thread::spawn(move || {
+                let mut iter = 0usize;
+                while !stop_bg.load(Ordering::Acquire) {
+                    if let Ok(added) = slabs_bg.add_slabs(1, SlabFill::Unwritten) {
+                        slabs_bg.free_slabs(&added).unwrap();
+                    }
+                    if iter.is_multiple_of(4) {
+                        let _ = pool_bg.return_freed(0);
+                    }
+                    iter += 1;
+                }
+            });
+
+            let (stress_tx, stress_rx) = mpsc::channel();
+            let dev_stress = device.clone();
+            let cuda_stress = cuda_device.clone();
+            let submitter = std::thread::spawn(move || {
+                for i in 0u32..48 {
+                    let gate = seismic_cuda::direct::HostWord::new(&cuda_stress).unwrap();
+                    let sub = {
+                        let _order = dev_stress.native.lock_order();
+                        let mut batch = seismic_cuda::direct::DirectBatch::unobserved(
+                            &cuda_stress,
+                            seismic_cuda::NativeStream::Compute,
+                        )
+                        .unwrap();
+                        batch.wait_word(&gate, i + 1).unwrap();
+                        batch.commit_no_sync().unwrap()
+                    };
+                    gate.store(i + 1);
+                    sub.finish().unwrap();
+                }
+                let _ = stress_tx.send(());
+            });
+
+            stress_rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("concurrent host-gated submissions + slab resize/adopt deadlocked");
+            stop.store(true, Ordering::Release);
+            submitter.join().unwrap();
+            resizer.join().unwrap();
+        }
     }
 }

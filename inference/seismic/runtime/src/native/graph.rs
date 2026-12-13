@@ -8243,6 +8243,7 @@ impl NativeGraphSequence {
             has_writes |= *write;
             allocation.attach_whole_step(&tracker, *write);
         }
+        let is_host_gated = graph.is_host_gated();
         let graph = Arc::new(std::sync::Mutex::new(graph));
         let retained: Arc<dyn std::any::Any + Send + Sync> = Arc::new((
             Arc::clone(&graph),
@@ -8255,6 +8256,7 @@ impl NativeGraphSequence {
             device: self.device,
             cuda_device,
             graph,
+            is_host_gated,
             timelines,
             tracker,
             has_writes,
@@ -8696,6 +8698,7 @@ pub struct CompiledWholeStep {
     device: Arc<DeviceInner>,
     cuda_device: seismic_cuda::Device,
     graph: Arc<std::sync::Mutex<seismic_cuda::direct::DirectGraph>>,
+    is_host_gated: bool,
     timelines: Box<[CompiledWholeStepTimeline]>,
     tracker: Arc<crate::driver::WholeStepTracker>,
     has_writes: bool,
@@ -8765,6 +8768,9 @@ impl CompiledWholeStep {
             .pending_slab_repairs
             .flush()
             .map_err(CallError::Execution)?;
+        if self.is_host_gated && self.cuda_device.has_changing_memory_pending() {
+            self.cuda_device.wait_for_changing_memory();
+        }
         let permit = self
             .tracker
             .acquire_for_launch(self.has_writes)
