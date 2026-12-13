@@ -404,7 +404,8 @@ export const enginePortUnavailable = (
   config: Pick<IcnLifecycleConfig, "host" | "port">,
   output: string,
 ): Option.Option<IcnEnginePortUnavailable> =>
-  config.port !== 0 && /address already in use|EADDRINUSE/i.test(output)
+  config.port !== 0 &&
+    /address already in use|EADDRINUSE|only one usage of each socket address|\bos error 10048\b/i.test(output)
     ? Option.some(new IcnEnginePortUnavailable({ host: config.host, port: config.port, output }))
     : Option.none();
 
@@ -554,6 +555,11 @@ const acquireIcn = (input: IcnLifecycleConfig) =>
       Effect.forkScoped
     );
 
+    const logEarlyExitOutput = (error: IcnExitedBeforeReady | IcnEnginePortUnavailable) =>
+      error.output.trim()
+        ? Effect.logError("Inference process exited before readiness", error.output)
+        : Effect.void;
+
     const earlyExit = Deferred.await(exited).pipe(
       Effect.flatMap(({ code, diagnostic }) => Effect.fail(
         Option.getOrElse(
@@ -565,9 +571,8 @@ const acquireIcn = (input: IcnLifecycleConfig) =>
           }),
         ),
       )),
-      Effect.tapErrorTag("IcnExitedBeforeReady", error => error.output.trim()
-        ? Effect.logError("Inference process exited before readiness", error.output)
-        : Effect.void),
+      Effect.tapErrorTag("IcnExitedBeforeReady", logEarlyExitOutput),
+      Effect.tapErrorTag("IcnEnginePortUnavailable", logEarlyExitOutput),
     );
     const startupResult = yield* Effect.raceFirst(
       Deferred.await(startupRecord),

@@ -97,7 +97,8 @@ export class IcnEnginePortUnavailable extends Data.TaggedError("IcnEnginePortUna
   readonly output: string;
 }> {
   override get message(): string {
-    return `The inference engine cannot bind ${this.host}:${this.port}: the port is already in use. Choose a free port with MAGNITUDE_ENGINE_PORT or inference.enginePort in config.json.`;
+    const host = this.host.includes(":") && !this.host.startsWith("[") ? `[${this.host}]` : this.host;
+    return `The inference engine cannot bind ${host}:${this.port}: the port is already in use. Choose a free port with MAGNITUDE_ENGINE_PORT or inference.enginePort in config.json.`;
   }
 }
 
