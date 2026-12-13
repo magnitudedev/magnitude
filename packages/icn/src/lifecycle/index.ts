@@ -37,6 +37,7 @@ import {
   IcnBinaryNotExecutable,
   IcnBinaryNotFound,
   IcnCapabilityMissing,
+  IcnEnginePortUnavailable,
   IcnExitedBeforeReady,
   IcnHealthIdentityMismatch,
   IcnIdentityProbeTimedOut,
@@ -394,6 +395,20 @@ export const renderIcnArguments = (
     : []),
 ];
 
+/**
+ * What an early engine exit says about a pinned bind port: a port another process already holds is
+ * reported as such, with the port to change, instead of a bare exit code. An ephemeral port (`0`)
+ * is never pinned, so its exit is left unexplained by the port.
+ */
+export const enginePortUnavailable = (
+  config: Pick<IcnLifecycleConfig, "host" | "port">,
+  output: string,
+): Option.Option<IcnEnginePortUnavailable> =>
+  config.port !== 0 &&
+    /address already in use|EADDRINUSE|only one usage of each socket address|\bos error 10048\b/i.test(output)
+    ? Option.some(new IcnEnginePortUnavailable({ host: config.host, port: config.port, output }))
+    : Option.none();
+
 /** ICN's first scan reads this snapshot, so it must exist before the child starts. */
 export const writeLocalModelsConfiguration = (storage: IcnStorageConfig) =>
   Effect.gen(function* () {
@@ -540,15 +555,24 @@ const acquireIcn = (input: IcnLifecycleConfig) =>
       Effect.forkScoped
     );
 
-    const earlyExit = Deferred.await(exited).pipe(
-      Effect.flatMap(({ code, diagnostic }) => Effect.fail(new IcnExitedBeforeReady({
-        pid: Number(process.pid),
-        code,
-        output: diagnostic,
-      }))),
-      Effect.tapErrorTag("IcnExitedBeforeReady", error => error.output.trim()
+    const logEarlyExitOutput = (error: IcnExitedBeforeReady | IcnEnginePortUnavailable) =>
+      error.output.trim()
         ? Effect.logError("Inference process exited before readiness", error.output)
-        : Effect.void),
+        : Effect.void;
+
+    const earlyExit = Deferred.await(exited).pipe(
+      Effect.flatMap(({ code, diagnostic }) => Effect.fail(
+        Option.getOrElse(
+          enginePortUnavailable(config, diagnostic),
+          () => new IcnExitedBeforeReady({
+            pid: Number(process.pid),
+            code,
+            output: diagnostic,
+          }),
+        ),
+      )),
+      Effect.tapErrorTag("IcnExitedBeforeReady", logEarlyExitOutput),
+      Effect.tapErrorTag("IcnEnginePortUnavailable", logEarlyExitOutput),
     );
     const startupResult = yield* Effect.raceFirst(
       Deferred.await(startupRecord),
