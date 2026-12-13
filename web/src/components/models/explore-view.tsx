@@ -196,6 +196,9 @@ export type ExploreMore =
 
 export type PopularHuggingFaceTab = "popular" | "uncensored" | "finetunes"
 
+/** How Explore orders its model rows: Hugging Face's own listing, or fastest measured on this machine first. */
+export type ExploreSortMode = "trending" | "fastest"
+
 export type PopularHuggingFaceState =
   | { readonly _tag: "Loading" }
   | { readonly _tag: "Failed"; readonly message: string }
@@ -704,6 +707,36 @@ const POPULAR_TABS: readonly { readonly id: PopularHuggingFaceTab; readonly labe
   { id: "finetunes", label: "Finetunes" },
 ]
 
+const SORT_MODES: readonly { readonly id: ExploreSortMode; readonly label: string }[] = [
+  { id: "trending", label: "Trending" },
+  { id: "fastest", label: "Fastest here" },
+]
+
+/** The Trending ↔ Fastest here switch shown above Explore's model rows. */
+function ExploreSortControl({ mode, onChange }: { mode: ExploreSortMode; onChange: (mode: ExploreSortMode) => void }) {
+  return (
+    <div role="radiogroup" aria-label="Sort models" className="mb-2.5 flex items-center gap-1">
+      {SORT_MODES.map(option => (
+        <button
+          key={option.id}
+          type="button"
+          role="radio"
+          aria-checked={mode === option.id}
+          onClick={() => onChange(option.id)}
+          className={cn(
+            "cursor-pointer rounded-full px-2.5 py-0.5 text-xs transition-colors",
+            mode === option.id
+              ? "bg-blue-50 font-medium text-blue-700 dark:bg-blue-900/35 dark:text-blue-300"
+              : "text-slate-500 hover:text-slate-800 dark:hover:text-slate-200",
+          )}
+        >
+          {option.label}
+        </button>
+      ))}
+    </div>
+  )
+}
+
 /** Explore tab of the unified Models hub: Search + Supported families dropdown, 2-section Idle (Magnitude Picks + Popular on HF), or live search results. */
 export function ExploreView({
   query,
@@ -721,6 +754,8 @@ export function ExploreView({
   onPrefetch,
   popularTab = "popular",
   onPopularTabChange,
+  sortMode = "trending",
+  onSortModeChange,
 }: {
   query: string
   setQuery: (value: string) => void
@@ -737,6 +772,8 @@ export function ExploreView({
   onPrefetch?: (key: string) => void
   popularTab?: PopularHuggingFaceTab
   onPopularTabChange?: (tab: PopularHuggingFaceTab) => void
+  sortMode?: ExploreSortMode
+  onSortModeChange?: (mode: ExploreSortMode) => void
 }) {
   const [chosen, setExpanded] = useState<string | null | undefined>(undefined)
   const [expandedPick, setExpandedPick] = useState<string | null>(null)
@@ -853,6 +890,7 @@ export function ExploreView({
           <p className="text-[13px] text-slate-500">{popular.message}</p>
         ) : popular.rows.length > 0 ? (
           <>
+            {onSortModeChange && <ExploreSortControl mode={sortMode} onChange={onSortModeChange} />}
             {renderRows(popular.rows)}
             {popular.more?._tag === "Loading" ? (
               <div className="mt-2"><SearchStatus className="mt-4">Loading more models…</SearchStatus><OfferedModelsSkeleton count={2} /></div>
@@ -920,6 +958,7 @@ export function ExploreView({
     {results._tag === "Results" && <>
       {searchPickCards && <div className={results.rows.length > 0 ? "mb-2" : "mb-4"}>{searchPickCards}</div>}
       {results.rows.length > 0 ? <>
+        {onSortModeChange && <ExploreSortControl mode={sortMode} onChange={onSortModeChange} />}
         {renderRows(results.rows)}
         {results.more?._tag === "Loading" ? <div className="mt-2"><SearchStatus className="mt-4">Loading more results…</SearchStatus><OfferedModelsSkeleton count={2} /></div>
           : results.more?._tag === "Checking" ? <div className="mt-2"><SearchStatus className="mt-4">Checking more models…</SearchStatus><OfferedModelsSkeleton count={2} /></div>

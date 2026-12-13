@@ -12,7 +12,7 @@ import { AUTO_CONTEXT, LiveContextSection } from "./context-picker"
 import { AUTO_DRAFTER, DrafterSection, drafterChoice, useDrafters, type DrafterSelection } from "./drafter-picker"
 import type { QuantView } from "./view"
 import type { OfferedModel } from "./expanding-model"
-import { ExploreView, type ExploreHuggingFaceAccess, type ExploreMore, type ExploreResults, type ExploreRow, type PopularHuggingFaceState, type PopularHuggingFaceTab, type UnsupportedSearchResult } from "./explore-view"
+import { ExploreView, type ExploreHuggingFaceAccess, type ExploreMore, type ExploreResults, type ExploreRow, type ExploreSortMode, type PopularHuggingFaceState, type PopularHuggingFaceTab, type UnsupportedSearchResult } from "./explore-view"
 import {
   downloadableRecommendations,
   recommendationsSettled,
@@ -106,6 +106,60 @@ export const advanceRevealed = (input: {
     }
   }
   return next ?? input.previous
+}
+
+/** The row's measured decode speed here from its recommended quant, or null before it can be ranked (unchecked or unmeasured). */
+const rowSpeed = (row: ExploreRow): number | null =>
+  row._tag === "Unchecked"
+    ? null
+    : row.model.quants.find(quant => quant.key === row.model.recommended)?.speed ?? null
+
+/** The key a row is tracked by in a search's rows. */
+const rowKey = (row: ExploreRow): string => (row._tag === "Unchecked" ? row.key : row.model.key)
+
+/**
+ * Rows fastest-first by measured decode speed. Rows without a measurement yet (unchecked, still assessing, or not
+ * fitting) keep their reveal order behind the measured ones instead of hiding.
+ */
+export const rowsInFastestOrder = (rows: readonly ExploreRow[]): readonly ExploreRow[] => {
+  const measured = rows.filter(row => rowSpeed(row) !== null)
+  const unmeasured = rows.filter(row => rowSpeed(row) === null)
+  return [...measured.sort((left, right) => rowSpeed(right)! - rowSpeed(left)!), ...unmeasured]
+}
+
+/**
+ * The fastest-order snapshot after a pass: nothing unless fastest mode is on; once it is, the rows seen at that moment
+ * fix the order, and later passes keep it — so rows revealed while loading append without ever jumping.
+ */
+export const advancedFastestOrder = (input: {
+  readonly mode: ExploreSortMode
+  readonly previous: readonly string[] | null
+  readonly rows: readonly ExploreRow[]
+}): readonly string[] | null =>
+  input.mode !== "fastest" ? null
+    : input.previous !== null ? input.previous
+    : input.rows.length === 0 ? null
+    : rowsInFastestOrder(input.rows).map(rowKey)
+
+/** Display order in fastest mode: the snapshot's rows first, then rows revealed after it, in reveal order. */
+export const fastestDisplayOrder = (snapshot: readonly string[], revealed: readonly string[]): readonly string[] => {
+  const snapshotKeys = new Set(snapshot)
+  const revealedKeys = new Set(revealed)
+  return [...snapshot.filter(key => revealedKeys.has(key)), ...revealed.filter(key => !snapshotKeys.has(key))]
+}
+
+/** The rows a search shows: reveal order while trending, or the fastest snapshot's order with later rows appended. */
+export const rowsInDisplayOrder = (
+  mode: ExploreSortMode,
+  order: readonly string[] | null,
+  rows: readonly ExploreRow[],
+): readonly ExploreRow[] => {
+  if (mode !== "fastest" || order === null) return rows
+  const byKey = new Map(rows.map(row => [rowKey(row), row]))
+  return fastestDisplayOrder(order, [...byKey.keys()]).flatMap(key => {
+    const row = byKey.get(key)
+    return row ? [row] : []
+  })
 }
 
 /** What a search's schedule has read: each listed repository's quick check, those fully checked, the locked reveal order, and frontier progress. */
@@ -584,12 +638,13 @@ function useSearchResults(
   opened: Atom.Writable<string | null>,
   hovered: Atom.Writable<string | null>,
   signedIn: boolean,
-  options: { readonly enabled?: boolean; readonly initialBatchSize?: number; readonly hideUnchecked?: boolean; readonly skipFullPrefetch?: boolean } = {},
+  options: { readonly enabled?: boolean; readonly initialBatchSize?: number; readonly hideUnchecked?: boolean; readonly skipFullPrefetch?: boolean; readonly sort?: ExploreSortMode } = {},
 ): ExploreResults {
   const enabled = options.enabled ?? settled !== ""
   const batchSize = options.initialBatchSize ?? SEARCH_BATCH_SIZE
   const hideUnchecked = options.hideUnchecked ?? false
   const skipFullPrefetch = options.skipFullPrefetch ?? false
+  const sortMode = options.sort ?? "trending"
   const client = useAgentClient()
   const registry = useContext(RegistryContext)
   const pinnedRepository = first?._tag === "Repository" ? first.repository : null
@@ -600,13 +655,16 @@ function useSearchResults(
   const setOpened = useAtomSet(opened)
   const setHovered = useAtomSet(hovered)
   const wasSignedIn = useRef(signedIn)
+  const [fastestOrder, setFastestOrder] = useState<readonly string[] | null>(null)
+  const rowsMirror = useRef<readonly ExploreRow[]>([])
 
   useEffect(() => {
     setPaging({ ...initialPaging(settled), target: batchSize })
     setReleasedFrontier(null)
     setOpened(null)
     setHovered(null)
-  }, [settled, batchSize, setPaging, setReleasedFrontier, setOpened, setHovered])
+    setFastestOrder(null)
+  }, [settled, batchSize, setPaging, setReleasedFrontier, setOpened, setHovered, setFastestOrder])
 
   const search = useMemo(() => {
     const currentAtom = Atom.make((get) => {
@@ -695,6 +753,11 @@ function useSearchResults(
     wasSignedIn.current = signedIn
   }, [enabled, signedIn, listed, schedule, registry, client])
 
+  // Fastest mode fixes the rows' order once, when its first rows are seen; later reveals append without re-sorting.
+  useEffect(() => {
+    setFastestOrder(previous => advancedFastestOrder({ mode: sortMode, previous, rows: rowsMirror.current }))
+  }, [sortMode, settled, revealedCount])
+
   const loadMore = () => {
     setPaging((state) => {
       const base = state.query === settled ? state : { ...initialPaging(settled), target: batchSize }
@@ -713,12 +776,6 @@ function useSearchResults(
     })
   }
 
-  if (!enabled) return { _tag: "Idle" }
-  if (query !== settled || (loading && current.shown.length === 0)) return { _tag: "Searching" }
-  if (Result.isFailure(page) && current.shown.length === 0) {
-    return { _tag: "Failed", message: "Hugging Face search failed. Check your connection and try again." }
-  }
-
   const byKey = new Map<string, HuggingFaceSearchResult>(listed.map(result => [result.repository, result]))
   const showUnchecked = (result: HuggingFaceSearchResult) =>
     !hideUnchecked && (result.gated || result.repository === pinnedRepository || listed.length === 1)
@@ -730,6 +787,14 @@ function useSearchResults(
     const row = searchRow(result, check, schedule.full.has(key), showUnchecked(result), retry, memory)
     return row ? [row] : []
   })
+  rowsMirror.current = rows
+
+  if (!enabled) return { _tag: "Idle" }
+  if (query !== settled || (loading && current.shown.length === 0)) return { _tag: "Searching" }
+  if (Result.isFailure(page) && current.shown.length === 0) {
+    return { _tag: "Failed", message: "Hugging Face search failed. Check your connection and try again." }
+  }
+
   const unsupported: UnsupportedSearchResult[] = []
   for (const result of listed) {
     const check = schedule.checks.get(result.repository)
@@ -751,7 +816,7 @@ function useSearchResults(
       : hasMoreRemote ? (exhausted ? { _tag: "Manual", onMore: loadMore } : { _tag: "Auto", onMore: loadMore })
       : null
 
-  return { _tag: "Results", rows, unsupported, more }
+  return { _tag: "Results", rows: rowsInDisplayOrder(sortMode, fastestOrder, rows), unsupported, more }
 }
 
 const POPULAR_TAB_QUERY: Record<PopularHuggingFaceTab, string> = {
@@ -853,6 +918,7 @@ export function Explore(props: ExploreProps) {
     onOpenVerification: openVerification,
   }
   const [popularTab, setPopularTab] = useState<PopularHuggingFaceTab>("popular")
+  const [sortMode, setSortMode] = useState<ExploreSortMode>("trending")
   const trimmed = props.query.trim()
   const settled = useDebounced(trimmed, 350)
   const tooLong = new TextEncoder().encode(settled).length > HUGGING_FACE_SEARCH_QUERY_MAXIMUM_BYTES
@@ -870,7 +936,7 @@ export function Explore(props: ExploreProps) {
     opened,
     hovered,
     hfState === "SignedIn",
-    { enabled: !paused && searching && !tooLong && settled !== "" },
+    { enabled: !paused && searching && !tooLong && settled !== "", sort: sortMode },
   )
   // Keep all 3 Popular tabs mounted with staggered warm-up so switching tabs never resets state or re-fetches.
   const popularFeed = useSearchResults(
@@ -881,7 +947,7 @@ export function Explore(props: ExploreProps) {
     opened,
     hovered,
     hfState === "SignedIn",
-    { enabled: !paused && !searching, initialBatchSize: POPULAR_INITIAL_BATCH, hideUnchecked: true },
+    { enabled: !paused && !searching, initialBatchSize: POPULAR_INITIAL_BATCH, hideUnchecked: true, sort: sortMode },
   )
   const popularDone = popularFeedSettled(popularFeed)
   const uncensoredFeed = useSearchResults(
@@ -892,7 +958,7 @@ export function Explore(props: ExploreProps) {
     opened,
     hovered,
     hfState === "SignedIn",
-    { enabled: !paused && !searching && (popularTab === "uncensored" || popularDone), initialBatchSize: POPULAR_INITIAL_BATCH, hideUnchecked: true },
+    { enabled: !paused && !searching && (popularTab === "uncensored" || popularDone), initialBatchSize: POPULAR_INITIAL_BATCH, hideUnchecked: true, sort: sortMode },
   )
   const uncensoredDone = popularFeedSettled(uncensoredFeed)
   const finetunesFeed = useSearchResults(
@@ -903,7 +969,7 @@ export function Explore(props: ExploreProps) {
     opened,
     hovered,
     hfState === "SignedIn",
-    { enabled: !paused && !searching && (popularTab === "finetunes" || (popularDone && uncensoredDone)), initialBatchSize: POPULAR_INITIAL_BATCH, hideUnchecked: true },
+    { enabled: !paused && !searching && (popularTab === "finetunes" || (popularDone && uncensoredDone)), initialBatchSize: POPULAR_INITIAL_BATCH, hideUnchecked: true, sort: sortMode },
   )
   const popularSearched = popularTab === "popular"
     ? popularFeed
@@ -932,5 +998,6 @@ export function Explore(props: ExploreProps) {
   const useOpened = useMemo(() => useRepositoryQuants(props.memory), [props.memory])
   return <ExploreView query={props.query} setQuery={props.setQuery} families={props.recommendations.families} owned={props.owned}
     results={results} download={download} drafters={drafters} contexts={contexts} notices={notices} useOpened={useOpened} huggingFace={huggingFace}
-    onExpand={setOpened} onPrefetch={setHovered} popularTab={popularTab} onPopularTabChange={setPopularTab} />
+    onExpand={setOpened} onPrefetch={setHovered} popularTab={popularTab} onPopularTabChange={setPopularTab}
+    sortMode={sortMode} onSortModeChange={setSortMode} />
 }

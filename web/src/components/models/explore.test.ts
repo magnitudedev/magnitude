@@ -3,7 +3,8 @@ import { Atom, Registry, Result } from "@effect-atom/atom-react"
 import { Option } from "effect"
 import type { AgentClient } from "@magnitudedev/client-common"
 import type { HuggingFaceRepositoryCheck, HuggingFaceSearchResult } from "@magnitudedev/sdk"
-import { dedupeResults, exploreFirst, inspectReference, listedFirst, matchingRecommendations, quickState, searchSchedule } from "./explore"
+import { advancedFastestOrder, dedupeResults, exploreFirst, fastestDisplayOrder, inspectReference, listedFirst, matchingRecommendations, quickState, rowsInDisplayOrder, rowsInFastestOrder, searchSchedule } from "./explore"
+import type { ExploreRow } from "./explore-view"
 import type { OfferedModel } from "./expanding-model"
 import type { OfferedRecommendation } from "./recommendations"
 
@@ -166,6 +167,38 @@ describe("Explore's search schedule", () => {
     const before = registry.get(schedule)
     registry.set(checks.get("owner/a")!, { result: Result.success(unsupported()), isStale: false })
     expect(registry.get(schedule)).not.toBe(before)
+  })
+})
+
+const rowKeyOf = (row: ExploreRow): string => (row._tag === "Unchecked" ? row.key : row.model.key)
+
+describe("Explore's fastest-first ordering", () => {
+  const offered = (key: string, speed: number | null) =>
+    ({ _tag: "Offered", model: { key, quants: [{ key: `${key}:q4`, speed }], recommended: `${key}:q4` }, prefetched: false }) as unknown as ExploreRow
+  const unchecked = (key: string) => ({ _tag: "Unchecked", key }) as unknown as ExploreRow
+
+  it("orders measured rows fastest-first while ties and unmeasured rows keep their reveal order behind them", () => {
+    const rows = [offered("slow", 12), offered("tied-a", 40), unchecked("gated"), offered("tied-b", 40), offered("fast", 88), offered("measuring", null)]
+    expect(rowsInFastestOrder(rows).map(rowKeyOf)).toEqual(["fast", "tied-a", "tied-b", "slow", "gated", "measuring"])
+    expect(rowsInFastestOrder([unchecked("gated"), offered("measuring", null)]).map(rowKeyOf)).toEqual(["gated", "measuring"])
+  })
+
+  it("fixes the order once when fastest mode first sees rows, then keeps it as more rows reveal", () => {
+    const first = [offered("a", 12), offered("b", 40)]
+    const snapshot = advancedFastestOrder({ mode: "fastest", previous: null, rows: first })
+    expect(snapshot).toEqual(["b", "a"])
+
+    // Rows revealed after the snapshot never reorder it: this is what keeps progressive loading jump-free.
+    expect(advancedFastestOrder({ mode: "fastest", previous: snapshot, rows: [offered("c", 99), ...first] })).toEqual(["b", "a"])
+    expect(advancedFastestOrder({ mode: "trending", previous: snapshot, rows: first })).toBe(null)
+    expect(advancedFastestOrder({ mode: "fastest", previous: null, rows: [] })).toBe(null)
+  })
+
+  it("shows the snapshot's rows first and appends later reveals in reveal order", () => {
+    const rows = [offered("a", 12), offered("b", 40), offered("c", 99)]
+    expect(rowsInDisplayOrder("trending", null, rows)).toBe(rows)
+    expect(rowsInDisplayOrder("fastest", ["b", "a"], rows).map(rowKeyOf)).toEqual(["b", "a", "c"])
+    expect(rowsInDisplayOrder("fastest", ["b", "a", "gone"], rows).map(rowKeyOf)).toEqual(["b", "a", "c"])
   })
 })
 

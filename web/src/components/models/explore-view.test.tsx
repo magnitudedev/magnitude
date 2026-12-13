@@ -1,6 +1,6 @@
 import { renderToStaticMarkup } from "react-dom/server"
 import { describe, expect, it } from "vitest"
-import { ExploreView, familySearchQuery, runnableSummary, type ExploreHuggingFaceAccess, type PopularHuggingFaceState, type RunnableFamily } from "./explore-view"
+import { ExploreView, familySearchQuery, runnableSummary, type ExploreHuggingFaceAccess, type ExploreSortMode, type PopularHuggingFaceState, type RunnableFamily } from "./explore-view"
 import type { OfferedModel } from "./expanding-model"
 import type { QuantView } from "./view"
 
@@ -10,9 +10,11 @@ const render = (
   families: readonly RunnableFamily[] = [],
   huggingFace?: ExploreHuggingFaceAccess,
   owned: ReadonlySet<string> = new Set(),
+  sort?: { readonly mode: ExploreSortMode; readonly onChange: (mode: ExploreSortMode) => void },
 ) => renderToStaticMarkup(
   <ExploreView query={query} setQuery={() => {}} results={results} families={families} owned={owned}
-    download={() => null} useOpened={model => model} huggingFace={huggingFace} />,
+    download={() => null} useOpened={model => model} huggingFace={huggingFace}
+    sortMode={sort?.mode} onSortModeChange={sort?.onChange} />,
 )
 
 const makePick = (key: string, name: string, note?: string, overrides?: Partial<QuantView>) => {
@@ -178,6 +180,41 @@ describe("Explore models", () => {
     const html = render("phi", { _tag: "Results", rows: [], more: { _tag: "Manual", onMore: () => {} } })
     expect(html).toContain("No models in the most downloaded Hugging Face results")
     expect(html).toContain("Check more results")
+  })
+
+  it("shows the Trending ↔ Fastest here switch above popular rows with the active mode checked", () => {
+    const pick = makePick("lfm2-5", "LFM2 5B")
+    const popular: PopularHuggingFaceState = {
+      _tag: "Ready",
+      rows: [{ _tag: "Offered", model: pick.model, prefetched: false }],
+      checking: false,
+      more: null,
+    }
+    const html = render("", { _tag: "Idle", picks: [], popular }, [], undefined, new Set(), { mode: "trending", onChange: () => {} })
+    expect(html).toContain('aria-label="Sort models"')
+    expect(html).toContain("LFM2 5B")
+    expect(html.indexOf('aria-checked="true"')).toBeGreaterThan(-1)
+    expect(html.indexOf('aria-checked="true"')).toBeLessThan(html.indexOf("Trending"))
+    expect(html.indexOf('aria-checked="false"')).toBeGreaterThan(-1)
+    expect(html.indexOf('aria-checked="false"')).toBeLessThan(html.indexOf("Fastest here"))
+
+    const fastest = render("", { _tag: "Idle", picks: [], popular }, [], undefined, new Set(), { mode: "fastest", onChange: () => {} })
+    expect(fastest.indexOf('aria-checked="false"')).toBeLessThan(fastest.indexOf("Trending"))
+    expect(fastest.indexOf('aria-checked="true"')).toBeLessThan(fastest.indexOf("Fastest here"))
+  })
+
+  it("shows no sort switch without a handler and keeps rows in the order given, so ordering only happens on request", () => {
+    const first = makePick("model-a", "Model A", undefined, { speed: 12 })
+    const second = makePick("model-b", "Model B", undefined, { speed: 88 })
+    const popular: PopularHuggingFaceState = {
+      _tag: "Ready",
+      rows: [{ _tag: "Offered", model: first.model, prefetched: false }, { _tag: "Offered", model: second.model, prefetched: false }],
+      checking: false,
+      more: null,
+    }
+    const html = render("", { _tag: "Idle", picks: [], popular })
+    expect(html).not.toContain("Fastest here")
+    expect(html.indexOf("Model A")).toBeLessThan(html.indexOf("Model B"))
   })
 
   it("offers Sign in and an accept-terms link on gated rows when signed out of Hugging Face", () => {
