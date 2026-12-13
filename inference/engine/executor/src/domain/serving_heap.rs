@@ -141,6 +141,7 @@ impl TwoRowPricing {
         let (form, depth) = match pass {
             magnitude_cost_model::Form::Front(0) if plain_reprobe => (crate::BuiltForm::Verify, 1),
             magnitude_cost_model::Form::Front(0) => (crate::BuiltForm::Plain, 0),
+            magnitude_cost_model::Form::Front(_) if verify_reprobe => (crate::BuiltForm::Plain, 0),
             magnitude_cost_model::Form::Front(depth) => (crate::BuiltForm::Front, reach(depth)),
             magnitude_cost_model::Form::Verify(_) if verify_reprobe => (crate::BuiltForm::Plain, 0),
             magnitude_cost_model::Form::Verify(depth) => (crate::BuiltForm::Verify, reach(depth)),
@@ -1597,7 +1598,11 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                     &|s| Ok::<_, std::convert::Infallible>(charge(s)),
                 )
                 .unwrap_or_else(|never| match never {});
-                if free_base >= plan.ceiling && hold_without >= current {
+                let releasable_gs = self.idle_class.bytes().min(est.cache_of(CacheKind::GraphSlots));
+                let prefix_total = est.releasable_prefix();
+                if (free_base >= plan.ceiling && hold_without >= current)
+                    || (releasable_gs == 0 && prefix_total == 0)
+                {
                     (Some(Value::NONE), Some(Value::NONE))
                 } else {
                     // On discrete tiered devices, device-store eviction leaves
@@ -1659,8 +1664,6 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                             let saved = (at_lo - at_victim).max(0.0);
                             Ok((Value::recompute(saved, uses.max(1), bytes), hi_slots))
                         };
-                        let releasable_gs = self.idle_class.bytes().min(est.cache_of(CacheKind::GraphSlots));
-                        let prefix_total = est.releasable_prefix();
                         let prefix_entry = self.retained_entry_bytes().min(prefix_total);
                         let prefix_unit = if prefix_entry > 0 { prefix_entry } else { prefix_total };
                         let (mut gs_val, gs_hi) = marginal_for(releasable_gs, releasable_gs, true, bank_uses)?;
@@ -1776,47 +1779,43 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                             &|s| Ok::<_, std::convert::Infallible>(host_charge(s)),
                         )
                         .unwrap_or_else(|never| match never {});
-                        if free_base >= host_ceiling && hold_without >= current_host {
+                        let releasable_gs = self.idle_class.bytes().min(host_est.cache_of(CacheKind::GraphSlots));
+                        if (free_base >= host_ceiling && hold_without >= current_host) || releasable_gs == 0 {
                             Some(Value::NONE)
                         } else {
-                            let releasable_gs = self.idle_class.bytes().min(host_est.cache_of(CacheKind::GraphSlots));
                             let total_gs = self.idle_class.bytes();
                             let lo_host = if hold_without < current_host { hold_without } else { free_base };
-                            let value = if releasable_gs == 0 {
+                            let with_victim_room =
+                                host_est.pinned_bank_growth_room(releasable_gs, true, host_prefill);
+                            let with_victim_grow = crate::experts::derived::slots_within(
+                                with_victim_room,
+                                (current_host, host_ceiling),
+                                &|s| Ok::<_, std::convert::Infallible>(host_charge(s)),
+                            )
+                            .unwrap_or_else(|never| match never {});
+                            let hold_with_victim = crate::experts::derived::slots_within(
+                                host_est.pinned_hold_room_with(releasable_gs),
+                                (0, current_host),
+                                &|s| Ok::<_, std::convert::Infallible>(host_charge(s)),
+                            )
+                            .unwrap_or_else(|never| match never {});
+                            let hi_host = hold_with_victim.max(with_victim_grow);
+                            let value = if hi_host <= lo_host {
                                 Value::NONE
-                            } else {
-                                let with_victim_room =
-                                    host_est.pinned_bank_growth_room(releasable_gs, true, host_prefill);
-                                let with_victim_grow = crate::experts::derived::slots_within(
-                                    with_victim_room,
-                                    (current_host, host_ceiling),
-                                    &|s| Ok::<_, std::convert::Infallible>(host_charge(s)),
-                                )
-                                .unwrap_or_else(|never| match never {});
-                                let hold_with_victim = crate::experts::derived::slots_within(
-                                    host_est.pinned_hold_room_with(releasable_gs),
-                                    (0, current_host),
-                                    &|s| Ok::<_, std::convert::Infallible>(host_charge(s)),
-                                )
-                                .unwrap_or_else(|never| match never {});
-                                let hi_host = hold_with_victim.max(with_victim_grow);
-                                if hi_host <= lo_host {
-                                    Value::NONE
-                                } else if let Some(bytes) = std::num::NonZeroU64::new(total_gs) {
-                                    let lo_held = plan.held_slots_runtime(bank.slots(), lo_host);
-                                    if let Some(at_lo) = self.decode_step_seconds(&lo_held)? {
-                                        let victim_held = plan.held_slots_runtime(bank.slots(), hi_host);
-                                        let at_victim = self
-                                            .decode_step_seconds(&victim_held)?
-                                            .expect("cached decode_price is available");
-                                        let saved = (at_lo - at_victim).max(0.0);
-                                        Value::recompute(saved, bank_uses.max(1), bytes)
-                                    } else {
-                                        Value::NONE
-                                    }
+                            } else if let Some(bytes) = std::num::NonZeroU64::new(total_gs) {
+                                let lo_held = plan.held_slots_runtime(bank.slots(), lo_host);
+                                if let Some(at_lo) = self.decode_step_seconds(&lo_held)? {
+                                    let victim_held = plan.held_slots_runtime(bank.slots(), hi_host);
+                                    let at_victim = self
+                                        .decode_step_seconds(&victim_held)?
+                                        .expect("cached decode_price is available");
+                                    let saved = (at_lo - at_victim).max(0.0);
+                                    Value::recompute(saved, bank_uses.max(1), bytes)
                                 } else {
                                     Value::NONE
                                 }
+                            } else {
+                                Value::NONE
                             };
                             Some(value)
                         }

@@ -1070,8 +1070,8 @@ impl<G: RecordedGraph> Replays<G> {
                                 if !taken_ids.contains(&instance.identity)
                                     && instance.checked_out == 0
                                     && instance.bound.matches_launch(launch)
-                                    && instance.graph.idle()?
                                     && free.as_ref().is_none_or(|best| instance.used < best.used)
+                                    && instance.graph.idle()?
                                 {
                                     free = Some(instance);
                                 }
@@ -1114,8 +1114,8 @@ impl<G: RecordedGraph> Replays<G> {
                             for instance in replay.graphs.iter_mut() {
                                 if !taken_ids.contains(&instance.identity)
                                     && instance.checked_out == 0
-                                    && instance.graph.idle()?
                                     && free.as_ref().is_none_or(|best| instance.used < best.used)
+                                    && instance.graph.idle()?
                                 {
                                     free = Some(instance);
                                 }

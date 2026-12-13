@@ -4028,3 +4028,121 @@ fn counterfactual_rejects_uncalibrated_tiny_growth_and_persists_rejection() {
         "new structural_epoch must allow re-evaluation"
     );
 }
+
+/// Regression for issue #382: `TwoRowPricing::built()` must honor
+/// `verify_reprobe` when `Regime::pass()` chooses `Form::Front(k >= 1)`,
+/// allowing a sustained multi-row front streak to reprobe `BuiltForm::Plain`
+/// and escape a stale cold-start `Plain(0)` baseline.
+#[test]
+fn front_depth_regime_honors_verify_reprobe_to_plain() {
+    use crate::RequestId;
+    use magnitude_cost_model::{Form, Needed, PathTerm, Terms, Waste};
+
+    let prices = crate::domain::fixtures::load_costs(None).prices;
+    let compute = |s: f64| Terms { compute: s, drive: 0.0, link: 0.0, cpu: 0.0, memory: 0.0 };
+    let path = PathTerm {
+        seconds: 0.0002,
+        wasted: Waste {
+            front: vec![Some(0.0); crate::experts::DEPTHS],
+            verify: vec![Some(0.0); crate::experts::DEPTHS],
+        },
+    };
+    let mut front_needed = [None; crate::experts::DEPTHS];
+    let mut verify_needed = [None; crate::experts::DEPTHS];
+    for d in 0..crate::experts::DEPTHS {
+        // Stale cold-start Front(0..3) = 150 misses vs warm Front(3) = 80 misses.
+        let m = if d < 3 { 150.0 } else { 80.0 };
+        front_needed[d] = Some(Needed::Executed(m));
+        verify_needed[d] = Some(Needed::Executed(m));
+    }
+    let mut terms = [None; crate::experts::DEPTHS];
+    terms[0] = Some(compute(0.008));
+    terms[3] = Some(compute(0.012));
+    let mut measured = crate::experts::Measured {
+        layers: 40,
+        depth: 3,
+        verifying: false,
+        terms,
+        verify_terms: [None; crate::experts::DEPTHS],
+        verify_samples: [0; crate::experts::DEPTHS],
+        plain_streak: 0,
+        plain_reprobe_interval: crate::experts::PLAIN_REPROBE_INTERVAL,
+        verify_streak: crate::experts::VERIFY_REPROBE_INTERVAL - 1,
+        verify_reprobe_interval: crate::experts::VERIFY_REPROBE_INTERVAL,
+        verify_reprobe_active: false,
+        paths: Some(vec![path]),
+        stall: Some(0.0),
+        front_stall: [Some(0.0); crate::experts::DEPTHS - 1],
+        verify_stall: [Some(0.0); crate::experts::DEPTHS - 1],
+        needed: [front_needed, verify_needed],
+        stand: Some(0.5),
+        accepts: [Some(0.2); crate::experts::DEPTHS - 1],
+        fresh: [Some(0.5); crate::experts::DEPTHS - 1],
+        held: Some(0.35),
+    };
+    let make_pricing = |m: crate::experts::Measured| super::TwoRowPricing {
+        measured: Some(m),
+        prices: prices.clone(),
+        depth: 0,
+        rows: 8,
+        whole: false,
+        verifies: 3,
+        overhead: Some(magnitude_cost_model::VerifyOverhead::fixed(0.015)),
+        yielded: false,
+    };
+    let requests = [RequestId(1)];
+
+    // Before reprobe threshold: regime selects Front(3) over stale Front(0).
+    let before = make_pricing(measured.clone());
+    assert_eq!(before.regime(1, 1).unwrap().unwrap().pass, Form::Front(3));
+    assert_eq!(
+        before.built(&requests, &requests).unwrap(),
+        crate::FrontPass::Built {
+            form: crate::BuiltForm::Front,
+            depths: std::collections::BTreeMap::from([(RequestId(1), 3)]),
+        }
+    );
+
+    // At VERIFY_REPROBE_INTERVAL: built() forces BuiltForm::Plain(0) to refresh Front(0).
+    measured.verify_streak = crate::experts::VERIFY_REPROBE_INTERVAL;
+    let reprobe = make_pricing(measured);
+    assert_eq!(
+        reprobe.built(&requests, &requests).unwrap(),
+        crate::FrontPass::Built {
+            form: crate::BuiltForm::Plain,
+            depths: std::collections::BTreeMap::new(),
+        }
+    );
+}
+
+/// Regression for issue #382: `DecodePriceCache` refreshes every step during
+/// warmup (`live_steps < 16`) and on any `measures_generation` or `bank_slots`
+/// change, while refreshing on a bounded logarithmic cadence in steady state.
+#[test]
+fn decode_price_cache_cadence_and_invalidation() {
+    use magnitude_cost_model::{DecodePrice, ExpertLines, FormSeconds, ReadLine, StreamedLayers};
+
+    let lines = ExpertLines::reference(4_000_000);
+    let streamed = StreamedLayers::new(vec![64; 4], 4, std::sync::Arc::from(vec![lines; 4]));
+    let read = ReadLine::new(1e-4, 1.0 / 4e9).unwrap();
+    let price = DecodePrice::prior(streamed, 1.0, read, FormSeconds { resident: 0.005, streamed: 0.007 });
+
+    let mut cache = super::super::DecodePriceCache {
+        measures_generation: 1,
+        bank_slots: 16,
+        live_steps: 4,
+        price: Some(price),
+        steps: Vec::new(),
+    };
+    assert!(cache.is_fresh(1, 16, 4));
+    assert!(!cache.is_fresh(1, 16, 5), "warmup steps < 16 must refresh immediately");
+    assert!(!cache.is_fresh(2, 16, 4), "measures_generation change must invalidate");
+    assert!(!cache.is_fresh(1, 17, 4), "bank_slots change must invalidate");
+
+    // Steady-state logarithmic cadence at live_steps = 100 (stride = (100 / 8).clamp(1, 16) = 12).
+    cache.live_steps = 100;
+    assert!(cache.is_fresh(1, 16, 100));
+    assert!(cache.is_fresh(1, 16, 111));
+    assert!(!cache.is_fresh(1, 16, 112), "must refresh once delta reaches stride");
+    assert!(!cache.is_fresh(1, 16, 50), "live_steps reset must invalidate");
+}

@@ -846,6 +846,13 @@ impl Shared {
         self.telemetry.live_steps()
     }
 
+    /// Whether streamed layer `layer` currently has `POLICY_RESOLVED == 1`
+    /// published on the device (either whole in VRAM or its group's host tier
+    /// is settled outside `0..lent`, so zero file misses can occur). Lock-free.
+    pub(crate) fn layer_resolved(&self, layer: usize) -> bool {
+        self.telemetry.is_resolved(layer)
+    }
+
     /// What the decode's passes measured, which the regime bit is decided
     /// on (`passes::Measured`); none before a pass is timed.
     pub fn measured(&self) -> Option<Measured> {

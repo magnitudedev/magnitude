@@ -592,11 +592,12 @@ impl ExpertBank {
         direct_tier: bool,
     ) -> Result<UnifiedDecodeFlight, String> {
         let group = self.plan.layers()[layer].group;
+        let layer_resolved = self.watcher.shared().layer_resolved(layer);
         let reactor = self
             .decode_reactor
             .as_ref()
             .ok_or_else(|| "prepare_unified_decode_flight called without async DecodeReactor".to_string())?;
-        reactor.prepare_flight(group, layer, sequence, rows, mask_hits_back, direct_tier)
+        reactor.prepare_flight(group, layer, sequence, rows, mask_hits_back, direct_tier, layer_resolved)
     }
 
     /// Commit a reserved unified decode flight after its GPU submission

@@ -1405,6 +1405,7 @@ impl Residency {
                 shared.sites_served.store(words.served, std::sync::atomic::Ordering::Release);
                 for (index, (policy, layer)) in policies.iter().zip(&words.layers).enumerate() {
                     shared.telemetry.whole(index, layer.whole);
+                    shared.telemetry.set_resolved(index, layer.resolved);
                     policy.store(constants::POLICY_WHOLE as usize, i32::from(layer.whole));
                     policy.store(constants::POLICY_RESOLVED as usize, i32::from(layer.resolved));
                     policy.store(constants::POLICY_HOME as usize, layer.home);

@@ -1045,6 +1045,22 @@ struct DecodePriceCache {
     steps: Vec<(magnitude_cost_model::HeldSlots, f64)>,
 }
 
+impl DecodePriceCache {
+    fn is_fresh(&self, measures_generation: u64, bank_slots: u64, live_steps: u64) -> bool {
+        if self.measures_generation != measures_generation || self.bank_slots != bank_slots {
+            return false;
+        }
+        if live_steps < self.live_steps {
+            return false;
+        }
+        if self.live_steps < 16 {
+            return live_steps == self.live_steps;
+        }
+        let stride = (self.live_steps / 8).clamp(1, 16);
+        live_steps.saturating_sub(self.live_steps) < stride
+    }
+}
+
 /// Initial and maximum backoff intervals for retrying bank growth after an
 /// allocator refusal (`DeviceRefused`). Allows per-process budget APIs such as
 /// WDDM `VK_EXT_memory_budget` (whose reported ceiling stays flat when an
@@ -1670,19 +1686,11 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             return Ok(false);
         };
         let key = (self.measures_generation, bank.slots(), bank.live_steps());
-        let needs_refresh = self.decode_price_cache.borrow().as_ref().is_none_or(|c| {
-            if c.measures_generation != key.0 || c.bank_slots != key.1 {
-                return true;
-            }
-            if key.2 < c.live_steps {
-                return true;
-            }
-            if c.live_steps < 16 {
-                return key.2 != c.live_steps;
-            }
-            let stride = (c.live_steps / 8).clamp(1, 16);
-            key.2.saturating_sub(c.live_steps) >= stride
-        });
+        let needs_refresh = self
+            .decode_price_cache
+            .borrow()
+            .as_ref()
+            .is_none_or(|c| !c.is_fresh(key.0, key.1, key.2));
         if needs_refresh {
             let price = self.decode_price()?;
             *self.decode_price_cache.borrow_mut() = Some(DecodePriceCache {

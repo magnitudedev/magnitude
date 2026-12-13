@@ -2760,12 +2760,17 @@ impl Prefetch {
     }
 
     /// Whether the cover still reads ([`Self::cover`]): a cover's read is
-    /// inbound, or a tier that covers its experts lacks one
-    /// (`Directory::cover_pending`).
+    /// inbound, or (when staging has room beyond the demand reserve) a tier
+    /// that covers its experts lacks one (`Directory::cover_pending`).
     pub(super) fn covering(&self, core: &Core) -> bool {
-        core.has_tier()
-            && (self.inbound.values().any(|inbound| matches!(inbound.need, Need::Ahead { ahead: Ahead::Cover, .. }))
-                || core.directory.cover_pending())
+        if !core.has_tier() {
+            return false;
+        }
+        if self.inbound.values().any(|inbound| matches!(inbound.need, Need::Ahead { ahead: Ahead::Cover, .. })) {
+            return true;
+        }
+        let keep = self.reserve(core, true).0;
+        self.staging.records() > keep && core.directory.cover_pending()
     }
 
     /// Read `staged` ahead, `ahead` saying for what: into a staging record
@@ -2870,9 +2875,7 @@ impl Prefetch {
                     path_cost,
                 )
             }
-            AheadClaim::None => {
-                core.directory.claim_landing(target, expert, keep, ahead.taking(), (|_, _| (), |_, _| false))
-            }
+            AheadClaim::None => core.directory.claim_cover(target, expert, keep, ahead.taking()),
         };
         let Claim::Taken(grant) = claim else {
             self.staging.release(record);

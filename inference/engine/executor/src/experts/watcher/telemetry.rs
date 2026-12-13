@@ -1315,6 +1315,7 @@ struct ExecutedStep {
 struct ShadowState {
     pending_executed: Vec<ExecutedStep>,
     gaps: [[Option<Gap>; DEPTHS]; 2],
+    front_delta: Option<(RegimeEpoch, f64)>,
 }
 
 impl Default for ShadowState {
@@ -1322,6 +1323,7 @@ impl Default for ShadowState {
         Self {
             pending_executed: Vec::new(),
             gaps: [[None; DEPTHS]; 2],
+            front_delta: None,
         }
     }
 }
@@ -2495,6 +2497,10 @@ pub(super) struct Telemetry {
     /// ([`Residency::publish_policy`](super::residency::Residency::publish_policy),
     /// while no step runs).
     whole: Arc<[AtomicBool]>,
+    /// Per layer, whether `POLICY_RESOLVED` is published (`whole` or group's
+    /// host tier settled outside `0..lent`), updated atomically beside
+    /// `whole` in [`Residency::publish_policy`].
+    resolved: Arc<[AtomicBool]>,
     /// The first step whose group has not ended: the reads of every group
     /// before it are ready to feed ([`Self::ended`], [`Self::feed`]). A
     /// step's end only raises it, so the thread ending steps never waits
@@ -2818,6 +2824,7 @@ impl Telemetry {
             shadow_state,
             shadow_events: Arc::new(crate::experts::events::Events::default()),
             whole: Arc::from(layers.iter().map(|_| AtomicBool::new(false)).collect::<Vec<_>>()),
+            resolved: Arc::from(layers.iter().map(|_| AtomicBool::new(false)).collect::<Vec<_>>()),
             feedable: AtomicU64::new(0),
             resize_generation: AtomicU64::new(0),
             storage_baseline,
@@ -3186,6 +3193,17 @@ impl Telemetry {
     /// `layer` is now `whole`, or not.
     pub(super) fn whole(&self, layer: usize, whole: bool) {
         self.whole[layer].store(whole, Ordering::Release);
+    }
+
+    /// `layer` is now `resolved` (`POLICY_RESOLVED`), or not.
+    pub(super) fn set_resolved(&self, layer: usize, resolved: bool) {
+        self.resolved[layer].store(resolved, Ordering::Release);
+    }
+
+    /// Whether `layer` currently has `POLICY_RESOLVED == 1` published on the
+    /// device, read lock-free.
+    pub(super) fn is_resolved(&self, layer: usize) -> bool {
+        self.resolved.get(layer).is_some_and(|flag| flag.load(Ordering::Acquire))
     }
 
     /// Shared live per-layer `POLICY_WHOLE` flags, updated atomically whenever
@@ -4201,7 +4219,10 @@ impl Telemetry {
             self.shadow_events.notify();
         }
         let current_regime = self.horizon.lock().regime_epoch();
-        let gaps = self.shadow_state.lock().expect("watcher telemetry shadow state").gaps;
+        let (gaps, live_front_delta) = {
+            let state = self.shadow_state.lock().expect("watcher telemetry shadow state");
+            (state.gaps, state.front_delta)
+        };
         // If live execution in the current physical regime beats the shadow
         // (`Δ = U_real − U_shadow < 0`), carry that negative baseline offset
         // onto unmeasured depths' shadow bounds so they are compared
@@ -4217,12 +4238,23 @@ impl Telemetry {
                 }
             })
             .fold(0.0_f64, f64::min);
+        // Every front depth is calibrated by the single shared live front
+        // baseline `Δ_front` in the current regime (mirroring `Δ_verify`
+        // below) so single-step `n = 1` noise at `depth >= 1` can never freeze
+        // out `Front(0)` with a hallucinated miss advantage.
+        let shared_front_offset = match live_front_delta {
+            Some((regime, delta)) if regime == current_regime => delta,
+            _ => min_negative_delta,
+        };
         let front = std::array::from_fn(|depth| {
-            gaps[0][depth].map(|gap| match gap.delta {
-                crate::experts::reuse::Delta::Measured { regime, .. } if regime == current_regime => {
-                    magnitude_cost_model::Needed::Executed(gap.needed())
+            gaps[0][depth].map(|gap| {
+                let misses = (gap.shadow + shared_front_offset).max(0.0);
+                match gap.delta {
+                    crate::experts::reuse::Delta::Measured { regime, .. } if regime == current_regime => {
+                        magnitude_cost_model::Needed::Executed(misses)
+                    }
+                    _ => magnitude_cost_model::Needed::Shadow(misses),
                 }
-                _ => magnitude_cost_model::Needed::Shadow((gap.shadow + min_negative_delta).max(0.0)),
             })
         });
         // Every verify depth is priced via `Needed::Shadow(u_row)` calibrated
@@ -4320,7 +4352,10 @@ impl Telemetry {
             }
             let reentries = shadows.take_reentries();
             let gaps = shadows.gaps(regime, epoch, now);
-            self.shadow_state.lock().expect("watcher telemetry shadow state").gaps = gaps;
+            let front_delta = shadows.live_front_delta(regime, epoch).map(|delta| (regime, delta));
+            let mut state = self.shadow_state.lock().expect("watcher telemetry shadow state");
+            state.gaps = gaps;
+            state.front_delta = front_delta;
             reentries
         };
         for reentry in reentries {

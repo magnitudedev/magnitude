@@ -1734,22 +1734,81 @@ impl Directory {
             || (0..self.homes.len()).all(|group| self.group_fits_all_experts(group))
     }
 
+    /// Claim a background cover landing of `(layer, expert)` in its group's
+    /// host tier:
+    /// - When the host tier alone covers all experts (`HostRecords::covers`),
+    ///   takes a free ready slot (`keep`, never evicting).
+    /// - When VRAM + host tier cover all experts disjointly (`!covers()` on
+    ///   `Placer::Tier`), skips experts already in VRAM (`in_bank`), preserves
+    ///   `host.reserve()`, and admits only when a free ready slot exists above
+    ///   `reserve + pool` or strictly enough unheld `Kept::Banked` duplicates
+    ///   exist so `refill_tier` never evicts a `Kept::Alone` resident.
+    pub fn claim_cover(&mut self, layer: usize, expert: usize, keep: usize, taking: Taking) -> Claim {
+        let group = self.bank.group(layer);
+        if self.host[group].covers() {
+            return self.host[group].claim((layer, expert), keep, taking, (|_, _| (), |_, _| false));
+        }
+        if self.in_bank(layer, expert) || !self.host[group].can_accept_disjoint_cover() {
+            return Claim::Short;
+        }
+        let reserve = self.host[group].reserve();
+        self.host[group].claim(
+            (layer, expert),
+            reserve,
+            taking,
+            (|_, _| (), |kept, _| kept == Kept::Banked),
+        )
+    }
+
+    /// Whether `group` is on `Placer::Tier`, its host tier alone does not
+    /// cover all experts (`!host.covers()`), and its currently held VRAM
+    /// experts plus unlent host tier records past `reserve + pool` cover every
+    /// expert of `group` disjointly (leaving zero choice of which remaining
+    /// non-VRAM experts to keep in RAM).
+    fn group_disjoint_covers(&self, group: usize) -> bool {
+        if self.placer != crate::planning::Placer::Tier || self.host[group].covers() {
+            return false;
+        }
+        let host = &self.host[group];
+        let host_usable = (host.records() as usize)
+            .saturating_sub(host.lent() as usize)
+            .saturating_sub(host.reserve() + host.pool());
+        if host_usable == 0 {
+            return false;
+        }
+        let bank_held: usize = self.homes[group]
+            .iter()
+            .map(|&(_, layer)| self.bank.held_count(layer))
+            .sum();
+        bank_held.saturating_add(host_usable) >= host.experts()
+    }
+
     /// The experts the tier's cover reads next, at most `count`: of each
     /// group whose store covers its experts outside lent records
-    /// ([`HostRecords::covers`]), those it lacks that `skip` does not pass
-    /// over (another read carries them), round-robin across layers so early
-    /// requests benefit across every layer even while cover is in progress.
+    /// ([`HostRecords::covers`]), or whose combined unlent VRAM + host tier
+    /// covers every expert disjointly (`Placer::Tier`), those it lacks (and
+    /// for disjoint cover, that are not already in VRAM) that `skip` does not
+    /// pass over (another read carries them), round-robin across layers so
+    /// early requests benefit across every layer even while cover is in
+    /// progress. None where covering is disabled or no group covers its
+    /// experts.
     pub fn cover_order(&self, count: usize, skip: impl Fn(Staged) -> bool) -> Vec<Staged> {
         if !self.should_cover() || count == 0 {
             return Vec::new();
         }
         let mut out = Vec::with_capacity(count);
-        for tier in self.host.iter().filter(|tier| tier.covers()) {
+        for (group, tier) in self.host.iter().enumerate() {
             let need = count.saturating_sub(out.len());
             if need == 0 {
                 break;
             }
-            out.extend(tier.lacking_round_robin(need, &skip));
+            if tier.covers() {
+                out.extend(tier.lacking_round_robin(need, &skip));
+            } else if self.group_disjoint_covers(group) && tier.can_accept_disjoint_cover() {
+                out.extend(tier.lacking_round_robin(need, |staged| {
+                    self.in_bank(staged.0, staged.1) || skip(staged)
+                }));
+            }
         }
         out
     }
@@ -1792,9 +1851,22 @@ impl Directory {
     }
 
     /// Whether a group whose store covers its experts outside lent records
-    /// lacks one, which the cover reads ([`Self::cover_order`]).
+    /// (or disjointly across VRAM + host tier with free/banked cover room
+    /// available right now) lacks one, which the cover reads ([`Self::cover_order`]).
     pub fn cover_pending(&self) -> bool {
-        self.should_cover() && self.host.iter().any(|tier| tier.covers() && tier.lacked() > 0)
+        self.should_cover()
+            && self.host.iter().enumerate().any(|(group, tier)| {
+                if tier.covers() {
+                    tier.lacked() > 0
+                } else {
+                    self.group_disjoint_covers(group)
+                        && tier.can_accept_disjoint_cover()
+                        && tier
+                            .lacking_unskipped(|staged| self.in_bank(staged.0, staged.1))
+                            .next()
+                            .is_some()
+                }
+            })
     }
 
     /// The lender's bank group and its lent records `[0, count)`, beside a host
