@@ -585,10 +585,14 @@ impl Pool {
 
     /// Return every block whose granules are currently all free to the OS or
     /// driver without vacating partially-occupied blocks (infallible: submits
-    /// no GPU work). Used after rolling back partial multi-group slab claims
-    /// so freshly allocated empty blocks do not stay pinned under pressure.
+    /// no GPU work). Blocks with no in-flight uses drop synchronously on this
+    /// thread so freshly rolled-back empty blocks immediately release their
+    /// ledger charge and device memory before the caller retries; any empty
+    /// block still behind an active flight is queued for `await_owed()`.
     pub fn return_empty_blocks(&self) -> u64 {
-        self.return_empty(true)
+        let returned = self.return_empty(false);
+        self.await_owed();
+        returned
     }
 
     fn return_freed_inner(&self, freed: u64, spawn_waiter: bool) -> Result<(u64, bool), TensorError> {
@@ -4793,5 +4797,45 @@ mod tests {
             submitter.join().unwrap();
             resizer.join().unwrap();
         }
+    }
+
+    /// `Pool::return_empty_blocks` drops idle empty blocks synchronously so
+    /// rollback callers immediately observe reduced `tally.held()` without
+    /// waiting on a background drop thread, while leaving non-empty blocks
+    /// untouched.
+    #[test]
+    fn return_empty_blocks_drops_idle_empty_blocks_synchronously() {
+        let catalog = crate::devices::Devices::discover(&[]).unwrap();
+        let id = catalog.resolve(seismic_topology::ExecutorSelector::HostCpu).unwrap();
+        let device = catalog.open(id).unwrap();
+        let topology = catalog.topology();
+        let store = topology.first_store(topology.executor(id).unwrap(), Contract::DeviceOnly).unwrap();
+        let tally = crate::memory::Tally::unbounded(topology.store_identity(store).unwrap());
+        let (granule, block) = (1 << 16, 1 << 18); // 4 granules per block
+        let charges = PoolCharges::one(&Charges::in_store(&device, Contract::DeviceOnly, Arc::new(tally.clone())));
+        let pool = Pool::open(&charges, Contract::DeviceOnly, granule, block).unwrap();
+        let absent = tally.held();
+        let i32s = seismic_lang::registry::dense(seismic_lang::types::DType::I32);
+        let geometry = SlabGeometry {
+            rows_per_slab: 4,
+            logical_rows: 8 * 4,
+            capacity: 8,
+            slab_bytes: BLOCK_ALIGNMENT,
+            slab_alignment: BLOCK_ALIGNMENT,
+            regions: vec![(i32s, vec![2], 0)],
+        };
+        let slabs = SlabStore::in_pool(&crate::memory::Charges::tally(&device), &pool, geometry, &[]).unwrap();
+        assert_eq!(slabs.add_slabs(5, SlabFill::Unwritten).unwrap(), vec![0, 1, 2, 3, 4]);
+        assert_eq!(tally.held(), absent + 2 * block);
+
+        // Freeing slot 4 empties block 1 while block 0 keeps slots 0..4 live.
+        assert!(slabs.free_slab(4).unwrap());
+        assert_eq!(pool.return_empty_blocks(), block);
+        assert_eq!(
+            tally.held(),
+            absent + block,
+            "return_empty_blocks must drop idle empty blocks synchronously before returning"
+        );
+        assert!(!pool.releasing());
     }
 }

@@ -876,7 +876,7 @@ impl StoredTable {
                         .map_err(|e| format!("a stored table could not roll back slabs {added:?}: {e}"))?;
                     if !added.is_empty() {
                         let pool = self.shared.store.store.pool();
-                        pool.return_freed(added.len() as u64 * pool.granule())
+                        pool.return_freed_sync(added.len() as u64 * pool.granule())
                             .map_err(|e| format!("a stored table could not return rolled-back slabs: {e}"))?;
                     }
                     return Ok(Err(error));

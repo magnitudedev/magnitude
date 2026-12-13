@@ -2251,7 +2251,9 @@ impl StateStore {
             )?;
             freed += added.len() as u64;
         }
-        self.pool.return_freed(freed * self.pool.granule())?;
+        if freed > 0 {
+            self.pool.return_freed_sync(freed * self.pool.granule())?;
+        }
         Ok(())
     }
 
@@ -2322,7 +2324,7 @@ impl StateStore {
         }
         if freed_history > 0 {
             self.pool
-                .return_freed(freed_history * self.pool.granule())?;
+                .return_freed_sync(freed_history * self.pool.granule())?;
         }
 
         if let Some((before_bank_slabs, before_committed_banks)) = snapshot.recurrent {
@@ -2356,7 +2358,7 @@ impl StateStore {
             drop(backing);
             if freed_banks > 0 {
                 let rpool = self.recurrent_pool.as_ref().unwrap_or(&self.pool);
-                rpool.return_freed(freed_banks * rpool.granule())?;
+                rpool.return_freed_sync(freed_banks * rpool.granule())?;
             }
         }
         Ok(())
@@ -2652,8 +2654,10 @@ impl StateStore {
                             for index in &added {
                                 slab.free_slab(*index)?;
                             }
-                            self.pool
-                                .return_freed(added.len() as u64 * self.pool.granule())?;
+                            if !added.is_empty() {
+                                self.pool
+                                    .return_freed_sync(added.len() as u64 * self.pool.granule())?;
+                            }
                             return Err(error.into());
                         }
                     }
@@ -2691,8 +2695,10 @@ impl StateStore {
                         for index in &added {
                             slab.free_slab(*index)?;
                         }
-                        rpool
-                            .return_freed(added.len() as u64 * rpool.granule())?;
+                        if !added.is_empty() {
+                            rpool
+                                .return_freed_sync(added.len() as u64 * rpool.granule())?;
+                        }
                         return Err(error.into());
                     }
                 }
@@ -3828,7 +3834,7 @@ mod tests {
         let before = device.tally.held();
         assert_eq!(store.shrink(&NextSteps::default()).unwrap(), 2 * granule);
         assert_eq!(store.history_slabs().backed(), vec![0]);
-        assert_eq!(device.pool.return_freed(2 * granule).unwrap(), 2 * device.pool.block_bytes());
+        assert_eq!(device.pool.return_freed_sync(2 * granule).unwrap(), 2 * device.pool.block_bytes());
         assert!(device.tally.held() < before);
         drop(occupied);
         let next = NextSteps {
@@ -3910,7 +3916,7 @@ mod tests {
         let freed = store.shrink(&NextSteps::default()).unwrap();
         assert_eq!(freed, device.pool.granule(), "the empty middle history slab");
         assert_eq!(store.history_slabs().backed(), vec![0, 2]);
-        let returned = device.pool.return_freed(freed).unwrap();
+        let returned = device.pool.return_freed_sync(freed).unwrap();
         device.tally.bound(u64::MAX);
         assert_eq!(returned, device.pool.block_bytes());
         assert_eq!(device.tally.held(), charged - returned);
@@ -3966,7 +3972,7 @@ mod tests {
         let freed = store.shrink(&NextSteps::default()).unwrap();
         assert_eq!(freed, 2 * device.pool.granule());
         assert_eq!(store.history_slabs().backed(), vec![0, 2]);
-        let returned = device.pool.return_freed(freed).unwrap();
+        let returned = device.pool.return_freed_sync(freed).unwrap();
         device.tally.bound(u64::MAX);
         assert_eq!(returned, device.pool.block_bytes());
         assert_eq!(device.tally.held(), charged - returned);
@@ -4033,16 +4039,16 @@ mod tests {
         let charged = device.tally.held();
         // The slab is released, its granule freed once the view drops.
         assert_eq!(store.shrink(&NextSteps::default()).unwrap(), device.pool.granule());
-        assert_eq!(device.pool.return_freed(device.pool.granule()).unwrap(), 0);
+        assert_eq!(device.pool.return_freed_sync(device.pool.granule()).unwrap(), 0);
         assert_eq!(committed_extent(&store).0, 0);
         assert!(store.history_slabs().backed().is_empty());
         assert_eq!(device.tally.held(), charged);
         // The pool holds the viewed slab's block beside its absent granule.
         assert_eq!(device.pool.held_bytes(), 2 * block);
         drop(binding);
-        assert_eq!(device.pool.return_freed(0).unwrap(), 0);
+        assert_eq!(device.pool.return_freed_sync(0).unwrap(), 0);
         drop(pinned);
-        assert_eq!(device.pool.return_freed(0).unwrap(), block, "the granule owed behind the view returns once it drops");
+        assert_eq!(device.pool.return_freed_sync(0).unwrap(), block, "the granule owed behind the view returns once it drops");
         assert_eq!(device.tally.held(), charged - block);
         device.assert_holds(&store);
     }
@@ -5508,15 +5514,15 @@ mod tests {
         assert!(released > 0);
         // Each released slab's granule was its block's one: every block
         // returns whole.
-        assert_eq!(device.pool.return_freed(released).unwrap(), released);
+        assert_eq!(device.pool.return_freed_sync(released).unwrap(), released);
         assert_eq!(released, before - charged());
         assert!(committed_extent(&store).0 < rows);
         assert!(committed_extent(&store).0 >= 1000);
-        assert_eq!(device.pool.return_freed(0).unwrap(), 0);
+        assert_eq!(device.pool.return_freed_sync(0).unwrap(), 0);
         drop(state);
         // With no sequence left, no slab is kept.
         let released = store.shrink(&NextSteps::default()).unwrap();
-        assert_eq!(device.pool.return_freed(released).unwrap(), released);
+        assert_eq!(device.pool.return_freed_sync(released).unwrap(), released);
         assert_eq!(committed_extent(&store).0, 0);
         assert_eq!(store.shrink(&NextSteps::default()).unwrap(), 0, "an idle store holds nothing more to release");
         assert!(charged() < base);
@@ -5901,7 +5907,7 @@ mod tests {
         device.tally.bound(before.1);
         let released = bindings.shrink(&NextSteps::default()).unwrap();
         assert!(released > 0);
-        assert_eq!(device.pool.return_freed(released).unwrap(), released);
+        assert_eq!(device.pool.return_freed_sync(released).unwrap(), released);
         device.tally.bound(u64::MAX);
         assert!(committed_extent(&store).0 <= before.0);
         assert_eq!(device.tally.held(), before.1 - released);
@@ -6138,7 +6144,7 @@ mod tests {
         device.tally.bound(charged);
         let freed = store.shrink(&NextSteps::default()).unwrap();
         assert_eq!(freed, device.pool.granule());
-        assert_eq!(device.pool.return_freed(freed).unwrap(), device.pool.block_bytes());
+        assert_eq!(device.pool.return_freed_sync(freed).unwrap(), device.pool.block_bytes());
         device.tally.bound(u64::MAX);
         assert_eq!(high.index(), 8);
         assert_eq!(store.available_banks(), 3);
@@ -6210,7 +6216,7 @@ mod tests {
         device.tally.bound(charged);
         let freed = store.shrink(&NextSteps::default()).unwrap();
         assert_eq!(freed, device.pool.granule(), "the interior slab");
-        assert_eq!(device.pool.return_freed(freed).unwrap(), device.pool.block_bytes());
+        assert_eq!(device.pool.return_freed_sync(freed).unwrap(), device.pool.block_bytes());
         device.tally.bound(u64::MAX);
         assert_eq!(high.index(), 8);
         assert_eq!(committed_extent(&store).1, extent);
@@ -6268,7 +6274,7 @@ mod tests {
         device.tally.bound(charged);
         let freed = store.shrink(&NextSteps::default()).unwrap();
         assert_eq!(freed, 2 * device.pool.granule());
-        let returned = device.pool.return_freed(freed).unwrap();
+        let returned = device.pool.return_freed_sync(freed).unwrap();
         device.tally.bound(u64::MAX);
         assert_eq!(returned, device.pool.block_bytes());
         assert_eq!(device.tally.held(), charged - returned);
