@@ -2248,17 +2248,21 @@ native attention_rel_bias for cuda from "cuda/attention_rel_bias.cu":
 native attention_rel_bias for vulkan from "vulkan/attention_rel_bias.comp":
     scratch partials bytes (M * KV * G * REL_BIAS_PARTS * W * 4) when M <= VERIFY_ROWS
     scratch statistics bytes (M * KV * G * REL_BIAS_PARTS * 8) when M <= VERIFY_ROWS
-    launch attention_rel_bias_partial when M <= VERIFY_ROWS:
-        threadgroups (KV * G, REL_BIAS_PARTS, M)
+    launch attention_rel_bias_partial when M == 1 or (M <= VERIFY_ROWS and (W != 128 or dense_bytes(A) != 2)):
+        threadgroups (KV, REL_BIAS_PARTS, M)
+        threads_per_threadgroup (128, 1, 1)
+        shared_bytes ((4 * REL_BIAS_MAX_WIDTH + 64) * 4)
+    launch attention_rel_bias_partial_verify when M >= 2 and M <= VERIFY_ROWS and W == 128 and dense_bytes(A) == 2:
+        threadgroups (KV, REL_BIAS_PARTS, ceil_div(M * G, 32))
         threads_per_threadgroup (64, 1, 1)
-        shared_bytes (128)
+        shared_bytes (26624)
     launch attention_rel_bias_merge when M <= VERIFY_ROWS:
         threadgroups (KV * G, M, 1)
         threads_per_threadgroup (64, 1, 1)
     launch attention_rel_bias_prefill when M > VERIFY_ROWS:
-        threadgroups (KV * G, min(M, 65535), 1)
+        threadgroups (KV * G, min(ceil_div(M, 32), 65535), 1)
         threads_per_threadgroup (64, 1, 1)
-        shared_bytes (128)
+        shared_bytes (26624)
 
 native attention_rel_bias for cpu from "cpu/attention_rel_bias.rs":
     launch attention_rel_bias:
