@@ -4544,7 +4544,9 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         // returning freed physical blocks across BOTH `HistoryState` and
         // `RecurrentState` pools. `shrink_by_pool` releases empty slabs from
         // both pools at once on hybrid models, so returning only one pool would
-        // orphan the other pool's freed granules in `Holding::Pool`.
+        // orphan the other pool's freed granules in `Holding::Pool`. Uses
+        // `StateSlabsInner::protected_steps` so live requests' reserved and
+        // provisioning slabs are never unbacked during synchronous reclaim.
         let shrink_and_return_state_pools = |res: &AllocatedResources,
                                              target: &magnitude_state::StateStore,
                                              head: Option<&magnitude_state::StateStore>,
@@ -4557,14 +4559,17 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             let history_pool = target.pool().clone();
             let recurrent_pool = target.recurrent_pool().cloned();
             let changes = res.ledgers().changes().clone();
+            let (target_next, head_next) = {
+                let s = slabs.borrow();
+                (s.protected_steps(false), s.protected_steps(true))
+            };
             let returned = changes.change(|_| -> Result<u64, crate::memory::ledger::ReclaimError> {
-                let next = magnitude_state::NextSteps::default();
                 let mut rel = target
-                    .shrink_by_pool(&next)
+                    .shrink_by_pool(&target_next)
                     .map_err(|error| crate::memory::ledger::ReclaimError::Invariant(error.to_string()))?;
                 if let Some(head) = head {
                     let h = head
-                        .shrink_by_pool(&next)
+                        .shrink_by_pool(&head_next)
                         .map_err(|error| crate::memory::ledger::ReclaimError::Invariant(error.to_string()))?;
                     rel.history += h.history;
                     rel.recurrent += h.recurrent;

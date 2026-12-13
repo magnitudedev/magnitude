@@ -835,11 +835,11 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                                 break;
                             }
                             evicted_any = true;
+                            let (target_next, head_next) = self.state_slabs.protected_steps();
                             let freed = self.change_state(|this, _| -> Result<u64, DomainError> {
-                                let next = magnitude_state::NextSteps::default();
-                                let mut rel = this.target_store.shrink_by_pool(&next)?;
+                                let mut rel = this.target_store.shrink_by_pool(&target_next)?;
                                 if let Some(head) = &this.head_store {
-                                    let h = head.shrink_by_pool(&next)?;
+                                    let h = head.shrink_by_pool(&head_next)?;
                                     rel.history += h.history;
                                     rel.recurrent += h.recurrent;
                                 }
@@ -2802,10 +2802,32 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
     /// ledger settled with the slabs the stores hold after it
     /// ([`StateSlabs::settle`]), as one change
     /// (`memory::ledger::Changes::change`).
+    /// Committed next-step demands that synchronous `Spare`/`Prefix` reclaim
+    /// must preserve for live resident requests: only rows already committed
+    /// in each request's reservation (`unwritten_rows()`) and the successor
+    /// banks for requests with committed unwritten rows, matching the committed
+    /// room `StateSlabs::settle` withholds from `CacheKind::Spare`.
+    fn committed_protected_steps(&self, head: bool) -> magnitude_state::NextSteps {
+        let steps = self.execution.policy().limits().target_successor_banks();
+        let mut rows = Vec::new();
+        let mut banks = 0usize;
+        for (_, resident) in self.resident_requests() {
+            let unwritten = resident.unwritten_rows();
+            if unwritten == 0 {
+                continue;
+            }
+            if let Some(state) = resident.lane(head) {
+                rows.extend(state.reservation_demands(unwritten));
+                banks += steps;
+            }
+        }
+        magnitude_state::NextSteps { rows, banks }
+    }
+
     pub(super) fn sync_protected_steps(&self) {
-        let target = self.shrink_next_steps(false);
+        let target = self.committed_protected_steps(false);
         let head = if self.head_store.is_some() {
-            self.shrink_next_steps(true)
+            self.committed_protected_steps(true)
         } else {
             magnitude_state::NextSteps::default()
         };
@@ -2843,8 +2865,12 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             let mut other_banks = 0usize;
             let mut part_banks = 0usize;
             for (req_id, resident) in self.resident_requests() {
+                let unwritten = resident.unwritten_rows();
+                if unwritten == 0 {
+                    continue;
+                }
                 if let Some(state) = resident.lane(is_head) {
-                    let res_demands = state.reservation_demands(resident.unwritten_rows().max(steps));
+                    let res_demands = state.reservation_demands(unwritten);
                     if participating.contains(&req_id) {
                         for demand in res_demands {
                             *part_res_by_domain.entry(demand.domain).or_insert(0) += demand.rows;
@@ -3178,6 +3204,11 @@ impl Default for StateSlabs {
 impl StateSlabs {
     pub(super) fn weak(&self) -> std::rc::Weak<RefCell<StateSlabsInner>> {
         Rc::downgrade(&self.inner)
+    }
+
+    pub(super) fn protected_steps(&self) -> (magnitude_state::NextSteps, magnitude_state::NextSteps) {
+        let inner = self.inner.borrow();
+        (inner.protected_steps(false), inner.protected_steps(true))
     }
 
     pub(super) fn set_committed_steps(

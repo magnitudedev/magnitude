@@ -5416,22 +5416,24 @@ fn relocate_tails_handles_synchronous_prefix_eviction_during_growth() {
     use crate::memory::ledger::{CacheKind, Value};
 
     let mut definition = super::fixtures::tiny_definition();
-    definition.decoder.context_limit = 65536;
+    definition.decoder.context_limit = 512;
     let (mut domain, mut bindings) = super::fixtures::fixture_with_state_block_granules(
         definition,
-        super::fixtures::limits(512, 1, false),
+        super::fixtures::limits(128, 2, false),
         crate::platform::DeviceRequest::Backend(seismic::BackendName::Cpu),
         1,
     );
     let history = domain.target_store.sole_history_domain().unwrap();
     let slab_rows = domain.target_store.committed_rows(history).max(1);
     let slabs_per_block = (domain.state_pool().block_bytes() / domain.state_pool().granule().max(1)).max(1) as usize;
-    // Fill block 0 (except 1 row off a page boundary) for `mid`, then fill
-    // block 1 completely for `full` so `free_rows == 0` AND
-    // `state_pool().free_granules() == 0` (forcing `grant_state_growth` to
-    // request a new physical block from the ledger).
+    // Fill block 0 (except 1 row off a page boundary) for `mid`, open `turn2`
+    // at `mid` while block 1 still has room, then let `turn1` fill block 1 up
+    // to `context_limit == 2 * slabs_per_block * slab_rows` for `full` so
+    // `free_rows == 0`, `free_granules == 0`, and no surplus block exists
+    // beyond `full` (forcing `grant_state_growth` to reclaim `CacheKind::Prefix`).
     let mid_pos = slabs_per_block * slab_rows - 1;
     let full_pos = 2 * slabs_per_block * slab_rows;
+    assert_eq!(full_pos, 512);
 
     let advance_to = |domain: &mut ExecutorDomain<TestFamily>,
                       mut bindings: StateBindings,
@@ -5440,7 +5442,7 @@ fn relocate_tails_handles_synchronous_prefix_eviction_during_growth() {
                       target: usize|
      -> StateBindings {
         while pos < target {
-            let step_rows = (target - pos).min(512);
+            let step_rows = (target - pos).min(128);
             let step = Operation::Forward {
                 request: req,
                 kind: WorkKind::Prefill,
@@ -5475,17 +5477,13 @@ fn relocate_tails_handles_synchronous_prefix_eviction_during_growth() {
     open(&mut domain, &mut bindings, turn1);
     bindings = advance_to(&mut domain, bindings, turn1, 0, mid_pos);
     let mid = domain.resume_state(turn1).expect("mid checkpoint");
-    bindings = advance_to(&mut domain, bindings, turn1, mid_pos, full_pos);
-    let full = domain.resume_state(turn1).expect("full checkpoint");
-    domain.close(turn1).unwrap();
+    // Advance `turn1` by 1 row first so `turn1` takes the remainder of `mid`'s
+    // partial last page in place (blocking `turn2`'s tail once `turn2` opens).
+    bindings = advance_to(&mut domain, bindings, turn1, mid_pos, mid_pos + 1);
 
-    // Register `full` as the sole evictable retained prefix.
-    let cached = std::rc::Rc::new(std::cell::RefCell::new(Some(full)));
-    let evictor_slot = cached.clone();
-    domain.register_prefix_evictor(std::rc::Rc::new(move || evictor_slot.borrow_mut().take().is_some()));
-
-    // Turn 2 resumes at `mid`: `full` owns rows `mid_pos..full_pos` on the
-    // same partial last page, so Turn 2's tail is blocked.
+    // Turn 2 resumes at `mid` while block 1 still has room for its opening
+    // reservation, then `turn1` fills the rest of block 1 up to `context_limit`
+    // without allocating a third physical block.
     let turn2 = RequestId(951);
     domain
         .install_input(turn2, PreparedModelInput::continuation_only())
@@ -5500,6 +5498,15 @@ fn relocate_tails_handles_synchronous_prefix_eviction_during_growth() {
         );
     }
     drop(mid);
+
+    bindings = advance_to(&mut domain, bindings, turn1, mid_pos + 1, full_pos);
+    let full = domain.resume_state(turn1).expect("full checkpoint");
+    domain.close(turn1).unwrap();
+
+    // Register `full` as the sole evictable retained prefix.
+    let cached = std::rc::Rc::new(std::cell::RefCell::new(Some(full)));
+    let evictor_slot = cached.clone();
+    domain.register_prefix_evictor(std::rc::Rc::new(move || evictor_slot.borrow_mut().take().is_some()));
     domain.settle_state();
 
     assert!(
@@ -5580,10 +5587,10 @@ fn relocate_tails_succeeds_when_prefix_eviction_unblocks_inside_pinned_block() {
     use crate::memory::ledger::{CacheKind, Value};
 
     let mut definition = super::fixtures::tiny_definition();
-    definition.decoder.context_limit = 65536;
+    definition.decoder.context_limit = 1024;
     let (mut domain, mut bindings) = super::fixtures::fixture_with_state_block_granules(
         definition,
-        super::fixtures::limits(512, 1, false),
+        super::fixtures::limits(256, 2, false),
         crate::platform::DeviceRequest::Backend(seismic::BackendName::Cpu),
         4,
     );
@@ -5594,11 +5601,14 @@ fn relocate_tails_succeeds_when_prefix_eviction_unblocks_inside_pinned_block() {
         slabs_per_block >= 4,
         "precondition: multi-granule state pool block required"
     );
-    // `mid` pins slab 0 of block 0 at row 1 (off a page boundary); `full`
-    // fills every remaining slab of block 0 so `free_rows == 0` AND
-    // `free_granules == 0`, while evicting `full` cannot vacate block 0.
+    // `mid` pins slab 0 of block 0 at row 1 (off a page boundary); `turn2`
+    // opens at `mid` while block 0 still has room, then `turn1` fills every
+    // remaining slab of block 0 up to `context_limit == slabs_per_block * slab_rows`
+    // so `free_rows == 0`, `free_granules == 0`, and zero surplus block 1 exists,
+    // while evicting `full` cannot vacate block 0.
     let mid_pos = 1usize;
     let full_pos = slabs_per_block * slab_rows;
+    assert_eq!(full_pos, 1024);
 
     let advance_to = |domain: &mut ExecutorDomain<TestFamily>,
                       mut bindings: StateBindings,
@@ -5607,7 +5617,7 @@ fn relocate_tails_succeeds_when_prefix_eviction_unblocks_inside_pinned_block() {
                       target: usize|
      -> StateBindings {
         while pos < target {
-            let step_rows = (target - pos).min(512);
+            let step_rows = (target - pos).min(256);
             let step = Operation::Forward {
                 request: req,
                 kind: WorkKind::Prefill,
@@ -5642,13 +5652,9 @@ fn relocate_tails_succeeds_when_prefix_eviction_unblocks_inside_pinned_block() {
     open(&mut domain, &mut bindings, turn1);
     bindings = advance_to(&mut domain, bindings, turn1, 0, mid_pos);
     let mid = domain.resume_state(turn1).expect("mid checkpoint");
-    bindings = advance_to(&mut domain, bindings, turn1, mid_pos, full_pos);
-    let full = domain.resume_state(turn1).expect("full checkpoint");
-    domain.close(turn1).unwrap();
-
-    let cached = std::rc::Rc::new(std::cell::RefCell::new(Some(full)));
-    let evictor_slot = cached.clone();
-    domain.register_prefix_evictor(std::rc::Rc::new(move || evictor_slot.borrow_mut().take().is_some()));
+    // Advance `turn1` by 1 row first so `turn1` takes the remainder of `mid`'s
+    // partial last page in place (blocking `turn2`'s tail once `turn2` opens).
+    bindings = advance_to(&mut domain, bindings, turn1, mid_pos, mid_pos + 1);
 
     let turn2 = RequestId(953);
     let page_rows = domain.target_store.history_page_rows(history);
@@ -5665,6 +5671,14 @@ fn relocate_tails_succeeds_when_prefix_eviction_unblocks_inside_pinned_block() {
         );
     }
     drop(mid);
+
+    bindings = advance_to(&mut domain, bindings, turn1, mid_pos + 1, full_pos);
+    let full = domain.resume_state(turn1).expect("full checkpoint");
+    domain.close(turn1).unwrap();
+
+    let cached = std::rc::Rc::new(std::cell::RefCell::new(Some(full)));
+    let evictor_slot = cached.clone();
+    domain.register_prefix_evictor(std::rc::Rc::new(move || evictor_slot.borrow_mut().take().is_some()));
     domain.settle_state();
 
     assert!(!domain.target_state(turn2).unwrap().blocked_tails().is_empty());
@@ -5718,10 +5732,10 @@ fn grant_state_growth_reuses_slabs_freed_by_prefix_eviction_inside_pinned_block(
     use crate::memory::ledger::{CacheKind, Value};
 
     let mut definition = super::fixtures::tiny_definition();
-    definition.decoder.context_limit = 65536;
+    definition.decoder.context_limit = 1024;
     let (mut domain, mut bindings) = super::fixtures::fixture_with_state_block_granules(
         definition,
-        super::fixtures::limits(512, 1, false),
+        super::fixtures::limits(256, 2, false),
         crate::platform::DeviceRequest::Backend(seismic::BackendName::Cpu),
         4,
     );
@@ -5730,51 +5744,56 @@ fn grant_state_growth_reuses_slabs_freed_by_prefix_eviction_inside_pinned_block(
     let slabs_per_block = (domain.state_pool().block_bytes() / domain.state_pool().granule().max(1)).max(1) as usize;
     assert!(slabs_per_block >= 4);
 
-    // Fill all slabs of block 0 with `turn1` and retain it as `CacheKind::Prefix`.
+    // Advance `turn1` to an aligned page boundary inside slab 0, open `turn2`
+    // there while block 0 still has room, then let `turn1` fill every slab of
+    // block 0 up to `context_limit == slabs_per_block * slab_rows` so `turn2`
+    // pins slab 0 while `full` holds slabs `1..slabs_per_block` as
+    // `CacheKind::Prefix` with zero surplus block 1 allocated.
+    let page_rows = domain.target_store.history_page_rows(history);
+    let full_pos = slabs_per_block * slab_rows;
+    assert_eq!(full_pos, 1024);
+    let advance_to = |domain: &mut ExecutorDomain<TestFamily>,
+                      mut bindings: StateBindings,
+                      req: RequestId,
+                      mut pos: usize,
+                      target: usize|
+     -> StateBindings {
+        while pos < target {
+            let step_rows = (target - pos).min(256);
+            let step = Operation::Forward {
+                request: req,
+                kind: WorkKind::Prefill,
+                tokens: vec![crate::TokenId(1); step_rows],
+                position: pos,
+                conditioning: None,
+                demand: crate::batching::Demand::NONE,
+                select: Vec::new(),
+                committed: step_rows,
+                prime: None,
+                front: Vec::new(),
+                chain: None,
+            };
+            let flight = submit_reserved_target(domain, bindings, vec![step]);
+            let (pending, next) = finish_one(domain, flight);
+            bindings = next;
+            domain
+                .reconcile(
+                    pending,
+                    PhysicalDecision {
+                        accepted_rows: step_rows,
+                        ahead: crate::AheadVerdict::default(),
+                    },
+                )
+                .unwrap();
+            pos += step_rows;
+        }
+        bindings
+    };
+
     let turn1 = RequestId(954);
     open(&mut domain, &mut bindings, turn1);
-    let mut pos = 0usize;
-    let full_pos = slabs_per_block * slab_rows;
-    while pos < full_pos {
-        let step_rows = (full_pos - pos).min(512);
-        let step = Operation::Forward {
-            request: turn1,
-            kind: WorkKind::Prefill,
-            tokens: vec![crate::TokenId(1); step_rows],
-            position: pos,
-            conditioning: None,
-            demand: crate::batching::Demand::NONE,
-            select: Vec::new(),
-            committed: step_rows,
-            prime: None,
-            front: Vec::new(),
-            chain: None,
-        };
-        let flight = submit_reserved_target(&mut domain, bindings, vec![step]);
-        let (pending, next) = finish_one(&mut domain, flight);
-        bindings = next;
-        domain
-            .reconcile(
-                pending,
-                PhysicalDecision {
-                    accepted_rows: step_rows,
-                    ahead: crate::AheadVerdict::default(),
-                },
-            )
-            .unwrap();
-        pos += step_rows;
-    }
-    let full = domain.resume_state(turn1).expect("full checkpoint");
-    domain.close(turn1).unwrap();
-
-    // Open a pinned request on an aligned page boundary inside slab 0
-    // (`page_rows`, unblocked) so slab 0 pins block 0 while `full` holds the
-    // remaining pages of slab 0 plus slabs `1..slabs_per_block` as
-    // `CacheKind::Prefix`.
-    let page_rows = domain.target_store.history_page_rows(history);
-    let cached = std::rc::Rc::new(std::cell::RefCell::new(Some(full)));
-    let evictor_slot = cached.clone();
-    domain.register_prefix_evictor(std::rc::Rc::new(move || evictor_slot.borrow_mut().take().is_some()));
+    bindings = advance_to(&mut domain, bindings, turn1, 0, page_rows);
+    let at_page = domain.resume_state(turn1).expect("page-aligned checkpoint");
 
     let turn2 = RequestId(955);
     domain
@@ -5782,14 +5801,22 @@ fn grant_state_growth_reuses_slabs_freed_by_prefix_eviction_inside_pinned_block(
         .unwrap();
     {
         let unchained = domain.unchained(&mut bindings).expect("unchained");
-        let full_ref = cached.borrow();
         assert!(
             domain
-                .open_state_at(unchained, turn2, Some((full_ref.as_ref().unwrap(), page_rows)), page_rows as u64)
+                .open_state_at(unchained, turn2, Some((&at_page, page_rows)), page_rows as u64)
                 .unwrap()
                 .is_empty()
         );
     }
+    drop(at_page);
+
+    bindings = advance_to(&mut domain, bindings, turn1, page_rows, full_pos);
+    let full = domain.resume_state(turn1).expect("full checkpoint");
+    domain.close(turn1).unwrap();
+
+    let cached = std::rc::Rc::new(std::cell::RefCell::new(Some(full)));
+    let evictor_slot = cached.clone();
+    domain.register_prefix_evictor(std::rc::Rc::new(move || evictor_slot.borrow_mut().take().is_some()));
     domain.settle_state();
 
     assert!(
