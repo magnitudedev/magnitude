@@ -10,6 +10,7 @@ import {
   type ApplicationHost,
 } from "@magnitudedev/client-common"
 import { initializeAppearance } from "./stores/appearance-store"
+import { initializeLocale } from "./i18n"
 import { appearanceReadError } from "./appearance"
 import { SessionProvider } from "./session"
 import { ServiceConnectionProvider } from "./service-view"
@@ -68,6 +69,7 @@ export const renderApplication = <E,>(entry: ApplicationEntry<E>) => {
   const platform = Option.getOrUndefined(Option.map(entry.host.window, window => window.platform))
   if (platform !== undefined) document.documentElement.dataset.desktopPlatform = platform
   const boot = Effect.gen(function* () {
+    initializeLocale()
     const appearance = yield* entry.host.appearance.read.pipe(Effect.either)
     initializeAppearance(Either.isRight(appearance) ? appearance.right : "system")
     renderWithBoundary(<BootShell platform={platform} />)

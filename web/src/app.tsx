@@ -8,6 +8,7 @@ import { Skeleton } from "./components/ui/skeleton"
 import { pageLayout } from "./components/page-layout"
 import { ServingUsage } from "./components/serving-usage"
 import { setAppearancePreference, useAppearancePreference } from "./stores/appearance-store"
+import { locales, localeNames, setLocale, useLocale, useTranslate, type Locale, type MessageKey } from "./i18n"
 import { Button } from "./components/ui/button"
 import { Switch } from "./components/ui/switch"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "./components/ui/select"
@@ -271,6 +272,7 @@ function DesktopHarnessConnections({ canConnect, models, defaultModel, platform,
 }
 const firstFailure = (results: ReadonlyArray<Result.Result<unknown, unknown>>) => results.find((result): result is Result.Failure<unknown, unknown> => Result.isFailure(result) && !result.waiting)
 function ThemeRow() {
+  const tr = useTranslate()
   const appearance = useAppearancePreference()
   const session = useSession()
   const saveAppearance = useMemo(() => Atom.fn((preference: AppearancePreference) => session.saveAppearance(preference).pipe(
@@ -278,11 +280,20 @@ function ThemeRow() {
   const save = useAtomSet(saveAppearance)
   const saving = useAtomValue(saveAppearance)
   const readError = useAtomValue(appearanceReadError)
-  return <SettingsRow label="Theme" alert={!saving.waiting && (Result.isFailure(saving) ? <ErrorNotice title="Your theme wasn’t saved" description="Your previous appearance setting is still in use." /> : readError ? <ErrorNotice title="Couldn’t read your saved theme" description="System appearance is being used for this window." /> : undefined)} control={
-    <div className="inline-flex rounded-md border border-slate-300 p-0.5 dark:border-slate-700" role="group" aria-label="Theme">
+  return <SettingsRow label={tr("settings.theme")} alert={!saving.waiting && (Result.isFailure(saving) ? <ErrorNotice title={tr("settings.theme.notSaved")} description={tr("settings.theme.notSaved.description")} /> : readError ? <ErrorNotice title={tr("settings.theme.unreadable")} description={tr("settings.theme.unreadable.description")} /> : undefined)} control={
+    <div className="inline-flex rounded-md border border-slate-300 p-0.5 dark:border-slate-700" role="group" aria-label={tr("settings.theme")}>
       {(["system", "light", "dark"] as const).map(value => { const Icon = value === "system" ? MonitorIcon : value === "light" ? SunIcon : MoonIcon
-        return <Button key={value} size="sm" variant={appearance === value ? "secondary" : "ghost"} aria-pressed={appearance === value} disabled={saving.waiting} onClick={() => save(value)}><Icon />{value[0]!.toUpperCase() + value.slice(1)}</Button> })}
+        return <Button key={value} size="sm" variant={appearance === value ? "secondary" : "ghost"} aria-pressed={appearance === value} disabled={saving.waiting} onClick={() => save(value)}><Icon />{tr(`settings.theme.${value}`)}</Button> })}
     </div>} />
+}
+function LanguageRow() {
+  const tr = useTranslate()
+  const locale = useLocale()
+  return <SettingsRow label={tr("settings.language")} hint={tr("settings.language.hint")} control={
+    <Select items={locales.map(value => ({ value, label: localeNames[value] }))} value={locale} onValueChange={next => { if (next) setLocale(next as Locale) }}>
+      <SelectTrigger aria-label={tr("settings.language")} className="w-36 text-[13px]"><SelectValue /></SelectTrigger>
+      <SelectContent>{locales.map(value => <SelectItem key={value} value={value}>{localeNames[value]}</SelectItem>)}</SelectContent>
+    </Select>} />
 }
 function LaunchAtLoginRow() {
   const client = useAgentClient()
@@ -598,22 +609,23 @@ function VersionRow() {
   </>
 }
 function SignOutRow() {
+  const tr = useTranslate()
   const { origin } = useRemoteAccess()
   const action = useMemo(() => Atom.fn((_: void) => signOut(origin)), [origin])
   const run = useAtomSet(action)
   const signingOut = useAtomValue(action)
-  return <SettingsRow label="Signed in from another device" hint={`This browser controls Magnitude at ${new URL(origin).host}.`}
-    alert={Result.isFailure(signingOut) && !signingOut.waiting ? <ErrorNotice title="Couldn’t sign out" description="Check that this device can still reach Magnitude, then try again." /> : undefined}
-    control={<Button size="sm" variant="outline" disabled={signingOut.waiting} onClick={() => run()}>Sign out</Button>} />
+  return <SettingsRow label={tr("settings.signOut")} hint={tr("settings.signOut.hint", { host: new URL(origin).host })}
+    alert={Result.isFailure(signingOut) && !signingOut.waiting ? <ErrorNotice title={tr("settings.signOut.failed")} description={tr("settings.signOut.failed.description")} /> : undefined}
+    control={<Button size="sm" variant="outline" disabled={signingOut.waiting} onClick={() => run()}>{tr("settings.signOut.action")}</Button>} />
 }
 type SettingsTab = "general" | "chat" | "storage" | "network" | "usage" | "about"
-const settingsTabs: ReadonlyArray<{ readonly key: SettingsTab; readonly label: string; readonly icon: Icon }> = [
-  { key: "general", label: "General", icon: SlidersIcon },
-  { key: "chat", label: "Chat", icon: ChatCircleIcon },
-  { key: "storage", label: "Storage", icon: HardDrivesIcon },
-  { key: "network", label: "Network", icon: WifiHighIcon },
-  { key: "usage", label: "Usage", icon: ChartBarIcon },
-  { key: "about", label: "About", icon: InfoIcon },
+const settingsTabs: ReadonlyArray<{ readonly key: SettingsTab; readonly labelKey: MessageKey; readonly icon: Icon }> = [
+  { key: "general", labelKey: "settings.tab.general", icon: SlidersIcon },
+  { key: "chat", labelKey: "settings.tab.chat", icon: ChatCircleIcon },
+  { key: "storage", labelKey: "settings.tab.storage", icon: HardDrivesIcon },
+  { key: "network", labelKey: "settings.tab.network", icon: WifiHighIcon },
+  { key: "usage", labelKey: "settings.tab.usage", icon: ChartBarIcon },
+  { key: "about", labelKey: "settings.tab.about", icon: InfoIcon },
 ]
 const settingsTabFor = (page: ApplicationPage): SettingsTab => page === "usage" ? page : "general"
 
@@ -627,23 +639,25 @@ function SettingsModal({ observation, initial, onClose }: { observation: Service
   const navigate = useNavigate()
   const { remote } = useRemoteAccess()
   const narrow = useNarrowViewport()
+  const tr = useTranslate()
+  const tabs = settingsTabs.map(tab => ({ ...tab, label: tr(tab.labelKey) }))
   const [tab, setTab] = useState(initial)
   const [locations, setLocations] = useState(false)
   const refreshUpdateState = useAtomSet(client.Application.RefreshApplicationUpdateState)
   useEffect(() => { refreshUpdateState({}) }, [client])
   useAtomMount(useMemo(() => Atom.make(Effect.all([Atom.refresh(client.Configuration.GetModelStorage({})), Atom.refresh(client.Configuration.GetNetworkAccess({})), Atom.refresh(client.Models.ListModelLocations({}))], { discard: true })), [client]))
   const choose = (next: SettingsTab) => { setLocations(false); setTab(next) }
-  return <AppModal title="Settings" onClose={onClose}>
+  return <AppModal title={tr("settings.title")} onClose={onClose}>
     <div className={narrow ? "flex min-h-0 flex-1 flex-col" : "flex min-h-0 flex-1"}>
       {narrow
         ? <div className="shrink-0 border-b border-slate-200 px-6 py-3 dark:border-slate-750">
-            <Select items={settingsTabs.map(({ key, label }) => ({ value: key, label }))} value={tab} onValueChange={next => { if (next) choose(next as SettingsTab) }}>
-              <SelectTrigger aria-label="Settings section" className="w-full text-[13px]"><SelectValue /></SelectTrigger>
-              <SelectContent>{settingsTabs.map(({ key, label }) => <SelectItem key={key} value={key}>{label}</SelectItem>)}</SelectContent>
+            <Select items={tabs.map(({ key, label }) => ({ value: key, label }))} value={tab} onValueChange={next => { if (next) choose(next as SettingsTab) }}>
+              <SelectTrigger aria-label={tr("settings.section")} className="w-full text-[13px]"><SelectValue /></SelectTrigger>
+              <SelectContent>{tabs.map(({ key, label }) => <SelectItem key={key} value={key}>{label}</SelectItem>)}</SelectContent>
             </Select>
           </div>
-        : <nav aria-label="Settings sections" className="flex w-44 shrink-0 flex-col gap-0.5 border-r border-slate-200 p-3 dark:border-slate-750">
-            {settingsTabs.map(({ key, label, icon: TabIcon }) =>
+        : <nav aria-label={tr("settings.sections")} className="flex w-44 shrink-0 flex-col gap-0.5 border-r border-slate-200 p-3 dark:border-slate-750">
+            {tabs.map(({ key, label, icon: TabIcon }) =>
               <button key={key} type="button" aria-current={tab === key ? "page" : undefined} onClick={() => choose(key)}
                 className={`flex h-8 items-center gap-2.5 rounded-md px-2.5 text-left text-[13px] font-medium ${tab === key ? "bg-slate-100 text-slate-900 dark:bg-slate-800 dark:text-slate-100" : "text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800"}`}>
                 <TabIcon className="size-4 shrink-0" />{label}
@@ -652,15 +666,15 @@ function SettingsModal({ observation, initial, onClose }: { observation: Service
       <div className="flex min-h-0 min-w-0 flex-1 flex-col">
         {locations ? <>
           <div className="flex shrink-0 items-center gap-2 border-b border-slate-200 px-6 py-3 dark:border-slate-750">
-            <Button variant="ghost" size="icon-sm" aria-label="Back" className="-ml-2" onClick={() => setLocations(false)}><ArrowLeftIcon /></Button>
-            <h2 className="truncate text-sm font-semibold">Model locations</h2>
+            <Button variant="ghost" size="icon-sm" aria-label={tr("settings.back")} className="-ml-2" onClick={() => setLocations(false)}><ArrowLeftIcon /></Button>
+            <h2 className="truncate text-sm font-semibold">{tr("settings.modelLocations")}</h2>
           </div>
           <ModalBody>
             <ErrorBoundary
               resetKey="locations"
-              title="This section couldn’t be displayed"
-              description="Try again, or switch to another Settings section."
-              actionLabel="Try again"
+              title={tr("settings.couldNotDisplay.title")}
+              description={tr("settings.couldNotDisplay.description")}
+              actionLabel={tr("settings.tryAgain")}
             >
               <ModelLocationsView />
             </ErrorBoundary>
@@ -668,11 +682,11 @@ function SettingsModal({ observation, initial, onClose }: { observation: Service
         </> : <ModalBody>
           <ErrorBoundary
             resetKey={tab}
-            title="This section couldn’t be displayed"
-            description="Try again, or switch to another Settings section."
-            actionLabel="Try again"
+            title={tr("settings.couldNotDisplay.title")}
+            description={tr("settings.couldNotDisplay.description")}
+            actionLabel={tr("settings.tryAgain")}
           >
-            {tab === "general" && <><ThisMachine /><div className="mt-4" /><SettingsStatus observation={observation} /><SettingsGroup><ThemeRow /><LaunchAtLoginRow /><AutomaticUpdatesRow /><HuggingFaceRow /></SettingsGroup></>}
+            {tab === "general" && <><ThisMachine /><div className="mt-4" /><SettingsStatus observation={observation} /><SettingsGroup><ThemeRow /><LanguageRow /><LaunchAtLoginRow /><AutomaticUpdatesRow /><HuggingFaceRow /></SettingsGroup></>}
             {tab === "chat" && <ChatModelSettings onOpenModels={() => { onClose(); navigate("models") }} />}
             {tab === "storage" && <SettingsGroup><ModelStorageRow /><ModelLocationsRow onManage={() => setLocations(true)} /></SettingsGroup>}
             {tab === "network" && <SettingsGroup><NetworkAccessRows /></SettingsGroup>}
