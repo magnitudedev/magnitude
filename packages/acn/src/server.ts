@@ -395,7 +395,7 @@ const keyOnlyNetwork = (): NetworkAccessConfig => ({ enabled: false, requireApiK
  * except in a container, whose network access is always on and whose output is where people look.
  */
 const ensureNetworkKey = (dataDir: string, network: NetworkAccess, container: Option.Option<ContainerInstallation>) => {
-  if (!network.enabled || !network.requireApiKey || Option.isSome(network.apiKey)) return Effect.succeed(network)
+  if (!network.enabled || (!network.requireApiKey && !network.remoteApp) || Option.isSome(network.apiKey)) return Effect.succeed(network)
   const storage = makeGlobalStorage({ root: dataDir })
   const apiKey = generateApiKey()
   return makeConfigStorage().pipe(
@@ -428,7 +428,7 @@ export const readNetworkAccess = (dataDir: string, container: Option.Option<Cont
     Effect.flatMap((network) => ensureNetworkKey(dataDir, network, container)),
     Effect.tap((network) => Option.isSome(network.warning) ? Effect.logWarning(network.warning.value) : Effect.void),
     Effect.tap((network) => Effect.logInfo("Network access resolved").pipe(
-      Effect.annotateLogs({ bind: network.bind, requireApiKey: network.requireApiKey }),
+      Effect.annotateLogs({ bind: network.bind, requireApiKey: network.requireApiKey, remoteApp: network.remoteApp }),
     )),
   )
 
@@ -684,7 +684,8 @@ const REMOTE_WEB_APP_FORBIDDEN_BODY = [
   "OpenAI-compatible API:     /inference/v1",
   "Anthropic-compatible API:  /inference/anthropic",
   "",
-  "The Magnitude app is available only on the computer running Magnitude, or through an SSH tunnel.",
+  "The Magnitude web interface is disabled for remote devices.",
+  "Enable Remote web interface in Settings → Network (or set network.remoteApp: true in config.json), or use an SSH tunnel.",
   "Documentation: https://docs.magnitude.dev/api/network-access",
   "",
 ].join("\n")
@@ -710,7 +711,7 @@ export const installAcnHealthRoutes = (
   }))
   yield* router.add("OPTIONS", "/*", OptionsRouteHandler)
   // The browser app is served even while the service starts, so it can show that state.
-  // On native installations, network access exposes inference only; remote callers cannot load the app.
+  // Unless remoteApp is enabled (opt-in on native, always on in containers), remote callers cannot load the app.
   const fs = yield* FileSystem.FileSystem
   const webApp = yield* resolveWebAppSource
   const webAppRoute = Effect.gen(function* () {
@@ -759,7 +760,7 @@ export const installAcnPublicRoutes = (
     }
     if (!remote.allowRemoteApp) {
       return HttpServerResponse.text(
-        "Magnitude application control is available only on this computer. Use an SSH tunnel to open Magnitude from another device.",
+        "Magnitude application control is disabled for remote devices. Enable Remote web interface in Settings → Network, or use an SSH tunnel.",
         { status: 403 },
       )
     }
@@ -943,6 +944,7 @@ export const launchAcnServer = (options: AcnServerOptions, owner: AcnOwnerContro
           activeNetwork = {
             ...network,
             enabled: false,
+            remoteApp: false,
             bind: LOOPBACK_BIND,
             warning: Option.some(warning),
           }
@@ -954,12 +956,13 @@ export const launchAcnServer = (options: AcnServerOptions, owner: AcnOwnerContro
       )
       additionalHttp = bound
     }
-    const sessions = inContainer
+    const allowRemoteApp = activeNetwork.remoteApp
+    const sessions = allowRemoteApp
       ? yield* fileSessionStore(join(dataDir, REMOTE_SESSIONS_FILE), activeNetwork).pipe(
           Effect.provideService(FileSystem.FileSystem, Context.get(baseInfrastructure, FileSystem.FileSystem)),
         )
       : memorySessionStore
-    const remote = yield* makeRemoteAccess(activeNetwork, sessions, inContainer)
+    const remote = yield* makeRemoteAccess(activeNetwork, sessions)
     yield* installAcnHealthRoutes(router, lifecycle, remote, inContainer).pipe(
       Effect.provideService(FileSystem.FileSystem, Context.get(baseInfrastructure, FileSystem.FileSystem)),
     )
@@ -1015,8 +1018,8 @@ export const launchAcnServer = (options: AcnServerOptions, owner: AcnOwnerContro
         Effect.provide(applicationContext),
         Effect.forkIn(servicesScope),
       )
-      // Container browser sessions get a separate RpcServer built strictly from RemoteAcnRpcGroup.
-      const remoteRpc = inContainer
+      // Remote browser sessions get a separate RpcServer built strictly from RemoteAcnRpcGroup.
+      const remoteRpc = allowRemoteApp
         ? yield* Effect.gen(function* () {
             const remoteRpcRouter = yield* HttpLayerRouter.make
             const remoteRawProtocol = yield* RpcServer.makeProtocolHttpRouter({ path: "/rpc" }).pipe(

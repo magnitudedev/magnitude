@@ -23,6 +23,7 @@ export const NetworkAccessConfigSchema = Schema.Struct({
   bind: Schema.optional(Schema.NonEmptyTrimmedString),
   apiKey: Schema.optional(Schema.NonEmptyTrimmedString),
   requireApiKey: Schema.optionalWith(Schema.Boolean, { default: () => true }),
+  remoteApp: Schema.optional(Schema.Boolean),
   allowedHosts: Schema.optionalWith(Schema.Array(Schema.NonEmptyTrimmedString), { default: () => [] }),
 })
 export type NetworkAccessConfig = Schema.Schema.Type<typeof NetworkAccessConfigSchema>

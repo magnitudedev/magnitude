@@ -85,7 +85,9 @@ import { ChatTabStatus, SidebarChats, type SidebarServiceState } from "./compone
 import { SidebarUpdatePill, SidebarUpdateProvider, automaticUpdates, buildVersionChoices, compareSemver, pinnedVersionOf, useApplicationOwner, useApplicationUpdateActions, useApplicationUpdateObservation, useSidebarUpdate, versionSwitchInstruction, type UpdateTransfer } from "./components/application-update"
 
 const ALL_INTERFACES = "all"
-const inferenceUrl = (address: string, port: number) => `http://${address}:${port}/inference/v1`
+const formatHost = (address: string) => address.includes(":") ? `[${address}]` : address
+const webAppUrl = (address: string, port: number) => `http://${formatHost(address)}:${port}`
+const inferenceUrl = (address: string, port: number) => `${webAppUrl(address, port)}/inference/v1`
 /** The exact command that moves an existing store; the root holds only hub/, locks/ and one JSON file. */
 const moveModelsCommand = (platform: string, from: string, to: string) => platform === "win32"
   ? `robocopy "${from}" "${to}" /E /MOVE`
@@ -285,13 +287,14 @@ function ThemeRow() {
     </div>} />
 }
 function LaunchAtLoginRow() {
+  const { remote } = useRemoteAccess()
   const client = useAgentClient()
   const { owner, supports } = useApplicationOwner()
   const state = Result.flatMap(owner, value => Option.match(value.loginStartup, { onNone: () => Result.initial(), onSome: login => Result.success(login) }))
   const setLaunchAtLogin = useAtomSet(client.Application.SetLaunchAtLogin)
   const set = (enabled: boolean) => setLaunchAtLogin({ enabled })
   const change = useAtomValue(client.Application.SetLaunchAtLogin)
-  if (Result.isSuccess(owner) && !supports("LaunchAtLogin")) return null
+  if (remote || (Result.isSuccess(owner) && !supports("LaunchAtLogin"))) return null
   const current = Result.isSuccess(state) ? state.value : null
   const enabled = current?._tag === "Enabled" || current?._tag === "RequiresApproval"
   const hint = current?._tag === "Unavailable" ? current.message
@@ -378,36 +381,44 @@ function RestartRequiredBar() {
 
 function NetworkAccessRows() {
   const client = useAgentClient()
+  const { remote } = useRemoteAccess()
   const settings = useAtomValue(client.Configuration.GetNetworkAccess({})).result
   const save = useAtomSet(client.Configuration.SetNetworkAccess)
-  const update = (change: Partial<NetworkAccessChange>) => save({ enabled: Option.none(), bind: Option.none(), requireApiKey: Option.none(), ...change })
+  const update = (change: Partial<NetworkAccessChange>) => save({ enabled: Option.none(), bind: Option.none(), requireApiKey: Option.none(), remoteApp: Option.none(), ...change })
   const disconnect = useDisconnectWarning()
   const updating = useAtomValue(client.Configuration.SetNetworkAccess)
   const regenerate = useAtomSet(client.Configuration.RegenerateNetworkApiKey)
   const regenerating = useAtomValue(client.Configuration.RegenerateNetworkApiKey)
   const current = Result.isSuccess(settings) ? settings.value : null
   // A container always serves on every interface with a key, set by its environment; Settings only shows it.
+  // Remote browser sessions cannot change network access (SetNetworkAccess and RegenerateNetworkApiKey are loopback-only).
   const managed = current?.container === true
-  const busy = updating.waiting || regenerating.waiting || managed
+  const readOnly = managed || remote
+  const busy = updating.waiting || regenerating.waiting || readOnly
   const failure = firstFailure([updating, regenerating])
   const reachable = current ? Option.getOrUndefined(reachableAt(current)) : undefined
   return <>
     {disconnect.dialog}
-    <SettingsRow label="Network access" hint={current ? <>{managed ? "Set by the container: it accepts connections on every interface with an API key. MAGNITUDE_NETWORK_KEY sets the key and MAGNITUDE_ALLOWED_HOSTS adds host names. " : "Let other devices on your network use Magnitude for inference. "}<a href={managed ? "https://docs.magnitude.dev/installation/docker" : "https://docs.magnitude.dev/api/network-access"} target="_blank" rel="noreferrer" className="inline-flex items-center gap-0.5 font-medium text-slate-700 hover:underline dark:text-slate-300">{managed ? "Docker guide" : "Network access guide"}<ArrowUpRightIcon aria-hidden="true" className="size-3" /></a></> : Result.isInitial(settings) ? <SkeletonLine className="h-4 text-xs" width="240px" /> : undefined}
+    <SettingsRow label="Network access" hint={current ? <>{managed ? "Set by the container: it accepts connections on every interface with an API key. MAGNITUDE_NETWORK_KEY sets the key and MAGNITUDE_ALLOWED_HOSTS adds host names. " : remote ? "Network access settings can only be changed on the computer running Magnitude. " : "Let other devices on your network use Magnitude for inference. "}<a href={managed ? "https://docs.magnitude.dev/installation/docker" : "https://docs.magnitude.dev/api/network-access"} target="_blank" rel="noreferrer" className="inline-flex items-center gap-0.5 font-medium text-slate-700 hover:underline dark:text-slate-300">{managed ? "Docker guide" : "Network access guide"}<ArrowUpRightIcon aria-hidden="true" className="size-3" /></a></> : Result.isInitial(settings) ? <SkeletonLine className="h-4 text-xs" width="240px" /> : undefined}
       alert={!busy && failure ? <ErrorNotice title="Network settings weren’t saved" description="Your previous saved settings are still in use." /> : Result.isFailure(settings) ? <ErrorNotice title="Couldn’t read network settings" description="The running service’s network settings have not been changed." /> : current && Option.isSome(current.warning) ? <ErrorNotice severity="warning" title="The saved network address couldn’t be used" description={current.warning.value} /> : undefined}
       control={current && <Switch aria-label="Network access" checked={current.enabled} disabled={busy} onCheckedChange={checked => checked ? update({ enabled: Option.some(true) }) : disconnect.warn("TurnOffNetworkAccess", () => update({ enabled: Option.some(false) }))} />}>
       {current?.pending && !managed && <div className="mt-2"><RestartRequired storage={Option.none()} network={Option.some(current)} /></div>}
     </SettingsRow>
     {current?.enabled && <>
       {!managed && <SettingsRow nested label="Address" hint={current.interfaces.length === 0 ? "No network interfaces were found." : "Which of this computer's addresses accepts connections."}
-        control={<Select items={[{ value: ALL_INTERFACES, label: "All interfaces" }, ...current.interfaces.map(entry => ({ value: entry.address, label: `${entry.address} (${entry.kind === "tailscale" ? "Tailscale" : entry.name})` }))]}
+        control={<Select disabled={busy} items={[{ value: ALL_INTERFACES, label: "All interfaces" }, ...current.interfaces.map(entry => ({ value: entry.address, label: `${entry.address} (${entry.kind === "tailscale" ? "Tailscale" : entry.name})` }))]}
           value={Option.getOrElse(current.bind, () => ALL_INTERFACES)} onValueChange={value => value === ALL_INTERFACES || value === null ? update({ bind: Option.some<NetworkBind>({ _tag: "AllInterfaces" }) }) : disconnect.warn("ChangeAddress", () => update({ bind: Option.some<NetworkBind>({ _tag: "Address", address: String(value) }) }))}>
           <SelectTrigger aria-label="Network address" className="min-w-56"><SelectValue /></SelectTrigger>
           <SelectContent>{[<SelectItem key={ALL_INTERFACES} value={ALL_INTERFACES}>All interfaces</SelectItem>, ...current.interfaces.map(entry => <SelectItem key={entry.address} value={entry.address}>{entry.address} ({entry.kind === "tailscale" ? "Tailscale" : entry.name})</SelectItem>)]}</SelectContent>
         </Select>} />}
-      <SettingsRow nested label="API key" hint={current.requireApiKey ? "Other devices must send this key as a Bearer token." : "Other devices can connect without a key. Only do this on a network you trust."}
-        control={<>{!managed && <Button size="sm" variant="ghost" disabled={busy} onClick={() => disconnect.warn("RegenerateKey", () => regenerate({}))}>Regenerate</Button>}<span className="flex items-center gap-2 text-sm text-slate-600 dark:text-slate-400"><span aria-hidden="true">Require</span><Switch aria-label="Require API key" checked={current.requireApiKey} disabled={busy} onCheckedChange={checked => checked ? update({ requireApiKey: Option.some(true) }) : disconnect.warn("StopRequiringKey", () => update({ requireApiKey: Option.some(false) }))} /></span></>}>
-        {Option.isSome(current.apiKey) && current.requireApiKey && <div className="mt-2"><CopyCommand command={current.apiKey.value} label="Copy API key" /></div>}
+      <SettingsRow nested label="API key" hint={current.requireApiKey ? "Other devices must send this key as a Bearer token." : current.remoteApp ? "Inference works without a key on this network. Signing in to the remote web interface still requires this key." : "Other devices can connect without a key. Only do this on a network you trust."}
+        control={<>{!readOnly && <Button size="sm" variant="ghost" disabled={busy} onClick={() => disconnect.warn("RegenerateKey", () => regenerate({}))}>Regenerate</Button>}<span className="flex items-center gap-2 text-sm text-slate-600 dark:text-slate-400"><span aria-hidden="true">Require</span><Switch aria-label="Require API key" checked={current.requireApiKey} disabled={busy} onCheckedChange={checked => checked ? update({ requireApiKey: Option.some(true) }) : disconnect.warn("StopRequiringKey", () => update({ requireApiKey: Option.some(false) }))} /></span></>}>
+        {Option.isSome(current.apiKey) && (current.requireApiKey || current.remoteApp) && <div className="mt-2"><CopyCommand command={current.apiKey.value} label="Copy API key" /></div>}
+      </SettingsRow>
+      <SettingsRow nested label="Remote web interface"
+        hint={managed ? "Always on in a container. Anyone with the network API key can sign in to the web interface to manage models and chats." : "Let other devices open this web interface using the API key above. Anyone with the key can manage models and chats; bind to Tailscale or a private IP rather than all interfaces."}
+        control={<Switch aria-label="Remote web interface" checked={current.remoteApp} disabled={busy} onCheckedChange={checked => update({ remoteApp: Option.some(checked) })} />}>
+        {current.remoteApp && reachable && !managed && !current.pending && <div className="mt-2"><CopyCommand command={webAppUrl(reachable, current.port)} label="Copy web interface URL" /></div>}
       </SettingsRow>
       {reachable && !managed && <SettingsRow nested label="Reachable at" hint={`Use this as the OpenAI-compatible base URL on other devices${current.requireApiKey ? ", with the API key above" : ""}. Anthropic-compatible apps use /inference/anthropic on the same address.`}>
         <div className="mt-2"><CopyCommand command={inferenceUrl(reachable, current.port)} label="Copy base URL" /></div>
@@ -416,6 +427,7 @@ function NetworkAccessRows() {
   </>
 }
 function AutomaticUpdatesRow() {
+  const { remote } = useRemoteAccess()
   const client = useAgentClient()
   const { owner, supports, observation, snapshot } = useApplicationUpdateObservation()
   const saveAutoDownload = useAtomSet(client.Application.SetApplicationAutoDownload)
@@ -423,7 +435,7 @@ function AutomaticUpdatesRow() {
   const setAutoDownload = (enabled: boolean) => saveAutoDownload({ enabled })
   const saving = useAtomValue(client.Application.SetApplicationAutoDownload)
   const unpinning = useAtomValue(client.Application.SetApplicationUpdatePin)
-  if (Result.isSuccess(owner) && !supports("Updates")) return null
+  if (remote || (Result.isSuccess(owner) && !supports("Updates"))) return null
   const status = automaticUpdates(observation)
   const pinned = status._tag === "Known" ? status.pinnedVersion : Option.none<string>()
   const closed = snapshot?.transfer._tag === "Closed"
@@ -446,12 +458,14 @@ function AutomaticUpdatesRow() {
 const failedUpdatePhrase = { verify: "couldn’t be verified", install: "failed to install", authorization: "wasn’t authorized to install", startup: "failed to start" } as const
 
 function AboutRow() {
+  const { remote } = useRemoteAccess()
   const client = useAgentClient()
   const health = useAtomValue(client.Connection.Health({})).result
   const runningVersion = Result.isSuccess(health) ? String(health.value.version) : undefined
   const { observation, snapshot } = useApplicationUpdateObservation()
   const { check, discard, download, restart, checking, downloading, restarting, discarding, pending, dialog } = useApplicationUpdateActions()
   const pinned = pinnedVersionOf(snapshot)
+  const canManageUpdates = !remote
   const version = runningVersion
     ? Option.match(pinned, {
       onNone: () => `Magnitude ${runningVersion}`,
@@ -481,8 +495,8 @@ function AboutRow() {
   const hasFailure = Boolean(actionFailure || checkFailed || current?._tag === "Failed" || current?._tag === "InstallationFailed")
   const busy = pending || checking.waiting || snapshot?.check._tag === "Checking"
   const actions = <>
-    {installable ? <><NoticeAction disabled={busy} onClick={() => restart()}>Retry update</NoticeAction><NoticeAction disabled={busy} onClick={() => discard()}>Discard download</NoticeAction></>
-      : current?._tag === "Available" && Option.isNone(pinned) ? <NoticeAction disabled={busy} onClick={() => download()}>Download update</NoticeAction>
+    {canManageUpdates && installable ? <><NoticeAction disabled={busy} onClick={() => restart()}>Retry update</NoticeAction><NoticeAction disabled={busy} onClick={() => discard()}>Discard download</NoticeAction></>
+      : canManageUpdates && current?._tag === "Available" && Option.isNone(pinned) ? <NoticeAction disabled={busy} onClick={() => download()}>Download update</NoticeAction>
       : current && !["Unavailable", "Closed"].includes(current._tag) ? <NoticeAction disabled={busy} onClick={() => check()}>Check for updates</NoticeAction> : null}
   </>
   const restartLabel = installable && current.explicit ? `Restart to install ${current.version}` : "Restart to update"
@@ -495,24 +509,26 @@ function AboutRow() {
         : current?._tag === "Failed" ? current.message : "Check your connection before trying again."}
       actions={actions} /> : undefined}
     control={hasFailure ? busy ? <span className="text-xs text-slate-500">Working…</span> : null : <>
-      {installable && <Button size="sm" variant="ghost" disabled={pending} onClick={() => discard()}>Discard download</Button>}
-      {installable ? <Button size="sm" disabled={pending} onClick={() => restart()}>{restartLabel}</Button>
-        : current?._tag === "Available" && Option.isNone(pinned) ? <Button size="sm" disabled={pending} onClick={() => download()}>Download update</Button>
+      {canManageUpdates && installable && <Button size="sm" variant="ghost" disabled={pending} onClick={() => discard()}>Discard download</Button>}
+      {canManageUpdates && installable ? <Button size="sm" disabled={pending} onClick={() => restart()}>{restartLabel}</Button>
+        : canManageUpdates && current?._tag === "Available" && Option.isNone(pinned) ? <Button size="sm" disabled={pending} onClick={() => download()}>Download update</Button>
         : current && !["Unavailable", "Closed"].includes(current._tag) ? <Button size="sm" variant="outline" disabled={busy} onClick={() => check()}>{busy ? "Checking…" : "Check for updates"}</Button>
         : null}
     </>} /></>
 }
 
 function VersionRow() {
+  const { remote } = useRemoteAccess()
   const client = useAgentClient()
   const health = useAtomValue(client.Connection.Health({})).result
   const runningVersion = Result.isSuccess(health) ? String(health.value.version) : undefined
   const { supports, snapshot } = useApplicationUpdateObservation()
   const { setPin, installVersion, refresh, settingPin, installingVersion, pending } = useApplicationUpdateActions()
   const [selectedTarget, setSelectedTarget] = useState<string | null>(null)
-  useEffect(() => { refresh() }, [client])
+  useEffect(() => { if (!remote) refresh() }, [client, remote])
   if (!snapshot) return null
   const isDocker = Option.contains(snapshot.downgradeMode ?? Option.none(), "Docker")
+  if (remote && !isDocker) return null
   if (!supports("Updates") && !isDocker) return null
   if (snapshot.transfer._tag === "Unavailable" && !isDocker) return null
   const pinned = pinnedVersionOf(snapshot)
@@ -630,7 +646,7 @@ function SettingsModal({ observation, initial, onClose }: { observation: Service
   const [tab, setTab] = useState(initial)
   const [locations, setLocations] = useState(false)
   const refreshUpdateState = useAtomSet(client.Application.RefreshApplicationUpdateState)
-  useEffect(() => { refreshUpdateState({}) }, [client])
+  useEffect(() => { if (!remote) refreshUpdateState({}) }, [client, remote])
   useAtomMount(useMemo(() => Atom.make(Effect.all([Atom.refresh(client.Configuration.GetModelStorage({})), Atom.refresh(client.Configuration.GetNetworkAccess({})), Atom.refresh(client.Models.ListModelLocations({}))], { discard: true })), [client]))
   const choose = (next: SettingsTab) => { setLocations(false); setTab(next) }
   return <AppModal title="Settings" onClose={onClose}>

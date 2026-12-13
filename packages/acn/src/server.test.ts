@@ -152,7 +152,7 @@ describe("ACN public HTTP listener", () => {
 
 describe("ACN network access", () => {
   const network: NetworkAccess = {
-    enabled: true, bind: "0.0.0.0", apiKey: Option.some("mag-test-key"), requireApiKey: true, allowedHosts: ["my-mac.local"], warning: Option.none(),
+    enabled: true, bind: "0.0.0.0", apiKey: Option.some("mag-test-key"), requireApiKey: true, remoteApp: false, allowedHosts: ["my-mac.local"], warning: Option.none(),
   }
   it("keeps loopback callers unchanged and gates remote callers by key, host, and route", async () => {
     const external = externalAddress()
@@ -232,7 +232,7 @@ describe("ACN network access", () => {
       const http = yield* HttpClient.HttpClient
       const lifecycle = yield* makeAcnServiceLifecycle()
       const publicRouter = yield* HttpLayerRouter.make
-      const remoteAccess = yield* makeRemoteAccess(network, undefined, true)
+      const remoteAccess = yield* makeRemoteAccess({ ...network, remoteApp: true })
       yield* installAcnHealthRoutes(publicRouter, lifecycle, remoteAccess, true)
       yield* installAcnPublicRoutes(publicRouter, lifecycle, { origin: new URL("http://127.0.0.1:1"), clientOptions: { headers: {} } }, remoteAccess)
       const port = yield* listen(publicRouter, 0, "0.0.0.0")
@@ -331,6 +331,101 @@ describe("ACN network access", () => {
       expect(yield* (yield* send("GET", `${remote}/health`, { cookie })).text).not.toContain('"id"')
     })).pipe(Effect.provide(Layer.merge(FetchHttpClient.layer, BunContext.layer))))
   })
+  it("in native mode with remoteApp: true (even when requireApiKey: false), serves web app, requires key sign-in, enforces remote RPC allowlist, and keeps native Host rules", async () => {
+    const external = externalAddress()
+    if (external === undefined) return
+    await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
+      const http = yield* HttpClient.HttpClient
+      const lifecycle = yield* makeAcnServiceLifecycle()
+      const icn = yield* HttpLayerRouter.make
+      yield* icn.add("GET", "/v1/models", Effect.succeed(HttpServerResponse.text("inference models")))
+      const icnOrigin = loopbackOrigin(yield* listen(icn, 0))
+      const publicRouter = yield* HttpLayerRouter.make
+      const nativeRemoteNetwork: NetworkAccess = {
+        ...network,
+        requireApiKey: false,
+        remoteApp: true,
+      }
+      const remoteAccess = yield* makeRemoteAccess(nativeRemoteNetwork)
+      // container = false: native installation with opt-in remoteApp
+      yield* installAcnHealthRoutes(publicRouter, lifecycle, remoteAccess, false)
+      yield* installAcnPublicRoutes(publicRouter, lifecycle, { origin: new URL(icnOrigin), clientOptions: { headers: {} } }, remoteAccess)
+      const port = yield* listen(publicRouter, 0, "0.0.0.0")
+
+      const AllowedRpc = Rpc.make("GetNetworkAccess", { success: Schema.String })
+      const LocalOnlyRpc = Rpc.make("SetNetworkAccess", { success: Schema.String })
+      const LocalGroup = RpcGroup.make(AllowedRpc, LocalOnlyRpc)
+      const RemoteGroup = RpcGroup.make(AllowedRpc)
+      let setNetworkCalls = 0
+      const handlers = LocalGroup.toLayer({
+        GetNetworkAccess: () => Effect.succeed("read-ok"),
+        SetNetworkAccess: () => Effect.sync(() => { setNetworkCalls += 1; return "write-ok" }),
+      })
+      const localRpcRouter = yield* HttpLayerRouter.make
+      const localProtocol = yield* RpcServer.makeProtocolHttpRouter({ path: "/rpc" }).pipe(
+        Effect.provideService(HttpLayerRouter.HttpRouter, localRpcRouter),
+        Effect.provide(RpcSerialization.layerNdjson),
+      )
+      yield* RpcServer.make(LocalGroup, acnRpcServerOptions).pipe(
+        Effect.provide(handlers),
+        Effect.provideService(RpcServer.Protocol, localProtocol),
+        Effect.forkScoped,
+      )
+      const remoteRpcRouter = yield* HttpLayerRouter.make
+      const remoteProtocol = yield* RpcServer.makeProtocolHttpRouter({ path: "/rpc" }).pipe(
+        Effect.provideService(HttpLayerRouter.HttpRouter, remoteRpcRouter),
+        Effect.provide(RpcSerialization.layerNdjson),
+      )
+      yield* RpcServer.make(RemoteGroup, acnRpcServerOptions).pipe(
+        Effect.provide(handlers),
+        Effect.provideService(RpcServer.Protocol, remoteProtocol),
+        Effect.forkScoped,
+      )
+      yield* lifecycle.becomeReady(
+        {
+          local: localRpcRouter.asHttpEffect().pipe(Effect.orDie),
+          remote: Option.some(remoteRpcRouter.asHttpEffect().pipe(Effect.orDie)),
+        },
+        Option.none(),
+      )
+
+      const remote = `http://${external}:${port}`
+      const send = (method: "GET" | "POST", url: string, headers: Record<string, string> = {}, body?: string) => http.execute(
+        method === "GET"
+          ? HttpClientRequest.get(url, { headers })
+          : HttpClientRequest.post(url, { headers, body: HttpBody.text(body ?? "{}", "application/json") }),
+      )
+      const rpcCall = (tag: string, headers: Record<string, string> = {}) => http.execute(
+        HttpClientRequest.post(`${remote}/rpc`, {
+          headers: { "x-magnitude-acn-id": ACN_INSTANCE_ID, ...headers },
+          body: HttpBody.text(`${JSON.stringify({ _tag: "Request", id: "1", tag, payload: {}, headers: [] })}\n`, "application/ndjson"),
+        }),
+      )
+
+      // Web app is not 403 remotely (even if built assets aren't present in test env, it serves web app route rather than 403).
+      expect((yield* send("GET", `${remote}/`)).status).not.toBe(403)
+      // Tailscale MagicDNS host is accepted, while Docker-only arbitrary-host-with-key relaxation stays OFF.
+      expect((yield* send("GET", `${remote}/health`, { host: "box.tail1234.ts.net" })).status).toBe(200)
+      expect((yield* send("GET", `${remote}/health`, { host: "magnitude:10100", authorization: "Bearer mag-test-key" })).status).toBe(421)
+      // Inference allows keyless when requireApiKey: false, while remote web UI still requires sign-in.
+      expect((yield* send("GET", `${remote}/inference/v1/models`)).status).toBe(200)
+      expect(yield* (yield* send("GET", `${remote}/auth/session`)).json).toEqual({ _tag: "SignInRequired", keyConfigured: true })
+      expect((yield* rpcCall("GetNetworkAccess", { origin: remote })).status).toBe(401)
+      expect((yield* send("POST", `${remote}/auth/session`, { origin: remote }, JSON.stringify({ key: "wrong" }))).status).toBe(401)
+
+      const signedIn = yield* send("POST", `${remote}/auth/session`, { origin: remote }, JSON.stringify({ key: "mag-test-key" }))
+      expect(signedIn.status).toBe(204)
+      const cookie = (signedIn.headers["set-cookie"] ?? "").split(";")[0]!
+
+      expect(yield* (yield* send("GET", `${remote}/health`, { cookie })).text).toContain('"id"')
+      const allowed = yield* rpcCall("GetNetworkAccess", { cookie, origin: remote })
+      expect(allowed.status).toBe(200)
+      expect(yield* allowed.text).toContain("read-ok")
+      const blocked = yield* rpcCall("SetNetworkAccess", { cookie, origin: remote })
+      expect(yield* blocked.text).not.toContain("write-ok")
+      expect(setNetworkCalls).toBe(0)
+    })).pipe(Effect.provide(Layer.merge(FetchHttpClient.layer, BunContext.layer))))
+  })
   it("refuses non-local hosts and never gates while loopback only", async () => {
     await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
       const http = yield* HttpClient.HttpClient
@@ -375,6 +470,7 @@ describe("network access read at startup", () => {
     withDataDir({ network: { enabled: true }, unknownSetting: 1 }, async dataDir => {
       const network = await read(dataDir)
       expect(network.enabled).toBe(true)
+      expect(network.remoteApp).toBe(false)
       expect(Option.getOrThrow(network.apiKey)).toMatch(/^mag-/)
       const config = await saved(dataDir)
       expect(config.network.apiKey).toBe(Option.getOrThrow(network.apiKey))
@@ -382,12 +478,32 @@ describe("network access read at startup", () => {
       expect(config.unknownSetting).toBe(1)
       expect((await read(dataDir)).apiKey).toEqual(network.apiKey)
     }))
+  it("makes and saves a key when remoteApp is enabled even if requireApiKey is false", () =>
+    withDataDir({ network: { enabled: true, requireApiKey: false, remoteApp: true } }, async dataDir => {
+      const network = await read(dataDir)
+      expect(network.enabled).toBe(true)
+      expect(network.requireApiKey).toBe(false)
+      expect(network.remoteApp).toBe(true)
+      expect(Option.getOrThrow(network.apiKey)).toMatch(/^mag-/)
+      const config = await saved(dataDir)
+      expect(config.network.apiKey).toBe(Option.getOrThrow(network.apiKey))
+      expect(config.network.remoteApp).toBe(true)
+    }))
+  it("does not generate a key when requireApiKey and remoteApp are both false", () =>
+    withDataDir({ network: { enabled: true, requireApiKey: false } }, async dataDir => {
+      const network = await read(dataDir)
+      expect(network.enabled).toBe(true)
+      expect(network.requireApiKey).toBe(false)
+      expect(network.remoteApp).toBe(false)
+      expect(network.apiKey).toEqual(Option.none())
+      expect((await saved(dataDir)).network.apiKey).toBeUndefined()
+    }))
   const container = (key?: string) => Option.some({ networkKey: Option.fromNullable(key), allowedHosts: [] })
   const readIn = (dataDir: string, key?: string) => Effect.runPromise(readNetworkAccess(dataDir, container(key)).pipe(Effect.provide(BunContext.layer)))
   it("turns network access on in a container without a network block, and saves only the key it makes", () =>
     withDataDir({ unknownSetting: 1 }, async dataDir => {
       const network = await readIn(dataDir)
-      expect([network.enabled, network.bind, network.requireApiKey]).toEqual([true, "0.0.0.0", true])
+      expect([network.enabled, network.bind, network.requireApiKey, network.remoteApp]).toEqual([true, "0.0.0.0", true, true])
       const config = await saved(dataDir)
       expect(config.network).toEqual({ enabled: false, requireApiKey: true, allowedHosts: [], apiKey: Option.getOrThrow(network.apiKey) })
       expect(config.unknownSetting).toBe(1)

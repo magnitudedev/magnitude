@@ -23,7 +23,7 @@ Enable Network access in Magnitude Settings, or set `network.enabled`, `network.
 }
 ```
 
-For `bind`, use an IP address assigned to the server, or omit it to serve every interface. Use a long, randomly generated key. Restart Magnitude after changes. The address can be on a local network or a private network such as Tailscale. Send the key as `Authorization: Bearer KEY` or `x-api-key: KEY`. On native installs, network access exposes only the inference endpoints (`/inference/v1` and `/inference/anthropic`); the browser app and `/rpc` stay loopback-only (open the app remotely through an SSH tunnel). In Docker containers, the network key also signs in to the container's browser app at `:10100`.
+For `bind`, use an IP address assigned to the server, or omit it to serve every interface. Use a long, randomly generated key. Restart Magnitude after changes. The address can be on a local network or a private network such as Tailscale. Send the key as `Authorization: Bearer KEY` or `x-api-key: KEY`. By default on native installs, network access exposes only the inference endpoints (`/inference/v1` and `/inference/anthropic`); the browser app and `/rpc` stay loopback-only (open the app remotely through an SSH tunnel). To opt in to the remote web interface on a native install, also set `"remoteApp": true` under `network` (or enable **Remote web interface** in **Settings → Network**) and restart — remote browsers sign in with `network.apiKey` (always required even if `requireApiKey` is `false`), and host-level settings remain loopback-only. Bind to a private IP such as Tailscale (`100.x.y.z`) when enabling `remoteApp`. In Docker containers, `remoteApp` is always on and the network key signs in to the container's browser app at `:10100`.
 
 Check the connection:
 

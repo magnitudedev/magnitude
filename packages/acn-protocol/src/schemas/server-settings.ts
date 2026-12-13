@@ -39,6 +39,7 @@ export const NetworkAccessSettings = Schema.Struct({
   enabled: Schema.Boolean,
   bind: optional(Schema.String),
   requireApiKey: Schema.Boolean,
+  remoteApp: Schema.Boolean,
   apiKey: optional(Schema.String),
   interfaces: Schema.Array(NetworkInterfaceAddress),
   port: Schema.Int,
@@ -65,6 +66,7 @@ export const NetworkAccessChange = Schema.Struct({
   enabled: optional(Schema.Boolean),
   bind: optional(NetworkBind),
   requireApiKey: optional(Schema.Boolean),
+  remoteApp: optional(Schema.Boolean),
 })
 export type NetworkAccessChange = typeof NetworkAccessChange.Type
 

@@ -8,7 +8,7 @@ import { IcnClient, type IcnClientService } from "@magnitudedev/icn"
 import { LOOPBACK_ONLY, resolveNetworkAccess } from "@magnitudedev/storage"
 import { AcnChanges, AcnChangesLive } from "./changes"
 import { LocalInferenceHardware, type LocalInferenceHardwareApi } from "./local-inference-hardware"
-import { AcnHost, ServerSettings, ServerSettingsLive, servedAddresses } from "./server-settings"
+import { AcnHost, ServerSettings, ServerSettingsLive, networkAccessEquals, servedAddresses } from "./server-settings"
 import type { ContainerInstallation } from "./container"
 
 const layerFor = (dataDir: string, activeNetwork = LOOPBACK_ONLY, container: Option.Option<ContainerInstallation> = Option.none()) => ServerSettingsLive.pipe(
@@ -134,13 +134,34 @@ describe("network access", () => {
   it("generates a key when first enabled and reports that a restart is pending", async () => {
     const settings = await run(fresh(), Effect.gen(function* () {
       const service = yield* ServerSettings
-      yield* service.setNetworkAccess({ enabled: Option.some(true), bind: Option.none(), requireApiKey: Option.none() })
+      yield* service.setNetworkAccess({ enabled: Option.some(true), bind: Option.none(), requireApiKey: Option.none(), remoteApp: Option.none() })
       return yield* service.networkAccess
     }))
     expect(settings.enabled).toBe(true)
+    expect(settings.remoteApp).toBe(false)
     expect(Option.getOrThrow(settings.apiKey)).toMatch(/^mag-/)
     expect(settings.pending).toBe(true)
     expect(settings.reachableAddresses).toEqual([])
+  })
+
+  it("reports pending when remoteApp is toggled and compares remoteApp in networkAccessEquals", async () => {
+    const dataDir = fresh()
+    writeFileSync(join(dataDir, "config.json"), JSON.stringify({ network: { enabled: true, apiKey: "mag-fixed", requireApiKey: false, allowedHosts: [] } }))
+    const active = resolveNetworkAccess(Option.some({ enabled: true, apiKey: "mag-fixed", requireApiKey: false, allowedHosts: [] }))
+    const afterToggle = await run(dataDir, Effect.gen(function* () {
+      const service = yield* ServerSettings
+      const before = yield* service.networkAccess
+      yield* service.setNetworkAccess({ enabled: Option.none(), bind: Option.none(), requireApiKey: Option.none(), remoteApp: Option.some(true) })
+      const after = yield* service.networkAccess
+      return { before, after }
+    }), active)
+    expect(afterToggle.before).toMatchObject({ remoteApp: false, pending: false })
+    expect(afterToggle.after).toMatchObject({ remoteApp: true, pending: true })
+    expect(networkAccessEquals(active, { ...active, remoteApp: true })).toBe(false)
+    expect(networkAccessEquals({ ...active, remoteApp: true }, { ...active, remoteApp: true })).toBe(true)
+
+    const restarted = await run(dataDir, Effect.flatMap(ServerSettings, service => service.networkAccess), { ...active, remoteApp: true })
+    expect(restarted).toMatchObject({ remoteApp: true, pending: false })
   })
 
   it("reports only the addresses the running service listens on, not the saved ones", async () => {
@@ -181,28 +202,28 @@ describe("network access", () => {
 
   it("rejects an address that is not an IP address", async () => {
     const result = await run(fresh(), Effect.flatMap(ServerSettings, service => service.setNetworkAccess({
-      enabled: Option.some(true), bind: Option.some({ _tag: "Address", address: "laptop.local" }), requireApiKey: Option.none(),
+      enabled: Option.some(true), bind: Option.some({ _tag: "Address", address: "laptop.local" }), requireApiKey: Option.none(), remoteApp: Option.none(),
     })).pipe(Effect.either))
     expect(result._tag).toBe("Left")
   })
 
   it("reports a container's network access as the container sets it, and refuses changes from Settings", async () => {
     const container = Option.some({ networkKey: Option.some("a-key-from-the-environment"), allowedHosts: [] })
-    const active = resolveNetworkAccess(Option.some({ enabled: true, apiKey: "a-key-from-the-environment", requireApiKey: true, allowedHosts: [] }))
+    const active = resolveNetworkAccess(Option.some({ enabled: true, apiKey: "a-key-from-the-environment", requireApiKey: true, remoteApp: true, allowedHosts: [] }))
     const [settings, change, regenerate] = await run(fresh(), Effect.gen(function* () {
       const service = yield* ServerSettings
       return [yield* service.networkAccess,
-        yield* service.setNetworkAccess({ enabled: Option.some(false), bind: Option.none(), requireApiKey: Option.none() }).pipe(Effect.either),
+        yield* service.setNetworkAccess({ enabled: Option.some(false), bind: Option.none(), requireApiKey: Option.none(), remoteApp: Option.none() }).pipe(Effect.either),
         yield* service.regenerateNetworkApiKey.pipe(Effect.either)] as const
     }), active, container)
-    expect(settings).toMatchObject({ enabled: true, requireApiKey: true, apiKey: Option.some("a-key-from-the-environment"), pending: false, container: true })
+    expect(settings).toMatchObject({ enabled: true, requireApiKey: true, remoteApp: true, apiKey: Option.some("a-key-from-the-environment"), pending: false, container: true })
     expect([change._tag, regenerate._tag]).toEqual(["Left", "Left"])
   })
 
   it("replaces the key when regenerated", async () => {
     const [before, after] = await run(fresh(), Effect.gen(function* () {
       const service = yield* ServerSettings
-      yield* service.setNetworkAccess({ enabled: Option.some(true), bind: Option.none(), requireApiKey: Option.none() })
+      yield* service.setNetworkAccess({ enabled: Option.some(true), bind: Option.none(), requireApiKey: Option.none(), remoteApp: Option.none() })
       const first = yield* service.networkAccess
       yield* service.regenerateNetworkApiKey
       const second = yield* service.networkAccess

@@ -4,7 +4,7 @@ import { renderServeReady, type ServerReach } from "./server-reach"
 
 const reach = (overrides: Partial<ServerReach> = {}): ServerReach => ({
   endpoint: "http://127.0.0.1:10100", configPath: "/home/ada/.magnitude/config.json", service: false, kubernetes: false,
-  network: Option.some({ enabled: true, bind: Option.none(), port: 10100, pending: false, container: false, interfaces: [
+  network: Option.some({ enabled: true, bind: Option.none(), port: 10100, pending: false, container: false, remoteApp: false, interfaces: [
     { name: "eth0", address: "192.168.1.5", kind: "lan" },
     { name: "tailscale0", address: "100.64.0.3", kind: "tailscale" },
     { name: "docker0", address: "172.17.0.1", kind: "virtual" },
@@ -23,8 +23,20 @@ describe("serve ready output", () => {
     expect(output).toContain("ssh -N -L 10100:127.0.0.1:10100")
     expect(output).toContain("Press Ctrl+C to stop.")
   })
+  it("lists direct browser app URLs when remoteApp is enabled on a native install", () => {
+    const output = renderServeReady(reach({
+      network: Option.some({ enabled: true, bind: Option.none(), port: 10100, pending: false, container: false, remoteApp: true, interfaces: [
+        { name: "eth0", address: "192.168.1.5", kind: "lan" },
+        { name: "tailscale0", address: "100.64.0.3", kind: "tailscale" },
+      ] }),
+    }))
+    expect(output).toContain("Browser app from another device (sign in with the network access key):")
+    expect(output).toContain("  http://192.168.1.5:10100\n")
+    expect(output).toContain("  http://100.64.0.3:10100  (Tailscale)")
+    expect(output).not.toContain("ssh -N")
+  })
   it("explains how to turn network access on with the profile's real config path, and the SSH tunnel", () => {
-    const off = Option.some({ enabled: false, bind: Option.none(), port: 10100, pending: false, container: false, interfaces: [] })
+    const off = Option.some({ enabled: false, bind: Option.none(), port: 10100, pending: false, container: false, remoteApp: false, interfaces: [] })
     const server = renderServeReady(reach({ network: off, configPath: "/var/lib/magnitude/config.json", service: true }))
     expect(server).toContain("Only this computer can reach it.")
     expect(server).toContain("/var/lib/magnitude/config.json")
@@ -32,7 +44,7 @@ describe("serve ready output", () => {
     expect(renderServeReady(reach({ network: off }))).toContain("/home/ada/.magnitude/config.json")
   })
   it("tunnels to the port the service actually listens on", () => {
-    const off = Option.some({ enabled: false, bind: Option.none(), port: 10100, pending: false, container: false, interfaces: [] })
+    const off = Option.some({ enabled: false, bind: Option.none(), port: 10100, pending: false, container: false, remoteApp: false, interfaces: [] })
     const output = renderServeReady(reach({ endpoint: "http://127.0.0.1:11188", network: off }))
     expect(output).toContain("ssh -N -L 11188:127.0.0.1:11188 <you>@<this machine>")
     expect(output).not.toContain("10100")
@@ -44,11 +56,11 @@ describe("serve ready output", () => {
     expect(renderServeReady(reach({ service: true }), "darwin")).toContain("launchctl bootout")
   })
   it("never prints the network access key", () => {
-    const settings = { enabled: true, bind: Option.none(), port: 10100, pending: false, container: false, interfaces: [], apiKey: Option.some("secret-key"), requireApiKey: true }
+    const settings = { enabled: true, bind: Option.none(), port: 10100, pending: false, container: false, remoteApp: false, interfaces: [], apiKey: Option.some("secret-key"), requireApiKey: true }
     expect(renderServeReady(reach({ network: Option.some(settings) }))).not.toContain("secret-key")
   })
   it("describes a container's reach from the host and other containers, never its own addresses", () => {
-    const settings = { enabled: true, bind: Option.none(), port: 10100, pending: false, container: true, interfaces: [{ name: "eth0", address: "172.17.0.2", kind: "lan" as const }] }
+    const settings = { enabled: true, bind: Option.none(), port: 10100, pending: false, container: true, remoteApp: true, interfaces: [{ name: "eth0", address: "172.17.0.2", kind: "lan" as const }] }
     const output = renderServeReady(reach({ network: Option.some(settings), configPath: "/data/.magnitude/config.json" }))
     expect(output).toContain("On the host:        http://localhost:10100, or the host port you published")
     expect(output).toContain("http://<this container's name>:10100")
@@ -61,7 +73,7 @@ describe("serve ready output", () => {
     expect(off).not.toContain("ssh -N")
   })
   it("tells a Kubernetes pod how to reach, read and stop it with kubectl, never Docker", () => {
-    const settings = { enabled: true, bind: Option.none(), port: 10100, pending: false, container: true, interfaces: [] }
+    const settings = { enabled: true, bind: Option.none(), port: 10100, pending: false, container: true, remoteApp: true, interfaces: [] }
     const output = renderServeReady(reach({ network: Option.some(settings), configPath: "/data/.magnitude/config.json", kubernetes: true }))
     expect(output).toContain("http://<the Service's name>:10100")
     expect(output).toContain("kubectl port-forward <pod> 10100")
@@ -71,7 +83,7 @@ describe("serve ready output", () => {
     expect(output).not.toContain("Docker")
   })
   it("notes a network access change that waits for a restart", () => {
-    expect(renderServeReady(reach({ network: Option.some({ enabled: false, bind: Option.none(), port: 10100, pending: true, container: false, interfaces: [] }) })))
+    expect(renderServeReady(reach({ network: Option.some({ enabled: false, bind: Option.none(), port: 10100, pending: true, container: false, remoteApp: false, interfaces: [] }) })))
       .toContain("applies when Magnitude restarts")
   })
   it("reports a loopback fallback warning instead of claiming LAN addresses are reachable", () => {

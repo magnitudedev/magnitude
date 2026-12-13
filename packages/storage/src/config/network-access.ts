@@ -11,6 +11,7 @@ export interface NetworkAccess {
   readonly bind: string
   readonly apiKey: Option.Option<string>
   readonly requireApiKey: boolean
+  readonly remoteApp: boolean
   readonly allowedHosts: ReadonlyArray<string>
   readonly warning: Option.Option<string>
 }
@@ -20,6 +21,7 @@ export const LOOPBACK_ONLY: NetworkAccess = {
   bind: LOOPBACK_BIND,
   apiKey: Option.none(),
   requireApiKey: true,
+  remoteApp: false,
   allowedHosts: [],
   warning: Option.none(),
 }
@@ -35,6 +37,7 @@ export const resolveNetworkAccess = (config: Option.Option<NetworkAccessConfig>)
     bind: bindIsAddress && bind !== '::' ? bind : ALL_INTERFACES_BIND,
     apiKey: Option.fromNullable(value.apiKey),
     requireApiKey: value.requireApiKey,
+    remoteApp: value.remoteApp === true,
     allowedHosts: value.allowedHosts,
     warning: bind !== undefined && !bindIsAddress
       ? Option.some(`Ignoring network.bind "${bind}": it must be an IP address. Listening on all interfaces.`)

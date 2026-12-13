@@ -66,6 +66,7 @@ export class ServerSettings extends Context.Tag("ServerSettings")<ServerSettings
 /** What the service actually enforces; two settings that resolve the same way need no restart. */
 export const networkAccessEquals = (a: NetworkAccess, b: NetworkAccess): boolean =>
   a.enabled === b.enabled && a.bind === b.bind && a.requireApiKey === b.requireApiKey
+  && a.remoteApp === b.remoteApp
   && Option.getOrNull(a.apiKey) === Option.getOrNull(b.apiKey)
   && a.allowedHosts.length === b.allowedHosts.length && a.allowedHosts.every((host, index) => host === b.allowedHosts[index])
 
@@ -274,6 +275,7 @@ export const ServerSettingsLive = Layer.effect(ServerSettings, Effect.gen(functi
           enabled: current.enabled,
           bind: Option.fromNullable(current.bind),
           requireApiKey: current.requireApiKey,
+          remoteApp: current.remoteApp === true,
           apiKey: Option.fromNullable(current.apiKey),
           interfaces,
           port: host.port,
@@ -297,11 +299,13 @@ export const ServerSettingsLive = Layer.effect(ServerSettings, Effect.gen(functi
           onNone: () => existing.bind,
           onSome: value => value._tag === "Address" ? value.address : undefined,
         })
+        const remoteApp = Option.getOrElse(change.remoteApp, () => existing.remoteApp)
         return {
           ...existing,
           enabled,
           bind,
           requireApiKey: Option.getOrElse(change.requireApiKey, () => existing.requireApiKey),
+          ...(remoteApp !== undefined ? { remoteApp } : {}),
           apiKey: existing.apiKey ?? (enabled ? generateApiKey() : undefined),
         }
       }))
