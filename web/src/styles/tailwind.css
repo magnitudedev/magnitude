@@ -520,6 +520,10 @@
 .chat-popover-list button:disabled { opacity: 0.45; }
 .chat-popover-row { display: flex; min-width: 0; align-items: center; gap: 8px; }
 .model-picker-row-note { padding-left: 20px; font-size: 12px; color: var(--magnitude-slate-500); }
+.model-picker-loaded { display: inline-flex; flex-shrink: 0; align-items: center; gap: 4px; padding: 1px 6px; border-radius: 9999px; background: color-mix(in srgb, var(--magnitude-green-500) 12%, transparent); font-size: 11px; font-weight: 500; line-height: 16px; color: var(--magnitude-green-700); }
+[data-theme=dark] .model-picker-loaded { background: color-mix(in srgb, var(--magnitude-green-400) 14%, transparent); color: var(--magnitude-green-400); }
+.model-picker-loaded-dot { width: 5px; height: 5px; flex-shrink: 0; border-radius: 9999px; background: var(--magnitude-green-600); }
+[data-theme=dark] .model-picker-loaded-dot { background: var(--magnitude-green-400); }
 .model-picker-manage { padding: 9px 12px; border-top: 1px solid var(--magnitude-slate-200); text-align: left; font-size: 12px; color: var(--magnitude-slate-500); outline: none; }
 [data-theme=dark] .model-picker-manage { border-color: var(--magnitude-slate-700); color: var(--magnitude-slate-400); }
 .model-picker-manage:hover, .model-picker-manage:focus-visible { background: var(--magnitude-slate-50); color: var(--magnitude-slate-900); }
