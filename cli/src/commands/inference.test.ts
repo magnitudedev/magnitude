@@ -1415,6 +1415,34 @@ describe("hardware output", () => {
     expect(renderHardware({ hardware: cpuOnly, models: [] })).toContain("GPU unavailable: vulkan: Vulkan loader not found")
   })
 
+  it("surfaces why a preferred backend was rejected when falling back to Vulkan on a GPU (#549)", () => {
+    const fallback = makeHardware({
+      activeDeviceId: LocalInferenceDeviceIdSchema.make("vulkan:0"),
+      accelerators: [{
+        acceleratorId: LocalInferenceAcceleratorIdSchema.make("uuid:gb10"),
+        name: "NVIDIA GB10",
+        executors: [{
+          deviceId: LocalInferenceDeviceIdSchema.make("vulkan:0"),
+          backend: "vulkan",
+          memoryDomainIds: [LocalInferenceMemoryDomainIdSchema.make("system")],
+        }],
+      }],
+      memoryDomains: [{
+        memoryDomainId: LocalInferenceMemoryDomainIdSchema.make("system"),
+        kind: "UnifiedMemory",
+        totalBytes: 120 * GiB,
+        availableBytes: Option.some(110 * GiB),
+      }],
+      gpuUnusedReason: "cuda: NVIDIA GB10: NVRTC is unavailable",
+    })
+    expect(describeLocalHardware(fallback).system.details).toContain(
+      "Preferred backend unavailable: cuda: NVIDIA GB10: NVRTC is unavailable",
+    )
+    expect(renderHardware({ hardware: fallback, models: [] })).toContain(
+      "Preferred backend unavailable: cuda: NVIDIA GB10: NVRTC is unavailable",
+    )
+  })
+
   it("omits zero-byte model breakdown rows for non-participating domains and inconsistent domains", () => {
     const base = makeHardware()
     const systemId = LocalInferenceMemoryDomainIdSchema.make("system")

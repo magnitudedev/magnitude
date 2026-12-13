@@ -955,15 +955,10 @@ impl HardwareDeviceController for SwappableRuntime {
                 }
                 let topology = old.catalog.topology();
                 for id in &request.device_ids {
-                    let found = topology.executors().iter().find(|ex| {
-                        ex.selector().to_string() == id.as_str()
-                            && magnitude_executor::platform::unusable_reason(ex).is_none()
-                    });
-                    if found.is_none() {
-                        return Err(InventoryError::InvalidRequest(format!(
-                            "GPU device '{}' is not available on this machine.",
-                            id.as_str()
-                        )));
+                    if let Err(reason) =
+                        crate::assessment::environment::resolve_custom_device(&topology, id.as_str())
+                    {
+                        return Err(InventoryError::InvalidRequest(reason));
                     }
                 }
             }

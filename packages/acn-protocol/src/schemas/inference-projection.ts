@@ -240,17 +240,44 @@ const deviceBytes = (
   }
 }
 
+/** Automatic backend preference order (`Metal > CUDA > Vulkan > CPU`). */
+const BACKEND_PRIORITY: Readonly<Record<InferenceSchema.ExecutionBackend, number>> = {
+  metal: 0,
+  cuda: 1,
+  vulkan: 2,
+  cpu: 3,
+}
+
 /**
- * Why a GPU is not being used when running on CPU: the largest physical GPU executor's
- * unavailability or backend diagnostic (or "not selected"), and when no physical GPU executor
- * was reported at all, the first non-CPU backend diagnostic.
+ * Why a preferred GPU or backend is not being used:
+ * - When a fallback GPU backend (e.g. Vulkan) is active on a physical GPU whose higher-priority
+ *   backend (e.g. CUDA) was discovered and rejected during admission, surface that backend's
+ *   typed rejection reason so CUDA->Vulkan fallbacks are never silent (#549).
+ * - When running on CPU, report the largest physical GPU executor's unavailability or backend
+ *   diagnostic (or "not selected"), and when no physical GPU executor was reported at all, the
+ *   first non-CPU backend diagnostic.
  */
 const resolveGpuUnusedReason = (
   hardware: InferenceSchema.HardwareSnapshot,
   active: SnapshotExecutor,
   bytes: (entry: SnapshotExecutor) => number,
 ): Option.Option<string> => {
-  if (active.physical.kind !== "cpu") return Option.none()
+  if (active.physical.kind !== "cpu") {
+    const activePriority = BACKEND_PRIORITY[active.executor.backend]
+    const rejectedHigher = active.physical.executors
+      .filter(
+        (executor): executor is InferenceSchema.HardwareExecutor & {
+          readonly availability: { readonly type: "unavailable"; readonly reason: string }
+        } =>
+          BACKEND_PRIORITY[executor.backend] < activePriority
+          && executor.availability.type === "unavailable"
+          && executor.availability.reason.trim().length > 0,
+      )
+      .sort((a, b) => BACKEND_PRIORITY[a.backend] - BACKEND_PRIORITY[b.backend])[0]
+    return rejectedHigher === undefined
+      ? Option.none()
+      : Option.some(`${rejectedHigher.backend}: ${rejectedHigher.availability.reason.trim()}`)
+  }
   const diagnostics = Option.getOrElse(hardware.backend_diagnostics, () => [])
   const largestFirst = snapshotExecutors(hardware).filter(({ physical }) => physical.kind !== "cpu")
     .sort((a, b) => bytes(b) - bytes(a))
