@@ -1953,7 +1953,7 @@ async fn discard_component_files(paths: &DownloadComponentPaths) -> Result<(), D
     for path in [&paths.partial, &paths.checkpoint] {
         match tokio::fs::symlink_metadata(path).await {
             Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => {
-                tokio::fs::remove_file(path).await.map_err(download_io)?;
+                remove_store_file(path).await.map_err(download_io)?;
             }
             // The store only ever writes regular files at these paths; anything
             // else is foreign and is preserved by rename instead of deleted.
@@ -1963,6 +1963,13 @@ async fn discard_component_files(paths: &DownloadComponentPaths) -> Result<(), D
         }
     }
     Ok(())
+}
+
+/// Remove a file of the model store, and what a replacement set aside of it, which the store's
+/// sweep would otherwise put back ([seismic_io::remove_published]), on the blocking pool.
+async fn remove_store_file(path: &Path) -> std::io::Result<()> {
+    let path = path.to_owned();
+    magnitude_service_utils::blocking::run(move || seismic_io::remove_published(&path)).await
 }
 
 /// Removes the partial file and checkpoint of every component whose blob is not complete. A
@@ -1976,7 +1983,7 @@ async fn discard_partial_components(repo_root: &Path, components: &[ModelCompone
         }
         for path in [&paths.partial, &paths.checkpoint] {
             if regular_file_len(path).await.is_some()
-                && let Err(error) = tokio::fs::remove_file(path).await
+                && let Err(error) = remove_store_file(path).await
             {
                 tracing::warn!(path = %path.display(), %error, "cancelled download file was not removed");
             }

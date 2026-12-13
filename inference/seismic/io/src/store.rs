@@ -669,6 +669,16 @@ fn removed(path: &Path) -> Result<(), StoreError> {
     }
 }
 
+/// Remove the file at `path`, which a [`Store`] or [`Shared`] published,
+/// none being there no failure, for a caller that serializes its removal
+/// itself, without the record's lock. What a replacement set aside of it goes
+/// first, as [`Shared::remove`] does: deleted on its own, the record would
+/// leave that version behind, and the next exclusive holder or sweep would put
+/// it back as one a crash cut off ([`restore_aside`]).
+pub fn remove_published(path: &Path) -> std::io::Result<()> {
+    removed(path).map_err(std::io::Error::other)
+}
+
 /// Sync `directory`, so a rename in it survives a crash.
 #[cfg(unix)]
 fn synced_directory(directory: &Path) -> Result<(), StoreError> {
@@ -2541,6 +2551,27 @@ mod tests {
         assert_eq!(fs::read(root.join(record)).unwrap(), b"newer", "a newer version is never overwritten");
         assert!(!stale.exists(), "the newer publication discards the stale version");
         assert!(!root.join("gone").exists(), "an unlinked record stays unlinked");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A record replaced keeps its last version set aside; removed by a
+    /// caller that holds no record lock ([`remove_published`]), it takes that
+    /// version along, so nothing of it is left in its folder and no holder or
+    /// sweep brings it back.
+    #[test]
+    fn a_published_file_removed_without_its_lock_leaves_nothing() {
+        let (root, store) = setting_aside("remove-published");
+        let record = Path::new("records/value");
+        for bytes in [&b"first"[..], b"second"] {
+            store.shared().unwrap().publish(record, Durability::Volatile, |file| file.write_all(bytes)).unwrap();
+        }
+        assert!(aside_path(&root.join(record)).exists(), "the replacement kept the last version aside");
+
+        remove_published(&root.join(record)).unwrap();
+        assert!(names(&root.join("records")).is_empty(), "nothing of the record is left");
+        assert!(store.evict(u64::MAX, Duration::ZERO, &alone).unwrap());
+        assert_eq!(store.lock(record).unwrap().read(64).unwrap(), None, "no holder brings it back");
+        remove_published(&root.join(record)).unwrap();
         fs::remove_dir_all(root).unwrap();
     }
 

@@ -138,7 +138,14 @@ impl RepositoryGarbage {
             freed = freed.saturating_add(size);
             let mut checkpoint = blob.into_os_string();
             checkpoint.push(".integrity");
-            gone(Path::new(&checkpoint))?;
+            // The checkpoint is published through the store: removed through it, so no version
+            // a replacement set aside of it stays behind ([`seismic_io::remove_published`]).
+            seismic_io::remove_published(Path::new(&checkpoint)).map_err(|error| {
+                InventoryError::Io(format!(
+                    "removed model garbage {} is not deleted: {error}",
+                    Path::new(&checkpoint).display()
+                ))
+            })?;
         }
         let repo_root = root.join(repository);
         for entry in &self.entries {
@@ -636,7 +643,7 @@ pub(crate) fn prune_empty_repository(repo_root: &Path) {
                     !blobs.join(blob).exists() && !blobs.join(format!("{blob}.incomplete")).exists()
                 });
             if orphaned {
-                let _ = fs::remove_file(checkpoint);
+                let _ = seismic_io::remove_published(checkpoint);
             }
         }
     }
