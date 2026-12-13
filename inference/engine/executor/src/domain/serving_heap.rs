@@ -1205,20 +1205,24 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             }
         }
         let host = ledgers.host();
-        if host.store() != device.store()
-            && self.family.expert_bank().is_some_and(|bank| bank.host_slots() > 0)
-        {
+        if host.store() != device.store() {
             let host_est = host.estimate();
-            let host_limit = host_est
-                .cap()
-                .map_or(host_est.pinned_budget(), |cap| host_est.pinned_budget().min(cap));
-            let host_over = host_est.held_now().saturating_sub(host_limit);
-            if host_over > 0 && host_est.graph_slots_yield_to_bank() {
-                reclaimed = reclaimed.saturating_add(host.reclaim_kinds(
-                    host_over,
-                    crate::memory::ledger::ReliefBoundary::Idle,
-                    |ck| ck == CacheKind::GraphSlots,
-                ));
+            let has_host_cache = host_est.cache_of(CacheKind::Table) > 0
+                || self.family.expert_bank().is_some_and(|bank| bank.host_slots() > 0);
+            if has_host_cache {
+                let host_limit = host_est
+                    .cap()
+                    .map_or(host_est.pinned_budget(), |cap| host_est.pinned_budget().min(cap));
+                let host_over = host_est.held_now().saturating_sub(host_limit);
+                let gs_yields = host_est.graph_slots_yield_to_bank();
+                let table_yields = host_est.cache_of(CacheKind::Table) > 0;
+                if host_over > 0 && (table_yields || gs_yields) {
+                    reclaimed = reclaimed.saturating_add(host.reclaim_kinds(
+                        host_over,
+                        crate::memory::ledger::ReliefBoundary::Idle,
+                        |ck| (table_yields && ck == CacheKind::Table) || (gs_yields && ck == CacheKind::GraphSlots),
+                    ));
+                }
             }
         }
         reclaimed

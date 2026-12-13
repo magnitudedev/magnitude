@@ -6052,3 +6052,63 @@ fn cache_in_pool_prefix_respects_bank_budget_without_raiding_reserve() {
         pools.state.freed(&pools.state.change(), GB, Pageable);
     });
 }
+
+/// Issue #421 regression: on a discrete GPU's `HostRam` ledger, `CacheKind::Table`
+/// holds pageable `HostOverflow` (`HostOverflowReclaimer`). When driver host
+/// aperture (e.g. Vulkan GTT) frees room and pinned `HostTier` expands via
+/// `Ledger::backing_pinned`, `admit_records_backing` must synchronously reclaim
+/// `CacheKind::Table` instead of returning `Short` / stranding `HostTier` in
+/// `BankStep::Deferred`.
+#[test]
+fn backing_pinned_reclaims_host_overflow_table_cache_synchronously() {
+    use crate::experts::overflow::{HostOverflow, HostOverflowReclaimer};
+
+    let scope = Ledgers::new();
+    let total = 16 * GB;
+    let grant = DeviceGrant::Own {
+        capacity: 12 * GB,
+        free: 12 * GB,
+        cache_reserve: 0,
+        reserve_policy: crate::memory::supply::DiscreteCacheReservePolicy::TtmSpill,
+    };
+    let sample = Sample::scripted(scope.changes(), host_sample(total, 8 * GB));
+    let (ledgers, _) = DeviceLedgers::discrete_in(&scope, shape()).read_granted(&sample, grant);
+    let host = ledgers.host();
+    let _pool = host.pool_block(PoolClass::PRIMARY_RECORDS, NonZeroU64::new(GB).unwrap());
+    // Re-read after opening the records pool so `pinned_reserve` reflects the 1 GiB block unit.
+    ledgers.read_granted(&Sample::scripted(scope.changes(), host_sample(total, 8 * GB)), grant);
+    assert_eq!(host.estimate().pinned_budget(), 7 * GB);
+
+    // Fill 4 GiB with pinned HostTier (`CacheKind::Bank`) and the remaining
+    // ~3 GiB of `pinned_budget()` (8 GiB - 1 GiB unit = 7 GiB) with pageable
+    // `HostOverflow` (`CacheKind::Table`, `Reclaim::Backed`).
+    let pinned_claim = host
+        .change(|keeping| host.backing_pinned(&keeping.claims(), 4 * GB))
+        .expect("4 GiB pinned HostTier fits");
+    let pinned_bank = pinned_claim.into_backed_cache(CacheKind::Bank, Reclaim::Unbacked);
+
+    let ov = Arc::new(HostOverflow::new(&[3], &[0], &[GB]));
+    ov.set_capacities(&[3]);
+    let reclaimer = Arc::new(HostOverflowReclaimer::new(ov.clone()));
+    let dyn_reclaimer: Arc<dyn CacheReclaimer> = reclaimer.clone();
+    let overflow_cached = host
+        .cache(CacheKind::Table, 3 * GB, Reclaim::Backed(Arc::downgrade(&dyn_reclaimer)))
+        .expect("3 GiB pageable HostOverflow fits");
+    reclaimer.attach_claim(overflow_cached);
+    assert_eq!(host.estimate().pinned_free(), 0);
+    assert_eq!(host.estimate().cache_of(CacheKind::Table), 3 * GB);
+
+    // Pinned HostTier expands by 2 GiB into newly freed Vulkan GTT aperture:
+    // `backing_pinned` must synchronously shrink HostOverflow from 3 GiB to 1 GiB.
+    let grow_claim = host
+        .change(|keeping| host.backing_pinned(&keeping.claims(), 2 * GB))
+        .expect("backing_pinned must reclaim pageable HostOverflow (CacheKind::Table)");
+    assert_eq!(ov.capacity_bytes(), GB, "HostOverflow must yield 2 GiB synchronously");
+    assert_eq!(host.estimate().cache_of(CacheKind::Table), GB);
+
+    reclaimer.release_claim();
+    host.change(|_| {
+        drop(grow_claim);
+        drop(pinned_bank);
+    });
+}

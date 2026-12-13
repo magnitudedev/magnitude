@@ -241,6 +241,36 @@ pub fn clamped_host_slots(
     clamped_host_slots_for_share(host_estimate, plan, 1, 0)
 }
 
+/// Single-owner host-slot sizing within live `HostRam` pinned import room up to
+/// `ceiling` host slots, partitioning evenly across `shared_host_ranks`
+/// concurrent ranks in one process while withholding `extra_host_reserve`
+/// (e.g. unbound lazy drafter/vision host upload staging) and one host-slot
+/// margin per concurrent peer.
+fn host_slots_for_share_up_to(
+    host_estimate: &Estimate,
+    plan: &crate::planning::ExpertBankPlan,
+    ceiling: u64,
+    shared_host_ranks: usize,
+    extra_host_reserve: u64,
+) -> u64 {
+    if ceiling == 0 || !plan.tiered() {
+        return 0;
+    }
+    let shape = BankShape::new(plan.tier_block_bytes(BankTier::Host), 0, ceiling, ceiling);
+    let charge = |slots| {
+        plan.host_charge(slots)
+            .expect("invariant violated: a bank plan charges every host size within its ceiling")
+    };
+    let share = shared_host_import_room(
+        host_estimate,
+        plan.prefill_idle_host_bytes,
+        plan.host_charge(1).unwrap_or(0),
+        shared_host_ranks,
+        extra_host_reserve,
+    );
+    target_slots(share, &shape, &charge)
+}
+
 /// Like [`clamped_host_slots`], partitioning live `HostRam` pinned import room
 /// evenly across `shared_host_ranks` concurrent ranks in one process while
 /// withholding `extra_host_reserve` (e.g. unbound lazy drafter/vision host
@@ -252,19 +282,33 @@ pub fn clamped_host_slots_for_share(
     shared_host_ranks: usize,
     extra_host_reserve: u64,
 ) -> u64 {
-    if plan.host_slots == 0 || !plan.tiered() {
-        return 0;
-    }
-    let shape = BankShape::new(plan.tier_block_bytes(BankTier::Host), 0, plan.host_slots, plan.host_slots);
-    let charge = |slots| plan.host_charge(slots).expect("invariant violated: a bank plan charges every host size within its ceiling");
-    let share = shared_host_import_room(
+    host_slots_for_share_up_to(
         host_estimate,
-        plan.prefill_idle_host_bytes,
-        plan.host_charge(1).unwrap_or(0),
+        plan,
+        plan.host_slots,
         shared_host_ranks,
         extra_host_reserve,
-    );
-    target_slots(share, &shape, &charge)
+    )
+}
+
+/// Total host coverage slots (`pinned HostTier + pageable HostOverflow`) in
+/// `[0, plan.host_ceiling()]` admitted by live `HostRam` headroom (excluding
+/// driver-imposed pinned host apertures like Linux Vulkan 50% GTT or Windows
+/// WDDM 50% `SharedSystemMemory`, which already bounded `plan.host_slots`
+/// during `MemoryBudget::live_ledger`).
+pub fn overflow_host_slots_for_share(
+    host_estimate: &Estimate,
+    plan: &crate::planning::ExpertBankPlan,
+    shared_host_ranks: usize,
+    extra_host_reserve: u64,
+) -> u64 {
+    host_slots_for_share_up_to(
+        host_estimate,
+        plan,
+        plan.host_ceiling().unwrap_or(0),
+        shared_host_ranks,
+        extra_host_reserve,
+    )
 }
 
 pub(crate) fn shared_host_import_room(

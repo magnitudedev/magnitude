@@ -3126,3 +3126,117 @@ fn wired_unified_hold_ceiling_absorbs_wired_jitter_for_small_tables_and_startup_
     drop(table_entry);
     drop(committed);
 }
+
+/// Issue #421 / #460 regression: on discrete GPUs with a driver-capped pinned
+/// host aperture (Linux Vulkan 50% GTT, Windows WDDM 50% `SharedSystemMemory`),
+/// `MemoryBudget::live_ledger` already caps `plan.host_slots` at the pinned
+/// aperture (or even `0` when the aperture is saturated). `clamped_host_slots_for_share`
+/// must stay bounded by `plan.host_slots` for pinned `HostTier`, while
+/// `overflow_host_slots_for_share` must size total host coverage up to
+/// `plan.host_ceiling()` within live `HostRam` headroom so pageable
+/// `HostOverflow` actually activates instead of staying permanently disabled.
+#[test]
+fn overflow_host_slots_exceeds_aperture_capped_plan_host_slots_up_to_host_ceiling() {
+    use crate::memory::ledger::{Ledgers, LoadShape, PoolClass};
+    use crate::memory::supply::Reading;
+    use crate::planning::fixtures::{qwen4exp_fixture_definition_of, streamed_experts_manifest};
+    use crate::planning::{BankSubstrate, FlightDepth, HostTier};
+    use std::num::NonZeroU64;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    const MIB: u64 = 1 << 20;
+    const GIB: u64 = 1 << 30;
+    const EXPERTS: u64 = 128;
+    const VRAM_SLOTS: u64 = 48;
+    const GTT_CAPPED_SLOTS: u64 = 64;
+
+    let definition = qwen4exp_fixture_definition_of(3, EXPERTS);
+    let manifest = streamed_experts_manifest(&definition);
+    let selection = crate::ComponentSelection { head: false, vision: false };
+    let resident = crate::ModelLoadPlan::derive(
+        &manifest,
+        &definition,
+        selection,
+        crate::resident_layout(crate::ExecutionPath::Native, seismic::BackendName::Vulkan),
+        crate::PlannedMethod::Plain,
+        crate::planning::fixtures::LIMITS,
+    )
+    .unwrap();
+    let substrate = BankSubstrate::new(
+        seismic::BackendName::Vulkan,
+        seismic::NativeAllocations::EXACT,
+        HostTier::Linked,
+    );
+    let partial = resident
+        .with_expert_bank(&definition, VRAM_SLOTS, None, 1, FlightDepth::PIPELINED, substrate)
+        .unwrap();
+    let mut plan = partial.expert_bank().unwrap().clone();
+    plan.host_slots = GTT_CAPPED_SLOTS;
+    assert_eq!(plan.host_ceiling(), Some(EXPERTS));
+    let full_charge = plan.host_charge(EXPERTS).unwrap();
+    let floor_charge = plan.host_charge(0).unwrap();
+    let full_above_floor = full_charge - floor_charge;
+
+    let make_estimate = |free_bytes: u64| {
+        let t0 = Instant::now();
+        let total = free_bytes.max(64 * GIB);
+        let sample = seismic::HostSample {
+            at: t0,
+            page_bytes: 4096,
+            total,
+            supply: seismic::Supply {
+                free_beyond_target: free_bytes as i64,
+                clean_cache: 0,
+                cold_reclaimable: 0,
+            },
+            reclaim_band: 64 * MIB,
+            counted: seismic::Counted { at: t0, lag: Duration::ZERO },
+            cold: seismic::ColdPages { machine: 0, own: None },
+            evicted_anon: 0,
+            own_reclaimed: None,
+            wired: None,
+            harm: Some(seismic::Harm { machine: 0, own: 0 }),
+            pressure: Some(seismic::PressureLevel::Normal),
+            lag: seismic::Lag { release: Duration::ZERO, growth: Duration::ZERO },
+        };
+        let scope = Ledgers::new();
+        let ledger = scope.ledger(seismic::StoreIdentity::HostRam, Arc::new(LoadShape { stores: Vec::new() }));
+        let block = plan.tier_block_bytes(BankTier::Host).max(4096);
+        let _pool = ledger.pool_block(PoolClass::PRIMARY_RECORDS, NonZeroU64::new(block).unwrap());
+        ledger.read(ledger.sampled(t0), Reading::host(&sample));
+        ledger.estimate()
+    };
+
+    // 1. Abundant HostRam: pinned HostTier stays capped at `plan.host_slots` (64),
+    //    while pageable HostOverflow reaches the full `host_ceiling()` (128).
+    let abundant = make_estimate(full_above_floor + 4 * GIB);
+    assert_eq!(clamped_host_slots_for_share(&abundant, &plan, 1, 0), GTT_CAPPED_SLOTS);
+    assert_eq!(
+        overflow_host_slots_for_share(&abundant, &plan, 1, 0),
+        EXPERTS,
+        "overflow_host_slots_for_share must reach host_ceiling() past aperture-capped plan.host_slots"
+    );
+
+    // 2. Partial HostRam (room for ~96 slots): overflow sizes strictly between
+    //    `plan.host_slots` (64) and `host_ceiling()` (128).
+    let target_96_above_floor = plan.host_charge(96).unwrap() - floor_charge;
+    let partial_ram = make_estimate(target_96_above_floor + 64 * MIB + plan.tier_block_bytes(BankTier::Host));
+    assert_eq!(clamped_host_slots_for_share(&partial_ram, &plan, 1, 0), GTT_CAPPED_SLOTS);
+    let overflow_partial = overflow_host_slots_for_share(&partial_ram, &plan, 1, 0);
+    assert!(
+        overflow_partial >= 96 && overflow_partial < EXPERTS,
+        "expected overflow_partial in [96, {EXPERTS}), got {overflow_partial}"
+    );
+
+    // 3. Even when pinned GTT aperture is saturated (`plan.host_slots == 0`),
+    //    `overflow_host_slots_for_share` still covers up to `host_ceiling()`.
+    let mut zero_plan = plan.clone();
+    zero_plan.host_slots = 0;
+    assert_eq!(clamped_host_slots_for_share(&abundant, &zero_plan, 1, 0), 0);
+    assert_eq!(
+        overflow_host_slots_for_share(&abundant, &zero_plan, 1, 0),
+        EXPERTS,
+        "zero pinned host_slots must still admit full HostOverflow up to host_ceiling()"
+    );
+}

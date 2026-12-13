@@ -961,9 +961,11 @@ impl ExpertBank {
                 .ok_or_else(|| DomainError::invariant(format!("the {tier:?} pool's contract places in no store")))
                 .and_then(identity)
         };
+        let overflow = self.watcher.shared().overflow();
+        let overflow_bytes = overflow.bytes_held();
         charge(pooled(BankTier::Bank)?, self.charged());
         if self.host.is_some() {
-            charge(pooled(BankTier::Host)?, self.host_charged());
+            charge(pooled(BankTier::Host)?, self.host_charged().saturating_add(overflow_bytes));
         }
         for tensor in self.layout.lent.iter().flat_map(|lent| lent.iter().map(|(_, tensor)| tensor)) {
             let charges = tensor
@@ -975,13 +977,17 @@ impl ExpertBank {
             }
         }
         // Each physical stack's experts the bank holds and those its host tier
-        // holds alone, as the watcher published them together: the rest only
-        // the file holds. Count each physical stack once.
+        // or pageable `HostOverflow` holds alone (strictly disjoint:
+        // `VRAM ⊥ HostTier ⊥ HostOverflow`): the rest only the file holds.
+        // Count each physical stack once.
         let (held, alone) = self.watcher.shared().holdings();
         let mut disk_bytes = 0u64;
-        for &rep in self.plan.layers().stack_representatives() {
+        for (stack, &rep) in self.plan.layers().stack_representatives().iter().enumerate() {
             let layer = &self.plan.layers()[rep];
-            disk_bytes += (layer.experts - held[rep] as u64 - alone[rep] as u64) * self.stored_bytes_of(layer.group)?;
+            let resident = (held[rep] as u64)
+                .saturating_add(alone[rep] as u64)
+                .saturating_add(overflow.held_in_layer(stack) as u64);
+            disk_bytes += layer.experts.saturating_sub(resident) * self.stored_bytes_of(layer.group)?;
         }
         Ok(ExpertResidency {
             experts: self.plan.widest(),
@@ -1000,7 +1006,7 @@ impl ExpertBank {
                     HostResidency {
                         slots,
                         ceiling: tier.ceiling,
-                        bytes: tier.stores.charged(),
+                        bytes: tier.stores.charged().saturating_add(overflow_bytes),
                         backing: tier.commitment.backing_running(),
                         last_resize: tier.last_resize,
                     }

@@ -260,6 +260,11 @@ impl Ledger {
             let state = self.state();
             (state.graph_slots_yield_to_bank(), state.prefix_yields_to_bank())
         };
+        // On a discrete GPU's `HostRam` ledger (`AdmitBudget::Pinned`),
+        // `CacheKind::Table` exclusively holds pageable `HostOverflow`
+        // (`HostOverflowReclaimer`), which yields synchronously whenever
+        // pinned `HostTier` expands into newly freed driver aperture.
+        let reclaim_overflow = matches!(budget, AdmitBudget::Pinned);
         self.admit_or_reclaim(AdmitPolicy {
             at: None,
             kind: CommittedKind::Backing(class),
@@ -268,6 +273,7 @@ impl Ledger {
             exact_alloc: None,
             of: |ck: CacheKind| {
                 ck == CacheKind::Spare
+                    || (reclaim_overflow && ck == CacheKind::Table)
                     || (reclaim_graph && ck == CacheKind::GraphSlots)
                     || (reclaim_prefix && ck == CacheKind::Prefix)
             },
