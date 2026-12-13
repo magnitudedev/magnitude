@@ -377,7 +377,8 @@
   animation: none;
 }
 
-.chat-scroll { scrollbar-gutter: stable; }
+/* The scroller is its content's containing block, so absolutely positioned descendants (such as a code block's sr-only status) scroll and clip with the transcript instead of overflowing the page. */
+.chat-scroll { position: relative; scrollbar-gutter: stable; }
 .chat-composer:focus-within { border-color: color-mix(in srgb, var(--magnitude-slate-300) 70%, var(--magnitude-slate-500)); }
 [data-theme=dark] .chat-composer:focus-within { border-color: color-mix(in srgb, var(--magnitude-slate-700) 70%, var(--magnitude-slate-500)); }
 .chat-composer[data-dragging=true] { border-color: var(--magnitude-blue-500); border-style: dashed; }
