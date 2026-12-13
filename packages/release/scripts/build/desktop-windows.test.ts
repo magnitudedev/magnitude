@@ -104,6 +104,17 @@ describe("Windows installer stage", () => {
     expect(failure.indexOf("::RollbackReplacement(")).toBeGreaterThan(-1)
     expect(failure.indexOf("Call CleanupStage")).toBeGreaterThan(failure.indexOf("::RollbackReplacement("))
   })
+  it("sets MUI installer/uninstaller icons, DPI awareness, and DisplayIcon on both fresh install and upgrade", () => {
+    expect(script).toContain("ManifestDPIAware true")
+    expect(script).toContain('!define MUI_ICON "Magnitude.ico"')
+    expect(script).toContain('!define MUI_UNICON "Magnitude.ico"')
+    expect(script).not.toMatch(/^\s*(Icon|UninstallIcon)\s+/m)
+    const update = install.slice(install.indexOf('${If} $PreviousVersion != ""'), install.indexOf('Rename "$Stage" "$INSTDIR"'))
+    const fresh = install.slice(install.indexOf('Rename "$Stage" "$INSTDIR"'), install.indexOf("replacementRegistrationFailed:"))
+    expect(update).toContain('WriteRegStr HKCU "${REGKEY}" "DisplayIcon" "$INSTDIR\\Magnitude.exe,0"')
+    expect(update.indexOf('"DisplayIcon"')).toBeLessThan(update.indexOf('"DisplayVersion"'))
+    expect(fresh).toContain('WriteRegStr HKCU "${REGKEY}" "DisplayIcon" "$INSTDIR\\Magnitude.exe,0"')
+  })
 })
 
 describe("Windows installer source boundary", () => {

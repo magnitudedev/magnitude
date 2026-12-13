@@ -1,16 +1,17 @@
 ; Per-user installation and current-format replacement under the application lease.
 Unicode true
 RequestExecutionLevel user
+ManifestDPIAware true
 Name "Magnitude"
 OutFile "Magnitude-setup.exe"
-Icon "Magnitude.ico"
-UninstallIcon "Magnitude.ico"
 InstallDir "$LOCALAPPDATA\Programs\Magnitude"
 SetCompressor zlib
 !include "MUI2.nsh"
 !include "LogicLib.nsh"
 Var Stage
 Var PreviousVersion
+!define MUI_ICON "Magnitude.ico"
+!define MUI_UNICON "Magnitude.ico"
 !define MUI_ABORTWARNING
 !insertmacro MUI_PAGE_WELCOME
 !insertmacro MUI_PAGE_INSTFILES
@@ -132,6 +133,9 @@ Section "Magnitude"
       Goto stageFailed
     ${EndIf}
     ClearErrors
+    WriteRegStr HKCU "${REGKEY}" "DisplayIcon" "$INSTDIR\Magnitude.exe,0"
+    IfErrors replacementRegistrationFailed
+    ClearErrors
     WriteRegStr HKCU "${REGKEY}" "DisplayVersion" "${MAGNITUDE_VERSION}"
     IfErrors replacementRegistrationFailed
     System::Call '$PLUGINSDIR\MagnitudeInstallGuard.dll::FlushInstallationRegistration(w "${REGKEY}") i .r0'
@@ -169,6 +173,9 @@ Section "Magnitude"
   IfErrors registrationFailed
   ClearErrors
   WriteRegStr HKCU "${REGKEY}" "InstallLocation" "$INSTDIR"
+  IfErrors registrationFailed
+  ClearErrors
+  WriteRegStr HKCU "${REGKEY}" "DisplayIcon" "$INSTDIR\Magnitude.exe,0"
   IfErrors registrationFailed
   ClearErrors
   WriteRegStr HKCU "${REGKEY}" "UninstallString" '$\"$INSTDIR\Uninstall Magnitude.exe$\"'
