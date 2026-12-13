@@ -966,7 +966,7 @@ impl Shared {
     /// capacity so idle warming starts immediately even if pinned `HostTier`
     /// backed 0 slots).
     pub(in crate::experts) fn wake_residency(&self) {
-        self.resizing.wake();
+        self.events().notify();
     }
 }
 
