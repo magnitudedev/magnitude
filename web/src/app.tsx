@@ -69,6 +69,7 @@ import { HarnessSetupList } from "./components/harness-setup"
 import { OtherApps } from "./components/other-apps"
 import { ModelLocationsRow, ModelLocationsView } from "./components/model-locations"
 import { HuggingFaceRow } from "./components/hugging-face"
+import { ModelIdleTimeoutRow } from "./components/model-idle-timeout"
 import { HostNotices } from "./components/host-notices"
 import { ModelsScreen } from "./components/models/models-screen"
 import { MachineCard, MachineStrip } from "./components/models/parts"
@@ -647,7 +648,7 @@ function SettingsModal({ observation, initial, onClose }: { observation: Service
   const [locations, setLocations] = useState(false)
   const refreshUpdateState = useAtomSet(client.Application.RefreshApplicationUpdateState)
   useEffect(() => { if (!remote) refreshUpdateState({}) }, [client, remote])
-  useAtomMount(useMemo(() => Atom.make(Effect.all([Atom.refresh(client.Configuration.GetModelStorage({})), Atom.refresh(client.Configuration.GetNetworkAccess({})), Atom.refresh(client.Models.ListModelLocations({}))], { discard: true })), [client]))
+  useAtomMount(useMemo(() => Atom.make(Effect.all([Atom.refresh(client.Configuration.GetModelStorage({})), Atom.refresh(client.Configuration.GetModelIdleTimeout({})), Atom.refresh(client.Configuration.GetNetworkAccess({})), Atom.refresh(client.Models.ListModelLocations({}))], { discard: true })), [client]))
   const choose = (next: SettingsTab) => { setLocations(false); setTab(next) }
   return <AppModal title="Settings" onClose={onClose}>
     <div className={narrow ? "flex min-h-0 flex-1 flex-col" : "flex min-h-0 flex-1"}>
@@ -688,7 +689,7 @@ function SettingsModal({ observation, initial, onClose }: { observation: Service
             description="Try again, or switch to another Settings section."
             actionLabel="Try again"
           >
-            {tab === "general" && <><ThisMachine /><div className="mt-4" /><SettingsStatus observation={observation} /><SettingsGroup><ThemeRow /><LaunchAtLoginRow /><AutomaticUpdatesRow /><HuggingFaceRow /></SettingsGroup></>}
+            {tab === "general" && <><ThisMachine /><div className="mt-4" /><SettingsStatus observation={observation} /><SettingsGroup><ThemeRow /><LaunchAtLoginRow /><AutomaticUpdatesRow /><HuggingFaceRow /><ModelIdleTimeoutRow /></SettingsGroup></>}
             {tab === "chat" && <ChatModelSettings onOpenModels={() => { onClose(); navigate("models") }} />}
             {tab === "storage" && <SettingsGroup><ModelStorageRow /><ModelLocationsRow onManage={() => setLocations(true)} /></SettingsGroup>}
             {tab === "network" && <SettingsGroup><NetworkAccessRows /></SettingsGroup>}

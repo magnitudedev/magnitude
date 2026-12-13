@@ -233,7 +233,7 @@ const resolveModelIdleTimeout = Effect.gen(function* () {
         Effect.annotateLogs({ cause: error.message }),
       ),
     ),
-    Effect.orElseSucceed(() => Option.none<number>()),
+    Effect.orElseSucceed(() => Option.none<number | null>()),
   );
 });
 
@@ -243,7 +243,7 @@ const makeProcess = (
   localModels: LocalModelsConfiguration,
   devices: Option.Option<{ readonly mode: "automatic" | "custom"; readonly deviceIds: readonly string[] }>,
   enginePort: number,
-  modelIdleTimeoutMinutes: Option.Option<number>,
+  modelIdleTimeoutMinutes: Option.Option<number | null>,
   container: boolean,
 ) =>
   makeIcnProcess(

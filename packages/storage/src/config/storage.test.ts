@@ -91,7 +91,10 @@ describe("authored configuration boundary", () => {
     await Bun.write(paths.configFile, JSON.stringify({ modelIdleTimeoutMinutes: 15 }))
     expect((await load()).modelIdleTimeoutMinutes).toEqual(Option.some(15))
 
-    for (const invalid of [0, 1.5, 65_536]) {
+    await Bun.write(paths.configFile, JSON.stringify({ modelIdleTimeoutMinutes: null }))
+    expect((await load()).modelIdleTimeoutMinutes).toEqual(Option.some(null))
+
+    for (const invalid of [0, -1, 1.5, 65_536, "never"]) {
       await Bun.write(paths.configFile, JSON.stringify({ modelIdleTimeoutMinutes: invalid }))
       expect((await load()).modelIdleTimeoutMinutes).toEqual(Option.none())
     }

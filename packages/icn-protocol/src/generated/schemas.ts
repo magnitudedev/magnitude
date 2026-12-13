@@ -2639,6 +2639,12 @@ export const ModelId = S.String
 export type ModelId = S.Schema.Type<typeof ModelId>
 export type ModelIdEncoded = S.Schema.Encoded<typeof ModelId>
 
+export const ModelIdleTimeout = S.Struct({
+  minutes: S.Union(S.Number.pipe(S.int(), S.greaterThanOrEqualTo(1), S.lessThanOrEqualTo(65535)), S.Null),
+})
+export type ModelIdleTimeout = S.Schema.Type<typeof ModelIdleTimeout>
+export type ModelIdleTimeoutEncoded = S.Schema.Encoded<typeof ModelIdleTimeout>
+
 export const ModelInstallationOwnership = S.Union(S.Literal("Magnitude"), S.Literal("External"), S.Literal("Mixed"))
 export type ModelInstallationOwnership = S.Schema.Type<typeof ModelInstallationOwnership>
 export type ModelInstallationOwnershipEncoded = S.Schema.Encoded<typeof ModelInstallationOwnership>

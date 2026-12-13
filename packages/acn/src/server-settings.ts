@@ -11,6 +11,8 @@ import {
   type DirectoryListing,
   type GpuDevicesChange,
   type GpuDevicesSettings,
+  type ModelIdleTimeoutMinutes,
+  type ModelIdleTimeoutSettings,
   type ModelStorageSettings,
   type NetworkAccessChange,
   type NetworkAccessSettings,
@@ -20,6 +22,7 @@ import {
 } from "@magnitudedev/acn-protocol"
 import {
   ALL_INTERFACES_BIND,
+  DEFAULT_MODEL_IDLE_TIMEOUT_MINUTES,
   GlobalStorage,
   LOOPBACK_ONLY,
   isLoopbackAddress,
@@ -51,6 +54,8 @@ export class AcnHost extends Context.Tag("AcnHost")<AcnHost, AcnHostApi>() {}
 export interface ServerSettingsApi {
   readonly modelStorage: Effect.Effect<ModelStorageSettings, ServerSettingsFailed>
   readonly setModelStorage: (path: Option.Option<string>) => Effect.Effect<void, ServerSettingsFailed>
+  readonly modelIdleTimeout: Effect.Effect<ModelIdleTimeoutSettings, ServerSettingsFailed>
+  readonly setModelIdleTimeout: (minutes: ModelIdleTimeoutMinutes) => Effect.Effect<ModelIdleTimeoutSettings, ServerSettingsFailed>
   readonly gpuDevices: Effect.Effect<GpuDevicesSettings, ServerSettingsFailed>
   readonly setGpuDevices: (change: GpuDevicesChange) => Effect.Effect<GpuDevicesSettings, ServerSettingsFailed>
   readonly browseDirectories: (path: Option.Option<string>) => Effect.Effect<DirectoryListing, ServerSettingsFailed>
@@ -185,6 +190,46 @@ export const ServerSettingsLive = Layer.effect(ServerSettings, Effect.gen(functi
       if (Option.isSome(icnClient)) {
         yield* poke(Models.getLocalEnvironment._tag)
       }
+    }),
+    modelIdleTimeout: readStructuredFile(
+      storage.paths.configFile,
+      MagnitudeConfigSchema.pick("modelIdleTimeoutMinutes"),
+    ).pipe(
+      Effect.provideService(FileSystem.FileSystem, fs),
+      Effect.map((result): ModelIdleTimeoutSettings => ({
+        minutes: result._tag === "Present"
+          ? Option.getOrElse(result.value.modelIdleTimeoutMinutes, () => DEFAULT_MODEL_IDLE_TIMEOUT_MINUTES)
+          : DEFAULT_MODEL_IDLE_TIMEOUT_MINUTES,
+      })),
+      Effect.mapError(() => new ServerSettingsFailed({
+        message: "The saved idle unload setting could not be read. Using one hour.",
+      })),
+    ),
+    setModelIdleTimeout: (minutes) => Effect.gen(function* () {
+      const applied = yield* writes.withPermits(1)(Effect.gen(function* () {
+        let result: ModelIdleTimeoutSettings = { minutes }
+        if (Option.isSome(icnClient)) {
+          const updated = yield* icnClient.value.system.setModelIdleTimeout({
+            payload: { minutes },
+          }).pipe(
+            Effect.mapError((error) => new ServerSettingsFailed({
+              message: icnErrorMessage(error, "Magnitude couldn't update the idle unload timeout."),
+            })),
+          )
+          result = { minutes: updated.minutes }
+        }
+        yield* config.update((current) => ({
+          ...current,
+          modelIdleTimeoutMinutes: Option.some(result.minutes),
+        })).pipe(
+          Effect.mapError(() => new ServerSettingsFailed({
+            message: "The idle unload setting could not be saved. Check access to the Magnitude configuration and try again.",
+          })),
+        )
+        return result
+      }))
+      yield* poke(Configuration.getModelIdleTimeout._tag)
+      return applied
     }),
     gpuDevices: Effect.gen(function* () {
       if (Option.isSome(icnClient)) {

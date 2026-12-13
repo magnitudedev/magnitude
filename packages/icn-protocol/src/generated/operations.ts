@@ -754,6 +754,30 @@ export const getModelAssessmentsOperation = {
   errors: [],
 } as const
 
+export const getModelIdleTimeoutOperation = {
+  operationId: "getModelIdleTimeout",
+  transport: "http",
+  method: "GET",
+  path: "/api/v1/residency/idle-timeout",
+  group: "system",
+  successes: [
+    {
+      status: 200,
+      schema: S.suspend(
+        (): S.Schema<Schemas.ModelIdleTimeout, Schemas.ModelIdleTimeoutEncoded> => Schemas.ModelIdleTimeout,
+      ),
+      mediaType: "application/json",
+    },
+  ],
+  errors: [
+    {
+      status: 500,
+      schema: S.suspend((): S.Schema<Schemas.ErrorResponse, Schemas.ErrorResponseEncoded> => Schemas.ErrorResponse),
+      mediaType: "application/json",
+    },
+  ],
+} as const
+
 export const getModelInstanceOperation = {
   operationId: "getModelInstance",
   transport: "http",
@@ -1382,6 +1406,40 @@ export const setHardwareDevicesOperation = {
   payload: S.suspend(
     (): S.Schema<Schemas.SetHardwareDevicesRequest, Schemas.SetHardwareDevicesRequestEncoded> =>
       Schemas.SetHardwareDevicesRequest,
+  ),
+  payloadMediaType: "application/json",
+  payloadRequired: true,
+} as const
+
+export const setModelIdleTimeoutOperation = {
+  operationId: "setModelIdleTimeout",
+  transport: "http",
+  method: "PUT",
+  path: "/api/v1/residency/idle-timeout",
+  group: "system",
+  successes: [
+    {
+      status: 200,
+      schema: S.suspend(
+        (): S.Schema<Schemas.ModelIdleTimeout, Schemas.ModelIdleTimeoutEncoded> => Schemas.ModelIdleTimeout,
+      ),
+      mediaType: "application/json",
+    },
+  ],
+  errors: [
+    {
+      status: 400,
+      schema: S.suspend((): S.Schema<Schemas.ErrorResponse, Schemas.ErrorResponseEncoded> => Schemas.ErrorResponse),
+      mediaType: "application/json",
+    },
+    {
+      status: 500,
+      schema: S.suspend((): S.Schema<Schemas.ErrorResponse, Schemas.ErrorResponseEncoded> => Schemas.ErrorResponse),
+      mediaType: "application/json",
+    },
+  ],
+  payload: S.suspend(
+    (): S.Schema<Schemas.ModelIdleTimeout, Schemas.ModelIdleTimeoutEncoded> => Schemas.ModelIdleTimeout,
   ),
   payloadMediaType: "application/json",
   payloadRequired: true,

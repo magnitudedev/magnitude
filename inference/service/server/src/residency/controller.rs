@@ -96,8 +96,8 @@ pub struct ResidencyEnvironment {
     pub assessor: Option<Arc<ModelAssessor>>,
     /// The service process's device catalog: previews read it.
     pub catalog: Arc<Devices>,
-    /// How long a ready instance with no lease stays resident.
-    pub idle_timeout: std::time::Duration,
+    /// How long a ready instance with no lease stays resident; `None` disables idle unloading.
+    pub idle_timeout: Arc<std::sync::RwLock<Option<std::time::Duration>>>,
     pub launcher: WorkerLauncher,
     /// Shared by every load and optimization for its lifetime, against the measurement job.
     pub device: DeviceLock,
@@ -364,6 +364,11 @@ impl ModelInstances {
     /// Unload `model_id` immediately if it is resident and idle (no active leases or queued waiters).
     pub async fn release_idle_model(&self, model_id: ModelId) {
         let _ = self.residency.release_idle_model(model_id).await;
+    }
+
+    /// Recompute the active idle-unload deadline from the shared timeout without unloading.
+    pub async fn refresh_idle_timeout(&self) -> Result<(), InventoryError> {
+        self.residency.refresh_idle_timeout().await
     }
 
     /// Cancel any background kernel optimization jobs targeting `model_id`'s bundle (for example
@@ -1909,8 +1914,12 @@ impl ModelResidencyDriver for EngineResidency {
         );
     }
 
-    fn idle_timeout(&self) -> std::time::Duration {
-        self.environment.idle_timeout
+    fn idle_timeout(&self) -> Option<std::time::Duration> {
+        *self
+            .environment
+            .idle_timeout
+            .read()
+            .expect("idle timeout lock poisoned")
     }
 
     fn demand_ended(&self) {

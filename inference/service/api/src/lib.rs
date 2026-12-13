@@ -42,8 +42,8 @@ use magnitude_service_contracts::{
     HardwareInterconnect, HardwareProvider, HardwareSnapshot, HuggingFaceCredential,
     HuggingFaceModelCatalog, HuggingFaceModelSearchRequest, HuggingFaceModelSearchResults,
     HuggingFaceRepositoryCheck, HuggingFaceRepositoryCheckRequest, HuggingFaceRepositoryRequest,
-    HuggingFaceRepositorySnapshot, InventoryError, ModelStoreController, ModelStoreLocation,
-    SetHardwareDevicesRequest, SetModelStoreRequest,
+    HuggingFaceRepositorySnapshot, InventoryError, ModelIdleTimeout, ModelIdleTimeoutController,
+    ModelStoreController, ModelStoreLocation, SetHardwareDevicesRequest, SetModelStoreRequest,
 };
 use serde::{Deserialize, Serialize};
 use utoipa::openapi::extensions::Extensions;
@@ -92,6 +92,7 @@ pub struct AppState {
     hardware: Option<Arc<dyn HardwareProvider>>,
     hardware_devices: Option<Arc<dyn HardwareDeviceController>>,
     model_store: Option<Arc<dyn ModelStoreController>>,
+    model_idle_timeout: Option<Arc<dyn ModelIdleTimeoutController>>,
     hugging_face_catalog: Option<Arc<dyn HuggingFaceModelCatalog>>,
     model_controller: Option<Arc<dyn ModelInstanceController>>,
     identity: ServerIdentity,
@@ -220,6 +221,7 @@ impl AppState {
             hardware: None,
             hardware_devices: None,
             model_store: None,
+            model_idle_timeout: None,
             hugging_face_catalog: None,
             model_controller: None,
             identity: ServerIdentity::default(),
@@ -271,6 +273,14 @@ impl AppState {
         self
     }
 
+    pub fn with_model_idle_timeout(
+        mut self,
+        model_idle_timeout: Arc<dyn ModelIdleTimeoutController>,
+    ) -> Self {
+        self.model_idle_timeout = Some(model_idle_timeout);
+        self
+    }
+
     pub fn with_hugging_face_catalog(mut self, catalog: Arc<dyn HuggingFaceModelCatalog>) -> Self {
         self.hugging_face_catalog = Some(catalog);
         self
@@ -308,6 +318,10 @@ pub fn app(state: AppState, serving: magnitude_serving::Serving) -> Router {
         .route(
             "/api/v1/model-store",
             get(get_model_store).put(set_model_store),
+        )
+        .route(
+            "/api/v1/residency/idle-timeout",
+            get(get_model_idle_timeout).put(set_model_idle_timeout),
         )
         .route("/api/v1/explore", get(get_explore))
         .route(
@@ -980,6 +994,49 @@ async fn set_model_store(
         .ok_or_else(|| ApiError::server("model store control is not configured"))?;
     controller
         .set_root(request)
+        .await
+        .map(Json)
+        .map_err(ApiError::from_inventory)
+}
+
+#[utoipa::path(get, path = "/api/v1/residency/idle-timeout", operation_id = "getModelIdleTimeout", tag = "system", responses(
+    (status = 200, description = "Active idle-unload timeout for resident models", body = ModelIdleTimeout),
+    (status = 500, description = "Idle-unload timeout control unavailable", body = ErrorResponse)
+))]
+#[tracing::instrument(name = "icn.residency.idle_timeout.get", skip_all, err(Debug))]
+async fn get_model_idle_timeout(
+    State(state): State<AppState>,
+) -> Result<Json<ModelIdleTimeout>, ApiError> {
+    let controller = state
+        .model_idle_timeout
+        .as_ref()
+        .ok_or_else(|| ApiError::server("model idle timeout control is not configured"))?;
+    controller
+        .current()
+        .await
+        .map(Json)
+        .map_err(ApiError::from_inventory)
+}
+
+#[utoipa::path(put, path = "/api/v1/residency/idle-timeout", operation_id = "setModelIdleTimeout", tag = "system",
+    request_body = ModelIdleTimeout,
+    responses(
+        (status = 200, description = "Updated idle-unload timeout for resident models without restarting", body = ModelIdleTimeout),
+        (status = 400, description = "Invalid idle-unload timeout", body = ErrorResponse),
+        (status = 500, description = "Failed to update idle-unload timeout", body = ErrorResponse)
+    )
+)]
+#[tracing::instrument(name = "icn.residency.idle_timeout.set", skip_all, err(Debug))]
+async fn set_model_idle_timeout(
+    State(state): State<AppState>,
+    Json(request): Json<ModelIdleTimeout>,
+) -> Result<Json<ModelIdleTimeout>, ApiError> {
+    let controller = state
+        .model_idle_timeout
+        .as_ref()
+        .ok_or_else(|| ApiError::server("model idle timeout control is not configured"))?;
+    controller
+        .set_idle_timeout(request)
         .await
         .map(Json)
         .map_err(ApiError::from_inventory)
@@ -1778,6 +1835,8 @@ mod document {
             set_hardware_devices,
             get_model_store,
             set_model_store,
+            get_model_idle_timeout,
+            set_model_idle_timeout,
             get_explore,
             local_models_configuration,
             configure_local_models,
@@ -1919,7 +1978,8 @@ mod document {
             HardwareDeviceSelection,
             SetHardwareDevicesRequest,
             ModelStoreLocation,
-            SetModelStoreRequest
+            SetModelStoreRequest,
+            ModelIdleTimeout
         ))
     )]
     pub(super) struct IcnOpenApi;
@@ -4037,6 +4097,8 @@ mod tests {
     fn exported_document_declares_every_custom_model_operation() {
         let value = serde_json::to_value(openapi().unwrap()).unwrap();
         for (path, method) in [
+            ("/api/v1/residency/idle-timeout", "get"),
+            ("/api/v1/residency/idle-timeout", "put"),
             ("/api/v1/local-models/configuration", "get"),
             ("/api/v1/local-models/configuration", "put"),
             ("/api/v1/local-models", "get"),
@@ -4072,11 +4134,96 @@ mod tests {
             "CandidateInspection",
             "DrafterCandidate",
             "DrafterWithheldReason",
+            "ModelIdleTimeout",
         ] {
             assert!(
                 schemas[schema].is_object(),
                 "schema {schema} is not exported"
             );
         }
+    }
+
+    struct StubModelIdleTimeout {
+        current: std::sync::Mutex<ModelIdleTimeout>,
+    }
+
+    impl ModelIdleTimeoutController for StubModelIdleTimeout {
+        fn current(&self) -> BoxFuture<'_, Result<ModelIdleTimeout, InventoryError>> {
+            let value = *self.current.lock().unwrap();
+            Box::pin(async move { Ok(value) })
+        }
+
+        fn set_idle_timeout(
+            &self,
+            timeout: ModelIdleTimeout,
+        ) -> BoxFuture<'_, Result<ModelIdleTimeout, InventoryError>> {
+            *self.current.lock().unwrap() = timeout;
+            Box::pin(async move { Ok(timeout) })
+        }
+    }
+
+    #[tokio::test]
+    async fn model_idle_timeout_endpoints_read_update_and_reject_zero() {
+        let controller = Arc::new(StubModelIdleTimeout {
+            current: std::sync::Mutex::new(ModelIdleTimeout {
+                minutes: std::num::NonZeroU16::new(60),
+            }),
+        });
+        let state = AppState::new()
+            .with_model_idle_timeout(controller)
+            .with_authorization("secret-token");
+
+        let unauth = test_app(state.clone())
+            .oneshot(
+                Request::get("/api/v1/residency/idle-timeout")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+        let initial = test_app(state.clone())
+            .oneshot(
+                Request::get("/api/v1/residency/idle-timeout")
+                    .header("authorization", "Bearer secret-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(initial.status(), StatusCode::OK);
+        let initial_body: Value =
+            serde_json::from_slice(&initial.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(initial_body, json!({ "minutes": 60 }));
+
+        let updated = test_app(state.clone())
+            .oneshot(
+                Request::put("/api/v1/residency/idle-timeout")
+                    .header("authorization", "Bearer secret-token")
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({ "minutes": null }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(updated.status(), StatusCode::OK);
+        let updated_body: Value =
+            serde_json::from_slice(&updated.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(updated_body, json!({ "minutes": null }));
+
+        let zero = test_app(state)
+            .oneshot(
+                Request::put("/api/v1/residency/idle-timeout")
+                    .header("authorization", "Bearer secret-token")
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({ "minutes": 0 }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(zero.status(), StatusCode::UNPROCESSABLE_ENTITY);
     }
 }

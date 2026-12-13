@@ -50,6 +50,13 @@ export const InferenceConfigSchema = Schema.Struct({
 })
 export type InferenceConfig = Schema.Schema.Type<typeof InferenceConfigSchema>
 
+export const DEFAULT_MODEL_IDLE_TIMEOUT_MINUTES = 60
+
+export const ModelIdleTimeoutMinutesSchema = Schema.NullOr(
+  Schema.Int.pipe(Schema.between(1, 65_535)),
+)
+export type ModelIdleTimeoutMinutes = Schema.Schema.Type<typeof ModelIdleTimeoutMinutesSchema>
+
 export const MagnitudeConfigSchema = Schema.Struct({
   contextLimits: Schema.optional(ContextLimitPolicySchema),
   providers: SerializableOptional(CustomEndpointDeclarationsSchema),
@@ -58,8 +65,8 @@ export const MagnitudeConfigSchema = Schema.Struct({
   appearance: SerializableOptional(Schema.Literal("system", "light", "dark")),
   modelsDirectory: SerializableOptional(Schema.NonEmptyTrimmedString.pipe(Schema.maxLength(4_096))),
   devices: SerializableOptional(GpuDevicesConfigSchema),
-  // The inference engine takes the minutes as a 16-bit nonzero count.
-  modelIdleTimeoutMinutes: SerializableOptional(Schema.Int.pipe(Schema.between(1, 65_535))),
+  // Minutes a loaded model stays resident without requests; null disables idle unloading, absent means 60.
+  modelIdleTimeoutMinutes: SerializableOptional(ModelIdleTimeoutMinutesSchema),
   network: SerializableOptional(NetworkAccessConfigSchema),
   inference: SerializableOptional(InferenceConfigSchema),
   models: SerializableOptional(CustomModelsConfigSchema),

@@ -180,6 +180,7 @@ describe("network access", () => {
       bind: "127.0.0.1",
       apiKey: Option.some("mag-fixed"),
       requireApiKey: true,
+      remoteApp: false,
       allowedHosts: [],
       warning: Option.some('Configured network.bind "192.0.2.1" is not available on this computer. Listening on 127.0.0.1 only until you choose an available address and restart.'),
     }
@@ -340,5 +341,94 @@ describe("gpu devices", () => {
     expect(result).toEqual({ mode: "custom", deviceIds: ["cuda:0"] })
     expect(order).toEqual(["icn.setHardwareDevices", "localHardware.refresh"])
     expect(cachedMode).toBe("custom")
+  })
+})
+
+describe("model idle timeout", () => {
+  it("defaults to 60 minutes when unset and preserves custom or null values from config.json", async () => {
+    const dataDir = fresh()
+    expect(await run(dataDir, Effect.flatMap(ServerSettings, service => service.modelIdleTimeout)))
+      .toEqual({ minutes: 60 })
+
+    writeFileSync(join(dataDir, "config.json"), JSON.stringify({ modelIdleTimeoutMinutes: 90 }))
+    expect(await run(dataDir, Effect.flatMap(ServerSettings, service => service.modelIdleTimeout)))
+      .toEqual({ minutes: 90 })
+
+    writeFileSync(join(dataDir, "config.json"), JSON.stringify({ modelIdleTimeoutMinutes: null }))
+    expect(await run(dataDir, Effect.flatMap(ServerSettings, service => service.modelIdleTimeout)))
+      .toEqual({ minutes: null })
+
+    writeFileSync(join(dataDir, "config.json"), JSON.stringify({ modelIdleTimeoutMinutes: 0 }))
+    expect(await run(dataDir, Effect.flatMap(ServerSettings, service => service.modelIdleTimeout)))
+      .toEqual({ minutes: 60 })
+  })
+
+  it("persists changes without a running ICN and notifies clients", async () => {
+    const dataDir = fresh()
+    const [updated, readBack, pokes] = await run(dataDir, Effect.gen(function* () {
+      const changes = yield* AcnChanges
+      const service = yield* ServerSettings
+      const received = yield* changes.stream.pipe(Stream.take(1), Stream.runCollect, Effect.fork)
+      yield* Effect.sleep("10 millis")
+      const saved = yield* service.setModelIdleTimeout(null)
+      return [
+        saved,
+        yield* service.modelIdleTimeout,
+        Chunk.toReadonlyArray(yield* received.await.pipe(Effect.flatten)),
+      ] as const
+    }))
+    expect(updated).toEqual({ minutes: null })
+    expect(readBack).toEqual({ minutes: null })
+    expect(pokes).toEqual([{ operation: "GetModelIdleTimeout" }])
+  })
+
+  it("pushes live updates to running ICN and leaves config.json untouched if ICN fails", async () => {
+    const dataDir = fresh()
+    const calls: Array<number | null> = []
+    const stubIcn = {
+      system: {
+        setModelIdleTimeout: ({ payload }: { payload: { minutes: number | null } }) => {
+          calls.push(payload.minutes)
+          return Effect.succeed({ minutes: payload.minutes })
+        },
+      },
+    } as unknown as IcnClientService
+    const layer = ServerSettingsLive.pipe(
+      Layer.provideMerge(AcnChangesLive),
+      Layer.provide(Layer.succeed(IcnClient, stubIcn)),
+      Layer.provide(Layer.succeed(AcnHost, { dataDir, port: 10100, activeNetwork: LOOPBACK_ONLY, container: Option.none() })),
+      Layer.provide(BunContext.layer),
+    )
+    const [updated, readBack] = await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
+      const service = yield* ServerSettings
+      const saved = yield* service.setModelIdleTimeout(15)
+      return [saved, yield* service.modelIdleTimeout] as const
+    }).pipe(Effect.provide(layer))))
+    expect(calls).toEqual([15])
+    expect(updated).toEqual({ minutes: 15 })
+    expect(readBack).toEqual({ minutes: 15 })
+
+    const failingIcn = {
+      system: {
+        setModelIdleTimeout: () => Effect.fail({
+          _tag: "GeneratedClientRemoteError",
+          body: { error: { message: "Inference engine rejected timeout." } },
+        }),
+      },
+    } as unknown as IcnClientService
+    const failingLayer = ServerSettingsLive.pipe(
+      Layer.provideMerge(AcnChangesLive),
+      Layer.provide(Layer.succeed(IcnClient, failingIcn)),
+      Layer.provide(Layer.succeed(AcnHost, { dataDir, port: 10100, activeNetwork: LOOPBACK_ONLY, container: Option.none() })),
+      Layer.provide(BunContext.layer),
+    )
+    const [failed, stillSaved] = await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
+      const service = yield* ServerSettings
+      const res = yield* service.setModelIdleTimeout(240).pipe(Effect.either)
+      return [res, yield* service.modelIdleTimeout] as const
+    }).pipe(Effect.provide(failingLayer))))
+    expect(failed._tag).toBe("Left")
+    if (failed._tag === "Left") expect(failed.left.message).toBe("Inference engine rejected timeout.")
+    expect(stillSaved).toEqual({ minutes: 15 })
   })
 })

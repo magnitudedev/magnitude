@@ -1815,6 +1815,84 @@
         }
       }
     },
+    "/api/v1/residency/idle-timeout": {
+      "get": {
+        "tags": [
+          "system"
+        ],
+        "operationId": "getModelIdleTimeout",
+        "responses": {
+          "200": {
+            "description": "Active idle-unload timeout for resident models",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ModelIdleTimeout"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Idle-unload timeout control unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "system"
+        ],
+        "operationId": "setModelIdleTimeout",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ModelIdleTimeout"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Updated idle-unload timeout for resident models without restarting",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ModelIdleTimeout"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid idle-unload timeout",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Failed to update idle-unload timeout",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/sources/hugging-face/check": {
       "post": {
         "tags": [
@@ -8733,6 +8811,25 @@
       "ModelId": {
         "type": "string",
         "description": "A model's identity. Two `local:` IDs are the same model exactly when their hashes match: the\nlabel is for reading only, so equality, order and hashing ignore it."
+      },
+      "ModelIdleTimeout": {
+        "type": "object",
+        "description": "Active idle-unload timeout for resident models on the inference host.\n`None` disables automatic idle unloading.",
+        "required": [
+          "minutes"
+        ],
+        "properties": {
+          "minutes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "maximum": 65535,
+            "minimum": 1
+          }
+        },
+        "additionalProperties": false
       },
       "ModelInstallationOwnership": {
         "type": "string",

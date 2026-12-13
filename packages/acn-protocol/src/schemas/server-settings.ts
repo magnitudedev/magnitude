@@ -93,6 +93,20 @@ export const GpuDevicesChange = Schema.Struct({
 })
 export type GpuDevicesChange = typeof GpuDevicesChange.Type
 
+/** Minutes a loaded model stays loaded without requests, or `null` to never unload automatically. */
+export const ModelIdleTimeoutMinutes = Schema.NullOr(Schema.Int.pipe(Schema.between(1, 65_535)))
+export type ModelIdleTimeoutMinutes = typeof ModelIdleTimeoutMinutes.Type
+
+export const ModelIdleTimeoutSettings = Schema.Struct({
+  minutes: ModelIdleTimeoutMinutes,
+})
+export type ModelIdleTimeoutSettings = typeof ModelIdleTimeoutSettings.Type
+
+export const ModelIdleTimeoutChange = Schema.Struct({
+  minutes: ModelIdleTimeoutMinutes,
+})
+export type ModelIdleTimeoutChange = typeof ModelIdleTimeoutChange.Type
+
 export class ServerSettingsFailed extends Schema.TaggedError<ServerSettingsFailed>()("ServerSettingsFailed", {
   message: Schema.String,
 }) {}

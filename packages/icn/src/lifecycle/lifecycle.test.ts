@@ -34,7 +34,7 @@ import {
 const config = (
   host: "127.0.0.1" | "::1" = "127.0.0.1",
   port?: number,
-  modelIdleTimeoutMinutes: Option.Option<number> = Option.none(),
+  modelIdleTimeoutMinutes: Option.Option<number | null> = Option.none(),
 ) =>
   new IcnLifecycleConfig({
     binary: new IcnBinaryResolutionConfig({
@@ -249,10 +249,13 @@ describe("ICN managed launch", () => {
     ).toEqual(["serve", "--bind", "[::1]:0"]);
   });
 
-  it("passes a configured model idle timeout and leaves the default to ICN", () => {
+  it("passes a configured model idle timeout, maps null to 0 (never), and leaves the default to ICN", () => {
     expect(
       renderIcnArguments(config("127.0.0.1", undefined, Option.some(15)), "instance-3", "/opt/magnitude/installation.json").slice(-2)
     ).toEqual(["--model-idle-timeout-minutes", "15"]);
+    expect(
+      renderIcnArguments(config("127.0.0.1", undefined, Option.some(null)), "instance-3", "/opt/magnitude/installation.json").slice(-2)
+    ).toEqual(["--model-idle-timeout-minutes", "0"]);
     expect(
       renderIcnArguments(config(), "instance-3", "/opt/magnitude/installation.json")
     ).not.toContain("--model-idle-timeout-minutes");
