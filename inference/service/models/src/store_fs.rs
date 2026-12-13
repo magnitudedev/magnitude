@@ -127,27 +127,37 @@ impl RepositoryGarbage {
             ))),
             _ => Ok(()),
         };
+        let repo_root = root.join(repository);
+        // On a volume without hard links a blob's bytes live in the entries its relocation record
+        // names (`snapshot_blobs::relocate`): deleting those entries frees them.
+        let mut freed = 0_u64;
+        for blob in &self.blobs {
+            let blob = root.join(blob);
+            for relocated in crate::snapshot_blobs::relocated_entries(&repo_root, &blob) {
+                if self.entries.iter().any(|entry| root.join(entry) == relocated) {
+                    freed = freed.saturating_add(relocated.symlink_metadata().map_or(0, |metadata| metadata.len()));
+                }
+            }
+        }
         for entry in &self.entries {
             gone(&root.join(entry))?;
         }
-        let mut freed = 0_u64;
         for blob in &self.blobs {
             let blob = root.join(blob);
             let size = blob.symlink_metadata().map_or(0, |metadata| metadata.len());
             gone(&blob)?;
             freed = freed.saturating_add(size);
-            let mut checkpoint = blob.into_os_string();
-            checkpoint.push(".integrity");
             // The checkpoint is published through the store: removed through it, so no version
             // a replacement set aside of it stays behind ([`seismic_io::remove_published`]).
-            seismic_io::remove_published(Path::new(&checkpoint)).map_err(|error| {
-                InventoryError::Io(format!(
-                    "removed model garbage {} is not deleted: {error}",
-                    Path::new(&checkpoint).display()
-                ))
-            })?;
+            for suffix in [".integrity", ".relocated"] {
+                let mut companion = blob.clone().into_os_string();
+                companion.push(suffix);
+                let companion = Path::new(&companion);
+                seismic_io::remove_published(companion).map_err(|error| {
+                    InventoryError::Io(format!("removed model garbage {} is not deleted: {error}", companion.display()))
+                })?;
+            }
         }
-        let repo_root = root.join(repository);
         for entry in &self.entries {
             if let Some(parent) = root.join(entry).parent() {
                 crate::service::remove_empty_parents(parent, &repo_root.join("snapshots"));

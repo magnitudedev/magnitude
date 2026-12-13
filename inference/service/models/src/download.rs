@@ -1288,7 +1288,7 @@ async fn publish_package_snapshot(
     match tokio::fs::symlink_metadata(snapshot).await {
         Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {
             for component in components {
-                publish_snapshot_link(repo_root, snapshot, component).await?;
+                publish_snapshot_link(repo_root, snapshot, snapshot, component, Relocation::Now).await?;
             }
             return sync_directory(snapshot).await;
         }
@@ -1301,13 +1301,28 @@ async fn publish_package_snapshot(
     // published whole: a reader finds the snapshot whole or absent, and a stage a dead writer
     // left is the store's sweep's. Every writer of this repository's snapshots holds its record's
     // lock (`store_fs::repository_record`), a download and a removal alike.
+    //
+    // A volume without hard links stores a blob's bytes in its entry, moved there: never into
+    // the stage, which a failure or a dead writer discards whole, bytes and all. Those entries
+    // are moved into the published snapshot instead, each the step it takes; the snapshot is
+    // not present (`catalog_components_present`) until every entry is, and a retry finishes it
+    // through the published-snapshot path above.
     let staged = crate::store_fs::stage(snapshot).map_err(download_io)?;
+    let mut deferred = Vec::new();
     for component in components {
-        publish_snapshot_link(repo_root, staged.path(), component).await?;
+        if publish_snapshot_link(repo_root, staged.path(), snapshot, component, Relocation::Deferred).await?
+            == Published::Deferred
+        {
+            deferred.push(component);
+        }
     }
     magnitude_service_utils::blocking::run(move || staged.publish().map_err(std::io::Error::other))
         .await
         .map_err(download_io)?;
+    crate::snapshot_blobs::crash_point("publish:after_stage");
+    for component in deferred {
+        publish_snapshot_link(repo_root, snapshot, snapshot, component, Relocation::Now).await?;
+    }
     sync_parent(snapshot).await
 }
 
@@ -1816,7 +1831,10 @@ async fn recover_completed_blob(
     component: &ModelComponent,
 ) -> Result<bool, DownloadError> {
     let Some(blob_len) = regular_file_len(&paths.blob).await else {
-        return Ok(false);
+        // On a volume without links a published blob's bytes were moved into a snapshot entry
+        // (`snapshot_blobs::relocate`): it is complete, and publishing it again copies them into
+        // a new entry only where one needs them (`publish_snapshot_link`).
+        return Ok(relocated_holder(paths, component).is_some());
     };
     let checkpoint = read_integrity_record(&paths.checkpoint)
         .await
@@ -1842,6 +1860,13 @@ async fn recover_completed_blob(
 
     discard_component_files(paths).await?;
     Ok(false)
+}
+
+/// The snapshot entry holding the bytes of `component`'s blob on a volume without links, should
+/// one do ([`crate::snapshot_blobs::relocated_holder`]).
+fn relocated_holder(paths: &DownloadComponentPaths, component: &ModelComponent) -> Option<PathBuf> {
+    let repo_root = paths.blob.parent()?.parent()?;
+    crate::snapshot_blobs::relocated_holder(repo_root, &paths.blob, component.size_bytes)
 }
 
 async fn acquire_download_slot<'a>(
@@ -2027,11 +2052,36 @@ fn cancelled_error() -> DownloadError {
     }
 }
 
+/// Whether a blob may be moved into its entry on a volume without hard links.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Relocation {
+    /// Into the published snapshot: the move is the publication.
+    Now,
+    /// Not into a stage, which may be discarded with what it holds: left for the published
+    /// snapshot.
+    Deferred,
+}
+
+/// How a component's entry was published.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Published {
+    /// It is in place: a link to its blob, or its blob moved into it.
+    InPlace,
+    /// Its volume has no hard links and the move waits for the published snapshot.
+    Deferred,
+}
+
+/// Publish `component`'s verified blob at its entry of `snapshot`, which is the snapshot
+/// `published` or the stage renamed onto it: a link to the blob, or, on a volume without hard
+/// links, the blob itself moved into the entry ([`crate::snapshot_blobs::relocate`]) when
+/// `relocation` allows it.
 async fn publish_snapshot_link(
     repo_root: &Path,
     snapshot: &Path,
+    published: &Path,
     component: &ModelComponent,
-) -> Result<(), DownloadError> {
+    relocation: Relocation,
+) -> Result<Published, DownloadError> {
     let destination = snapshot.join(&component.path);
     // A validated component path is relative, without `..`: its directories are the snapshot's.
     let mut current = snapshot.to_path_buf();
@@ -2040,42 +2090,69 @@ async fn publish_snapshot_link(
         ensure_owned_directory(&current).await?;
     }
     let blob = repo_root.join("blobs").join(blob_key(&component.content));
-    let blob_metadata = tokio::fs::symlink_metadata(&blob)
-        .await
-        .map_err(download_io)?;
-    if !blob_metadata.is_file() || blob_metadata.file_type().is_symlink() {
-        return Err(DownloadError {
-            kind: DownloadErrorKind::FileSystem,
-            message: format!("verified blob is not a regular file: {}", blob.display()),
-            retryable: true,
-            resumable: true,
-        });
-    }
-    let destination_clone = destination.clone();
-    magnitude_service_utils::blocking::run(move || -> Result<(), DownloadError> {
-        match destination_clone.symlink_metadata() {
+    let (repo_root, entry, size) = (repo_root.to_owned(), published.join(&component.path), component.size_bytes);
+    magnitude_service_utils::blocking::run(move || -> Result<Published, DownloadError> {
+        match destination.symlink_metadata() {
             Ok(_) => {
-                let matching = same_file::is_same_file(&destination_clone, &blob).unwrap_or(false);
+                let matching = same_file::is_same_file(&destination, &blob).unwrap_or(false)
+                    || crate::snapshot_blobs::publishes(&repo_root, &blob, &destination);
                 if matching {
-                    return Ok(());
+                    return Ok(Published::InPlace);
                 }
-                crate::store_fs::quarantine_sync(&destination_clone).map_err(download_io)?;
+                crate::store_fs::quarantine_sync(&destination).map_err(download_io)?;
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(download_io(error)),
         }
-        #[cfg(unix)]
+        // Its bytes moved into another snapshot's entry on a volume without links: this entry
+        // needs a copy of its own, the only way two entries hold them there.
+        if blob.symlink_metadata().is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+            && crate::snapshot_blobs::copy_relocated(&repo_root, &blob, &destination, &entry, size)
+                .map_err(download_io)?
         {
-            let relative = pathdiff(&blob, destination_clone.parent().unwrap_or(Path::new(".")));
-            std::os::unix::fs::symlink(relative, &destination_clone).map_err(download_io)?;
+            return Ok(Published::InPlace);
         }
-        #[cfg(not(unix))]
-        {
-            std::fs::hard_link(&blob, &destination_clone).map_err(download_io)?;
+        let blob_metadata = blob.symlink_metadata().map_err(download_io)?;
+        if !blob_metadata.is_file() || blob_metadata.file_type().is_symlink() {
+            return Err(DownloadError {
+                kind: DownloadErrorKind::FileSystem,
+                message: format!("verified blob is not a regular file: {}", blob.display()),
+                retryable: true,
+                resumable: true,
+            });
         }
-        Ok(())
+        match link_entry(&blob, &destination) {
+            Err(error) if crate::snapshot_blobs::links_unsupported(&error) => match relocation {
+                Relocation::Deferred => Ok(Published::Deferred),
+                Relocation::Now => {
+                    crate::snapshot_blobs::relocate(&repo_root, &blob, &destination, &entry)
+                        .map_err(download_io)?;
+                    Ok(Published::InPlace)
+                }
+            },
+            linked => linked.map(|()| Published::InPlace).map_err(download_io),
+        }
     })
     .await
+}
+
+/// Link the snapshot entry at `destination` to the blob at `blob`: a relative symlink on Unix,
+/// a hard link on Windows. A volume that supports neither (exFAT, FAT32) refuses it
+/// ([`crate::snapshot_blobs::links_unsupported`]).
+fn link_entry(blob: &Path, destination: &Path) -> std::io::Result<()> {
+    #[cfg(test)]
+    if crate::snapshot_blobs::without_links::covers(destination) {
+        return Err(std::io::Error::from_raw_os_error(1));
+    }
+    #[cfg(unix)]
+    {
+        let relative = pathdiff(blob, destination.parent().unwrap_or(Path::new(".")));
+        std::os::unix::fs::symlink(relative, destination)
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::hard_link(blob, destination)
+    }
 }
 
 fn pathdiff(path: &Path, base: &Path) -> PathBuf {
@@ -2146,6 +2223,12 @@ async fn recoverable_download_bytes(
     content: &ContentIdentity,
     expected_size: u64,
 ) -> u64 {
+    let repo_root = paths.blob.parent().and_then(Path::parent);
+    if regular_file_len(&paths.blob).await.is_none()
+        && repo_root.is_some_and(|root| crate::snapshot_blobs::relocated_holder(root, &paths.blob, expected_size).is_some())
+    {
+        return expected_size;
+    }
     if regular_file_len(&paths.blob).await == Some(expected_size)
         && read_integrity_record(&paths.checkpoint)
             .await
@@ -3039,6 +3122,302 @@ mod tests {
             tokio::fs::read(snapshot.join("draft.gguf")).await.unwrap(),
             b"draft"
         );
+    }
+
+    /// Without links (exFAT, FAT32) a blob's bytes move into its entry, but never into the stage:
+    /// a snapshot whose publication fails part way keeps every verified blob, and the retry
+    /// publishes the snapshot with each blob's bytes stored once, in its entry.
+    #[tokio::test]
+    async fn without_links_a_failed_snapshot_keeps_its_blobs_and_the_retry_stores_them_once() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let repository = directory.path().join("repository");
+        crate::snapshot_blobs::without_links::register(&repository);
+        let snapshot = repository.join("snapshots/current");
+        let blobs = repository.join("blobs");
+        tokio::fs::create_dir_all(&blobs).await.expect("blob directory");
+        let mut first = model_component(b"first shard");
+        first.path = PathBuf::from("model-00001-of-00002.gguf");
+        let mut second = model_component(b"second shard");
+        second.path = PathBuf::from("model-00002-of-00002.gguf");
+        let blob = |component: &ModelComponent| blobs.join(blob_key(&component.content));
+        tokio::fs::write(blob(&first), b"first shard").await.expect("first blob");
+
+        publish_package_snapshot(&repository, &snapshot, &[first.clone(), second.clone()])
+            .await
+            .expect_err("the second blob is not there yet");
+        assert_eq!(tokio::fs::read(blob(&first)).await.expect("first blob kept"), b"first shard");
+        assert!(!snapshot.exists(), "nothing is published");
+
+        tokio::fs::write(blob(&second), b"second shard").await.expect("second blob");
+        publish_package_snapshot(&repository, &snapshot, &[first.clone(), second.clone()])
+            .await
+            .expect("retried publication");
+        for (component, contents) in [(&first, b"first shard".as_slice()), (&second, b"second shard".as_slice())] {
+            assert_eq!(tokio::fs::read(snapshot.join(&component.path)).await.unwrap(), contents);
+            assert!(!blob(component).exists(), "the bytes are stored once, in the entry");
+        }
+        assert!(crate::inventory::catalog_components_present(&snapshot, &repository, &[first, second]));
+    }
+
+    /// Without links another snapshot that keeps the same content needs bytes of its own: the
+    /// relocated blob counts as recovered, nothing is downloaded or copied for it, and publishing
+    /// the new snapshot copies the bytes into its entry, the old entry keeping its own.
+    #[tokio::test]
+    async fn without_links_another_snapshot_recovers_a_relocated_blob_locally() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let repository = directory.path().join("repository");
+        crate::snapshot_blobs::without_links::register(&repository);
+        let component = model_component(b"weights");
+        let paths = DownloadComponentPaths::new(&repository.join("blobs"), &blob_key(&component.content));
+        tokio::fs::create_dir_all(repository.join("blobs")).await.expect("blob directory");
+        tokio::fs::write(&paths.blob, b"weights").await.expect("verified blob");
+        let old = repository.join("snapshots/old");
+        publish_package_snapshot(&repository, &old, std::slice::from_ref(&component))
+            .await
+            .expect("first snapshot");
+        assert!(!paths.blob.exists());
+
+        assert!(recover_completed_blob(&paths, &component).await.expect("recovery"));
+        assert!(!paths.blob.exists(), "recovery copies nothing");
+        let new = repository.join("snapshots/new");
+        publish_package_snapshot(&repository, &new, std::slice::from_ref(&component))
+            .await
+            .expect("second snapshot");
+        assert_eq!(tokio::fs::read(old.join("model.gguf")).await.unwrap(), b"weights", "the first keeps its bytes");
+        assert_eq!(tokio::fs::read(new.join("model.gguf")).await.unwrap(), b"weights");
+        assert!(crate::inventory::catalog_components_present(&old, &repository, std::slice::from_ref(&component)));
+        assert!(crate::inventory::catalog_components_present(&new, &repository, std::slice::from_ref(&component)));
+    }
+
+    /// The root a crashing child process of a test works in, when this process is that child.
+    fn crash_child() -> Option<PathBuf> {
+        std::env::var_os("MAGNITUDE_CRASH_ROOT").map(PathBuf::from)
+    }
+
+    /// The test `name` of this module run again in a child process working in `root`, with
+    /// `point` as its crash point (`snapshot_blobs::crash_point`), or none.
+    fn child(name: &str, point: Option<&str>, root: &Path) -> std::process::Command {
+        let module = module_path!().split_once("::").map_or(module_path!(), |(_, path)| path);
+        let mut command = std::process::Command::new(std::env::current_exe().expect("test binary"));
+        command
+            .args([format!("{module}::{name}").as_str(), "--exact", "--nocapture", "--test-threads=1"])
+            .env("MAGNITUDE_CRASH_ROOT", root);
+        if let Some(point) = point {
+            command.env("MAGNITUDE_CRASH_AT", point);
+        }
+        command
+    }
+
+    /// Run the test `name` in a child process that dies at `point`, as a crash there would. A
+    /// panic or a clean exit of the child fails the test: it must die there.
+    fn crashed(name: &str, point: &str, root: &Path) {
+        let status = child(name, Some(point), root).status().expect("child process");
+        assert!(
+            !matches!(status.code(), Some(0 | 101)),
+            "the child must die at {point}, not end or panic: {status}"
+        );
+    }
+
+    /// A repository of a volume without links under `root`, holding the verified blob of
+    /// `contents` as the component at `path`.
+    async fn linkless_repository(root: &Path, path: &str, contents: &[u8]) -> (PathBuf, ModelComponent) {
+        let repository = root.join("repository");
+        crate::snapshot_blobs::without_links::register(&repository);
+        let mut component = model_component(contents);
+        component.path = PathBuf::from(path);
+        let blobs = repository.join("blobs");
+        tokio::fs::create_dir_all(&blobs).await.expect("blob directory");
+        let blob = blobs.join(blob_key(&component.content));
+        if !blob.exists() {
+            tokio::fs::write(&blob, contents).await.expect("verified blob");
+        }
+        (repository, component)
+    }
+
+    /// A process that dies after a snapshot's stage is published but before the blob moves into
+    /// its entry, a real abort in a child process, leaves the blob where it was and the snapshot
+    /// not present; the next publication finishes it, the bytes stored once.
+    #[tokio::test]
+    async fn without_links_a_crash_after_the_stage_keeps_the_blob_and_the_retry_finishes() {
+        let name = "without_links_a_crash_after_the_stage_keeps_the_blob_and_the_retry_finishes";
+        if let Some(root) = crash_child() {
+            let (repository, component) = linkless_repository(&root, "model.gguf", b"weights").await;
+            let _ = publish_package_snapshot(&repository, &repository.join("snapshots/current"), &[component]).await;
+            unreachable!("the crash point ends the process");
+        }
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let (repository, component) = linkless_repository(directory.path(), "model.gguf", b"weights").await;
+        let snapshot = repository.join("snapshots/current");
+        let blob = repository.join("blobs").join(blob_key(&component.content));
+
+        crashed(name, "publish:after_stage", directory.path());
+        assert!(snapshot.is_dir(), "the stage was published");
+        assert!(!snapshot.join("model.gguf").exists());
+        assert_eq!(tokio::fs::read(&blob).await.expect("blob kept"), b"weights");
+        assert!(!crate::inventory::catalog_components_present(&snapshot, &repository, std::slice::from_ref(&component)));
+
+        publish_package_snapshot(&repository, &snapshot, std::slice::from_ref(&component))
+            .await
+            .expect("retried publication");
+        assert_eq!(tokio::fs::read(snapshot.join("model.gguf")).await.unwrap(), b"weights");
+        assert!(!blob.exists(), "stored once");
+        assert!(crate::inventory::catalog_components_present(&snapshot, &repository, &[component]));
+    }
+
+    /// A process that dies after the relocation record names an entry but before the blob moves
+    /// into it leaves the blob where it was and the snapshot not present; the next publication
+    /// moves it, and the record names the entry once.
+    #[tokio::test]
+    async fn without_links_a_crash_between_the_record_and_the_move_keeps_the_blob() {
+        let name = "without_links_a_crash_between_the_record_and_the_move_keeps_the_blob";
+        if let Some(root) = crash_child() {
+            let (repository, component) = linkless_repository(&root, "model.gguf", b"weights").await;
+            let _ = publish_package_snapshot(&repository, &repository.join("snapshots/current"), &[component]).await;
+            unreachable!("the crash point ends the process");
+        }
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let (repository, component) = linkless_repository(directory.path(), "model.gguf", b"weights").await;
+        let snapshot = repository.join("snapshots/current");
+        let blob = repository.join("blobs").join(blob_key(&component.content));
+
+        crashed(name, "relocate:after_record", directory.path());
+        assert_eq!(
+            crate::snapshot_blobs::relocated_entries(&repository, &blob),
+            [snapshot.join("model.gguf")],
+            "the record was written first"
+        );
+        assert!(!snapshot.join("model.gguf").exists());
+        assert_eq!(tokio::fs::read(&blob).await.expect("blob kept"), b"weights");
+        assert!(!crate::inventory::catalog_components_present(&snapshot, &repository, std::slice::from_ref(&component)));
+
+        publish_package_snapshot(&repository, &snapshot, std::slice::from_ref(&component))
+            .await
+            .expect("retried publication");
+        assert_eq!(tokio::fs::read(snapshot.join("model.gguf")).await.unwrap(), b"weights");
+        assert!(!blob.exists(), "stored once");
+        assert_eq!(crate::snapshot_blobs::relocated_entries(&repository, &blob).len(), 1);
+        assert!(crate::inventory::catalog_components_present(&snapshot, &repository, &[component]));
+    }
+
+    /// A process that dies after moving the first of a model's two blobs into its entry leaves a
+    /// snapshot half published; the next attempt recovers both blobs and finishes the snapshot
+    /// without copying any bytes back, every blob stored once.
+    #[tokio::test]
+    async fn without_links_a_crash_between_two_moves_finishes_without_a_copy() {
+        let name = "without_links_a_crash_between_two_moves_finishes_without_a_copy";
+        let shards = |root: &Path| {
+            let repository = root.join("repository");
+            let mut first = model_component(b"first shard");
+            first.path = PathBuf::from("model-00001-of-00002.gguf");
+            let mut second = model_component(b"second shard");
+            second.path = PathBuf::from("model-00002-of-00002.gguf");
+            (repository, [first, second])
+        };
+        if let Some(root) = crash_child() {
+            let (repository, components) = shards(&root);
+            crate::snapshot_blobs::without_links::register(&repository);
+            let _ = publish_package_snapshot(&repository, &repository.join("snapshots/current"), &components).await;
+            unreachable!("the crash point ends the process");
+        }
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let (repository, components) = shards(directory.path());
+        crate::snapshot_blobs::without_links::register(&repository);
+        let blobs = repository.join("blobs");
+        tokio::fs::create_dir_all(&blobs).await.expect("blob directory");
+        for (component, contents) in components.iter().zip([b"first shard".as_slice(), b"second shard".as_slice()]) {
+            tokio::fs::write(blobs.join(blob_key(&component.content)), contents).await.expect("verified blob");
+        }
+        let snapshot = repository.join("snapshots/current");
+
+        crashed(name, "relocate:after_move", directory.path());
+        let moved = components.iter().filter(|component| snapshot.join(&component.path).exists()).count();
+        assert_eq!(moved, 1, "the crash came after the first move");
+
+        for component in &components {
+            let paths = DownloadComponentPaths::new(&blobs, &blob_key(&component.content));
+            assert!(recover_completed_blob(&paths, component).await.expect("recovery"), "nothing is downloaded again");
+        }
+        publish_package_snapshot(&repository, &snapshot, &components).await.expect("retried publication");
+        for (component, contents) in components.iter().zip([b"first shard".as_slice(), b"second shard".as_slice()]) {
+            assert_eq!(tokio::fs::read(snapshot.join(&component.path)).await.unwrap(), contents);
+            let blob = blobs.join(blob_key(&component.content));
+            assert!(!blob.exists(), "no copy is left behind");
+            assert_eq!(crate::snapshot_blobs::relocated_entries(&repository, &blob), [snapshot.join(&component.path)]);
+        }
+        assert!(crate::inventory::catalog_components_present(&snapshot, &repository, &components));
+    }
+
+    /// A download killed part way, a child process killed while its source stalls, resumes in
+    /// the next process: the blob is whole and verified, and on a volume without links it is
+    /// published stored once.
+    #[tokio::test]
+    async fn a_download_killed_part_way_resumes_and_publishes_whole() {
+        let name = "a_download_killed_part_way_resumes_and_publishes_whole";
+        let contents = (0..256 * 1024_u32).map(|index| (index % 251) as u8).collect::<Vec<_>>();
+        let component = model_component(&contents);
+        if let Some(root) = crash_child() {
+            let (endpoint, _) = serve_source(contents.clone(), 96 * 1024, usize::MAX);
+            let repo = source_repository(&endpoint, &root);
+            let blobs = root.join("hub").join(hf_repo_dir(&repo.repo_path())).join("blobs");
+            tokio::fs::create_dir_all(&blobs).await.expect("blobs");
+            let receiving = root.join("receiving");
+            let ended = download_component_with_retry(
+                &repo,
+                &root,
+                &"a".repeat(40),
+                &component,
+                None,
+                |completed, _| {
+                    if completed > 0 {
+                        let _ = std::fs::write(&receiving, completed.to_string());
+                    }
+                },
+                &TransferControl::new(Duration::from_secs(600)),
+                &DownloadWrites::unbounded(),
+            )
+            .await;
+            unreachable!("the process is killed while its source stalls, but the download ended: {ended:?}");
+        }
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let repo_root = directory.path().join("hub").join(hf_repo_dir("owner/repository"));
+        let paths = DownloadComponentPaths::new(&repo_root.join("blobs"), &blob_key(&component.content));
+
+        let mut downloading = child(name, None, directory.path()).spawn().expect("child process");
+        let started = Instant::now();
+        while !directory.path().join("receiving").exists() {
+            assert!(started.elapsed() < Duration::from_secs(120), "the child never received a byte");
+            assert!(downloading.try_wait().expect("child state").is_none(), "the child ended on its own");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        downloading.kill().expect("kill the download mid-transfer");
+        downloading.wait().expect("killed child");
+        assert!(!paths.blob.exists(), "nothing was published by the killed download");
+
+        let (endpoint, ranges) = serve_source(contents.clone(), usize::MAX, 0);
+        let repo = source_repository(&endpoint, directory.path());
+        download_component_with_retry(
+            &repo,
+            directory.path(),
+            &"a".repeat(40),
+            &component,
+            None,
+            |_, _| {},
+            &TransferControl::new(Duration::from_secs(60)),
+            &DownloadWrites::unbounded(),
+        )
+        .await
+        .expect("resumed download");
+        assert_eq!(tokio::fs::read(&paths.blob).await.expect("whole blob"), contents);
+        assert!(!ranges.lock().expect("ranges").is_empty(), "the rest was fetched");
+
+        crate::snapshot_blobs::without_links::register(&repo_root);
+        let snapshot = repo_root.join("snapshots").join("a".repeat(40));
+        publish_package_snapshot(&repo_root, &snapshot, std::slice::from_ref(&component))
+            .await
+            .expect("publication");
+        assert_eq!(tokio::fs::read(snapshot.join("model.gguf")).await.unwrap(), contents);
+        assert!(!paths.blob.exists(), "stored once");
+        assert!(crate::inventory::catalog_components_present(&snapshot, &repo_root, &[component]));
     }
 
     #[tokio::test]

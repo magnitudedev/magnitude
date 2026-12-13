@@ -6,6 +6,18 @@
 //! `huggingface_hub` make the entry itself a symlink into a store shared by every repository,
 //! `<hub>/blobs/<xx>/<hash>`, whose name is not the file's Hub hash. Either way the bytes must stay
 //! inside the hub root the repository lives in.
+//!
+//! A volume without links (exFAT, FAT32) cannot let an entry share its blob's bytes, and copying
+//! them into every entry would store every download twice. There the verified blob is moved into
+//! the entry instead, and its relocation record, `blobs/<name>.relocated`, names the entries that
+//! hold its bytes, one per line, relative to the repository root ([`relocate`]). The record is
+//! written before the blob moves, so a crash between the two leaves the blob where it was. An
+//! entry a relocation record names publishes that blob as a link to it would
+//! ([`RepositoryBlobs::resolve`], [`publishes`]).
+//!
+//! Without links two entries cannot share bytes either: a download is stored once, but a second
+//! snapshot that keeps the same content beside the first (another revision of the repository)
+//! holds a copy of its own, taken locally from the first instead of downloaded again.
 
 use std::cell::OnceCell;
 use std::collections::HashMap;
@@ -53,6 +65,156 @@ impl RepositoryBlob {
 pub(crate) struct RepositoryBlobs {
     roots: Option<Roots>,
     by_identity: OnceCell<HashMap<Handle, RepositoryBlob>>,
+    by_relocation: OnceCell<HashMap<PathBuf, RepositoryBlob>>,
+}
+
+/// The suffix of a blob's relocation record.
+const RELOCATED: &str = ".relocated";
+
+/// The relocation record of the blob at `blob`.
+fn relocation_record(blob: &Path) -> PathBuf {
+    let mut record = blob.as_os_str().to_owned();
+    record.push(RELOCATED);
+    PathBuf::from(record)
+}
+
+/// The entries, under `repository_root`, a relocation record of the blob at `blob` names: none
+/// when it has none.
+pub(crate) fn relocated_entries(repository_root: &Path, blob: &Path) -> Vec<PathBuf> {
+    fs::read_to_string(relocation_record(blob))
+        .map(|lines| {
+            lines
+                .lines()
+                .filter(|line| !line.is_empty())
+                .map(|line| repository_root.join(line))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Whether the entry at `entry` holds the bytes of the blob at `blob`, which were moved into it
+/// on a volume without hard links.
+pub(crate) fn publishes(repository_root: &Path, blob: &Path, entry: &Path) -> bool {
+    let Ok(entry) = entry.canonicalize() else {
+        return false;
+    };
+    relocated_entries(repository_root, blob)
+        .iter()
+        .any(|named| named.canonicalize().is_ok_and(|named| named == entry))
+}
+
+/// Whether `error` is a volume refusing the links snapshot entries are made of: hard links on
+/// Windows, symlinks on Unix (exFAT and FAT32 support neither).
+pub(crate) fn links_unsupported(error: &io::Error) -> bool {
+    if error.kind() == io::ErrorKind::Unsupported {
+        return true;
+    }
+    // ERROR_INVALID_FUNCTION, ERROR_NOT_SUPPORTED.
+    #[cfg(windows)]
+    let refused = matches!(error.raw_os_error(), Some(1 | 50));
+    // EPERM: what Linux and macOS exFAT and FAT drivers answer a symlink with.
+    #[cfg(not(windows))]
+    let refused = error.raw_os_error() == Some(1);
+    refused
+}
+
+/// Test builds only: end the process at `point`, as a crash or a power loss there would, when
+/// the test running it in a child process names it.
+#[cfg(test)]
+pub(crate) fn crash_point(point: &str) {
+    if std::env::var("MAGNITUDE_CRASH_AT").is_ok_and(|at| at == point) {
+        std::process::abort();
+    }
+}
+
+#[cfg(not(test))]
+#[inline(always)]
+pub(crate) fn crash_point(_: &str) {}
+
+/// Test volumes without links: entries under a root registered here are refused as exFAT
+/// refuses them, whatever volume the test runs on.
+#[cfg(test)]
+pub(crate) mod without_links {
+    use std::path::{Path, PathBuf};
+    use std::sync::Mutex;
+
+    static ROOTS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+    pub(crate) fn register(root: &Path) {
+        ROOTS.lock().unwrap().push(root.to_owned());
+    }
+
+    pub(crate) fn covers(path: &Path) -> bool {
+        ROOTS.lock().unwrap().iter().any(|root| path.starts_with(root))
+    }
+}
+
+/// Move the verified blob at `blob` into the entry at `staged`, the entry its snapshot publishes
+/// at `published` (the same path, or the one a staged snapshot is renamed onto), on a volume
+/// without hard links: `published` is first recorded among the entries that hold the blob's
+/// bytes. Its caller holds the repository's record.
+pub(crate) fn relocate(repository_root: &Path, blob: &Path, staged: &Path, published: &Path) -> io::Result<()> {
+    record_entry(repository_root, blob, published)?;
+    crash_point("relocate:after_record");
+    fs::rename(blob, staged)?;
+    crash_point("relocate:after_move");
+    Ok(())
+}
+
+/// The entry, of `size` bytes, that holds the bytes of the blob at `blob` on a volume without
+/// links, should one do.
+pub(crate) fn relocated_holder(repository_root: &Path, blob: &Path, size: u64) -> Option<PathBuf> {
+    relocated_entries(repository_root, blob)
+        .into_iter()
+        .find(|entry| fs::metadata(entry).is_ok_and(|metadata| metadata.is_file() && metadata.len() == size))
+}
+
+/// Copy the bytes of the blob at `blob`, which a volume without links moved into another entry
+/// ([`relocate`]), into the entry at `staged`, the entry a snapshot publishes at `published`:
+/// without links a second snapshot holding the same content needs bytes of its own. `published`
+/// is first recorded among the entries holding the blob's bytes. Whether an entry held them.
+pub(crate) fn copy_relocated(repository_root: &Path, blob: &Path, staged: &Path, published: &Path, size: u64) -> io::Result<bool> {
+    let Some(source) = relocated_holder(repository_root, blob, size) else {
+        return Ok(false);
+    };
+    let mut copying = staged.as_os_str().to_owned();
+    copying.push(".incomplete");
+    let copying = PathBuf::from(copying);
+    fs::copy(&source, &copying)?;
+    fs::File::options().write(true).open(&copying)?.sync_all()?;
+    record_entry(repository_root, blob, published)?;
+    fs::rename(&copying, staged)?;
+    Ok(true)
+}
+
+/// Record the entry at `published` among those holding the bytes of the blob at `blob`, once.
+fn record_entry(repository_root: &Path, blob: &Path, published: &Path) -> io::Result<()> {
+    let relative = published.strip_prefix(repository_root).map_err(|_| {
+        io::Error::other(format!(
+            "a snapshot entry lies outside its repository: {}",
+            published.display()
+        ))
+    })?;
+    let line = relative
+        .components()
+        .map(|component| component.as_os_str().to_string_lossy())
+        .collect::<Vec<_>>()
+        .join("/");
+    let record = relocation_record(blob);
+    let mut lines = fs::read_to_string(&record).unwrap_or_default();
+    if !lines.lines().any(|existing| existing == line) {
+        lines.push_str(&line);
+        lines.push('\n');
+        let mut staging = record.as_os_str().to_owned();
+        staging.push(".incomplete");
+        let staging = PathBuf::from(staging);
+        let mut file = fs::File::create(&staging)?;
+        io::Write::write_all(&mut file, lines.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&staging, &record)?;
+    }
+    Ok(())
 }
 
 struct Roots {
@@ -70,6 +232,7 @@ impl RepositoryBlobs {
                 return Ok(Self {
                     roots: None,
                     by_identity: OnceCell::new(),
+                    by_relocation: OnceCell::new(),
                 });
             }
             Err(error) => return Err(error),
@@ -82,6 +245,7 @@ impl RepositoryBlobs {
         Ok(Self {
             roots: Some(Roots { blobs, hub }),
             by_identity: OnceCell::new(),
+            by_relocation: OnceCell::new(),
         })
     }
 
@@ -99,7 +263,46 @@ impl RepositoryBlobs {
             return Ok(None);
         }
         let identity = Handle::from_path(entry)?;
-        Ok(self.identities(roots).get(&identity).cloned())
+        if let Some(blob) = self.identities(roots).get(&identity) {
+            return Ok(Some(blob.clone()));
+        }
+        Ok(self.relocations(roots).get(&entry.canonicalize()?).cloned())
+    }
+
+    /// Every entry a relocation record of this repository names, canonical, with the blob whose
+    /// bytes it holds.
+    fn relocations(&self, roots: &Roots) -> &HashMap<PathBuf, RepositoryBlob> {
+        self.by_relocation.get_or_init(|| {
+            let Some(repository_root) = roots.blobs.parent() else {
+                return HashMap::new();
+            };
+            let Ok(entries) = fs::read_dir(&roots.blobs) else {
+                return HashMap::new();
+            };
+            let mut relocated = HashMap::new();
+            for record in entries.filter_map(Result::ok) {
+                let name = record.file_name();
+                let Some(blob) = name.to_str().and_then(|name| name.strip_suffix(RELOCATED)) else {
+                    continue;
+                };
+                let blob = roots.blobs.join(blob);
+                for entry in relocated_entries(repository_root, &blob) {
+                    if let Ok(entry) = entry.canonicalize()
+                        && entry.starts_with(&roots.hub)
+                        && entry.is_file()
+                    {
+                        relocated.insert(
+                            entry,
+                            RepositoryBlob {
+                                entry: blob.clone(),
+                                storage: BlobStorage::Repository,
+                            },
+                        );
+                    }
+                }
+            }
+            relocated
+        })
     }
 
     fn identities(&self, roots: &Roots) -> &HashMap<Handle, RepositoryBlob> {
@@ -225,6 +428,33 @@ mod tests {
             Some(owned("second"))
         );
         assert!(resolver.resolve(&snapshot.join("missing.gguf")).is_err());
+    }
+
+    /// A volume without hard links stores the bytes once, in the entry: the entry still resolves
+    /// to its blob, while an unrelated copy of the same bytes does not.
+    #[test]
+    fn a_relocated_blob_is_published_by_the_entry_holding_its_bytes() {
+        let temporary = tempfile::tempdir().expect("temporary root");
+        let repository = temporary.path().join("models--owner--model");
+        let blobs = repository.join("blobs");
+        let snapshot = repository.join("snapshots/commit");
+        fs::create_dir_all(&blobs).expect("blobs");
+        fs::create_dir_all(&snapshot).expect("snapshot");
+        let blob = blobs.join("a".repeat(64));
+        fs::write(&blob, b"weights").expect("verified blob");
+        let entry = snapshot.join("model.gguf");
+
+        relocate(&repository, &blob, &entry, &entry).expect("relocation");
+        fs::write(snapshot.join("copy.gguf"), b"weights").expect("unrelated copy");
+
+        assert!(!blob.exists(), "the bytes are stored once");
+        assert_eq!(fs::read(&entry).expect("entry"), b"weights");
+        assert!(publishes(&repository, &blob, &entry));
+        assert!(!publishes(&repository, &blob, &snapshot.join("copy.gguf")));
+        let resolver = RepositoryBlobs::open(&repository).expect("repository blobs");
+        let resolved = resolver.resolve(&entry).expect("entry").expect("relocated blob");
+        assert_eq!((resolved.name(), resolved.storage), (blob.file_name().unwrap(), BlobStorage::Repository));
+        assert_eq!(resolver.resolve(&snapshot.join("copy.gguf")).expect("copy"), None);
     }
 
     #[cfg(unix)]
