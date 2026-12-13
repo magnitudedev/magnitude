@@ -224,12 +224,26 @@ const resolveEnginePort = Effect.gen(function* () {
   return yield* resolveEnginePortFrom(configured);
 });
 
+const resolveModelIdleTimeout = Effect.gen(function* () {
+  const storage = yield* MagnitudeStorage;
+  return yield* storage.config.load().pipe(
+    Effect.map((loaded) => loaded.modelIdleTimeoutMinutes),
+    Effect.tapError((error) =>
+      Effect.logWarning("Could not read modelIdleTimeoutMinutes from config.json; using one hour").pipe(
+        Effect.annotateLogs({ cause: error.message }),
+      ),
+    ),
+    Effect.orElseSucceed(() => Option.none<number>()),
+  );
+});
+
 const makeProcess = (
   dataDir: string,
   modelStore: string,
   localModels: LocalModelsConfiguration,
   devices: Option.Option<{ readonly mode: "automatic" | "custom"; readonly deviceIds: readonly string[] }>,
   enginePort: number,
+  modelIdleTimeoutMinutes: Option.Option<number>,
   container: boolean,
 ) =>
   makeIcnProcess(
@@ -262,6 +276,7 @@ const makeProcess = (
             }
           : {}),
       }),
+      modelIdleTimeoutMinutes,
       host: "127.0.0.1",
       port: enginePort,
       startupTimeout: Duration.seconds(150),
@@ -394,10 +409,11 @@ export const makeAcnIcn = (dataDir: string = defaultDataDir()) => {
       resolveLocalModelsSnapshot,
       resolveDevicePreference,
       resolveEnginePort,
+      resolveModelIdleTimeout,
       isContainerInstallation(),
     ]).pipe(
-      Effect.map(([modelStore, localModels, devices, enginePort, container]) =>
-        makeProcess(dataDir, modelStore, localModels, devices, enginePort, container).pipe(Layer.provide(preparation)))
+      Effect.map(([modelStore, localModels, devices, enginePort, modelIdleTimeoutMinutes, container]) =>
+        makeProcess(dataDir, modelStore, localModels, devices, enginePort, modelIdleTimeoutMinutes, container).pipe(Layer.provide(preparation)))
     )
   );
   const supervisedProcess = Layer.provideMerge(makeSupervision(), process);

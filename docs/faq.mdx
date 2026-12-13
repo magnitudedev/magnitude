@@ -49,4 +49,4 @@ Yes. Choose another folder under **Settings → Storage → Model storage**, the
 
 ## Why is the first response slow and later ones fast?
 
-Models load on demand and unload after an hour without requests, or when the system runs short of memory, so the first request after that includes loading the model. Later turns reuse cached context, and models use speculative decoding. Click **Load** on **Models** to load a model ahead of time.
+Models load on demand and unload after an hour without requests (set `modelIdleTimeoutMinutes` in the [configuration file](/reference/configuration-file) to change it), or when the system runs short of memory, so the first request after that includes loading the model. Later turns reuse cached context, and models use speculative decoding. Click **Load** on **Models** to load a model ahead of time.

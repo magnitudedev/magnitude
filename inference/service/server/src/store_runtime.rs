@@ -58,7 +58,7 @@ use crate::configurations::{LoadBounds, ResolvedConfigurations};
 use crate::device_lock::DeviceLock;
 use crate::hardware::HardwareInventory;
 use crate::model_store::{ServedStore, ServedVolumes, open_served_store};
-use crate::residency::controller::{MODEL_IDLE_TIMEOUT, ModelInstances, ResidencyEnvironment};
+use crate::residency::controller::{ModelInstances, ResidencyEnvironment};
 use crate::serving::ServiceModels;
 use crate::worker_process::WorkerLauncher;
 
@@ -77,6 +77,8 @@ pub struct StoreRuntimeConfig {
     pub worker_launcher: WorkerLauncher,
     pub bounds: LoadBounds,
     pub instance_id: String,
+    /// How long a ready instance with no lease stays resident.
+    pub idle_timeout: std::time::Duration,
 }
 
 /// One complete, immutable store-bound inference service runtime.
@@ -255,7 +257,7 @@ impl PreparedStructure {
                 )),
                 assessor: Some(assessor.clone()),
                 catalog: catalog.clone(),
-                idle_timeout: MODEL_IDLE_TIMEOUT,
+                idle_timeout: config.idle_timeout,
                 launcher: config.worker_launcher.clone(),
                 device,
                 measurement: measurement.clone(),
@@ -1437,6 +1439,7 @@ mod tests {
             worker_launcher: WorkerLauncher::current().expect("worker launcher"),
             bounds: LoadBounds::default(),
             instance_id: "test-swappable-runtime".to_owned(),
+            idle_timeout: std::time::Duration::from_secs(60 * 60),
         };
         let runtime = SwappableRuntime::start(
             config,

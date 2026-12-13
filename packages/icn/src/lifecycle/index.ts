@@ -117,6 +117,7 @@ export class IcnLifecycleConfig extends Schema.Class<IcnLifecycleConfig>(
 )({
   binary: IcnBinaryResolutionConfig,
   storage: IcnStorageConfig,
+  modelIdleTimeoutMinutes: Schema.optionalWith(Schema.Int.pipe(Schema.between(1, 65_535)), { as: "Option", exact: true }),
   host: Schema.Literal("127.0.0.1", "::1"),
   port: Schema.optionalWith(Schema.Int.pipe(Schema.between(0, 65535)), {
     default: () => 0,
@@ -393,6 +394,10 @@ export const renderIcnArguments = (
   ...(config.storage.devicesConfigurationFile !== undefined && config.storage.devices !== undefined
     ? ["--devices-config", config.storage.devicesConfigurationFile]
     : []),
+  ...Option.match(config.modelIdleTimeoutMinutes, {
+    onNone: () => [],
+    onSome: (minutes) => ["--model-idle-timeout-minutes", String(minutes)],
+  }),
 ];
 
 /**

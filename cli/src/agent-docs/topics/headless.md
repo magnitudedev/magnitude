@@ -53,7 +53,8 @@ While it serves, `magnitude app open` opens the Magnitude app in this computer's
 desktop app, without one-click Connect in Connections.
 
 A loaded model is unloaded after an hour without requests, or when the system runs short of memory;
-the next request, or `magnitude models load`, loads it again.
+the next request, or `magnitude models load`, loads it again. Set `modelIdleTimeoutMinutes` in
+`config.json` to change the hour; it applies at the next service start.
 
 Run other commands, such as `magnitude status`, `magnitude models recommend` and
 `magnitude models pull <model-id>`, in another shell while it serves. They use the running service

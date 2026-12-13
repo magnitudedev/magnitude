@@ -31,7 +31,11 @@ import {
   IcnPreparationReporter,
 } from "./index.js";
 
-const config = (host: "127.0.0.1" | "::1" = "127.0.0.1", port?: number) =>
+const config = (
+  host: "127.0.0.1" | "::1" = "127.0.0.1",
+  port?: number,
+  modelIdleTimeoutMinutes: Option.Option<number> = Option.none(),
+) =>
   new IcnLifecycleConfig({
     binary: new IcnBinaryResolutionConfig({
       source: {
@@ -50,6 +54,7 @@ const config = (host: "127.0.0.1" | "::1" = "127.0.0.1", port?: number) =>
       localModelsConfigurationFile: "/data/cache/local-models-configuration.json",
       localModels: { roots: [], added: [], hidden: [], drafters: [], contexts: Option.none() },
     }),
+    modelIdleTimeoutMinutes,
     host,
     ...(port !== undefined ? { port } : {}),
     startupTimeout: Duration.seconds(30),
@@ -242,6 +247,15 @@ describe("ICN managed launch", () => {
         "/opt/magnitude/installation.json",
       ).slice(0, 3)
     ).toEqual(["serve", "--bind", "[::1]:0"]);
+  });
+
+  it("passes a configured model idle timeout and leaves the default to ICN", () => {
+    expect(
+      renderIcnArguments(config("127.0.0.1", undefined, Option.some(15)), "instance-3", "/opt/magnitude/installation.json").slice(-2)
+    ).toEqual(["--model-idle-timeout-minutes", "15"]);
+    expect(
+      renderIcnArguments(config(), "instance-3", "/opt/magnitude/installation.json")
+    ).not.toContain("--model-idle-timeout-minutes");
   });
 
   it.runIf(process.platform !== "win32")(
