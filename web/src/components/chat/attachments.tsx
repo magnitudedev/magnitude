@@ -13,12 +13,14 @@ import {
 import {
   formatStorageSize,
   type PendingUpload,
+  type PreparingUpload,
   type UploadKind,
   uploadProblem,
   useAgentClient,
 } from "@magnitudedev/client-common"
 import { Popover } from "@base-ui/react/popover"
 import {
+  CircleNotchIcon,
   FileIcon,
   FilePdfIcon,
   FileTextIcon,
@@ -73,10 +75,16 @@ const imageSize = (url: string) =>
     image.src = url
   })
 
+const uploadKey = (file: File) =>
+  `${file.name}:${file.size}:${Date.now()}:${Math.random()}`
+
 /** Converts a chosen, dropped, or pasted File into a staged upload with optional image thumbnail preview. */
-export const fileToUpload = async (file: File, pasted = false): Promise<PendingUpload> => {
+export const fileToUpload = async (
+  file: File,
+  pasted = false,
+  key = uploadKey(file),
+): Promise<PendingUpload> => {
   const data = toBase64(await file.arrayBuffer())
-  const key = `${file.name}:${file.size}:${Date.now()}:${Math.random()}`
   const kind = classifyFile(file)
   if (kind === "image") {
     const mediaType = imageMediaTypeFromMime(file.type) ?? imageMediaTypeFromFilename(file.name) ?? "image/png"
@@ -113,37 +121,50 @@ export const fileToUpload = async (file: File, pasted = false): Promise<PendingU
   }
 }
 
-/** Keep the target composer busy until every selected file has either been staged or rejected. */
+/** Show preparing chips immediately for valid files, then transition each chip to staged as its read finishes. */
 export const stageChatFiles = async (
   files: FileList | ReadonlyArray<File>,
   callbacks: {
     readonly pasted: boolean
-    readonly preparing: (delta: 1 | -1) => void
+    readonly preparingList: () => ReadonlyArray<PreparingUpload>
+    readonly startPreparing: (entry: PreparingUpload) => void
+    readonly finishPreparing: (key: string) => void
     readonly uploads: () => ReadonlyArray<PendingUpload>
     readonly add: (uploads: ReadonlyArray<PendingUpload>) => void
     readonly notice: (message: string) => void
   },
 ) => {
-  callbacks.preparing(1)
-  try {
-    const added: Array<PendingUpload> = []
-    for (const file of [...files]) {
-      const problem = uploadProblem([...callbacks.uploads(), ...added], {
-        name: callbacks.pasted ? "The pasted image" : file.name,
-        size: file.size,
-        kind: classifyFile(file),
-      })
-      if (Option.isSome(problem)) {
-        callbacks.notice(problem.value)
-        continue
-      }
-      const upload = await fileToUpload(file, callbacks.pasted).catch(() => undefined)
-      if (upload === undefined) callbacks.notice(`${file.name} could not be read.`)
-      else added.push(upload)
+  const list = [...files]
+  if (list.length === 0) return
+  const queued: Array<{ readonly file: File; readonly entry: PreparingUpload }> = []
+  for (const file of list) {
+    const kind = classifyFile(file)
+    const problem = uploadProblem([...callbacks.uploads(), ...callbacks.preparingList()], {
+      name: callbacks.pasted ? "The pasted image" : file.name,
+      size: file.size,
+      kind,
+    })
+    if (Option.isSome(problem)) {
+      callbacks.notice(problem.value)
+      continue
     }
-    if (added.length > 0) callbacks.add(added)
-  } finally {
-    callbacks.preparing(-1)
+    const entry: PreparingUpload = {
+      key: uploadKey(file),
+      name: callbacks.pasted && kind === "image" ? "Pasted image" : file.name,
+      size: file.size,
+      kind,
+    }
+    callbacks.startPreparing(entry)
+    queued.push({ file, entry })
+  }
+  for (const { file, entry } of queued) {
+    try {
+      const upload = await fileToUpload(file, callbacks.pasted, entry.key).catch(() => undefined)
+      if (upload === undefined) callbacks.notice(`${file.name} could not be read.`)
+      else callbacks.add([upload])
+    } finally {
+      callbacks.finishPreparing(entry.key)
+    }
   }
 }
 
@@ -229,15 +250,17 @@ export function AddAttachmentMenu({
   )
 }
 
-/** Staged attachment chips rendered above the composer textarea. */
+/** Staged and preparing attachment chips rendered above the composer textarea. */
 export function ComposerUploadChips({
   uploads,
+  preparing = [],
   onRemove,
 }: {
   uploads: ReadonlyArray<PendingUpload>
+  preparing?: ReadonlyArray<PreparingUpload>
   onRemove: (upload: PendingUpload) => void
 }) {
-  if (uploads.length === 0) return null
+  if (uploads.length === 0 && preparing.length === 0) return null
   return (
     <div className="mb-2 flex flex-wrap gap-1.5" aria-label="Attached files">
       {uploads.map((upload) => {
@@ -267,6 +290,17 @@ export function ComposerUploadChips({
           </span>
         )
       })}
+      {preparing.map((item) => (
+        <span key={item.key} aria-busy="true" className="chat-chip opacity-75">
+          <span className="chat-chip-open">
+            <CircleNotchIcon
+              aria-hidden="true"
+              className="size-3.5 shrink-0 motion-safe:animate-spin text-slate-400 dark:text-slate-500"
+            />
+            <span className="truncate">{item.name}</span>
+          </span>
+        </span>
+      ))}
     </div>
   )
 }

@@ -226,7 +226,13 @@ function ChatView({
     const targetAtom = draftAtom
     await stageChatFiles(list, {
       pasted,
-      preparing: (delta) => registry.set(preparationAtom, registry.get(preparationAtom) + delta),
+      preparingList: () => registry.get(preparationAtom),
+      startPreparing: (entry) => registry.set(preparationAtom, [...registry.get(preparationAtom), entry]),
+      finishPreparing: (key) =>
+        registry.set(
+          preparationAtom,
+          registry.get(preparationAtom).filter((item) => item.key !== key),
+        ),
       uploads: () => chatComposerUploads(registry.get(targetAtom), lastAssistant),
       add: (added) => {
         const latest = registry.get(targetAtom)
@@ -262,9 +268,9 @@ function ChatView({
         settingsValid &&
         model !== undefined &&
         !(id && !chat) &&
-        (replaces !== undefined || (registry.get(preparationAtom) === 0 && !visionBlocked && (composerText.trim() !== "" || composerUploads.length > 0)))
+        (replaces !== undefined || (registry.get(preparationAtom).length === 0 && !visionBlocked && (composerText.trim() !== "" || composerUploads.length > 0)))
     )
-  const canSend = preparingUploads === 0 && Option.isSome(submittable())
+  const canSend = Option.isSome(submittable())
   const submit = async (replaces?: MessageId) => {
     const ready = submittable(replaces)
     if (Option.isNone(ready)) {
@@ -473,7 +479,7 @@ function ChatView({
               data-dragging={dragging}
               className="chat-composer rounded-xl border border-slate-300 bg-white p-3 transition-colors dark:border-slate-700 dark:bg-slate-850"
             >
-              <ComposerUploadChips uploads={composerUploads} onRemove={removeUpload} />
+              <ComposerUploadChips uploads={composerUploads} preparing={preparingUploads} onRemove={removeUpload} />
               <textarea
                 ref={input}
                 // A chat's view mounts whenever a chat is opened or started, so its composer starts focused.
@@ -564,7 +570,7 @@ function ChatView({
                       aria-label="Send message"
                       disabled={!canSend}
                     >
-                      {pending || preparingUploads > 0 ? (
+                      {pending ? (
                         <CircleNotchIcon className="motion-safe:animate-spin" />
                       ) : (
                         <ArrowUpIcon weight="bold" />
