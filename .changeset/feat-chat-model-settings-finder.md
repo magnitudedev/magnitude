@@ -2,4 +2,4 @@
 "@magnitudedev/cli": patch
 ---
 
-Settings → Chat lists models loaded first and A–Z in a wider, searchable picker marking custom settings, and each model's ⋯ menu on the Models page opens its chat settings.
+The chat model picker and Settings → Chat share a model search; Settings → Chat lists models loaded first and A–Z in a wider picker marking custom settings, and each model's ⋯ menu on the Models page opens its chat settings.

@@ -2,7 +2,7 @@ import { renderToStaticMarkup } from "react-dom/server"
 import { Option, Schema } from "effect"
 import { InferenceModelsResponseSchema, ReasoningEffortSchema } from "@magnitudedev/sdk"
 import { describe, expect, it } from "vitest"
-import { ModelPicker, ModelPickerOption, sortPickerModels, thinkingSuffix, type PickerModel } from "./model-picker"
+import { ModelPicker, ModelPickerOption, matchesModelSearch, sortPickerModels, thinkingSuffix, type PickerModel } from "./model-picker"
 
 const model = (reasoning: unknown, id = "test", name = "Test") =>
   Schema.decodeUnknownSync(InferenceModelsResponseSchema)({
@@ -85,5 +85,13 @@ describe("model and thinking picker", () => {
     )
     expect(unloadedHtml).not.toContain("model-picker-loaded")
     expect(unloadedHtml).not.toContain("Loaded")
+  })
+
+  it("finds a model by every word of the search, in any order and case, quant included", () => {
+    const name = "Magistral Small 2509 (Q4_K_M)"
+    expect(matchesModelSearch(name, "")).toBe(true)
+    expect(matchesModelSearch(name, " small  magistral ")).toBe(true)
+    expect(matchesModelSearch(name, "q4_k")).toBe(true)
+    expect(matchesModelSearch(name, "magistral q5_k")).toBe(false)
   })
 })
