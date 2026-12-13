@@ -2593,23 +2593,72 @@ pub(super) fn rotation_sets(cache: u64, bytes: u64) -> u64 {
 struct Route {
     route: NativeKind,
     storage: Storage,
-    /// The placement's paths along the route: what a history rotation may
-    /// take and which store holds it are read from them.
+    /// The placement's paths along the route: which store holds it is read
+    /// from them.
     along: Vec<AccessPathId>,
+    /// Static capacity of this route when confined to `route`'s kind
+    /// ([`kind_capacity`]): what a rotation along it may size against.
+    capacity: u64,
+}
+
+/// Static capacity along `paths`: the sum of each path's bounded grant (or
+/// store capacity where ungranted). On unified GPUs with a BIOS carve-out
+/// (`host_class_paths`), `DeviceMemory` (dedicated carve-out) and `HostRam`
+/// (shared beyond dedicated) are additive partitions of the executor's unified
+/// capacity, never concurrent bottlenecks.
+fn along_capacity(topology: &DeviceTopology, paths: &[AccessPathId]) -> u64 {
+    paths
+        .iter()
+        .map(|path| {
+            let path = topology
+                .access_path(*path)
+                .expect("a placement's paths belong to its topology");
+            let store = topology
+                .store(path.store())
+                .expect("a path's store belongs to its topology")
+                .capacity()
+                .value;
+            path.grant().map_or(store, |grant| grant.bytes.value.min(store))
+        })
+        .fold(0u64, u64::saturating_add)
+}
+
+/// Static capacity of `kind` when allocations are confined to it: the capacity
+/// along its access paths, capped by the kind's own backing Vulkan heap size
+/// when `kind` lies on a specific heap (`KindMemory::Heap`).
+fn kind_capacity(topology: &DeviceTopology, kind: &seismic::Kind) -> u64 {
+    let along = along_capacity(topology, kind.paths());
+    match kind.memory() {
+        seismic::KindMemory::Heap { bytes, .. } => along.min(bytes),
+        seismic::KindMemory::DeviceMemory | seismic::KindMemory::HostRam => along,
+    }
 }
 
 /// The kinds of `storage`'s placement an operand can be allocated along,
 /// in order: a kind every path of which an earlier one of the placement is
 /// charged along is no route of its own, as its memory is measured along
-/// those paths already.
+/// those paths already. When multiple kinds in the placement cover the exact
+/// same paths (as on multi-heap unified Vulkan GPUs where a small BIOS
+/// `DEVICE_LOCAL` carve-out spills into a larger shared heap), keep the kind
+/// with the largest static capacity (ties preserving placement order, i.e.
+/// `DEVICE_LOCAL` first when equal or larger) so confined measurements never
+/// trap rotations on a small carve-out heap that cannot hold them or real
+/// model weights (Issue #539).
 fn routes_of<'a>(topology: &'a DeviceTopology, executor: &Executor, storage: Storage) -> Vec<&'a seismic::Kind> {
     let mut reached: Vec<AccessPathId> = Vec::new();
-    let mut routes = Vec::new();
+    let mut routes: Vec<&'a seismic::Kind> = Vec::new();
     for id in executor.placement(contract(storage)) {
         let kind = topology.kind(*id).expect("a placement's kinds belong to its topology");
         if kind.paths().iter().any(|path| !reached.contains(path)) {
             reached.extend(kind.paths());
             routes.push(kind);
+        } else if let Some(slot) = routes
+            .iter_mut()
+            .find(|existing| existing.paths() == kind.paths())
+        {
+            if kind_capacity(topology, kind) > kind_capacity(topology, slot) {
+                *slot = kind;
+            }
         }
     }
     routes
@@ -2633,11 +2682,12 @@ impl Routes {
 impl Route {
     /// The route of `kind`, one of `storage`'s placement: in `storage`,
     /// confined to `kind`.
-    fn of(storage: Storage, kind: &seismic::Kind) -> Self {
+    fn of(topology: &DeviceTopology, storage: Storage, kind: &seismic::Kind) -> Self {
         Self {
             route: kind.native(),
             storage,
             along: kind.paths().to_vec(),
+            capacity: kind_capacity(topology, kind),
         }
     }
 
@@ -2667,6 +2717,7 @@ impl Route {
         };
         let mut routes = Routes {
             device: Self::of(
+                topology,
                 Storage::Device,
                 routes_of(topology, executor, Storage::Device)[0],
             ),
@@ -2675,7 +2726,7 @@ impl Route {
         for storage in Storage::ALL {
             for kind in routes_of(topology, executor, storage) {
                 if !routes.iter().any(|known| known.route == kind.native()) {
-                    routes.others.push(Self::of(storage, kind));
+                    routes.others.push(Self::of(topology, storage, kind));
                 }
             }
         }
@@ -2812,6 +2863,31 @@ impl Drop for Releaser {
     }
 }
 
+/// Maximum target size for one multi-tensor backing allocation in
+/// [`Backings::lay_out`] when no individual operand exceeds it (256 MiB):
+/// splitting a 1 GiB rotation into 256 MiB chunks avoids requesting a single
+/// 1+ GiB contiguous `VkBuffer` / `VkDeviceMemory` allocation on fragmented
+/// WDDM shared heaps while keeping the backing count tiny (4 buffers for a
+/// 1 GiB rotation, far below Metal's residency limits) and never splitting a
+/// single operand larger than 256 MiB.
+const BACKING_CHUNK_BYTES: u64 = 256 << 20;
+
+/// Exact byte length of a new backing chunk starting at the first element of
+/// `tensors` (each `(bytes, alignment)`), packing as many consecutive tensors
+/// as fit within `chunk` with zero trailing slack.
+fn next_backing_size(tensors: &[(u64, u64)], chunk: u64) -> u64 {
+    let mut size = 0u64;
+    for &(bytes, alignment) in tensors {
+        let start = size.next_multiple_of(alignment);
+        let next = start.saturating_add(bytes);
+        if next > chunk {
+            break;
+        }
+        size = next;
+    }
+    size
+}
+
 impl Backings {
     /// Release `route`'s backing, which no later point of the walk lays out
     /// along, on the release thread ([`Releaser`]).
@@ -2885,6 +2961,7 @@ impl Backings {
         };
         let backing = &mut self.routes[index].1;
         let mut tensors = Vec::new();
+        let mut max_operand = 0u64;
         for operand in &operands {
             let bytes = operand.bytes()?;
             if bytes > largest {
@@ -2892,22 +2969,21 @@ impl Backings {
                     "a rotated operand of {bytes} bytes exceeds the largest allocation"
                 )));
             }
+            max_operand = max_operand.max(bytes);
             tensors.extend((0..operand.count).map(|_| (bytes, operand.alignment)));
         }
+        let chunk = largest.min(BACKING_CHUNK_BYTES.max(max_operand));
         // Each tensor at the next multiple of its alignment in the current
         // allocation, else at the start of the next; past the backing's
-        // last, a new one holds what is left, as far as the largest admits.
+        // last, a new chunk holds as many consecutive remaining tensors as fit
+        // within `chunk`.
         let mut sizes = backing.iter().map(Tensor::byte_len).collect::<Vec<_>>();
         let mut placed = Vec::with_capacity(tensors.len());
         let (mut allocation, mut end) = (0, 0u64);
         for (position, &(bytes, alignment)) in tensors.iter().enumerate() {
             loop {
                 if allocation == sizes.len() {
-                    let rest = tensors[position..]
-                        .iter()
-                        .map(|(bytes, alignment)| bytes + alignment - 1)
-                        .sum::<u64>();
-                    sizes.push(rest.min(largest));
+                    sizes.push(next_backing_size(&tensors[position..], chunk));
                 }
                 let start = end.next_multiple_of(alignment);
                 if start + bytes <= sizes[allocation] {
@@ -4291,7 +4367,7 @@ fn walk<T: Times>(
         programs,
         cache: largest_cache(topology, executor),
         largest,
-        room: rotation_room(topology, routes[0]),
+        room: rotation_room(routes[0]),
         // What shapes are sized to from records (a history rung, the
         // composition chain): a whole plan's equal part of a job's time. It
         // keys their records, so a start derives it from the same plan and
@@ -4417,26 +4493,10 @@ struct Walk<'r> {
     point_seconds: f64,
 }
 
-/// What a history rotation along `route` may take: an eighth of the least
-/// of the stores and grants along it ([`ROTATION_SHARE`]).
-fn rotation_room(topology: &DeviceTopology, route: &Route) -> u64 {
-    route
-        .along
-        .iter()
-        .map(|path| {
-            let path = topology
-                .access_path(*path)
-                .expect("a placement's paths belong to its topology");
-            let store = topology
-                .store(path.store())
-                .expect("a path's store belongs to its topology")
-                .capacity()
-                .value;
-            path.grant().map_or(store, |grant| grant.bytes.value.min(store))
-        })
-        .min()
-        .expect("a route has a path")
-        / ROTATION_SHARE
+/// What a history rotation along `route` may take: an eighth of `route`'s
+/// static capacity ([`ROTATION_SHARE`]).
+fn rotation_room(route: &Route) -> u64 {
+    route.capacity / ROTATION_SHARE
 }
 
 /// What a walk has read so far, step by step: its probe, and every other
@@ -4654,7 +4714,7 @@ impl Walk<'_> {
         let pilot = rates.pilot.bytes_per_second.value;
         let rotated = pilot / stream > UNROTATED;
         let bytes = expand_weight_bytes(format, rates.pilot.features)?;
-        let sets = weight_sets(self.cache, bytes, rotated);
+        let sets = weight_sets(self.cache, self.routes[index].capacity, bytes, rotated);
         let call = bytes as f64 / pilot.min(stream);
         Ok(Some((rotated, Forecast { pass: call * sets as f64 })))
     }
@@ -4883,7 +4943,7 @@ impl Walk<'_> {
             + launch;
         let most = (GRAPH_CALLS / CHAIN_LAYER_CALLS) as u64;
         let sets = rotation_sets(self.cache, weight_bytes + history_bytes)
-            .min(self.room / history_bytes)
+            .min(self.room / (weight_bytes + history_bytes))
             .clamp(1, most);
         // As many layers as a run holds that leaves a point's share of the
         // job twice the fewest samples that bound a median, at least the
@@ -4999,7 +5059,7 @@ fn weight_rate<T: Times>(
 ) -> Result<WeightRate, Stop<T::Missing>> {
     let (features, formation) = programs.expand(format);
     let bytes = expand_weight_bytes(format, features)?;
-    let sets = weight_sets(cache, bytes, rotated);
+    let sets = weight_sets(cache, route.capacity, bytes, rotated);
     let timing = times.time(
         PointSpec::new(
             vec![formation.identity()?],
@@ -5026,14 +5086,23 @@ fn weight_rate<T: Times>(
     })
 }
 
+/// The part of a route's static capacity that a weight-rate rotation may take
+/// at most: a quarter of the route's capacity, so small-memory GPUs or
+/// low-RAM iGPUs never request a 1 GiB rotation that exceeds what their heap
+/// can hold, while any `>= 4.5 GiB` route still spans the full
+/// `CACHE_MULTIPLE * UNREPORTED_CACHE` (1 GiB).
+const WEIGHT_ROTATION_SHARE: u64 = 4;
+
 /// The argument sets a weight rate's calls, each reading `bytes`, take:
-/// those that span the cache where `rotated`, else one.
-fn weight_sets(cache: u64, bytes: u64, rotated: bool) -> u64 {
-    if rotated {
-        rotation_sets(cache, bytes)
-    } else {
-        1
+/// those that span the cache where `rotated`, bounded by `route_capacity /
+/// WEIGHT_ROTATION_SHARE` (at least one set), else one.
+fn weight_sets(cache: u64, route_capacity: u64, bytes: u64, rotated: bool) -> u64 {
+    if !rotated {
+        return 1;
     }
+    let budget = route_capacity / WEIGHT_ROTATION_SHARE;
+    let fit = (budget / bytes.max(1)).max(1);
+    rotation_sets(cache, bytes).min(fit)
 }
 
 /// The point entries of a `dense_expand` call at F `features` over `sets`
@@ -5788,7 +5857,11 @@ impl ExecutorCosts {
                 .map_err(|error| failed("dense_output weights")(&error))?
             + AttendCase::operand(KvCodec::Dense, HISTORY_DEPTHS[0], 1)?.bytes()?;
         let set = weights.into_iter().fold(chain_set, u64::max);
-        let rotation = CACHE_MULTIPLE * largest_cache(topology, executor) + 2 * set;
+        let cache = largest_cache(topology, executor);
+        let route_rotation = |route: &Route| {
+            let span = CACHE_MULTIPLE * cache + 2 * set;
+            span.min((route.capacity / WEIGHT_ROTATION_SHARE).max(set))
+        };
         let store = |route: &Route| {
             topology
                 .access_path(route.along[0])
@@ -5797,8 +5870,13 @@ impl ExecutorCosts {
         };
         // The other routes in device storage's store each hold a rotation.
         let device = store(&routes.device);
-        let others = routes.others.iter().filter(|route| store(route) == device).count() as u64;
-        let backings = rotation.max(rotation_room(topology, &routes.device)) + rotation * others;
+        let others: u64 = routes
+            .others
+            .iter()
+            .filter(|route| store(route) == device)
+            .map(&route_rotation)
+            .sum();
+        let backings = route_rotation(&routes.device).max(rotation_room(&routes.device)) + others;
         Ok((backings, programs.kernels()))
     }
 }
@@ -5897,7 +5975,7 @@ mod tests {
         let executor =
             topology.executors().iter().find(|executor| executor.backend() == seismic::BackendName::Cuda).unwrap();
         let (routes, _) = Route::all(&topology, executor).unwrap();
-        let room = rotation_room(&topology, &routes.device);
+        let room = rotation_room(&routes.device);
         let (scratch, _) = ExecutorCosts::backings(&topology, executor).unwrap();
         assert!(!routes.others.is_empty(), "the 3090 has a host-backed route");
         assert!(scratch >= room && scratch < 2 * room, "scratch {scratch}, the device route's room {room}");
@@ -6001,6 +6079,7 @@ mod tests {
             route: crate::assessment::fixtures::kind(0),
             storage,
             along: Vec::new(),
+            capacity: 0,
         };
         let (device, upload) = (route(Storage::Device), route(Storage::Upload));
         let (bf16, f32) = (Element::bf16(), Element::f32());
@@ -6896,5 +6975,130 @@ mod tests {
             "walk must not attempt any point after DeviceLost (attempted {} calls instead of 2)",
             mock.calls
         );
+    }
+
+    /// Issue #539: on a Windows 11 Ryzen 5 7530U integrated Radeon with a
+    /// 256 MiB BIOS `DEVICE_LOCAL` carve-out (`heap[0]`), 7.45 GiB shared heap
+    /// (`heap[1]`), and 256 MiB BAR window (`heap[2]`), `Route::all` must pick
+    /// the 7.45 GiB shared kind (id 1) for `Storage::Device` instead of
+    /// confining measurements to the 256 MiB carve-out (id 0), and
+    /// `rotation_room` must sum the additive `host_class_paths` grants capped
+    /// by the route's heap rather than taking `.min()` (which collapsed room to
+    /// 32 MiB and skipped all dense history rungs).
+    ///
+    /// Contrast: on large-carve-out APUs (`radeon_780m_windows` 12 GiB DL,
+    /// `strix_halo_windows` 73 GiB DL), `Route::all` preserves the large
+    /// `DEVICE_LOCAL` kind first; on `lunar_lake_windows` (128 MiB DXGI
+    /// dedicated + 19.3 GiB unified heap), `rotation_room` sees the full
+    /// 19.3 GiB unified heap instead of 128 MiB / 8 = 16 MiB.
+    #[test]
+    fn ryzen_7530u_routes_device_measurements_to_shared_heap_and_preserves_large_carveout_igpus() {
+        let ryzen = seismic::fixtures::recorded::ryzen_7530u_windows();
+        let ryzen_gpu = seismic::PhysicalIdentity::Uuid(seismic::fixtures::uuid(
+            seismic::fixtures::RYZEN_7530U_WINDOWS_UUID,
+        ));
+        let ryzen_vk = seismic::fixtures::executor(&ryzen, seismic::BackendName::Vulkan, &ryzen_gpu);
+        let (routes, placements) = Route::all(&ryzen, ryzen_vk).unwrap();
+        // Kind 0 is the 256 MiB DL carve-out; kind 1 is the 7.45 GiB HV|HC heap;
+        // kind 2 is the 7.45 GiB HV|HC|C heap.
+        assert_eq!(
+            routes.device.route.id, 1,
+            "256 MiB carve-out iGPU must measure Storage::Device on the 7.45 GiB shared heap, not the 256 MiB carve-out"
+        );
+        assert_eq!(placements.device.first.id, 1);
+        assert_eq!(placements.upload.first.id, 1);
+        assert_eq!(placements.host.first.id, 2);
+        assert_eq!(routes.device.capacity, seismic::fixtures::RYZEN_7530U_WINDOWS_HEAPS[1]);
+        assert_eq!(
+            rotation_room(&routes.device),
+            seismic::fixtures::RYZEN_7530U_WINDOWS_HEAPS[1] / ROTATION_SHARE
+        );
+        // 8K dense KV history (64 MiB) must comfortably fit in `rotation_room` (~953 MiB).
+        let dense_8k = HISTORY_DEPTHS[0] * token_bytes(KvCodec::Dense).unwrap();
+        assert!(
+            dense_8k <= rotation_room(&routes.device),
+            "8K dense history ({dense_8k} B) must fit in Ryzen 5 7530U rotation_room ({} B)",
+            rotation_room(&routes.device)
+        );
+        // Upload shares kind 1 with Device, so only Host (kind 2) remains in `others`.
+        assert_eq!(routes.others.len(), 1);
+        assert_eq!(routes.others[0].route.id, 2);
+
+        // Large-carve-out Radeon 780M (12.6 GiB DL > 6.3 GiB shared) keeps DL kind 0.
+        let r780 = seismic::fixtures::recorded::radeon_780m_windows();
+        let r780_gpu = seismic::PhysicalIdentity::Uuid(seismic::fixtures::uuid(
+            seismic::fixtures::RADEON_780M_WINDOWS_UUID,
+        ));
+        let r780_vk = seismic::fixtures::executor(&r780, seismic::BackendName::Vulkan, &r780_gpu);
+        let (r780_routes, _) = Route::all(&r780, r780_vk).unwrap();
+        assert_eq!(r780_routes.device.route.id, 0);
+        assert_eq!(r780_routes.device.capacity, seismic::fixtures::RADEON_780M_WINDOWS_HEAPS[0]);
+
+        // Windows Lunar Lake (128 MiB DXGI dedicated + 19.3 GiB unified heap)
+        // must see the full unified heap capacity, not 128 MiB.
+        let lnl = seismic::fixtures::recorded::lunar_lake_windows();
+        let lnl_gpu = seismic::PhysicalIdentity::Uuid(seismic::fixtures::uuid(
+            seismic::fixtures::LUNAR_LAKE_UUID,
+        ));
+        let lnl_vk = seismic::fixtures::executor(&lnl, seismic::BackendName::Vulkan, &lnl_gpu);
+        let (lnl_routes, _) = Route::all(&lnl, lnl_vk).unwrap();
+        assert_eq!(lnl_routes.device.capacity, seismic::fixtures::LUNAR_LAKE_WINDOWS_HEAP);
+        assert_eq!(
+            rotation_room(&lnl_routes.device),
+            seismic::fixtures::LUNAR_LAKE_WINDOWS_HEAP / ROTATION_SHARE
+        );
+    }
+
+    /// Issue #539: `weight_sets` bounds rotated weight sets by
+    /// `route_capacity / WEIGHT_ROTATION_SHARE` on small-memory routes while
+    /// keeping full `CACHE_MULTIPLE * UNREPORTED_CACHE` (1 GiB) on >= 4.5 GiB
+    /// routes, and `next_backing_size` packs rotations into exact `<= 256 MiB`
+    /// chunks with zero alignment/tail slop.
+    #[test]
+    fn weight_sets_and_backing_chunks_bound_allocations_cleanly() {
+        const MIB: u64 = 1 << 20;
+        const GIB: u64 = 1 << 30;
+        let bf16_igpu_set = expand_weight_bytes(Element::bf16(), HIDDEN).unwrap();
+        assert_eq!(bf16_igpu_set, 64 * MIB);
+
+        // >= 4.5 GiB routes (including Ryzen 5 7530U's 7.45 GiB shared heap) keep full 16 sets.
+        assert_eq!(weight_sets(UNREPORTED_CACHE, 8_000_634_880, bf16_igpu_set, true), 16);
+        assert_eq!(weight_sets(UNREPORTED_CACHE, 24 * GIB, 256 * MIB, true), 4);
+        assert_eq!(weight_sets(UNREPORTED_CACHE, 5 * GIB, 75 * MIB, true), 14);
+        // Small single-heap routes clamp to route_capacity / 4 (at least 1 set).
+        assert_eq!(weight_sets(UNREPORTED_CACHE, 2 * GIB, bf16_igpu_set, true), 8);
+        assert_eq!(weight_sets(UNREPORTED_CACHE, 512 * MIB, bf16_igpu_set, true), 2);
+        assert_eq!(weight_sets(UNREPORTED_CACHE, 256 * MIB, bf16_igpu_set, true), 1);
+        assert_eq!(weight_sets(UNREPORTED_CACHE, 256 * MIB, bf16_igpu_set, false), 1);
+
+        // 16 sets * 2 weights of 32 MiB (bf16, alignment=2) pack into exact 256 MiB chunks,
+        // never a single 1,073,741,856-byte (1 GiB + 32) allocation.
+        let tensors = vec![(32 * MIB, 2u64); 32];
+        let mut chunks = Vec::new();
+        let mut pos = 0;
+        while pos < tensors.len() {
+            let size = next_backing_size(&tensors[pos..], BACKING_CHUNK_BYTES);
+            chunks.push(size);
+            let mut end = 0u64;
+            while pos < tensors.len() {
+                let (bytes, align) = tensors[pos];
+                let start = end.next_multiple_of(align);
+                if start + bytes <= size {
+                    end = start + bytes;
+                    pos += 1;
+                } else {
+                    break;
+                }
+            }
+        }
+        assert_eq!(chunks, vec![256 * MIB; 4]);
+
+        // Non-divisor tensor sizes (e.g. two 150 MiB tensors) allocate exact 150 MiB chunks,
+        // with zero wasted 106 MiB tail.
+        let uneven = vec![(150 * MIB, 16u64); 2];
+        assert_eq!(next_backing_size(&uneven, BACKING_CHUNK_BYTES), 150 * MIB);
+        // Oversized single operand (> 256 MiB) raises chunk cap to fit cleanly.
+        let large = vec![(512 * MIB, 16u64)];
+        assert_eq!(next_backing_size(&large, BACKING_CHUNK_BYTES.max(512 * MIB)), 512 * MIB);
     }
 }

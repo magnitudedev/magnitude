@@ -74,6 +74,31 @@ pub(crate) fn is_window(kind: &KindReport) -> bool {
     lies(kind) == Lies::Window
 }
 
+/// Whether `heap` is a secondary small host-visible device-local BAR window
+/// heap: every kind on `heap` is [`Lies::Window`], and at least one non-window
+/// kind exists elsewhere on the device. Such a heap aliases the primary
+/// `DEVICE_LOCAL` carve-out (or host RAM) and is never placed into by
+/// [`place`], so both topology capacity accounting (`reports.rs`) and Vulkan
+/// `Allocation` (`device_info.rs`) exclude it regardless of whether the
+/// primary `DEVICE_LOCAL` carve-out exceeds [`WINDOW_BYTES`] (e.g. 256 MiB
+/// Ryzen 5 7530U APUs, Issue #539) or is larger (e.g. 12 GiB Radeon 780M,
+/// Issue #458).
+pub fn is_secondary_window_heap(kinds: &[KindReport], heap: usize) -> bool {
+    if !kinds.iter().any(|kind| !is_window(kind)) {
+        return false;
+    }
+    let mut saw_heap = false;
+    for kind in kinds {
+        if matches!(kind.memory, KindMemory::Heap { index, .. } if index == heap) {
+            saw_heap = true;
+            if !is_window(kind) {
+                return false;
+            }
+        }
+    }
+    saw_heap
+}
+
 /// Whether the contract's agents reach `kind`'s bytes as it requires. A
 /// `DeviceOnly` buffer of a device whose memory is its own lies in that
 /// memory. `Upload`, `Shared`, and `Words` require a coherent host mapping

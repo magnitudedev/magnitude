@@ -18,7 +18,7 @@ use crate::model::{
     InterconnectKind, Limits, NativeAllocations, OwnKind, OwnPath, PhysicalDeviceId,
     PhysicalIdentity, Reported, ReportedBy, Revision, StoreId, StoreKind, VolumeId,
 };
-use crate::placement::{is_window, place, Contract, WINDOW_BYTES};
+use crate::placement::{is_secondary_window_heap, is_window, place, Contract};
 use crate::processors::{HostNode, Processors};
 use crate::selector::ExecutorSelector;
 use crate::system::SystemIdentity;
@@ -766,22 +766,8 @@ pub fn build(revision: Revision, reports: &Reports) -> DeviceTopology {
         // imported host pages.
         let alike = match decided {
             Decided::Host => {
-                let has_large_local = heaps
-                    .heaps
-                    .iter()
-                    .any(|heap| heap.device_local && heap.bytes > WINDOW_BYTES);
                 let included = (0..heaps.heaps.len())
-                    .filter(|&index| {
-                        let heap = &heaps.heaps[index];
-                        let secondary_bar = has_large_local
-                            && heap.device_local
-                            && heap.bytes <= WINDOW_BYTES
-                            && vulkan.kinds.iter().all(|kind| {
-                                !matches!(kind.memory, KindMemory::Heap { index: kind_heap, .. } if kind_heap == index)
-                                    || is_window(kind)
-                            });
-                        !secondary_bar
-                    })
+                    .filter(|&index| !is_secondary_window_heap(&vulkan.kinds, index))
                     .collect::<Vec<_>>();
                 let raw_total = included
                     .iter()
