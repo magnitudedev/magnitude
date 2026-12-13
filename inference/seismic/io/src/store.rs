@@ -421,9 +421,13 @@ fn aside_path(target: &Path) -> PathBuf {
 }
 
 /// The record a file set aside by a replacement belongs to: the name in its
-/// directory that `.<name>.aside.tmp` was set aside from.
+/// directory that `.<name>.aside.tmp` was set aside from. A temporary file is
+/// no record, so nothing set aside of one is ever put back.
 fn aside_of(name: &OsStr) -> Option<&str> {
-    name.to_str()?.strip_prefix('.')?.strip_suffix(ASIDE).filter(|record| !record.is_empty())
+    name.to_str()?
+        .strip_prefix('.')?
+        .strip_suffix(ASIDE)
+        .filter(|record| !record.is_empty() && !unpublished(OsStr::new(record)))
 }
 
 /// Put back the version a replacement set aside of the record at `target`,
@@ -573,7 +577,7 @@ fn replaces(root: &Path, privacy: Privacy, replacement: Replacement) -> Result<(
     drop(reader_a);
 
     let reader_b = File::open(probe_a.path()).map_err(|source| StoreError::io("open", probe_a.path(), source))?;
-    unlink_file(probe_a.path()).map_err(|error| StoreError::io("remove_file", probe_a.path(), error.into_io()))?;
+    unlink_record(probe_a.path()).map_err(|error| StoreError::io("remove_file", probe_a.path(), error.into_io()))?;
     let mut unlinked_a = std::mem::ManuallyDrop::new(probe_a);
     drop(std::mem::take(&mut unlinked_a.path));
     drop(reader_b);
@@ -653,17 +657,21 @@ fn read_used(path: &Path, largest: u64) -> Result<Option<Vec<u8>>, StoreError> {
     Ok(bytes)
 }
 
+/// Unlink the record at `path` and what a replacement set aside of it. The
+/// aside goes first, while the record still has its name: no reader finds it
+/// after the record is gone, and no holder or sweep puts it back as a version
+/// a crash cut off ([`restore_aside`]). Every unlink of a record goes here.
+fn unlink_record(path: &Path) -> Result<(), PathError> {
+    match discard_aside(&aside_path(path)) {
+        Ok(()) | Err(PathError::Absent(_)) => {}
+        Err(error) => return Err(error),
+    }
+    unlink_file(path)
+}
+
 /// Remove the file at `path`, none being there no failure.
 fn removed(path: &Path) -> Result<(), StoreError> {
-    // The version a replacement set aside goes first, while the record still
-    // has its name: no reader finds it after the record is gone, and no sweep
-    // puts it back.
-    let aside = aside_path(path);
-    match discard_aside(&aside) {
-        Ok(()) | Err(PathError::Absent(_)) => {}
-        Err(error) => return Err(StoreError::io("remove_file", &aside, error.into_io())),
-    }
-    match unlink_file(path) {
+    match unlink_record(path) {
         Ok(()) | Err(PathError::Absent(_)) => Ok(()),
         Err(error) => Err(StoreError::io("remove_file", path, error.into_io())),
     }
@@ -1263,7 +1271,7 @@ impl Store {
         let mut remove = |path: &Path, directory: bool| -> Result<(), std::io::Error> {
             let result = match directory {
                 true => fs::remove_dir_all(path),
-                false => unlink_file(path).map_err(PathError::into_io),
+                false => unlink_record(path).map_err(PathError::into_io),
             };
             if result.is_ok() {
                 emptied.insert(parent(path).to_owned());
@@ -2663,6 +2671,37 @@ mod tests {
         assert_eq!(aside_of(OsStr::new("..value.aside.tmp.12.3.tmp")), None, "a discarded aside");
         assert_eq!(aside_of(OsStr::new("value.aside.tmp")), None);
         assert_eq!(aside_of(OsStr::new("..aside.tmp")), None);
+        assert_eq!(aside_of(OsStr::new("..volume-probe.12.3.tmp.aside.tmp")), None, "set aside of a temporary file");
+    }
+
+    /// Evicting a record that a replacement set a version of aside takes
+    /// that version along: no later sweep brings the evicted record back.
+    #[test]
+    fn an_evicted_record_takes_its_set_aside_version_along() {
+        let (root, store) = setting_aside("evict-aside");
+        let record = Path::new("records/value");
+        for bytes in [&b"first"[..], b"second"] {
+            store.shared().unwrap().publish(record, Durability::Volatile, |file| file.write_all(bytes)).unwrap();
+        }
+        assert!(aside_path(&root.join(record)).exists(), "the replacement kept the last version aside");
+
+        store.evict(0, Duration::ZERO, &alone).unwrap();
+        assert!(!root.join(record).exists(), "the record is evicted");
+        assert!(!aside_path(&root.join(record)).exists(), "its set-aside version went with it");
+        store.evict(u64::MAX, Duration::ZERO, &alone).unwrap();
+        assert!(!root.join(record).exists(), "no sweep brings it back");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// The volume probe leaves nothing behind where it sets files aside.
+    #[cfg(windows)]
+    #[test]
+    fn a_set_aside_volume_probe_leaves_nothing() {
+        let root = scratch("probe-aside");
+        Privacy::Shared.directory(&root).unwrap();
+        replaces(&root, Privacy::Shared, Replacement::SetAside).unwrap();
+        assert!(names(&root).is_empty(), "the probe left {:?}", names(&root));
+        fs::remove_dir_all(root).unwrap();
     }
 
     /// The volume's own declaration decides: a volume with POSIX semantics
