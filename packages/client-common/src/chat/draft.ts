@@ -45,17 +45,26 @@ export interface PendingUpload {
 
 export type UploadKind = "image" | "text" | "pdf" | "unsupported"
 
+/** A file currently being read before it joins the composer's staged uploads. */
+export interface PreparingUpload {
+  readonly key: string
+  readonly name: string
+  readonly size: number
+  readonly kind: UploadKind
+}
+
 const megabytes = (bytes: number) => `${Math.round(bytes / (1024 * 1024))} MB`
 const kilobytes = (bytes: number) => `${Math.round(bytes / 1024)} KB`
 const base64DecodedBytes = (data: string) => {
   const padding = data.endsWith("==") ? 2 : data.endsWith("=") ? 1 : 0
   return Math.max(0, Math.floor((data.length * 3) / 4) - padding)
 }
-const uploadBytes = (pending: PendingUpload) => base64DecodedBytes(pending.upload.data)
+const uploadBytes = (item: PendingUpload | PreparingUpload) =>
+  "upload" in item ? base64DecodedBytes(item.upload.data) : item.size
 
 /** Why a file cannot join a message's attachments, if it cannot: unsupported type, too many files, too large a file, or too much together. */
 export const uploadProblem = (
-  current: ReadonlyArray<PendingUpload>,
+  current: ReadonlyArray<PendingUpload | PreparingUpload>,
   file: { readonly name: string; readonly size: number; readonly kind: UploadKind },
 ): Option.Option<string> => {
   if (file.kind === "unsupported") {
@@ -115,6 +124,10 @@ export const chatRequest = ({ model, reasoningEffort, ...settings }: ChatRequest
 export const selectedChat = Atom.keepAlive(Atom.make<SessionId | null>(null))
 export const chatDraft = Atom.family((id: SessionId | null) =>
   Atom.keepAlive(Atom.make<ChatDraft>({ text: "", uploads: [], settings: {}, submitted: null }))
+)
+/** File reads in progress for a chat's composer, including reads started before navigating away. */
+export const chatUploadPreparations = Atom.family((id: SessionId | null) =>
+  Atom.keepAlive(Atom.make<ReadonlyArray<PreparingUpload>>([]))
 )
 
 /** Sends text and optional uploads as a new message, with new IDs for the message and its response. */

@@ -24,6 +24,7 @@ import {
   chatComposerText,
   chatComposerUploads,
   chatDraft,
+  chatUploadPreparations,
   chatRequest,
   chatRequestSettings,
   chatRetry,
@@ -36,7 +37,6 @@ import {
   reasoningEffortFor,
   selectedChat,
   type ChatRequestSettings,
-  uploadProblem,
   useAgentClient,
 } from "@magnitudedev/client-common"
 import {
@@ -52,11 +52,10 @@ import { SkeletonLine } from "./page-skeletons"
 import { CopyText, SentAt, errorText, none, number } from "./chat/shared"
 import {
   AddAttachmentMenu,
-  classifyFile,
   ComposerUploadChips,
-  fileToUpload,
   MessageAttachments,
   revokeUploadPreviews,
+  stageChatFiles,
 } from "./chat/attachments"
 import { ComposerAlert, composerError } from "./chat/composer-alert"
 import { ChatResponse } from "./chat/response"
@@ -109,6 +108,8 @@ function ChatView({
     clearStop(Atom.Reset)
   }
   const draftAtom = chatDraft(id)
+  const preparationAtom = chatUploadPreparations(id)
+  const preparingUploads = useAtomValue(preparationAtom)
   const draft = useAtomValue(draftAtom)
   const setDraft = useAtomSet(draftAtom)
   const setNewDraft = useAtomSet(chatDraft(null))
@@ -223,36 +224,27 @@ function ChatView({
   // mid-read can never attach files onto a different conversation's composer.
   const addFiles = async (list: FileList | ReadonlyArray<File>, pasted = false) => {
     const targetAtom = draftAtom
-    const added: Array<PendingUpload> = []
-    for (const file of [...list]) {
-      const kind = classifyFile(file)
-      const currentUploads = chatComposerUploads(registry.get(targetAtom), targetAtom === draftAtom ? lastAssistant : undefined)
-      const problem = uploadProblem([...currentUploads, ...added], {
-        name: pasted ? "The pasted image" : file.name,
-        size: file.size,
-        kind,
-      })
-      if (Option.isSome(problem)) {
-        setNotice(problem.value)
-        continue
-      }
-      const upload = await fileToUpload(file, pasted).catch(() => undefined)
-      if (upload === undefined) {
-        setNotice(`${file.name} could not be read.`)
-      } else {
-        added.push(upload)
-      }
-    }
-    if (added.length > 0) {
-      const latest = registry.get(targetAtom)
-      const currentLast = targetAtom === draftAtom ? lastAssistant : undefined
-      registry.set(targetAtom, {
-        ...latest,
-        text: chatComposerText(latest, currentLast),
-        uploads: [...chatComposerUploads(latest, currentLast), ...added],
-        submitted: null,
-      })
-    }
+    await stageChatFiles(list, {
+      pasted,
+      preparingList: () => registry.get(preparationAtom),
+      startPreparing: (entry) => registry.set(preparationAtom, [...registry.get(preparationAtom), entry]),
+      finishPreparing: (key) =>
+        registry.set(
+          preparationAtom,
+          registry.get(preparationAtom).filter((item) => item.key !== key),
+        ),
+      uploads: () => chatComposerUploads(registry.get(targetAtom), lastAssistant),
+      add: (added) => {
+        const latest = registry.get(targetAtom)
+        registry.set(targetAtom, {
+          ...latest,
+          text: chatComposerText(latest, lastAssistant),
+          uploads: [...chatComposerUploads(latest, lastAssistant), ...added],
+          submitted: null,
+        })
+      },
+      notice: setNotice,
+    })
   }
   const removeUpload = (target: PendingUpload) => {
     revokeUploadPreviews([target])
@@ -276,7 +268,7 @@ function ChatView({
         settingsValid &&
         model !== undefined &&
         !(id && !chat) &&
-        (replaces !== undefined || (!visionBlocked && (composerText.trim() !== "" || composerUploads.length > 0)))
+        (replaces !== undefined || (registry.get(preparationAtom).length === 0 && !visionBlocked && (composerText.trim() !== "" || composerUploads.length > 0)))
     )
   const canSend = Option.isSome(submittable())
   const submit = async (replaces?: MessageId) => {
@@ -489,7 +481,7 @@ function ChatView({
               data-dragging={dragging}
               className="chat-composer rounded-xl border border-slate-300 bg-white p-3 transition-colors dark:border-slate-700 dark:bg-slate-850"
             >
-              <ComposerUploadChips uploads={composerUploads} onRemove={removeUpload} />
+              <ComposerUploadChips uploads={composerUploads} preparing={preparingUploads} onRemove={removeUpload} />
               <textarea
                 ref={input}
                 // A chat's view mounts whenever a chat is opened or started, so its composer starts focused.
