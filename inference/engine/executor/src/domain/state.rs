@@ -1966,24 +1966,6 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                     let ledgers = self.resources.ledgers();
                     let dev_est = ledgers.device().estimate();
                     let host_est = ledgers.host().estimate();
-<<<<<<< ours
-                    tracing::warn!(
-                        places,
-                        device_refused,
-                        on_device,
-                        on_host,
-                        dev_free = dev_est.free(),
-                        dev_bank_cache = dev_est.cache_of(crate::memory::ledger::CacheKind::Bank),
-                        dev_spare_cache = dev_est.cache_of(crate::memory::ledger::CacheKind::Spare),
-                        dev_graph_cache = dev_est.cache_of(crate::memory::ledger::CacheKind::GraphSlots),
-                        dev_allocated = dev_est.allocated(),
-                        dev_budget = dev_est.budget(),
-                        host_free = host_est.free(),
-                        host_bank_cache = host_est.cache_of(crate::memory::ledger::CacheKind::Bank),
-                        "claim_group_class ledger admission refused"
-                    );
-                    last_refused = Some(if device_refused || !split_host {
-=======
                     if mandatory_single_place {
                         tracing::warn!(
                             places,
@@ -2017,8 +1999,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                             "claim_group_class optional multi-place admission stepped down"
                         );
                     }
-                    last_refused = if device_refused || !split_host {
->>>>>>> theirs
+                    last_refused = Some(if device_refused || !split_host {
                         (ResourceKind::DeviceMemory, on_device, dev_est.free())
                     } else {
                         (ResourceKind::HostStaging, on_host, host_est.free())

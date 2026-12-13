@@ -6053,7 +6053,6 @@ fn cache_in_pool_prefix_respects_bank_budget_without_raiding_reserve() {
     });
 }
 
-<<<<<<< ours
 /// Issue #421 regression: on a discrete GPU's `HostRam` ledger, `CacheKind::Table`
 /// holds pageable `HostOverflow` (`HostOverflowReclaimer`). When driver host
 /// aperture (e.g. Vulkan GTT) frees room and pinned `HostTier` expands via
@@ -6111,7 +6110,9 @@ fn backing_pinned_reclaims_host_overflow_table_cache_synchronously() {
     host.change(|_| {
         drop(grow_claim);
         drop(pinned_bank);
-=======
+    });
+}
+
 /// Regression (#556): `Ledger::cache_up_to_in_pool` (used by `StateSlabs::settle`)
 /// must transfer already-allocated pool spare granules into `CacheKind::Prefix`
 /// even when the total requested `referenced` bytes exceed `spare_of + bank_free`
@@ -6173,6 +6174,5 @@ fn cache_up_to_in_pool_transfers_spare_granules_without_stranding_prefix() {
         drop(bank);
         drop(slot);
         pools.state.freed(&pools.state.change(), GB, Pageable);
->>>>>>> theirs
     });
 }
