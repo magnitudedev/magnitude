@@ -72,7 +72,17 @@ describe("Windows installer link registration", () => {
 describe("Windows installer stage", () => {
   const script = Effect.runSync(renderWindowsInstaller(readFileSync(join(import.meta.dirname, "../../resources/windows/desktop.nsi"), "utf8"), input))
   const install = script.slice(script.indexOf('Section "Magnitude"'), script.indexOf("SectionEnd"))
-  it("removes the stage after a fresh install moves the payload out", () => {
+  it("checks native architecture unconditionally before acquiring ownership", () => {
+    const onInit = script.slice(script.indexOf("Function .onInit"), script.indexOf("FunctionEnd", script.indexOf("Function .onInit")))
+    const archCheck = onInit.indexOf('::CheckNativeArchitecture(w "${TARGET_ARCH}")')
+    const lease = onInit.indexOf("!insertmacro Lease")
+    expect(archCheck).toBeGreaterThan(-1)
+    expect(lease).toBeGreaterThan(archCheck)
+    expect(onInit.slice(0, archCheck)).not.toContain('${If} "${TARGET_ARCH}" == "arm64"')
+    expect(onInit).toContain("Download the Windows ARM64 installer instead.")
+    expect(onInit).toContain("Download the Windows x64 installer instead.")
+  })
+    it("removes the stage after a fresh install moves the payload out", () => {
     const fresh = install.slice(install.indexOf('Rename "$Stage" "$INSTDIR"'))
     expect(fresh.slice(0, fresh.indexOf("ClearErrors"))).toContain("Call CleanupStage")
   })

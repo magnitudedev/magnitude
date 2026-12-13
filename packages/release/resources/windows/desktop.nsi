@@ -40,13 +40,15 @@ Function .onInit
   SetShellVarContext current
   StrCpy $INSTDIR "$LOCALAPPDATA\Programs\Magnitude"
   !insertmacro LoadGuard
-  ${If} "${TARGET_ARCH}" == "arm64"
-    System::Call '$PLUGINSDIR\MagnitudeInstallGuard.dll::CheckNativeArchitecture(w "${TARGET_ARCH}") i .r0'
-    ${If} $0 != 0
+  System::Call '$PLUGINSDIR\MagnitudeInstallGuard.dll::CheckNativeArchitecture(w "${TARGET_ARCH}") i .r0'
+  ${If} $0 != 0
+    ${If} "${TARGET_ARCH}" == "arm64"
       MessageBox MB_OK|MB_ICONSTOP "This Magnitude installer is for Windows ARM64 devices. Download the Windows x64 installer instead." /SD IDOK
-      SetErrorLevel 1
-      Abort
+    ${Else}
+      MessageBox MB_OK|MB_ICONSTOP "This Magnitude installer is for Windows x64 devices. Download the Windows ARM64 installer instead." /SD IDOK
     ${EndIf}
+    SetErrorLevel 1
+    Abort
   ${EndIf}
   !insertmacro Lease
   StrCpy $PreviousVersion ""
