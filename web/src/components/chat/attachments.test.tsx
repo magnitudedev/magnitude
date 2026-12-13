@@ -3,9 +3,67 @@ import { Option } from "effect"
 import { describe, expect, it } from "vitest"
 import { MAX_FILE_UPLOAD_BYTES, MAX_IMAGE_FILE_UPLOAD_BYTES, MAX_MESSAGE_UPLOAD_COUNT, MAX_TEXT_FILE_UPLOAD_BYTES } from "@magnitudedev/sdk"
 import { type PendingUpload, uploadProblem } from "@magnitudedev/client-common"
-import { classifyFile, ComposerUploadChips } from "./attachments"
+import { classifyFile, ComposerUploadChips, stageChatFiles } from "./attachments"
+
+const deferredFile = (name: string) => {
+  let resolve!: (bytes: ArrayBuffer) => void
+  let reject!: (error: Error) => void
+  const reading = new Promise<ArrayBuffer>((yes, no) => { resolve = yes; reject = no })
+  const file = new File(["a"], name, { type: "text/plain" })
+  Object.defineProperty(file, "arrayBuffer", { value: () => reading })
+  return { file, resolve: () => resolve(new Uint8Array([97]).buffer), reject: () => reject(new Error("read failed")) }
+}
 
 describe("Chat attachments UI helpers", () => {
+  it("keeps the composer busy until concurrent file reads finish, even after one batch is staged", async () => {
+    const first = deferredFile("first.txt")
+    const second = deferredFile("second.txt")
+    const uploads: PendingUpload[] = []
+    let preparing = 0
+    const callbacks = {
+      pasted: false,
+      preparing: (delta: 1 | -1) => { preparing += delta },
+      uploads: () => uploads,
+      add: (added: ReadonlyArray<PendingUpload>) => { uploads.push(...added) },
+      notice: (_message: string) => {},
+    }
+    const readingFirst = stageChatFiles([first.file], callbacks)
+    const readingSecond = stageChatFiles([second.file], callbacks)
+    expect(preparing).toBe(2)
+    expect(uploads).toHaveLength(0)
+    first.resolve()
+    await readingFirst
+    expect(preparing).toBe(1)
+    expect(uploads.map((upload) => upload.name)).toEqual(["first.txt"])
+    second.resolve()
+    await readingSecond
+    expect(preparing).toBe(0)
+    expect(uploads.map((upload) => upload.name)).toEqual(["first.txt", "second.txt"])
+  })
+
+  it("finishes a multi-file batch after a failed read and releases the composer", async () => {
+    const first = deferredFile("unreadable.txt")
+    const second = deferredFile("readable.txt")
+    const uploads: PendingUpload[] = []
+    const notices: string[] = []
+    let preparing = 0
+    const staged = stageChatFiles([first.file, second.file], {
+      pasted: false,
+      preparing: (delta) => { preparing += delta },
+      uploads: () => uploads,
+      add: (added) => { uploads.push(...added) },
+      notice: (message) => { notices.push(message) },
+    })
+    expect(preparing).toBe(1)
+    first.reject()
+    await Promise.resolve()
+    second.resolve()
+    await staged
+    expect(preparing).toBe(0)
+    expect(uploads.map((upload) => upload.name)).toEqual(["readable.txt"])
+    expect(notices).toEqual(["unreadable.txt could not be read."])
+  })
+
   it("classifies supported images (PNG/JPEG/WebP), PDFs, text/code files, and rejects GIF and unsupported binaries", () => {
     expect(classifyFile({ name: "photo.png", type: "image/png" })).toBe("image")
     expect(classifyFile({ name: "photo.jpg", type: "image/jpeg" })).toBe("image")

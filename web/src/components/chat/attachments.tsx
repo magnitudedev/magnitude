@@ -14,6 +14,7 @@ import {
   formatStorageSize,
   type PendingUpload,
   type UploadKind,
+  uploadProblem,
   useAgentClient,
 } from "@magnitudedev/client-common"
 import { Popover } from "@base-ui/react/popover"
@@ -109,6 +110,40 @@ export const fileToUpload = async (file: File, pasted = false): Promise<PendingU
       mediaType: file.type || "application/pdf",
     },
     previewUrl: Option.none(),
+  }
+}
+
+/** Keep the target composer busy until every selected file has either been staged or rejected. */
+export const stageChatFiles = async (
+  files: FileList | ReadonlyArray<File>,
+  callbacks: {
+    readonly pasted: boolean
+    readonly preparing: (delta: 1 | -1) => void
+    readonly uploads: () => ReadonlyArray<PendingUpload>
+    readonly add: (uploads: ReadonlyArray<PendingUpload>) => void
+    readonly notice: (message: string) => void
+  },
+) => {
+  callbacks.preparing(1)
+  try {
+    const added: Array<PendingUpload> = []
+    for (const file of [...files]) {
+      const problem = uploadProblem([...callbacks.uploads(), ...added], {
+        name: callbacks.pasted ? "The pasted image" : file.name,
+        size: file.size,
+        kind: classifyFile(file),
+      })
+      if (Option.isSome(problem)) {
+        callbacks.notice(problem.value)
+        continue
+      }
+      const upload = await fileToUpload(file, callbacks.pasted).catch(() => undefined)
+      if (upload === undefined) callbacks.notice(`${file.name} could not be read.`)
+      else added.push(upload)
+    }
+    if (added.length > 0) callbacks.add(added)
+  } finally {
+    callbacks.preparing(-1)
   }
 }
 

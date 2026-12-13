@@ -1,10 +1,12 @@
 import { describe, expect, it } from "vitest"
+import { Registry } from "@effect-atom/atom-react"
 import { Effect, Option, Schema } from "effect"
 import { ChatAssistantMessage, ChatMessage, MessageId, ServingModelId, SessionId } from "@magnitudedev/sdk"
 import {
   type ChatDraft,
   chatComposerText,
   chatComposerUploads,
+  chatUploadPreparations,
   chatRequest,
   chatRequestSettings,
   chatRetry,
@@ -39,6 +41,16 @@ const request = { model: ServingModelId.make("qwen3-8b"), reasoningEffort: Optio
 const chatId = SessionId.make("chat")
 
 describe("Chat draft lifecycle", () => {
+  it("keeps in-progress attachment reads isolated to their original chat", () => {
+    const registry = Registry.make()
+    const first = chatUploadPreparations(SessionId.make("first"))
+    const second = chatUploadPreparations(SessionId.make("second"))
+    registry.set(first, registry.get(first) + 1)
+    expect(registry.get(first)).toBe(1)
+    expect(registry.get(second)).toBe(0)
+    registry.set(first, registry.get(first) - 1)
+    expect(registry.get(first)).toBe(0)
+  })
   it("clears only the submitted text and restores it after a failed response", () => {
     const next = completeChatSubmission(draft, draft.text, id, false)
     expect(next.text).toBe("")

@@ -116,6 +116,10 @@ export const selectedChat = Atom.keepAlive(Atom.make<SessionId | null>(null))
 export const chatDraft = Atom.family((id: SessionId | null) =>
   Atom.keepAlive(Atom.make<ChatDraft>({ text: "", uploads: [], settings: {}, submitted: null }))
 )
+/** File reads in progress for a chat's composer, including reads started before navigating away. */
+export const chatUploadPreparations = Atom.family((id: SessionId | null) =>
+  Atom.keepAlive(Atom.make(0))
+)
 
 /** Sends text and optional uploads as a new message, with new IDs for the message and its response. */
 export const chatSend = (
