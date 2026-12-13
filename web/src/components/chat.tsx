@@ -341,20 +341,22 @@ function ChatView({
   const error = composerError(pending, [startState, sendState, retryState, stopState, savedResult, modelResult], errorText(watched))
   const shownAlert = notice ?? error
   const pickerNote = (m: InferenceModel) => {
-    const found = localFor(m.id)
     const limit = contextLimitFor(m)
     return [
       limit === undefined ? null : `${number(contextFor(m))} of ${number(limit)} context`,
-      found && Option.exists(localModelResidency(found), (r) => r._tag === "Ready") ? "Loaded" : null,
       m.id in saved ? "Your defaults" : null,
     ].filter(Boolean).join(" · ") || null
   }
-  const pickerModels: readonly PickerModel[] = models.map((m) => ({
-    model: m,
-    name: nameOf(m),
-    context: contextFor(m),
-    note: pickerNote(m),
-  }))
+  const pickerModels: readonly PickerModel[] = models.map((m) => {
+    const found = localFor(m.id)
+    return {
+      model: m,
+      name: nameOf(m),
+      context: contextFor(m),
+      loaded: found !== undefined && Option.exists(localModelResidency(found), (r) => r._tag === "Ready"),
+      note: pickerNote(m),
+    }
+  })
   if (chatModelsPending({ servable: modelResult, local, defaults: savedResult, models, settled: modelsSettled.current })) {
     return <ChatSkeleton />
   }
