@@ -47,14 +47,14 @@ const run = Effect.gen(function* () {
     MAGNITUDE_ACCEPTANCE_VERSION: version, MAGNITUDE_ACCEPTANCE_OUTPUT: join(output, version), MAGNITUDE_ACCEPTANCE_CONFIG: config,
   })
   for (const replacement of [versions[1], versions[2]]) {
-    const archive = join(output, replacement, "artifacts", windowsDesktopInstaller(replacement))
+    const archive = join(output, replacement, "artifacts", windowsDesktopInstaller("windows-x64-msvc", replacement))
     const release = yield* signUpdateRelease({ version: replacement, bytes: Number((yield* fs.stat(archive)).size), sha256: yield* sha256File(archive) },
       { os: "windows", arch: "x64", package: "windows-exe" }, keys.privateKey)
     yield* fs.writeFileString(join(output, replacement, "prepared-release.json"), yield* Schema.encode(Schema.parseJson(UpdateRelease))(release))
   }
-  yield* command(join(output, versions[0], "artifacts", windowsDesktopInstaller(versions[0])), ["/S"])
+  yield* command(join(output, versions[0], "artifacts", windowsDesktopInstaller("windows-x64-msvc", versions[0])), ["/S"])
   for (const [previous, replacement] of [[versions[0], versions[1]], [versions[1], versions[2]]] as const) {
-    const archive = join(output, replacement, "artifacts", windowsDesktopInstaller(replacement))
+    const archive = join(output, replacement, "artifacts", windowsDesktopInstaller("windows-x64-msvc", replacement))
     const release = yield* Schema.decodeUnknown(Schema.parseJson(UpdateRelease))(yield* fs.readFileString(join(output, replacement, "prepared-release.json")))
     const transfer = join(output, "transfer.exe")
     yield* fs.copyFile(archive, transfer)

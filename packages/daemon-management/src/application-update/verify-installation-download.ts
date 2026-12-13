@@ -6,6 +6,7 @@ import { ApplicationUpdateFailed } from "./application-update"
 
 /** The Windows packages install.ps1 verifies: the desktop installer and the CLI-only archive. */
 export const WindowsInstallationPackage = Schema.Literal("windows-exe", "cli-only")
+export const WindowsInstallationArchitecture = Schema.Literal("arm64", "x64")
 
 /** Finite bootstrap verification; it neither acquires an owner nor runs the downloaded package. */
 export const verifyWindowsInstallationDownload = (options: {
@@ -14,6 +15,7 @@ export const verifyWindowsInstallationDownload = (options: {
   readonly channel?: string
   readonly version?: string
   readonly package: string
+  readonly arch?: string
   readonly publicKey: string
 }) => Effect.gen(function* () {
   const fs = yield* FileSystem.FileSystem
@@ -25,8 +27,11 @@ export const verifyWindowsInstallationDownload = (options: {
     ? { _tag: "Version", version: yield* Schema.decodeUnknown(Version)(options.version) }
     : { _tag: "Channel", channel: yield* Schema.decodeUnknown(InstallationChannel)(options.channel) }
   const windowsPackage = yield* Schema.decodeUnknown(WindowsInstallationPackage)(options.package)
+  const arch = yield* Schema.decodeUnknown(WindowsInstallationArchitecture)(
+    options.arch ?? (process.platform === "win32" ? process.arch : "x64"),
+  )
   const key = yield* decodePublisherPublicKey(options.publicKey)
-  const offer = yield* verifyInstallationOffer(input, { os: "windows", arch: "x64", package: windowsPackage }, selector, new Map([["publisher", key]]))
+  const offer = yield* verifyInstallationOffer(input, { os: "windows", arch, package: windowsPackage }, selector, new Map([["publisher", key]]))
   const hash = yield* Effect.sync(() => createHash("sha256"))
   const size = yield* fs.stream(options.artifact).pipe(Stream.runFoldEffect(0, (count, chunk) => Effect.gen(function* () {
     if (count + chunk.length > offer.release.bytes) return yield* new ApplicationUpdateFailed({ message: "The installer size does not match its signed release." })
