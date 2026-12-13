@@ -4975,6 +4975,246 @@ fn parked_drafter_restore_reclaims_bank_or_preserves_parked_for_target_only_deco
     let _ = std::fs::remove_dir_all(&directory);
 }
 
+/// Regression for BUG-003: restoring a parked drafter head from host RAM during
+/// `provision()` (`bind_component(Head)`) — and synchronous ledger reclaim
+/// parking an idle drafter head — are one-time component lifecycle transitions,
+/// never steady-state per-round host work. Neither may leak into the next
+/// launch's `physical_duration()` / `launch_duration()` (`draft_ms` / `verify_ms`
+/// / `plain_ms`), while steady-state launches with an already-bound head must
+/// continue charging their own request's host turn.
+#[test]
+fn parked_drafter_restore_and_reclaim_never_charge_into_launch_duration() {
+    use crate::domain::serving_heap::{
+        DrafterYieldSignal, RUNTIME_YIELD_PLAIN_STREAK, RUNTIME_YIELD_REPROBE_BASE_STEPS,
+    };
+    use crate::memory::ledger::{CacheKind, Frees, Relief};
+
+    let (directory, _definition, mut domain, mut bindings) =
+        super::fixtures::loaded::drafted("bug003-restore-not-charged-to-draft-ms");
+    let unified_ledgers = domain.resources.ledgers().clone();
+    let device_ledger = unified_ledgers.device().clone();
+    let (split_ledgers, _host_ledger) = unified_ledgers.with_split_host_store(1 << 30, 1 << 30);
+
+    let greedy = |position| crate::SelectSpec {
+        sampling: crate::Sampling::Greedy,
+        seed: 1,
+        position,
+        domain: 0,
+        mask: None,
+        shaping: crate::Shaping::default(),
+        history: None,
+    };
+
+    // 1. Bind head, then runtime-yield it to host RAM via Trigger A (just like
+    //    a discrete GPU parking DFlash2 after a low-acceptance request).
+    domain.set_test_ledgers(split_ledgers.clone());
+    domain.bind_component(ReservationLane::Head).unwrap();
+    assert!(domain.head_is_bound());
+    for _ in 0..RUNTIME_YIELD_PLAIN_STREAK {
+        domain.served_round(true);
+    }
+    let yielded = domain
+        .evaluate_drafter_yield(
+            &mut bindings,
+            Some(DrafterYieldSignal {
+                plain_streak: RUNTIME_YIELD_PLAIN_STREAK,
+                draft_streak: 0,
+                draft_tps: None,
+                plain_seconds: None,
+            }),
+            None,
+        )
+        .unwrap();
+    assert!(yielded, "Trigger A yields resident drafter");
+    assert!(domain.head_is_parked(), "yielded drafter parks to host RAM on split ledgers");
+    assert!(!domain.head_is_bound());
+
+    // 2. Open the re-probe window at idle (head remains parked until the next
+    //    request's first head operation provisions it).
+    for _ in 0..RUNTIME_YIELD_REPROBE_BASE_STEPS {
+        domain.served_round(true);
+    }
+    domain.maybe_open_drafter_reprobe_at_idle();
+    assert!(!domain.drafter_is_runtime_yielded());
+    assert!(domain.head_is_parked(), "head stays parked until reprobe head op provisions");
+
+    // 3. New request runs target prefill (`Operation::Forward`), which finishes
+    //    and opens `host_turn` for this request.
+    let request = RequestId(957);
+    domain
+        .install_input(request, PreparedModelInput::continuation_only())
+        .unwrap();
+    assert!(domain.open_served(&mut bindings, request, None).unwrap().is_empty());
+    let prefill = Operation::Forward {
+        request,
+        kind: WorkKind::Prefill,
+        tokens: vec![TokenId(1), TokenId(2)],
+        position: 0,
+        conditioning: None,
+        demand: crate::batching::Demand::SELECT,
+        select: vec![greedy(1)],
+        committed: 2,
+        prime: None,
+        front: Vec::new(),
+        chain: None,
+    };
+    domain.provision(&mut bindings, std::slice::from_ref(&prefill), None).unwrap();
+    let target_flight = submit_reserved_target(&mut domain, bindings, vec![prefill]);
+    let (target_pending, returned) = finish_one(&mut domain, target_flight);
+    bindings = returned;
+    domain.reconcile(target_pending, PhysicalDecision::rows(2)).unwrap();
+    assert!(domain.host_turn.is_some(), "finished target flight opens host_turn");
+
+    // 4. Simulate slow work before/during parked drafter restore: `provision()`
+    //    restores the parked head from host RAM (`bind_component(Head)`), which
+    //    must drop the pre-bind `host_turn` so none of the gap or restore time
+    //    is charged into the head flight's `physical_duration()` / `launch_duration()`.
+    let gap = std::time::Duration::from_millis(80);
+    std::thread::sleep(gap);
+    let epoch_before_restore = domain.component_lifecycle_epoch();
+    let row_bytes = domain.head_conditioning_bytes();
+    let head_op = Operation::Head {
+        request,
+        phase: crate::HeadPhase::Generation,
+        tokens: vec![TokenId(2)],
+        conditioning: crate::FeatureRows::new(vec![0u8; row_bytes].into(), 1).unwrap().into(),
+        position: 0,
+        proposals: vec![greedy(1)],
+        form: crate::DraftForm::Chained,
+    };
+    domain.provision(&mut bindings, std::slice::from_ref(&head_op), None).unwrap();
+    assert!(domain.head_is_bound(), "provision restored parked drafter head");
+    assert!(!domain.head_is_parked());
+    assert!(
+        domain.component_lifecycle_epoch() > epoch_before_restore,
+        "restoring parked drafter must advance component_lifecycle_epoch"
+    );
+    assert!(domain.host_turn.is_none(), "bind_component must interrupt open host_turn");
+
+    let reserved = domain.reserve(&mut bindings, std::slice::from_ref(&head_op)).unwrap().into_resources();
+    let crate::ReservedResources::Head(workspace, output, advances) = reserved else {
+        panic!("head operation reserves head lane");
+    };
+    let head_flight = domain
+        .submit_head(bindings, std::slice::from_ref(&head_op), workspace, output, advances)
+        .unwrap_or_else(|failure| panic!("submit_head failed: {}", failure.error()));
+    let (mut head_pendings, returned) = domain.finish_head(head_flight).unwrap();
+    bindings = returned;
+    let head_pending = head_pendings.pop().expect("one head outcome");
+    let restored_duration = head_pending.physical_duration();
+    assert!(
+        restored_duration < gap,
+        "restored head launch must not include pre-bind/restore gap ({restored_duration:?} >= {gap:?})"
+    );
+    if let Some(launch) = head_pending.launch_duration() {
+        assert!(
+            launch.duration < gap,
+            "launch_duration must not include pre-bind/restore gap ({:?} >= {gap:?})",
+            launch.duration
+        );
+    }
+    domain.reconcile(head_pending, PhysicalDecision::rows(1)).unwrap();
+
+    // 5. Steady-state check: with the head already bound (`needs_bind == false`),
+    //    a genuine request host turn before the next head launch IS still charged.
+    let steady_gap = std::time::Duration::from_millis(25);
+    std::thread::sleep(steady_gap);
+    let head_op_2 = Operation::Head {
+        request,
+        phase: crate::HeadPhase::Generation,
+        tokens: vec![TokenId(3)],
+        conditioning: crate::FeatureRows::new(vec![0u8; row_bytes].into(), 1).unwrap().into(),
+        position: 1,
+        proposals: vec![greedy(2)],
+        form: crate::DraftForm::Chained,
+    };
+    domain.provision(&mut bindings, std::slice::from_ref(&head_op_2), None).unwrap();
+    let reserved = domain.reserve(&mut bindings, std::slice::from_ref(&head_op_2)).unwrap().into_resources();
+    let crate::ReservedResources::Head(workspace, output, advances) = reserved else {
+        panic!("head operation reserves head lane");
+    };
+    let head_flight_2 = domain
+        .submit_head(bindings, std::slice::from_ref(&head_op_2), workspace, output, advances)
+        .unwrap_or_else(|failure| panic!("second submit_head failed: {}", failure.error()));
+    let (mut head_pendings_2, returned) = domain.finish_head(head_flight_2).unwrap();
+    bindings = returned;
+    let head_pending_2 = head_pendings_2.pop().expect("second head outcome");
+    assert!(
+        head_pending_2.physical_duration() >= steady_gap,
+        "steady-state bound head launch must still charge its request's host turn ({:?} < {steady_gap:?})",
+        head_pending_2.physical_duration()
+    );
+    domain.reconcile(head_pending_2, PhysicalDecision::rows(1)).unwrap();
+
+    // 6. Synchronous ledger reclaim parking an idle drafter head (without calling
+    //    `bind_component` or clearing `host_turn`) must still invalidate any open
+    //    `host_turn` via `component_lifecycle_epoch`, so the next launch never
+    //    charges park time.
+    let epoch_before_reclaim = domain.component_lifecycle_epoch();
+    assert!(domain.host_turn.is_some(), "finished head flight opened host_turn");
+    std::thread::sleep(gap);
+    domain
+        .head_component
+        .idle(CacheKind::Drafter, &device_ledger.store());
+    let cached = device_ledger.estimate().cache_of(CacheKind::Drafter);
+    assert!(cached > 0, "idle drafter holds CacheKind::Drafter");
+    let plan = device_ledger
+        .plan_relief(
+            cached,
+            Relief::CacheExcluding(&[
+                CacheKind::Spare,
+                CacheKind::GraphSlots,
+                CacheKind::Prefix,
+                CacheKind::Table,
+                CacheKind::Bank,
+                CacheKind::Vision,
+            ]),
+            Frees::Room,
+        )
+        .expect("relief plan takes idle drafter");
+    let relieved = device_ledger.change(|keeping| {
+        device_ledger.execute(&keeping.claims(), plan, crate::memory::ledger::ReliefBoundary::Idle)
+    });
+    assert!(relieved.reclaimed > 0, "synchronous reclaim parks idle drafter");
+    assert!(domain.head_is_parked());
+    assert!(
+        domain.host_turn.is_some(),
+        "synchronous ledger reclaim does not hold &mut domain to clear host_turn"
+    );
+    assert!(
+        domain.component_lifecycle_epoch() > epoch_before_reclaim,
+        "synchronous reclaim parking drafter must advance component_lifecycle_epoch"
+    );
+    let decode = Operation::Forward {
+        request,
+        kind: WorkKind::Decode,
+        tokens: vec![TokenId(3)],
+        position: 2,
+        conditioning: None,
+        demand: crate::batching::Demand::SELECT,
+        select: vec![greedy(2)],
+        committed: 1,
+        prime: None,
+        front: Vec::new(),
+        chain: None,
+    };
+    domain.provision(&mut bindings, std::slice::from_ref(&decode), None).unwrap();
+    let decode_flight = submit_reserved_target(&mut domain, bindings, vec![decode]);
+    let (decode_pending, returned) = finish_one(&mut domain, decode_flight);
+    bindings = returned;
+    assert!(
+        decode_pending.physical_duration() < gap,
+        "launch after synchronous drafter park must not include park gap ({:?} >= {gap:?})",
+        decode_pending.physical_duration()
+    );
+    domain.reconcile(decode_pending, PhysicalDecision::rows(1)).unwrap();
+
+    domain.close(request).unwrap();
+    drop(bindings);
+    drop(domain);
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
 #[test]
 fn shares_launch_enforces_target_row_slot_selection_and_logits_bounds() {
     let select = SelectSpec {

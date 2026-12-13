@@ -3586,6 +3586,13 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         if !needs_bind {
             return Ok(());
         }
+        // Binding or restoring an optional component (host-RAM H2D copy, disk
+        // import, or opposing-component eviction) is one-time lifecycle work,
+        // never steady-state per-round host overhead: interrupt any open
+        // host/verify turn up front so even a refused bind attempt followed by
+        // plain-decode fallback never charges bind/import latency into the next
+        // launch's `draft_ms`, `verify_ms`, `plain_ms`, or `O(k)`.
+        self.host_idle();
         // Close any still-open prompt group into `IdleClass` (`CacheKind::GraphSlots`)
         // and idle any unused optional components so the ledger reclaims them
         // strictly in `Value` order if device VRAM is actually tight, instead

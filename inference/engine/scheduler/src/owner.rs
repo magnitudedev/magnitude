@@ -2886,8 +2886,24 @@ trait MemoryStep: MemoryHost + Sized {
     }
 
     /// One capacity-relief pass for `capacity`, shared by [`Self::relieve_excluding`]
-    /// and mid-submit capacity recovery in [`Owner::advance`].
+    /// and mid-submit capacity recovery in [`Owner::advance`]. Capacity relief
+    /// (prefix eviction, ledger reclaim, bank shrink, preemption) is non-steady-state
+    /// memory management work and is excluded from the next launch's host/verify turn.
     fn relieve_capacity_step(
+        &mut self,
+        bindings: &mut StateBindings,
+        capacity: &magnitude_executor::CapacityError,
+        preempting: bool,
+        excluded: impl FnMut(&Self) -> &'static [CacheKind],
+        exhausted: &mut BTreeSet<magnitude_executor::memory::ledger::EntryId>,
+    ) -> Result<ReliefStep, RequestError> {
+        let began = Instant::now();
+        let result = self.relieve_capacity_step_inner(bindings, capacity, preempting, excluded, exhausted);
+        self.domain().owner_worked(began.elapsed());
+        result
+    }
+
+    fn relieve_capacity_step_inner(
         &mut self,
         bindings: &mut StateBindings,
         capacity: &magnitude_executor::CapacityError,

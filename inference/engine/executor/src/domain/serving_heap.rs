@@ -396,12 +396,12 @@ pub struct DrafterYieldSignal {
 
 /// Consecutive plain decode rounds/passes before Trigger A yields a resident
 /// drafter on a partial expert bank.
-const RUNTIME_YIELD_PLAIN_STREAK: u64 = 32;
+pub(super) const RUNTIME_YIELD_PLAIN_STREAK: u64 = 32;
 /// Consecutive drafting rounds/passes before Trigger B evaluates the
 /// memory-rent counterfactual on a partial expert bank.
 const RUNTIME_YIELD_DRAFT_STREAK: u64 = 16;
 /// Initial backed-off re-probe cadence (in decode steps) after runtime yield.
-const RUNTIME_YIELD_REPROBE_BASE_STEPS: u64 = 512;
+pub(super) const RUNTIME_YIELD_REPROBE_BASE_STEPS: u64 = 512;
 /// Plain steps measured after bank growth during a Trigger B counterfactual
 /// trial before confirming or reverting the yield.
 const COUNTERFACTUAL_MEASURE_STEPS: u64 = 16;
@@ -545,6 +545,13 @@ pub(super) enum OptionalSlotState {
 pub(super) struct OptionalSlotInner<T: Clone> {
     pub(super) loader: Option<std::rc::Rc<ComponentLoader<T>>>,
     pub(super) state: OptionalSlotState,
+    /// Monotonic counter incremented on every heavy optional-component
+    /// lifecycle transition (host-RAM park/restore, fresh bind, or unload) —
+    /// never on lightweight `Bound <-> Idle` cache-flag toggles. Any open
+    /// [`HostTurn`] or [`VerifyTurns`] spanning a transition is dropped by
+    /// construction so one-time PCIe copy or disk import latency is never
+    /// charged into per-round `draft_ms`, `verify_ms`, `plain_ms`, or `O(k)`.
+    pub(super) lifecycle_epoch: u64,
 }
 
 pub(super) struct OptionalSlot<T: Clone> {
@@ -743,6 +750,7 @@ impl<T: Clone> OptionalSlotInner<T> {
             _ => unreachable!(),
         }
         self.state = OptionalSlotState::Parked { parked, reason };
+        self.lifecycle_epoch = self.lifecycle_epoch.wrapping_add(1);
         Ok(Some(bytes))
     }
 
@@ -762,6 +770,7 @@ impl<T: Clone> OptionalSlotInner<T> {
             | OptionalSlotState::Idle { .. }
             | OptionalSlotState::Parked { .. } => {
                 self.state = OptionalSlotState::Unloaded;
+                self.lifecycle_epoch = self.lifecycle_epoch.wrapping_add(1);
             }
             _ => {}
         }
@@ -780,7 +789,11 @@ impl<T: Clone> OptionalSlot<T> {
         };
         Self {
             loader: loader.clone(),
-            inner: std::rc::Rc::new(std::cell::RefCell::new(OptionalSlotInner { loader, state })),
+            inner: std::rc::Rc::new(std::cell::RefCell::new(OptionalSlotInner {
+                loader,
+                state,
+                lifecycle_epoch: 0,
+            })),
             device_reclaimer: None,
             host_reclaimer: None,
         }
@@ -922,6 +935,10 @@ impl<T: Clone> OptionalSlot<T> {
         self.inner.borrow_mut().park_to_host(host_claim, reason)
     }
 
+    pub(super) fn lifecycle_epoch(&self) -> u64 {
+        self.inner.borrow().lifecycle_epoch
+    }
+
     pub(super) fn take_parked(&mut self) -> Option<(crate::residency::ParkedComponent, ParkReason)> {
         let mut inner = self.inner.borrow_mut();
         if !matches!(inner.state, OptionalSlotState::Parked { .. }) {
@@ -930,6 +947,7 @@ impl<T: Clone> OptionalSlot<T> {
         let OptionalSlotState::Parked { parked, reason } = std::mem::replace(&mut inner.state, OptionalSlotState::Unloaded) else {
             unreachable!()
         };
+        inner.lifecycle_epoch = inner.lifecycle_epoch.wrapping_add(1);
         Some((parked, reason))
     }
 
@@ -957,6 +975,7 @@ impl<T: Clone> OptionalSlot<T> {
             "invariant violated: binding an optional component that is not unloaded"
         );
         inner.state = OptionalSlotState::Bound { binding };
+        inner.lifecycle_epoch = inner.lifecycle_epoch.wrapping_add(1);
     }
 
     pub(super) fn extend_binding(&mut self, claims: Vec<Claim>) {
@@ -1077,6 +1096,7 @@ impl<T: Clone> OptionalSlot<T> {
             .expect("kept optional component holds a loader")
             .restore_claims(weights);
         inner.state = OptionalSlotState::Bound { binding };
+        inner.lifecycle_epoch = inner.lifecycle_epoch.wrapping_add(1);
     }
 
     pub(super) fn idle_kept(&mut self, kind: CacheKind, device_store: &seismic::StoreIdentity) {
