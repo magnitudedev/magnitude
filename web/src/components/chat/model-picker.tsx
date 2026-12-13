@@ -5,6 +5,7 @@ import type { InferenceModel, ReasoningEffort, ResponseReasoningEffort } from "@
 import { reasoningEffortFor, reasoningLevels } from "@magnitudedev/client-common"
 import { CheckIcon, MagnifyingGlassIcon } from "@phosphor-icons/react"
 import { Input } from "../ui/input"
+import { composingKey } from "./keyboard"
 import { NamedLogo, labForName } from "../model-logo"
 
 /** One model the picker offers: what it is called, the context it is served at here, and what else to know about it. */
@@ -46,7 +47,10 @@ export const stepModelRows = (event: KeyboardEvent<HTMLElement>, list: HTMLEleme
   rows[index === -1 ? 0 : (index + (event.key === "ArrowDown" ? 1 : rows.length - 1)) % rows.length]?.focus()
 }
 
-/** A model picker's search box; Enter takes the first model that matches. */
+/**
+ * A model picker's search box; Enter takes the first model that matches. Keys of an IME composition stay the IME's:
+ * they neither pick a model nor reach the picker's arrow-key handling.
+ */
 export function ModelSearch({ inputRef, value, onChange, onPickFirst }: {
   inputRef: RefObject<HTMLInputElement | null>
   value: string
@@ -56,7 +60,10 @@ export function ModelSearch({ inputRef, value, onChange, onPickFirst }: {
   return <div className="model-picker-search">
     <MagnifyingGlassIcon aria-hidden="true" className="pointer-events-none absolute left-4.5 top-1/2 size-3.5 -translate-y-1/2 text-slate-400" />
     <Input ref={inputRef} value={value} onChange={event => onChange(event.target.value)} placeholder="Find a model" aria-label="Find a model"
-      className="h-8 pl-8 text-[13px]" onKeyDown={event => { if (event.key === "Enter") { event.preventDefault(); onPickFirst() } }} />
+      className="h-8 pl-8 text-[13px]" onKeyDown={event => {
+        if (composingKey(event.nativeEvent.isComposing, event.keyCode)) { event.stopPropagation(); return }
+        if (event.key === "Enter") { event.preventDefault(); onPickFirst() }
+      }} />
   </div>
 }
 

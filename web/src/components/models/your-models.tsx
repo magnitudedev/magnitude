@@ -114,7 +114,7 @@ function ModelMenu({ model, onChatSettings, onExploreQuants, onRemove }: { model
   return <span ref={ref} className="relative">
     <Button size="icon-sm" variant="ghost" aria-label="More" onClick={() => setOpen(value => !value)}><DotsThreeIcon className="size-4" /></Button>
     {open && <div className="absolute right-0 top-8 z-20 w-48 rounded-lg border border-slate-200 bg-white p-1 text-[13px] text-slate-800 shadow-lg dark:border-slate-750 dark:bg-slate-850 dark:text-slate-200">
-      {onChatSettings && model.unsupported === null && <button type="button" onClick={() => { setOpen(false); onChatSettings() }} className={item}><ChatCircleIcon className="size-3.5" />Chat settings</button>}
+      {onChatSettings && <button type="button" onClick={() => { setOpen(false); onChatSettings() }} className={item}><ChatCircleIcon className="size-3.5" />Chat settings</button>}
       <button type="button" onClick={() => { setOpen(false); onExploreQuants() }} className={item}><MagnifyingGlassIcon className="size-3.5" />Explore other quants</button>
       {model.found
         ? <button type="button" onClick={() => { setOpen(false); onRemove() }} className={item}><EyeSlashIcon className="size-3.5" />Hide</button>
@@ -276,9 +276,11 @@ export function ExploreKickoutCard({ onExplore }: { onExplore: () => void }) {
  * The user's visible models: one row each, opened in place, with search and filters for this list only. It is shown
  * only while some model is visible, so "No models match." means the search or filters left none.
  */
-export function YourModels({ models, action, onChatSettings, onExploreQuants, onRemove, onDrafter, onContext, onQuickContext, onOpenFolders, defaultOpen = null }: {
+export function YourModels({ models, action, onChatSettings, hasChatSettings, onExploreQuants, onRemove, onDrafter, onContext, onQuickContext, onOpenFolders, defaultOpen = null }: {
   models: readonly OwnedModel[]; action: (model: OwnedModel) => ReactNode; onExploreQuants: (model: OwnedModel) => void
+  /** Opens a model's chat settings; offered only where hasChatSettings says chat can use the model. */
   onChatSettings?: (model: OwnedModel) => void
+  hasChatSettings?: (model: OwnedModel) => boolean
   onRemove: (model: OwnedModel) => void; onDrafter: (model: OwnedModel) => void
   onContext?: (model: OwnedModel) => void
   onQuickContext?: (model: OwnedModel, tokens: number) => void
@@ -324,7 +326,7 @@ export function YourModels({ models, action, onChatSettings, onExploreQuants, on
               <span className="text-right max-lg:hidden">{model.quant.fits && !model.quant.measuring && <Speed quant={model.quant} />}</span>
             </button>
             <span className="flex justify-end">{action(model)}</span>
-            <ModelMenu model={model} onChatSettings={onChatSettings ? () => onChatSettings(model) : undefined} onExploreQuants={() => onExploreQuants(model)} onRemove={() => onRemove(model)} />
+            <ModelMenu model={model} onChatSettings={onChatSettings && hasChatSettings?.(model) ? () => onChatSettings(model) : undefined} onExploreQuants={() => onExploreQuants(model)} onRemove={() => onRemove(model)} />
           </div>
           {isOpen && <div className="px-4 pb-5 pl-[60px] pr-16"><Details model={model} onDrafter={() => onDrafter(model)} onContext={onContext ? () => onContext(model) : undefined} onQuickContext={onQuickContext ? (tokens) => onQuickContext(model, tokens) : undefined} /></div>}
         </div>

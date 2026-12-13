@@ -56,6 +56,12 @@ export function ChatModelSettings({ onOpenModels, initialModel }: { onOpenModels
     }
   }))
   const targeted = initialModel === undefined ? undefined : models.find(entry => localFor(entry.id)?.modelId === initialModel)?.id
+  // A shortcut to a model chat can't use now (it stopped fitting or went away since): say so instead of opening
+  // another model's settings, which could then be edited by mistake.
+  if (initialModel !== undefined && targeted === undefined && chosen === undefined && pickerModels.length > 0) return <SettingsGroup>
+    <SettingsRow label="Model" hint="The model you opened can't be used for chat right now, so it has no chat settings. Choose a model to set."
+      control={<ModelSettingsPicker models={pickerModels} model={undefined} onModel={setChosen} />} />
+  </SettingsGroup>
   const current = pickerModels.find(entry => entry.model.id === (chosen ?? targeted ?? shown.current)) ?? pickerModels[0]
   const model = current?.model
   if (!current || !model) return <p className="text-sm text-slate-500">Download a model to set its chat settings.</p>
