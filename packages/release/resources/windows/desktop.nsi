@@ -1,16 +1,17 @@
 ; Per-user installation and current-format replacement under the application lease.
 Unicode true
 RequestExecutionLevel user
+ManifestDPIAware true
 Name "Magnitude"
 OutFile "Magnitude-setup.exe"
-Icon "Magnitude.ico"
-UninstallIcon "Magnitude.ico"
 InstallDir "$LOCALAPPDATA\Programs\Magnitude"
 SetCompressor zlib
 !include "MUI2.nsh"
 !include "LogicLib.nsh"
 Var Stage
 Var PreviousVersion
+!define MUI_ICON "Magnitude.ico"
+!define MUI_UNICON "Magnitude.ico"
 !define MUI_ABORTWARNING
 !insertmacro MUI_PAGE_WELCOME
 !insertmacro MUI_PAGE_INSTFILES
@@ -18,12 +19,17 @@ Var PreviousVersion
 !insertmacro MUI_UNPAGE_CONFIRM
 !insertmacro MUI_UNPAGE_INSTFILES
 !insertmacro MUI_LANGUAGE "English"
+!ifndef TARGET_ARCH
+  !define TARGET_ARCH "x64"
+!endif
 !define REGKEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\MagnitudeDesktop"
 !define PROTOCOLKEY "Software\Classes\magnitude"
-!macro Lease
+!macro LoadGuard
   InitPluginsDir
   SetOutPath "$PLUGINSDIR"
   File /oname=MagnitudeInstallGuard.dll "MagnitudeInstallGuard.dll"
+!macroend
+!macro Lease
   System::Call '$PLUGINSDIR\MagnitudeInstallGuard.dll::HoldOwnership() i .r0'
   ${If} $0 != 0
     MessageBox MB_OK|MB_ICONSTOP "Close Magnitude using Quit from its tray menu, then run setup again. Installation access could not be acquired (code $0)." /SD IDOK
@@ -34,6 +40,17 @@ Var PreviousVersion
 Function .onInit
   SetShellVarContext current
   StrCpy $INSTDIR "$LOCALAPPDATA\Programs\Magnitude"
+  !insertmacro LoadGuard
+  System::Call '$PLUGINSDIR\MagnitudeInstallGuard.dll::CheckNativeArchitecture(w "${TARGET_ARCH}") i .r0'
+  ${If} $0 != 0
+    ${If} "${TARGET_ARCH}" == "arm64"
+      MessageBox MB_OK|MB_ICONSTOP "This Magnitude installer is for Windows ARM64 devices. Download the Windows x64 installer instead." /SD IDOK
+    ${Else}
+      MessageBox MB_OK|MB_ICONSTOP "This Magnitude installer is for Windows x64 devices. Download the Windows ARM64 installer instead." /SD IDOK
+    ${EndIf}
+    SetErrorLevel 1
+    Abort
+  ${EndIf}
   !insertmacro Lease
   StrCpy $PreviousVersion ""
   System::Call '$PLUGINSDIR\MagnitudeInstallGuard.dll::ReadInstallationVersion(w "$INSTDIR", w "${REGKEY}", w .r8, i 1024) i .r0'
@@ -116,6 +133,9 @@ Section "Magnitude"
       Goto stageFailed
     ${EndIf}
     ClearErrors
+    WriteRegStr HKCU "${REGKEY}" "DisplayIcon" "$INSTDIR\Magnitude.exe,0"
+    IfErrors replacementRegistrationFailed
+    ClearErrors
     WriteRegStr HKCU "${REGKEY}" "DisplayVersion" "${MAGNITUDE_VERSION}"
     IfErrors replacementRegistrationFailed
     System::Call '$PLUGINSDIR\MagnitudeInstallGuard.dll::FlushInstallationRegistration(w "${REGKEY}") i .r0'
@@ -153,6 +173,9 @@ Section "Magnitude"
   IfErrors registrationFailed
   ClearErrors
   WriteRegStr HKCU "${REGKEY}" "InstallLocation" "$INSTDIR"
+  IfErrors registrationFailed
+  ClearErrors
+  WriteRegStr HKCU "${REGKEY}" "DisplayIcon" "$INSTDIR\Magnitude.exe,0"
   IfErrors registrationFailed
   ClearErrors
   WriteRegStr HKCU "${REGKEY}" "UninstallString" '$\"$INSTDIR\Uninstall Magnitude.exe$\"'
@@ -215,6 +238,7 @@ SectionEnd
 Function un.onInit
   SetShellVarContext current
   StrCpy $INSTDIR "$LOCALAPPDATA\Programs\Magnitude"
+  !insertmacro LoadGuard
   !insertmacro Lease
   System::Call '$PLUGINSDIR\MagnitudeInstallGuard.dll::AcquireRemovalExecutable(w "$INSTDIR\Uninstall Magnitude.exe") i .r0'
   ${If} $0 != 0

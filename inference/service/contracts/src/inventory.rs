@@ -1182,6 +1182,28 @@ pub struct SetModelStoreRequest {
     pub root: String,
 }
 
+/// Active idle-unload timeout for resident models on the inference host.
+/// `None` disables automatic idle unloading.
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ModelIdleTimeout {
+    #[cfg_attr(
+        feature = "openapi",
+        schema(value_type = Option<u16>, minimum = 1, maximum = 65535, required = true)
+    )]
+    pub minutes: Option<std::num::NonZeroU16>,
+}
+
+/// Manages the idle-unload timeout of a running inference service without restarting.
+pub trait ModelIdleTimeoutController: Send + Sync + 'static {
+    fn current(&self) -> BoxFuture<'_, Result<ModelIdleTimeout, InventoryError>>;
+    fn set_idle_timeout(
+        &self,
+        timeout: ModelIdleTimeout,
+    ) -> BoxFuture<'_, Result<ModelIdleTimeout, InventoryError>>;
+}
+
 /// Manages the active model store root of a running inference service.
 pub trait ModelStoreController: Send + Sync + 'static {
     fn current(&self) -> BoxFuture<'_, Result<ModelStoreLocation, InventoryError>>;

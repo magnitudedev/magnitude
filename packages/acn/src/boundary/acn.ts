@@ -79,6 +79,8 @@ export const AcnBoundaryLive = AcnRpcGroup.toLayer(Effect.gen(function* () {
       RenameChat: (payload) => observeRpcDefects("RenameChat", chats.rename(payload)),
       StopChatResponse: (payload) => observeRpcDefects("StopChatResponse", chats.stop(payload)),
       RemoveChat: ({ chatId }) => observeRpcDefects("RemoveChat", chats.remove(chatId)),
+      ReadChatAttachment: ({ chatId, attachmentId }) =>
+        observeRpcDefects("ReadChatAttachment", chats.readAttachment(chatId, attachmentId)),
       WatchChat: ({ chatId }) => observeRpcStreamDefects("WatchChat", chats.watch(chatId)),
       ListChatModelDefaults: () => observeRpcDefects("ListChatModelDefaults", modelDefaults.list),
       SaveChatModelDefaults: ({ model, defaults }) =>
@@ -113,6 +115,8 @@ export const AcnBoundaryLive = AcnRpcGroup.toLayer(Effect.gen(function* () {
       // Configuration
       GetModelStorage: () => observeRpcDefects("GetModelStorage", serverSettings.modelStorage),
       SetModelStorage: ({ path }) => observeRpcDefects("SetModelStorage", serverSettings.setModelStorage(path).pipe(Effect.as({}))),
+      GetModelIdleTimeout: () => observeRpcDefects("GetModelIdleTimeout", serverSettings.modelIdleTimeout),
+      SetModelIdleTimeout: ({ minutes }) => observeRpcDefects("SetModelIdleTimeout", serverSettings.setModelIdleTimeout(minutes)),
       GetGpuDevices: () => observeRpcDefects("GetGpuDevices", serverSettings.gpuDevices),
       SetGpuDevices: (change) => observeRpcDefects("SetGpuDevices", serverSettings.setGpuDevices(change)),
       BrowseDirectories: ({ path }) => observeRpcDefects("BrowseDirectories", serverSettings.browseDirectories(path)),

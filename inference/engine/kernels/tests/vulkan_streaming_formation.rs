@@ -570,7 +570,9 @@ fn vulkan_vmm_routed_output_and_streaming_land_form_for_amd_and_radv() {
                                 entry.symbol
                             ));
                         }
-                        if entry.symbol == "routed_round" && helper_control_barriers != 0 {
+                        if (entry.symbol == "routed_round" || entry.symbol == "routed_land")
+                            && helper_control_barriers != 0
+                        {
                             return Verdict::Failed(format!(
                                 "[{label}] {} expected all OpControlBarrier instructions directly in `{}`/main(), found {helper_control_barriers} in helper functions",
                                 entry.symbol,
@@ -580,6 +582,17 @@ fn vulkan_vmm_routed_output_and_streaming_land_form_for_amd_and_radv() {
                         if entry.symbol == "routed_round" && control_barriers != 2 {
                             return Verdict::Failed(format!(
                                 "[{label}] {} expected exactly 2 OpControlBarrier instructions (broadcast + arrival, zero inside conversion loop), found {control_barriers}",
+                                entry.symbol
+                            ));
+                        }
+                        if let Some(bad) = names.values().find(|name| {
+                            name.starts_with("land_")
+                                && (name.contains("_store(")
+                                    || name.contains("_place_unit(")
+                                    || name.contains("_place_fixed("))
+                        }) {
+                            return Verdict::Failed(format!(
+                                "[{label}] {} unexpectedly emitted non-inlined by-value array repack helper `{bad}`",
                                 entry.symbol
                             ));
                         }

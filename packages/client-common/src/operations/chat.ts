@@ -13,6 +13,7 @@ const RetryChatResponse = mutation(Rpcs.retry, (client) => client.chat.retry)
 const StopChatResponse = mutation(Rpcs.stop, (client) => client.chat.stop)
 const RenameChat = mutation(Rpcs.rename, (client) => client.chat.rename)
 const RemoveChat = mutation(Rpcs.remove, (client) => client.chat.remove)
+const ReadChatAttachment = query(Rpcs.readAttachment, (client) => client.chat.readAttachment)
 const ListChatModelDefaults = query(Rpcs.listModelDefaults, (client) => client.chat.listModelDefaults)
 const SaveChatModelDefaults = mutation(Rpcs.saveModelDefaults, (client) => client.chat.saveModelDefaults, {
   synchronize: () => QueryClient.invalidate(ListChatModelDefaults.match({})),
@@ -30,6 +31,7 @@ export const Chat = Group.make({
   StopChatResponse,
   RenameChat,
   RemoveChat,
+  ReadChatAttachment,
   ListChatModelDefaults,
   SaveChatModelDefaults,
   ClearChatModelDefaults,

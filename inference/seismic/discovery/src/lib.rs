@@ -35,8 +35,8 @@ pub use host::{
 pub use inventory::Inventory;
 pub use pressure::{PressureEvents, PressureWaker, Wake};
 pub use processors::{
-    device_node, discover_processors, pin, place_process, Core, HostNode, MemoryNode, PciLocation,
-    ProcessPlacement, Processors,
+    device_node, discover_processors, pin, place_process, unplaced_processors, Core, HostNode,
+    MemoryNode, PciLocation, ProcessPlacement, Processors,
 };
 pub use seismic_topology::{FormFactor, HardwareIdentity, SystemIdentity};
 pub use status::{ObservationError, RuntimeStatus, Sample, Status};

@@ -574,6 +574,9 @@ pub(super) struct Core {
     /// Static EP expert ownership range `[start, end)` for non-draft layers on
     /// `P >= 2` ranks (`None` when unsharded).
     pub(super) owned_experts: Option<(usize, usize)>,
+    /// Pageable RAM overflow cache beside a discrete `Placer::Tier` host tier
+    /// (empty/disabled on unified memory or when pinned `HostTier` is uncapped).
+    pub(super) overflow: Arc<crate::experts::overflow::HostOverflow>,
 }
 
 impl Core {

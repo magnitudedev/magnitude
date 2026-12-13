@@ -48,7 +48,7 @@ export const containerNetworkConfig = (container: Option.Option<ContainerInstall
     onSome: ({ networkKey, allowedHosts }) => {
       const savedHosts = Option.match(saved, { onNone: () => [], onSome: block => block.allowedHosts })
       const apiKey = Option.orElse(networkKey, () => Option.flatMap(saved, block => Option.fromNullable(block.apiKey)))
-      const config: NetworkAccessConfig = { enabled: true, requireApiKey: true, allowedHosts: [...new Set([...savedHosts, ...allowedHosts])] }
+      const config: NetworkAccessConfig = { enabled: true, requireApiKey: true, remoteApp: true, allowedHosts: [...new Set([...savedHosts, ...allowedHosts])] }
       return Option.some(Option.match(apiKey, { onNone: () => config, onSome: apiKey => ({ ...config, apiKey }) }))
     },
   })

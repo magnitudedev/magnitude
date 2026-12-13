@@ -379,25 +379,26 @@ impl DecodeReactor {
         rows: u64,
         mask_hits_back: bool,
         direct_tier: bool,
+        layer_resolved: bool,
     ) -> Result<UnifiedDecodeFlight, String> {
         let stage_base = self.shared.transport.stage_base(group)?;
         if self.shared.closed.load(Ordering::Acquire) {
             return Err("decode reactor closed after terminal fault".to_string());
         }
         // On device-addressable backends (CUDA, `land_gate_dev_addr != 0`),
-        // never queue a new host-gated layer graph with concurrent pre-wait
-        // DAG forks while the previous submitted layer still has an unresolved
-        // `WAIT_VALUE_32` gate on `compute_stream`. Waiting for the previous
-        // flight's final gate (`file_gate` for SplitWave, `land_gate` for
-        // SingleWave) guarantees at most one parked host-gated graph on the
-        // compute stream at a time (making CUDA Hyper-Q auxiliary-queue
-        // deadlock against `dma.transfer` mathematically impossible), while
-        // still launching layer `L+1` while layer `L`'s `DecodeBack` executes
-        // on the GPU (zero inter-layer GPU bubble).
+        // never queue a new layer graph while the previous submitted layer may
+        // still have a host-gated `WAIT_VALUE_32` parked on `dma.transfer` on
+        // `compute_stream` (`prev_needs_pace == true`, i.e. `!direct_tier` CE
+        // DMA or `!layer_resolved` where file misses can occur). When the prior
+        // flight is guaranteed self-gated (`direct_tier && layer_resolved` ->
+        // `!prev_needs_pace`), it never invokes `dma.transfer` and cannot
+        // Hyper-Q deadlock, so layers pipeline freely into the CUDA pushbuffer
+        // without per-layer CPU-GPU synchronization stalls.
+        let needs_pace = !direct_tier || !layer_resolved;
         if self.gates.land_gate_dev_addr != 0 {
-            let (prev_submitted, prev_mask_hits) =
-                self.shared.ring.submitted_with_mask_hits(Ordering::Acquire);
-            if prev_submitted > 0 {
+            let (prev_submitted, prev_mask_hits, prev_needs_pace) =
+                self.shared.ring.submitted_with_flags(Ordering::Acquire);
+            if prev_submitted > 0 && prev_needs_pace {
                 let prev_done = self
                     .gates
                     .completed_gen
@@ -463,7 +464,7 @@ impl DecodeReactor {
                                     let _ = self
                                         .shared
                                         .cv
-                                        .wait_timeout(guard, Duration::from_micros(500))
+                                        .wait_timeout(guard, self.shared.poll_quantum())
                                         .expect("decode reactor state");
                                 }
                             }
@@ -564,7 +565,7 @@ impl DecodeReactor {
                             let _ = self
                                 .shared
                                 .cv
-                                .wait_timeout(guard, Duration::from_micros(500))
+                                .wait_timeout(guard, self.shared.poll_quantum())
                                 .expect("decode reactor state");
                         }
                     }
@@ -582,7 +583,9 @@ impl DecodeReactor {
             .transport
             .mark_unified_decode_sequence(layer, sequence)?;
 
-        self.shared.ring.publish_slot(slot, gen, direct_tier, mask_hits_back);
+        self.shared
+            .ring
+            .publish_slot(slot, gen, direct_tier, mask_hits_back, needs_pace);
         ready_words.store_u64(READY_RING_READY_GEN as usize, 0);
         ready_words.store_u64(READY_RING_GEN as usize, gen);
         ready_words.store(READY_RING_LAYER as usize, layer as i32);
@@ -1520,7 +1523,7 @@ mod tests {
 
         // Reserve gen 1, then cancel it (simulating bind/attach/flush failure).
         let (gen1, slot1) = reactor.shared.ring.allocate_generation();
-        reactor.shared.ring.publish_slot(slot1, gen1, false, false);
+        reactor.shared.ring.publish_slot(slot1, gen1, false, false, true);
         reactor.cancel_flight(gen1);
         assert_eq!(reactor.shared.ring.prev_gen_in_slot(0), 0);
         assert_eq!(reactor.shared.ring.submitted(Ordering::Acquire), 0);
@@ -1632,7 +1635,7 @@ mod tests {
         );
 
         // `stage_base(0)` fails before allocating a generation.
-        assert!(reactor.prepare_flight(0, 0, 1, 1, false, false).is_err());
+        assert!(reactor.prepare_flight(0, 0, 1, 1, false, false, false).is_err());
         assert_eq!(reactor.shared.ring.next_gen_peek(), 1);
         assert_eq!(reactor.shared.ring.prev_gen_in_slot(0), 0);
         assert_eq!(reactor.shared.ring.submitted(Ordering::Acquire), 0);
@@ -1873,7 +1876,7 @@ mod tests {
             "late commit_flight after terminal fault must signal file_gate through gen3"
         );
         assert!(
-            reactor.prepare_flight(0, 0, 1, 1, false, false).is_err(),
+            reactor.prepare_flight(0, 0, 1, 1, false, false, false).is_err(),
             "faulted reactor must reject new flights"
         );
     }
@@ -2733,16 +2736,39 @@ mod tests {
         };
 
         // Explicit `direct_tier = false` is preserved even when `!mask_hits_back`.
-        let f1 = reactor.prepare_flight(0, 0, 1, 1, false, false).unwrap();
+        let f1 = reactor.prepare_flight(0, 0, 1, 1, false, false, false).unwrap();
         assert_eq!(f1.gen, 1);
         assert!(!reactor.shared.ring.slot_direct_tier(0));
         reactor.cancel_flight(f1.gen);
 
         // Explicit `direct_tier = true` is preserved even when `mask_hits_back = true`.
-        let f2 = reactor.prepare_flight(0, 0, 2, 1, true, true).unwrap();
+        let f2 = reactor.prepare_flight(0, 0, 2, 1, true, true, true).unwrap();
         assert_eq!(f2.gen, 2);
         assert!(reactor.shared.ring.slot_direct_tier(1));
         reactor.cancel_flight(f2.gen);
+
+        // Self-gated direct-tier resolved flights (`direct_tier = true, layer_resolved = true`)
+        // set `needs_pace = false` so the next layer pipelines without blocking on `prev_gate`,
+        // even on a device-addressable backend (`land_gate_dev_addr != 0`).
+        let mut device_gates = reactor.gates.clone();
+        device_gates.land_gate_dev_addr = 0x1000;
+        let device_reactor = DecodeReactor {
+            gates: device_gates,
+            shared: Arc::clone(&reactor.shared),
+            worker: None,
+            release_worker: None,
+        };
+        let f3 = device_reactor
+            .prepare_flight(0, 0, 3, 1, false, true, true)
+            .expect("self-gated layer 0");
+        device_reactor.commit_flight(f3.gen);
+        // Without signalling `land_gate(f3.gen)`, preparing the next layer MUST
+        // return immediately because `f3` had `needs_pace == false`.
+        let f4 = device_reactor
+            .prepare_flight(0, 0, 3, 1, false, true, true)
+            .expect("self-gated layer 1 must pipeline without blocking on prior land_gate");
+        assert_eq!(f4.gen, f3.gen + 1);
+        device_reactor.cancel_flight(f4.gen);
     }
 
     #[test]
@@ -3056,7 +3082,7 @@ mod tests {
             "unprepared sequence must not authorize gpu_repack"
         );
         let flight1 = reactor
-            .prepare_flight(0, 0, 10, 1, false, false)
+            .prepare_flight(0, 0, 10, 1, false, false, false)
             .expect("prepare_flight seq 10");
         assert!(
             transport.has_gpu_repack(0, 0, 10),
@@ -3069,7 +3095,7 @@ mod tests {
         );
 
         let flight2 = reactor
-            .prepare_flight(0, 0, 11, 1, false, false)
+            .prepare_flight(0, 0, 11, 1, false, false, false)
             .expect("prepare_flight seq 11");
         assert!(transport.has_gpu_repack(0, 0, 11));
         reactor.fail_flights(flight2.gen, "injected terminal fault");
@@ -3078,7 +3104,7 @@ mod tests {
             "terminal close must revoke all unified decode authorizations"
         );
         assert!(
-            reactor.prepare_flight(0, 0, 12, 1, false, false).is_err(),
+            reactor.prepare_flight(0, 0, 12, 1, false, false, false).is_err(),
             "prepare_flight after terminal close must fail"
         );
     }

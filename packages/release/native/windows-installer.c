@@ -900,3 +900,52 @@ __declspec(dllexport) DWORD WINAPI HoldOwnership(void) {
      DLL unload must not release the lease between NSIS instructions. */
   return ERROR_SUCCESS;
 }
+
+#ifndef IMAGE_FILE_MACHINE_ARM64
+#define IMAGE_FILE_MACHINE_ARM64 0xAA64
+#endif
+#ifndef PROCESSOR_ARCHITECTURE_ARM64
+#define PROCESSOR_ARCHITECTURE_ARM64 12
+#endif
+
+static DWORD resolve_native_machine(USHORT *output) {
+  typedef BOOL (WINAPI *IsWow64Process2Fn)(HANDLE, USHORT *, USHORT *);
+  HMODULE kernel32 = GetModuleHandleW(L"kernel32.dll");
+  FARPROC symbol = kernel32 ? GetProcAddress(kernel32, "IsWow64Process2") : NULL;
+  IsWow64Process2Fn isWow64Process2 = NULL;
+  if (symbol && sizeof(symbol) == sizeof(isWow64Process2)) {
+    memcpy(&isWow64Process2, &symbol, sizeof(isWow64Process2));
+    USHORT processMachine = 0, nativeMachine = 0;
+    if (!isWow64Process2(GetCurrentProcess(), &processMachine, &nativeMachine)) return GetLastError();
+    *output = nativeMachine;
+    return ERROR_SUCCESS;
+  }
+  SYSTEM_INFO info;
+  ZeroMemory(&info, sizeof(info));
+  GetNativeSystemInfo(&info);
+  switch (info.wProcessorArchitecture) {
+    case PROCESSOR_ARCHITECTURE_ARM64: *output = IMAGE_FILE_MACHINE_ARM64; return ERROR_SUCCESS;
+    case PROCESSOR_ARCHITECTURE_AMD64: *output = IMAGE_FILE_MACHINE_AMD64; return ERROR_SUCCESS;
+    case PROCESSOR_ARCHITECTURE_INTEL: *output = IMAGE_FILE_MACHINE_I386; return ERROR_SUCCESS;
+    default: return ERROR_NOT_SUPPORTED;
+  }
+}
+
+/* Callable before HoldOwnership so incompatible-architecture installers fail fast
+   without touching locks or asking a running service to yield. */
+#ifdef _M_IX86
+#pragma comment(linker, "/EXPORT:CheckNativeArchitecture=_CheckNativeArchitecture@4")
+#else
+__declspec(dllexport)
+#endif
+DWORD WINAPI CheckNativeArchitecture(LPCWSTR targetArchitecture) {
+  if (!targetArchitecture || !targetArchitecture[0]) return ERROR_INVALID_PARAMETER;
+  USHORT expectedMachine = 0;
+  if (same_name(targetArchitecture, L"arm64")) expectedMachine = IMAGE_FILE_MACHINE_ARM64;
+  else if (same_name(targetArchitecture, L"x64") || same_name(targetArchitecture, L"amd64")) expectedMachine = IMAGE_FILE_MACHINE_AMD64;
+  else return ERROR_INVALID_PARAMETER;
+  USHORT nativeMachine = 0;
+  DWORD error = resolve_native_machine(&nativeMachine);
+  if (error) return error;
+  return nativeMachine == expectedMachine ? ERROR_SUCCESS : ERROR_NOT_SUPPORTED;
+}

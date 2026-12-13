@@ -23,6 +23,15 @@ use spirv_tools::val::Validator;
 /// The GLSL compiler this crate links (pinned in its manifest).
 pub const GLSLANG_RELEASE: &str = "glslang 0.8.1+275822a";
 
+/// Opt-in environment variable that enables `VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR`
+/// on Vulkan compute pipelines (used by tuning/evaluation spill checks).
+///
+/// Pipeline statistics are never read during model loading, assessment, or
+/// inference, and enabling `CAPTURE_STATISTICS_KHR` unconditionally triggers
+/// an AMDVLK/LLPC access violation (`0xC0000005`) inside `vkCreateComputePipelines`
+/// on large packed compute modules (Issue #355).
+pub const PIPELINE_STATISTICS_ENV: &str = "MAGNITUDE_PIPELINE_STATISTICS";
+
 /// Everything besides the source that determines a formed module: the
 /// compiler, target, seal passes and the device info they and the driver
 /// consume (§7.5), and what every pipeline on the device is created with
@@ -36,17 +45,33 @@ pub(crate) fn formation(device: &Device) -> String {
     )
 }
 
-/// What every pipeline on `device` is created with besides what its
-/// operation adds: statistics capture, where the device reports statistics.
-/// A driver may key a pipeline's cache data by it, so a load creates its
-/// pipelines with it as their compile did, and it is part of the formation
-/// identity, so no load meets data created without it.
-fn created_with(device: &Device) -> vk::PipelineCreateFlags {
-    if device.inner.executables.is_some() {
+/// Whether pipeline statistics capture was opted into via
+/// [`PIPELINE_STATISTICS_ENV`].
+fn capture_statistics_requested() -> bool {
+    std::env::var_os(PIPELINE_STATISTICS_ENV).is_some()
+}
+
+/// Pipeline creation flags derived from device capability (`has_executables`)
+/// and explicit capture opt-in (`capture_statistics`).
+fn pipeline_create_flags(has_executables: bool, capture_statistics: bool) -> vk::PipelineCreateFlags {
+    if has_executables && capture_statistics {
         vk::PipelineCreateFlags::CAPTURE_STATISTICS_KHR
     } else {
         vk::PipelineCreateFlags::empty()
     }
+}
+
+/// What every pipeline on `device` is created with besides what its
+/// operation adds: statistics capture only when explicitly requested via
+/// [`PIPELINE_STATISTICS_ENV`] and supported by the device. A driver may key a
+/// pipeline's cache data by it, so a load creates its pipelines with it as
+/// their compile did, and it is part of the formation identity, so no load
+/// meets data created without it.
+fn created_with(device: &Device) -> vk::PipelineCreateFlags {
+    pipeline_create_flags(
+        device.inner.executables.is_some(),
+        capture_statistics_requested(),
+    )
 }
 
 /// The part of every formation identity the compiler determines: glslang,
@@ -1415,18 +1440,39 @@ impl DirectModule {
     /// constants (the workgroup size, ids 0..3, then the rest), as the
     /// driver compiled them, and their pipeline cache data, which
     /// [`DirectModule::load`] may create them from without compiling. A
-    /// pipeline-creation failure is a toolchain failure. Every pipeline's
-    /// statistics are read from the driver, here and on a load alike, so
-    /// the artifact carries none.
+    /// pipeline-creation failure is a toolchain failure. Pipeline statistics
+    /// are captured and read only when opted into ([`PIPELINE_STATISTICS_ENV`]).
     pub fn compile(
         device: &Device,
         entries: &[(&[u32], &ProgramEntry)],
+    ) -> Result<(Self, Vec<u8>), NativeCompilationError> {
+        Self::compile_with_flags(device, entries, created_with(device))
+    }
+
+    /// Like [`Self::compile`], but unconditionally captures pipeline executable
+    /// statistics when the device supports `VK_KHR_pipeline_executable_properties`.
+    /// Used by the register-file device probes (`probe::registers`).
+    pub(crate) fn compile_with_statistics(
+        device: &Device,
+        entries: &[(&[u32], &ProgramEntry)],
+    ) -> Result<(Self, Vec<u8>), NativeCompilationError> {
+        Self::compile_with_flags(
+            device,
+            entries,
+            pipeline_create_flags(device.inner.executables.is_some(), true),
+        )
+    }
+
+    fn compile_with_flags(
+        device: &Device,
+        entries: &[(&[u32], &ProgramEntry)],
+        flags: vk::PipelineCreateFlags,
     ) -> Result<(Self, Vec<u8>), NativeCompilationError> {
         let (mut module, data) = Self::created(
             device,
             entries,
             &[],
-            vk::PipelineCreateFlags::empty(),
+            flags,
             |vulkan, cache| {
                 crate::instance::enumerate_bounded::<usize, u8>(
                     "vkGetPipelineCacheData",
@@ -1443,7 +1489,9 @@ impl DirectModule {
             },
         )?
         .expect("a creation that may compile never reports that it would have to");
-        module.read_statistics()?;
+        if flags.contains(vk::PipelineCreateFlags::CAPTURE_STATISTICS_KHR) {
+            module.read_statistics()?;
+        }
         Ok((module, data))
     }
 
@@ -1458,17 +1506,20 @@ impl DirectModule {
         entries: &[(&[u32], &ProgramEntry)],
         pipelines: &[u8],
     ) -> Result<Option<Self>, NativeCompilationError> {
+        let flags = vk::PipelineCreateFlags::FAIL_ON_PIPELINE_COMPILE_REQUIRED | created_with(device);
         let Some((mut module, ())) = Self::created(
             device,
             entries,
             pipelines,
-            vk::PipelineCreateFlags::FAIL_ON_PIPELINE_COMPILE_REQUIRED,
+            flags,
             |_, _| Ok(()),
         )?
         else {
             return Ok(None);
         };
-        module.read_statistics()?;
+        if flags.contains(vk::PipelineCreateFlags::CAPTURE_STATISTICS_KHR) {
+            module.read_statistics()?;
+        }
         Ok(Some(module))
     }
 
@@ -1588,7 +1639,7 @@ impl DirectModule {
             stage
         };
         let info = vk::ComputePipelineCreateInfo::default()
-            .flags(flags | created_with(&self.device))
+            .flags(flags)
             .stage(stage)
             .layout(inner.layout);
         let created = {
@@ -1613,9 +1664,10 @@ impl DirectModule {
     }
 
     /// The statistics of launch `launch`'s pipeline, as the driver reports
-    /// them.
+    /// them; empty when statistics capture was not enabled
+    /// ([`PIPELINE_STATISTICS_ENV`]).
     pub fn statistics(&self, launch: usize) -> &[ProgramStatistic] {
-        &self.statistics[launch]
+        self.statistics.get(launch).map_or(&[], Vec::as_slice)
     }
 
     /// Read every pipeline's statistics. The module holds its pipelines
@@ -2663,5 +2715,33 @@ void main() { SEISMIC_KERNEL(); }
                 "{name}: expected coherent load to emit MakePointerVisible|NonPrivatePointer"
             );
         }
+    }
+
+    /// Regression for Issue #355: `CAPTURE_STATISTICS_KHR` must be opt-in
+    /// (`MAGNITUDE_PIPELINE_STATISTICS`) so normal model loads and assessments
+    /// never trigger the AMDVLK/LLPC `0xC0000005` crash inside
+    /// `vkCreateComputePipelines`, while explicit capture (probes / opt-in)
+    /// sets the flag when the device supports executable properties.
+    #[test]
+    fn pipeline_statistics_capture_is_opt_in() {
+        assert_eq!(
+            pipeline_create_flags(true, false),
+            vk::PipelineCreateFlags::empty(),
+            "default pipeline creation must not set CAPTURE_STATISTICS_KHR"
+        );
+        assert_eq!(
+            pipeline_create_flags(false, true),
+            vk::PipelineCreateFlags::empty(),
+            "devices without executable properties must not set CAPTURE_STATISTICS_KHR"
+        );
+        assert_eq!(
+            pipeline_create_flags(true, true),
+            vk::PipelineCreateFlags::CAPTURE_STATISTICS_KHR,
+            "explicit opt-in on capable devices must set CAPTURE_STATISTICS_KHR"
+        );
+        assert_eq!(
+            pipeline_create_flags(false, false),
+            vk::PipelineCreateFlags::empty()
+        );
     }
 }

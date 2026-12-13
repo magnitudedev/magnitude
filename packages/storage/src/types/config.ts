@@ -23,6 +23,7 @@ export const NetworkAccessConfigSchema = Schema.Struct({
   bind: Schema.optional(Schema.NonEmptyTrimmedString),
   apiKey: Schema.optional(Schema.NonEmptyTrimmedString),
   requireApiKey: Schema.optionalWith(Schema.Boolean, { default: () => true }),
+  remoteApp: Schema.optional(Schema.Boolean),
   allowedHosts: Schema.optionalWith(Schema.Array(Schema.NonEmptyTrimmedString), { default: () => [] }),
 })
 export type NetworkAccessConfig = Schema.Schema.Type<typeof NetworkAccessConfigSchema>
@@ -44,6 +45,18 @@ const SemverVersionSchema = Schema.String.pipe(
   Schema.pattern(/^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/),
 )
 
+export const InferenceConfigSchema = Schema.Struct({
+  enginePort: Schema.optional(Schema.Int.pipe(Schema.between(1, 65535))),
+})
+export type InferenceConfig = Schema.Schema.Type<typeof InferenceConfigSchema>
+
+export const DEFAULT_MODEL_IDLE_TIMEOUT_MINUTES = 60
+
+export const ModelIdleTimeoutMinutesSchema = Schema.NullOr(
+  Schema.Int.pipe(Schema.between(1, 65_535)),
+)
+export type ModelIdleTimeoutMinutes = Schema.Schema.Type<typeof ModelIdleTimeoutMinutesSchema>
+
 export const MagnitudeConfigSchema = Schema.Struct({
   contextLimits: Schema.optional(ContextLimitPolicySchema),
   providers: SerializableOptional(CustomEndpointDeclarationsSchema),
@@ -52,7 +65,10 @@ export const MagnitudeConfigSchema = Schema.Struct({
   appearance: SerializableOptional(Schema.Literal("system", "light", "dark")),
   modelsDirectory: SerializableOptional(Schema.NonEmptyTrimmedString.pipe(Schema.maxLength(4_096))),
   devices: SerializableOptional(GpuDevicesConfigSchema),
+  // Minutes a loaded model stays resident without requests; null disables idle unloading, absent means 60.
+  modelIdleTimeoutMinutes: SerializableOptional(ModelIdleTimeoutMinutesSchema),
   network: SerializableOptional(NetworkAccessConfigSchema),
+  inference: SerializableOptional(InferenceConfigSchema),
   models: SerializableOptional(CustomModelsConfigSchema),
   chatModelDefaults: SerializableOptional(ChatModelDefaultsConfigSchema),
   onboarding: SerializableOptional(Schema.Literal("Pending", "Completed")),

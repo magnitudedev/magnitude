@@ -264,30 +264,42 @@ impl Stores {
         Ok(aliased)
     }
 
-    /// Free `claimed` of group `group`, which nothing read: a refusal
-    /// breaks the pool's invariant.
+    /// Free `claimed` of group `group`, which nothing read: a lent-slot
+    /// layout refusal breaks the pool's invariant. Device execution/capacity
+    /// refusals during absent-table repoint are deferred inside `SlabStore`
+    /// while granules release immediately, so rollback never panics under
+    /// memory pressure or device loss.
     fn unclaim(&self, group: usize, claimed: &[usize]) {
         Self::unclaim_in(self.group(group), group, claimed);
     }
 
     fn unclaim_in(store: &SlabTensor, group: usize, claimed: &[usize]) {
-        for &record in claimed {
-            if let Err(error) = store.free_slab(record) {
-                if matches!(error, TensorError::Execution(seismic::ExecutionError::DeviceLost(_))) {
-                    tracing::warn!("bank rollback stopped freeing claimed slabs of group {group} after device loss: {error}");
-                    return;
-                }
-                panic!("invariant violated: the bank's pool refused to free record {record} of group {group}, claimed and never read: {error}");
-            }
+        if let Err(error) = store.free_slabs(claimed) {
+            panic!("invariant violated: the bank's pool refused to free records {claimed:?} of group {group}, claimed and never read: {error}");
         }
     }
 
-    /// Return `records` of group `group` to the pool: each granule free
-    /// once the last flight that read it completes. Never waits.
+    /// Return `records` of group `group` to the pool in one batched repoint:
+    /// each granule free once the last flight that read it completes. Never
+    /// waits.
     pub(super) fn free(&self, group: usize, records: &[u32]) -> Result<(), TensorError> {
         seismic::memory::assert_blocking_allocation_allowed("Stores::free");
         let store = self.group(group);
-        records.iter().try_for_each(|&record| store.free_slab(record as usize).map(drop))
+        let slots: Vec<usize> = records.iter().map(|&record| record as usize).collect();
+        store.free_slabs(&slots).map(drop)
+    }
+
+    /// Return any completely empty pool blocks to the OS/driver without
+    /// submitting GPU compaction work (infallible). Called after rolling back
+    /// partial multi-group growth claims so newly allocated empty blocks do
+    /// not remain pinned under memory pressure.
+    fn return_empty_blocks(&self) -> u64 {
+        seismic::memory::assert_blocking_allocation_allowed("Stores::return_empty_blocks");
+        let mut returned = 0u64;
+        for (pool, _) in &self.pools {
+            returned = returned.saturating_add(pool.return_empty_blocks());
+        }
+        returned
     }
 
     /// Return each pool's freed bytes to the OS, what a shrink freed per pool:
@@ -788,9 +800,14 @@ fn grow_by_slots_gated<S>(
                         }
                         Err(refusal) => {
                             // The slot joins nothing: what its groups claimed
-                            // before returns at once, never read.
+                            // before returns at once, never read, and any
+                            // freshly emptied pool block returns immediately
+                            // without submitting GPU work.
                             for (group, records) in claimed.iter().enumerate() {
                                 stores.unclaim(group, records);
+                            }
+                            if !claimed.is_empty() {
+                                let _ = stores.return_empty_blocks();
                             }
                             return Err(refusal);
                         }
@@ -1010,14 +1027,7 @@ impl ExpertBank {
         );
         let charge = |slots: u64| self.counts.resident_charge(slots);
         let est = ledger.estimate();
-        let grow_room = if est.is_unwired_unified_host() {
-            est.unwired_uma_grow_room(
-                self.plan.prefill_idle_class_bytes.max(device_growth_reserve),
-                0,
-            )
-        } else {
-            est.grow_room().saturating_sub(device_growth_reserve)
-        };
+        let grow_room = est.startup_bank_room(self.plan.prefill_idle_class_bytes, device_growth_reserve);
         let target = crate::experts::derived::target_slots(grow_room, &shape, &charge);
         if target <= from {
             return Ok(from);
@@ -1303,10 +1313,17 @@ impl ExpertBank {
         false
     }
 
-    /// Whether this bank has a linked host tier with planned load-time host
-    /// slots awaiting post-startup backing ([`Self::begin_host_backing`]).
+    /// Whether this bank has a linked host tier eligible for post-startup
+    /// backing or pageable `HostOverflow` activation
+    /// ([`Self::begin_host_backing`]): either planned pinned `host_slots > 0`,
+    /// or a driver-capped host aperture (`device.host_tier_headroom().is_some()`)
+    /// with a non-zero `host_ceiling()` where pageable `HostOverflow` can hold
+    /// experts in remaining `HostRam` even when pinned `host_slots == 0`.
     pub(crate) fn has_planned_host_tier(&self) -> bool {
-        self.plan.host_slots > 0 && self.host_tier().is_some()
+        self.host_tier().is_some()
+            && (self.plan.host_slots > 0
+                || (self.device.host_tier_headroom().is_some()
+                    && self.plan.host_ceiling().is_some_and(|ceiling| ceiling > 0)))
     }
 
     /// Most host slots in `[0, limit]` that fit within the host tier's current
@@ -1343,6 +1360,19 @@ impl ExpertBank {
         &self,
         ledgers: &crate::memory::ledger::DeviceLedgers,
     ) -> Result<(), DomainError> {
+        self.begin_host_backing_shared(ledgers, 1, 0)
+    }
+
+    /// Start background backing of the linked host tier, partitioning live
+    /// pinned `HostRam` across `shared_host_ranks` concurrent mesh ranks in
+    /// the same process and reserving `extra_host_reserve` for unbound lazy
+    /// components.
+    pub(crate) fn begin_host_backing_shared(
+        &self,
+        ledgers: &crate::memory::ledger::DeviceLedgers,
+        shared_host_ranks: usize,
+        extra_host_reserve: u64,
+    ) -> Result<(), DomainError> {
         if !self.is_serving() {
             return Err(DomainError::invariant(
                 "elastic host-tier backing is forbidden during BankPhase::Loading; call seal_load(LoadComplete) after load and warmup complete",
@@ -1362,7 +1392,12 @@ impl ExpertBank {
         let planned = self.plan.host_slots;
         let prefill_host = host_estimate.unallocated_prefill_reserve(self.plan.prefill_idle_host_bytes);
         let device_room = self.device.host_tier_headroom();
-        let mut clamped = crate::experts::derived::clamped_host_slots(&host_estimate, &self.plan);
+        let mut clamped = crate::experts::derived::clamped_host_slots_for_share(
+            &host_estimate,
+            &self.plan,
+            shared_host_ranks.max(1),
+            extra_host_reserve,
+        );
         if let Some(device_room) = device_room {
             clamped = clamped.min(self.device_host_slots(planned, device_room, prefill_host));
         }
@@ -1391,6 +1426,24 @@ impl ExpertBank {
                 device_room,
             );
         }
+        // On discrete GPUs with a driver-capped pinned host aperture (Linux
+        // Vulkan 50% GTT, Windows WDDM 50% SharedSystemMemory), `plan.host_slots`
+        // was already bounded by `discrete_host_aperture` during planning. Size
+        // pageable `HostOverflow` against `overflow_host_slots_for_share` (up to
+        // `plan.host_ceiling()`, NOT `plan.host_slots`) so remaining free
+        // `HostRam` holds cold experts in pageable RAM instead of streaming from
+        // SSD (#421, #460, #377).
+        if device_room.is_some() {
+            let overflow_upper = crate::experts::derived::overflow_host_slots_for_share(
+                &host_estimate,
+                &self.plan,
+                shared_host_ranks.max(1),
+                extra_host_reserve,
+            );
+            if overflow_upper > clamped {
+                self.configure_host_overflow(ledgers, clamped, overflow_upper);
+            }
+        }
         if clamped > 0 {
             if let Err(error) = self.back_host_to(clamped, ledgers.host().clone()) {
                 self.cache.fit(BankHolding::Host, 0);
@@ -1398,6 +1451,66 @@ impl ExpertBank {
             }
         }
         Ok(())
+    }
+
+    /// Activate the pageable RAM `HostOverflow` cache for the remaining
+    /// `HostRam` headroom `(clamped..unclamped]` that the driver's pinned
+    /// host-tier aperture (Windows WDDM 50% `SharedSystemMemory`, Vulkan 50%
+    /// GTT) refused to pin (#460, #377), registered on `ledgers.host()` as
+    /// `CacheKind::Table` so it yields synchronously before pinned `HostTier`
+    /// under memory pressure.
+    fn configure_host_overflow(
+        &self,
+        ledgers: &crate::memory::ledger::DeviceLedgers,
+        clamped: u64,
+        unclamped: u64,
+    ) {
+        use crate::memory::ledger::{CacheKind, Reclaim};
+
+        let overflow = self.watcher.shared().overflow().clone();
+        let groups = self.plan.groups().len();
+        let caps_for = |target: u64| -> Vec<usize> {
+            (0..groups)
+                .map(|g| {
+                    self.counts
+                        .host_records(g, target)
+                        .saturating_sub(self.counts.host_records(g, clamped)) as usize
+                })
+                .collect()
+        };
+        let reclaimer = Arc::new(crate::experts::overflow::HostOverflowReclaimer::new(
+            overflow.clone(),
+        ));
+        let ledger = ledgers.host();
+        let mut target = unclamped;
+        while target > clamped {
+            let caps = caps_for(target);
+            let bytes = overflow.bytes_for_capacities(&caps);
+            if bytes == 0 {
+                break;
+            }
+            let dyn_reclaimer: Arc<dyn CacheReclaimer> = reclaimer.clone();
+            match ledger.cache(
+                CacheKind::Table,
+                bytes,
+                Reclaim::Backed(Arc::downgrade(&dyn_reclaimer)),
+            ) {
+                Ok(cached) => {
+                    reclaimer.attach_claim(cached);
+                    overflow.set_capacities(&caps);
+                    *self.overflow_reclaimer.lock().expect("overflow reclaimer") = Some(reclaimer);
+                    self.watcher.shared().wake_residency();
+                    tracing::info!(
+                        "host overflow pageable RAM cache enabled: {} overflow slots ({bytes} bytes) \
+                         beyond {clamped} pinned host slots (total host coverage {target}/{})",
+                        target - clamped,
+                        self.plan.host_ceiling().unwrap_or(self.plan.host_slots),
+                    );
+                    return;
+                }
+                Err(_) => target -= 1,
+            }
+        }
     }
 
     /// Back the host tier from the floor it opens at up to `to` host slots

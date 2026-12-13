@@ -265,6 +265,9 @@ pub(crate) struct ExpertBank {
     mirror: Option<Arc<super::mirror::DeviceTableMirror>>,
     /// Bounded disk importer for elastic `may_hold_homes()` banks (`!plan.resident`).
     home_importer: Option<Arc<HomeImporter>>,
+    /// Ledger reclaimer holding the `CacheKind::Table` claim for pageable
+    /// `HostOverflow` RAM beyond the driver's pinned host-tier aperture.
+    overflow_reclaimer: Mutex<Option<Arc<super::overflow::HostOverflowReclaimer>>>,
     /// Hard load-phase barrier (`PHASE_LOADING` until [`Self::seal_load`] is
     /// called with [`LoadComplete`], then `PHASE_SERVING`).
     phase: std::sync::atomic::AtomicU8,
@@ -280,6 +283,9 @@ impl Drop for ExpertBank {
     /// the bank's fields join as they drop, backs nothing more for a bank
     /// that is gone.
     fn drop(&mut self) {
+        if let Some(reclaimer) = self.overflow_reclaimer.lock().expect("overflow reclaimer").take() {
+            reclaimer.release_claim();
+        }
         for tier in BankTier::ALL {
             self.stop_growth(tier);
         }
@@ -586,11 +592,12 @@ impl ExpertBank {
         direct_tier: bool,
     ) -> Result<UnifiedDecodeFlight, String> {
         let group = self.plan.layers()[layer].group;
+        let layer_resolved = self.watcher.shared().layer_resolved(layer);
         let reactor = self
             .decode_reactor
             .as_ref()
             .ok_or_else(|| "prepare_unified_decode_flight called without async DecodeReactor".to_string())?;
-        reactor.prepare_flight(group, layer, sequence, rows, mask_hits_back, direct_tier)
+        reactor.prepare_flight(group, layer, sequence, rows, mask_hits_back, direct_tier, layer_resolved)
     }
 
     /// Commit a reserved unified decode flight after its GPU submission
@@ -954,9 +961,11 @@ impl ExpertBank {
                 .ok_or_else(|| DomainError::invariant(format!("the {tier:?} pool's contract places in no store")))
                 .and_then(identity)
         };
+        let overflow = self.watcher.shared().overflow();
+        let overflow_bytes = overflow.bytes_held();
         charge(pooled(BankTier::Bank)?, self.charged());
         if self.host.is_some() {
-            charge(pooled(BankTier::Host)?, self.host_charged());
+            charge(pooled(BankTier::Host)?, self.host_charged().saturating_add(overflow_bytes));
         }
         for tensor in self.layout.lent.iter().flat_map(|lent| lent.iter().map(|(_, tensor)| tensor)) {
             let charges = tensor
@@ -968,13 +977,17 @@ impl ExpertBank {
             }
         }
         // Each physical stack's experts the bank holds and those its host tier
-        // holds alone, as the watcher published them together: the rest only
-        // the file holds. Count each physical stack once.
+        // or pageable `HostOverflow` holds alone (strictly disjoint:
+        // `VRAM ⊥ HostTier ⊥ HostOverflow`): the rest only the file holds.
+        // Count each physical stack once.
         let (held, alone) = self.watcher.shared().holdings();
         let mut disk_bytes = 0u64;
-        for &rep in self.plan.layers().stack_representatives() {
+        for (stack, &rep) in self.plan.layers().stack_representatives().iter().enumerate() {
             let layer = &self.plan.layers()[rep];
-            disk_bytes += (layer.experts - held[rep] as u64 - alone[rep] as u64) * self.stored_bytes_of(layer.group)?;
+            let resident = (held[rep] as u64)
+                .saturating_add(alone[rep] as u64)
+                .saturating_add(overflow.held_in_layer(stack) as u64);
+            disk_bytes += layer.experts.saturating_sub(resident) * self.stored_bytes_of(layer.group)?;
         }
         Ok(ExpertResidency {
             experts: self.plan.widest(),
@@ -993,7 +1006,7 @@ impl ExpertBank {
                     HostResidency {
                         slots,
                         ceiling: tier.ceiling,
-                        bytes: tier.stores.charged(),
+                        bytes: tier.stores.charged().saturating_add(overflow_bytes),
                         backing: tier.commitment.backing_running(),
                         last_resize: tier.last_resize,
                     }

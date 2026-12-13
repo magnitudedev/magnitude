@@ -1241,6 +1241,30 @@ impl ExpertBankPlan {
         self.tiered() && self.backend.fills_beside_compute() && self.has_side_queue
     }
 
+    /// Whether this bank plan ever launches `routed_round` on the device at
+    /// runtime (single owner consulted by both bank qualification and
+    /// residency):
+    /// - A whole bank (`self.whole()`) streams no scratch rounds.
+    /// - Under `tier_copy_dma`, `OnceStage::Fill` is replaced by async DMA
+    ///   (`native_target.rs`), and only CUDA launches non-spinning GPU
+    ///   `routed_round` (`PrefillConverter`); Vulkan repacks cold reads on the
+    ///   host into `HostTier` and never launches `routed_round`.
+    /// - Without `tier_copy_dma`, `OnceStage::Fill` (`fill_scratch`) launches
+    ///   `routed_round` during prefill.
+    pub fn launches_routed_round(&self) -> bool {
+        if self.whole() {
+            return false;
+        }
+        !self.tier_copy_dma() || self.backend == seismic::BackendName::Cuda
+    }
+
+    /// Whether this bank plan runs non-spinning GPU `routed_round`
+    /// (`PrefillConverter` on `NativeQueue::Fill`) alongside async
+    /// `tier_copy_dma`.
+    pub fn prefill_gpu_rounds(&self) -> bool {
+        self.tier_copy_dma() && self.launches_routed_round()
+    }
+
     /// The slab regions of group `group`'s store, a record a slab: each
     /// routed tensor's resident record, in [`RecordTensors::iter`]'s order
     /// (a host tier's store has the same).
@@ -1887,6 +1911,45 @@ impl ExpertBankPlan {
             .and_then(|d| d.checked_plus(slab_tables))
             .and_then(|d| d.checked_plus(site_host))
             .ok_or_else(|| "bank storage demand overflows".to_owned())
+    }
+
+    /// The physical demand of the bank at its minimum floor (`slots == self.floor()`,
+    /// `host_slots == 0`): layout buffers (conveyor / scratch / lent records),
+    /// floor placed allocations, pooled records at `self.floor()`, shared
+    /// decode-stage buffer, slab address tables, and CPU site host staging.
+    pub fn floor_storage_demand(&self) -> Result<ClaimDemand, String> {
+        let (layout, floor) = (self.layout()?, self.placed_allocations(NonZeroU64::MIN)?);
+        let floor_pool = ClaimDemand {
+            device: self.resident_charge(self.floor())?,
+            ..ClaimDemand::default()
+        };
+        let shared_stage = ClaimDemand {
+            device: self.shared_decode_stage_bytes()?,
+            ..ClaimDemand::default()
+        };
+        let slab_tables = self.slab_table_demand()?;
+        let site_host = self.site_host_demand()?;
+        self.demand(layout.iter().chain(&floor))?
+            .checked_plus(floor_pool)
+            .and_then(|d| d.checked_plus(shared_stage))
+            .and_then(|d| d.checked_plus(slab_tables))
+            .and_then(|d| d.checked_plus(site_host))
+            .ok_or_else(|| "bank floor storage demand overflows".to_owned())
+    }
+
+    /// Mandatory allocation-store bytes required by this bank at its minimum floor
+    /// (`self.floor()`), matching the bank portion subtracted from
+    /// [`crate::AssessmentMemoryCharge::device_overhead_bytes`]: routes
+    /// [`Self::floor_storage_demand`] through [`crate::StoreDemands::from_claim_demand`]
+    /// so split discrete GPUs count device VRAM only while unified-memory devices
+    /// count the full unified store demand.
+    pub fn floor_allocation_bytes(
+        &self,
+        topology: &seismic::DeviceTopology,
+        executor: &seismic::Executor,
+    ) -> Result<u64, String> {
+        let demand = self.floor_storage_demand()?;
+        Ok(crate::StoreDemands::from_claim_demand(topology, executor, demand)?.allocation_bytes())
     }
 
     /// Per-group device `SlabTensor` address table bytes

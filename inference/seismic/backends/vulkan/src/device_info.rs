@@ -523,19 +523,9 @@ impl Allocation {
     /// What `layout` of a device whose memory is the host's or its own gives.
     pub fn of(layout: &MemoryLayout, memory_is_host: bool) -> Self {
         let types = || layout.types.iter().enumerate().map(|(index, kind)| (index as u32, kind));
-        let has_large_local = layout
-            .heaps
-            .iter()
-            .any(|heap| heap.device_local && heap.bytes > seismic_topology::WINDOW_BYTES);
-        let is_secondary_bar = |heap: usize| {
-            let info = &layout.heaps[heap];
-            has_large_local
-                && info.device_local
-                && info.bytes <= seismic_topology::WINDOW_BYTES
-                && types()
-                    .filter(|(_, kind)| kind.heap as usize == heap)
-                    .all(|(_, kind)| kind.mappable())
-        };
+        let kinds = crate::topology::layout_kinds(layout);
+        let is_secondary_bar =
+            |heap: usize| seismic_topology::is_secondary_window_heap(&kinds, heap);
         let mut host = types()
             .filter(|(_, kind)| {
                 kind.mappable()
@@ -1282,6 +1272,31 @@ mod tests {
             heaps: vec![
                 MemoryHeap { bytes: 12_637_700_096, device_local: true },
                 MemoryHeap { bytes: 6_318_850_048, device_local: false },
+                MemoryHeap { bytes: 268_435_456, device_local: true },
+            ],
+            types: vec![
+                MemoryType { heap: 0, device_local: true, host_visible: false, host_coherent: false, host_cached: false },
+                MemoryType { heap: 1, device_local: false, host_visible: true, host_coherent: true, host_cached: false },
+                MemoryType { heap: 2, device_local: true, host_visible: true, host_coherent: true, host_cached: false },
+                MemoryType { heap: 1, device_local: false, host_visible: true, host_coherent: true, host_cached: true },
+            ],
+        };
+        let allocation = Allocation::of(&layout, true);
+        assert_eq!(allocation.device_heaps, vec![0, 1]);
+        assert_eq!(allocation.host, vec![3, 1]);
+        assert_eq!(allocation.staging, Some(3));
+    }
+
+    /// Issue #539: Windows 11 Ryzen 5 7530U integrated Radeon with a 256 MiB
+    /// BIOS carve-out (`heap[0]`), 7.45 GiB shared heap (`heap[1]`), and
+    /// 256 MiB BAR window (`heap[2]`) must still exclude `heap[2]` from
+    /// `device_heaps` and `host` even though `heap[0] == WINDOW_BYTES`.
+    #[test]
+    fn windows_3heap_256mb_carveout_igpu_excludes_secondary_bar_window() {
+        let layout = MemoryLayout {
+            heaps: vec![
+                MemoryHeap { bytes: 268_435_456, device_local: true },
+                MemoryHeap { bytes: 8_000_634_880, device_local: false },
                 MemoryHeap { bytes: 268_435_456, device_local: true },
             ],
             types: vec![

@@ -33,6 +33,23 @@ describe("WinGet manifest generation", () => {
     expect(locale).toContain("License: Apache-2.0")
   })
 
+  it("includes an ARM64 installer entry when arm64InstallerSha256 is supplied", () => {
+    const arm64Sha = "c".repeat(64)
+    const rendered = renderWingetManifests({
+      version: "0.3.19",
+      installerSha256: sha,
+      arm64InstallerSha256: arm64Sha,
+      releaseDate: "2026-12-06",
+    })
+    const installer = rendered.files[`${WINGET_PACKAGE_ID}.installer.yaml`]!
+    expect(installer).toContain("- Architecture: x64")
+    expect(installer).toContain("- Architecture: arm64")
+    expect(installer).toContain(
+      "InstallerUrl: https://github.com/magnitudedev/magnitude/releases/download/%40magnitudedev%2Fcli%400.3.19/magnitude-desktop-windows-arm64-0.3.19.exe",
+    )
+    expect(installer).toContain(`InstallerSha256: ${arm64Sha.toUpperCase()}`)
+  })
+
   it("rejects malformed versions, hashes, and dates", () => {
     expect(() => renderWingetManifests({ version: "v0.3.19", installerSha256: sha, releaseDate: "2026-12-06" })).toThrow()
     expect(() => renderWingetManifests({ version: "0.3.19", installerSha256: "short", releaseDate: "2026-12-06" })).toThrow()

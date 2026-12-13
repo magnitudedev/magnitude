@@ -493,6 +493,12 @@ impl fmt::Display for ExecutionError {
                 f,
                 "allocation requires {required} bytes; {available} bytes available"
             ),
+            Self::DeviceRefused { required: 0, reading } => {
+                write!(
+                    f,
+                    "the driver refused a device operation due to memory pressure: {reading}"
+                )
+            }
             Self::DeviceRefused { required, reading } => {
                 write!(f, "the driver refused an allocation of {required} bytes: {reading}")
             }
@@ -587,6 +593,19 @@ mod tests {
         assert!(
             reserve_tight.to_string().contains("shared heap 0"),
             "{reserve_tight}"
+        );
+
+        let unsized_submit = ExecutionError::DeviceRefused {
+            required: 0,
+            reading: RefusalReading::HeapBudget {
+                budget: 11_895_214_080,
+                usage: 10_456_383_488,
+            },
+        };
+        assert_eq!(unsized_submit.capacity_refusal(), Some((0, 0)));
+        assert!(
+            !unsized_submit.to_string().contains("0 bytes"),
+            "unsized driver refusal must not claim 0 bytes: {unsized_submit}"
         );
     }
 }

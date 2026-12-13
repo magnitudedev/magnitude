@@ -433,6 +433,10 @@ export const ChatCompletionRequest = S.Struct({
   enable_thinking: S.optionalWith(S.Boolean, { exact: true, as: "Option" }),
   frequency_penalty: S.optionalWith(S.Number, { exact: true, as: "Option" }),
   ignore_eos: S.optionalWith(S.Boolean, { exact: true, as: "Option" }),
+  logit_bias: S.optionalWith(S.extend(S.Struct({}), S.Record({ key: S.String, value: S.Number })), {
+    exact: true,
+    as: "Option",
+  }),
   max_completion_tokens: S.optionalWith(S.Number.pipe(S.int(), S.greaterThanOrEqualTo(0)), {
     exact: true,
     as: "Option",
@@ -2634,6 +2638,12 @@ export type ModelFingerprintEncoded = S.Schema.Encoded<typeof ModelFingerprint>
 export const ModelId = S.String
 export type ModelId = S.Schema.Type<typeof ModelId>
 export type ModelIdEncoded = S.Schema.Encoded<typeof ModelId>
+
+export const ModelIdleTimeout = S.Struct({
+  minutes: S.Union(S.Number.pipe(S.int(), S.greaterThanOrEqualTo(1), S.lessThanOrEqualTo(65535)), S.Null),
+})
+export type ModelIdleTimeout = S.Schema.Type<typeof ModelIdleTimeout>
+export type ModelIdleTimeoutEncoded = S.Schema.Encoded<typeof ModelIdleTimeout>
 
 export const ModelInstallationOwnership = S.Union(S.Literal("Magnitude"), S.Literal("External"), S.Literal("Mixed"))
 export type ModelInstallationOwnership = S.Schema.Type<typeof ModelInstallationOwnership>

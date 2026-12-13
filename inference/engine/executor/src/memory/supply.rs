@@ -991,9 +991,14 @@ impl Boundary {
         }
         let thrashing = confirmed_excess.is_some();
         let step_compression_harm = self.step.is_some_and(|step| {
+            let step_growth = held.saturating_sub(step.from);
+            let harm_threshold = (step_growth / 2)
+                .max(unit / 2)
+                .min(unit.max(threshold / 2))
+                .max(1);
             unit > 0
                 && (scarce_free || self.level.is_some())
-                && evicted_anon.saturating_sub(step.evicted_anon) >= unit.max(threshold / 2)
+                && evicted_anon.saturating_sub(step.evicted_anon) >= harm_threshold
         });
         match self.step {
             Some(step) if thrashing || step_compression_harm => {
@@ -1919,5 +1924,56 @@ Node 0, zone   Normal
         assert_eq!(windows_uma_bank_reserve(128 * GB), 2 * GB);
         assert_eq!(windows_uma_bank_reserve(GB), 256 * MB, "small synthetic store capped at total / 4");
         assert_eq!(windows_uma_bank_reserve(0), 0);
+    }
+
+    /// Regression for #383: a 1-slot (`unit = 85 MB`) bank growth under scarcity
+    /// on a 64 GB Mac that causes XNU to compress ~1 slot (`85 MB`) of other
+    /// apps (`evicted_anon += 85 MB`) must immediately trigger
+    /// `step_compression_harm` and cap at `step.from`, instead of slipping under
+    /// `threshold / 2` (`622 MB`) and ratcheting endlessly one slot at a time.
+    #[test]
+    fn issue_383_single_slot_compression_ratchet_caps_immediately_under_scarcity() {
+        let mut boundary = Boundary::default();
+        let start = Instant::now();
+        let unit = 85 * MB;
+        let band = 1244 * MB;
+        let page = 16 * 1024;
+        let mac_lag = Duration::from_secs(1);
+        let base = 42 * GB;
+        let grown = base + unit;
+
+        let make_obs = |at: Instant, held: u64, free: u64, evicted_anon: u64| Observed {
+            paging: Paging {
+                harm: Some(seismic::Harm { machine: 0, own: 0 }),
+                page_bytes: page,
+                cold: 0,
+                own_cold: None,
+                evicted_anon,
+                pressure: Some(seismic::PressureLevel::Normal),
+                counted: seismic::Counted { at, lag: mac_lag },
+            },
+            live_at: at,
+            reclaim_band: band,
+            held,
+            allocated: held,
+            live_allocated: held,
+            free,
+            room: free,
+            unit,
+            others_step: 0,
+            events: 0,
+            committed: 10 * GB,
+        };
+
+        // Baseline settled under scarcity.
+        boundary.observe(make_obs(start, base, 400 * MB, 2 * GB));
+        // Grow by 1 slot (`unit = 85 MB`) -> XNU compresses 85 MB of other apps.
+        let t1 = start + Duration::from_secs(2);
+        boundary.observe(make_obs(t1, grown, 400 * MB, 2 * GB + unit));
+        assert_eq!(
+            boundary.cap(),
+            Some(base),
+            "1-slot growth causing 1-slot OS compression under scarcity must cap at step.from immediately"
+        );
     }
 }

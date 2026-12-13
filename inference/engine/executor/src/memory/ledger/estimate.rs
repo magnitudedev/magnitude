@@ -721,6 +721,17 @@ impl Estimate {
         })
     }
 
+    /// The store's pool block unit at the latest reading (`State::block_unit`).
+    pub fn block_unit(&self) -> u64 {
+        self.read.unit
+    }
+
+    /// Whether runtime elastic bank growth is currently admitted by the
+    /// store's paging harm / step-window boundary (`Boundary::admits_growth`).
+    pub fn admits_growth(&self) -> bool {
+        self.read.grows
+    }
+
     /// Effective budget ceiling for elastic bank holdings (`hold_room`,
     /// `grow_room`, `import_room`, and runtime shrink derivation), delegated
     /// to the single-owner [`StoreReservePolicy::compute`]:
@@ -738,6 +749,15 @@ impl Estimate {
     ///   `discrete_device_safe_occupancy`, and `Fixed` subtracts `cache_reserve`).
     pub fn bank_budget(&self) -> u64 {
         self.headroom(false).elastic_bank_budget
+    }
+
+    /// Hard ceiling above which external budget/supply pressure triggers
+    /// elastic bank shrink ([`StoreHeadroom::elastic_bank_hold_ceiling`]):
+    /// equals [`Self::bank_budget`] on discrete/unwired/host stores, and
+    /// retains the `unit`-wide hysteresis cushion below `min(immediate_budget -
+    /// reclaim_band, wired_cap)` on wired unified Metal stores.
+    pub fn bank_hold_ceiling(&self) -> u64 {
+        self.headroom(false).elastic_bank_hold_ceiling
     }
 
     /// Room available to elastic bank growth under `rise` (host supply pulse)
@@ -780,6 +800,45 @@ impl Estimate {
     /// sizes what the store's room holds at open (`experts::derived::import_target`).
     pub fn import_room(&self) -> u64 {
         self.room_for_growth(self.guarantee(), self.read.wired_rise)
+    }
+
+    /// Total elastic bank room for `BankHolding::Experts` during one-shot
+    /// post-startup settlement (`settle_bank_after_startup` /
+    /// `settle_device_bank_sync`):
+    /// - uses ungated load-import room (`import_room` / `unwired_uma_import_room`)
+    ///   because startup settlement is the deferred load-time import (guarded
+    ///   per OS block on the resize thread) and runs right after
+    ///   `settled_read_after(..., true)` before runtime `Boundary::admits_growth`
+    ///   opens;
+    /// - deducts already-claimed `CacheKind::Table` records (which
+    ///   `Ledger::backing` does not reclaim for `Experts`) and
+    ///   `device_growth_reserve` (parked head/component bytes);
+    /// - on unified host stores (both wired Metal and unwired UMA), preserves
+    ///   `unallocated_prefill_reserve(prefill_idle_class_bytes)` so startup
+    ///   never overshoots into Request 1's prefill arena only to evict slots
+    ///   and lose `RunStage::Resident` on the very first prompt.
+    pub fn startup_bank_room(
+        &self,
+        prefill_idle_class_bytes: u64,
+        device_growth_reserve: u64,
+    ) -> u64 {
+        let table = self.cache_of(CacheKind::Table);
+        if self.is_unwired_unified_host() {
+            self.unwired_uma_import_room(
+                prefill_idle_class_bytes.max(device_growth_reserve),
+                0,
+            )
+            .saturating_sub(table)
+        } else if self.is_wired_unified_host() {
+            self.import_room()
+                .saturating_sub(table)
+                .saturating_sub(self.unallocated_prefill_reserve(prefill_idle_class_bytes))
+                .saturating_sub(device_growth_reserve)
+        } else {
+            self.import_room()
+                .saturating_sub(table)
+                .saturating_sub(device_growth_reserve)
+        }
     }
 
     /// The room the store leaves the bank and its records pool's spare
@@ -886,6 +945,12 @@ impl Estimate {
     /// discrete VRAM or wired Apple Metal `recommendedMaxWorkingSetSize`).
     pub fn is_unwired_unified_host(&self) -> bool {
         self.read.policy.is_unwired_unified()
+    }
+
+    /// Whether this store is a wired unified GPU host store (Apple Silicon
+    /// Metal `HostGrant::Wired`).
+    pub fn is_wired_unified_host(&self) -> bool {
+        self.read.policy.is_wired_unified()
     }
 
     /// Whether this store is a Windows WDDM discrete device store

@@ -795,25 +795,74 @@ type Requests<'a> = &'a dyn Fn(
     Option<CostWalk>,
 ) -> Result<magnitude_executor::assessment::Outstanding, String>;
 
-/// Physical capacity of `executor`'s device storage stores in `topology`
-/// (deduplicated across paths). A capacity refusal whose `required` fits within
-/// this capacity is transient contention (another process currently holds the
-/// memory), not a permanent hardware incompatibility (Issue #448).
-fn executor_physical_capacity(topology: &seismic::DeviceTopology, executor: &seismic::Executor) -> u64 {
+/// Static capacity along `paths` (each distinct store's path bounded by its
+/// static grant when granted, or its store capacity when ungranted).
+fn paths_static_capacity(
+    topology: &seismic::DeviceTopology,
+    paths: &[seismic::AccessPathId],
+) -> u64 {
     let mut seen = Vec::new();
     let mut total = 0u64;
-    for &path_id in executor.paths(seismic::Contract::DeviceOnly) {
-        if let Some(path) = topology.access_path(path_id) {
-            let store_id = path.store();
-            if !seen.contains(&store_id) {
-                seen.push(store_id);
-                if let Some(store) = topology.store(store_id) {
-                    total = total.saturating_add(store.capacity().value);
-                }
-            }
+    for &path_id in paths {
+        let Some(path) = topology.access_path(path_id) else {
+            continue;
+        };
+        let store_id = path.store();
+        if seen.contains(&store_id) {
+            continue;
         }
+        seen.push(store_id);
+        let Some(store) = topology.store(store_id) else {
+            continue;
+        };
+        let cap = path.grant().map_or(store.capacity().value, |grant| {
+            grant.bytes.value.min(store.capacity().value)
+        });
+        total = total.saturating_add(cap);
     }
     total
+}
+
+/// Static single-allocation physical capacity ceiling for a measurement point
+/// `key` on `executor`: bounded by `executor.limits().max_allocation`, the
+/// static grant/store capacity of the paths the point allocates along, and —
+/// when `key` is confined to a specific `route` (`NativeKind::id`) — that
+/// kind's own backing Vulkan heap size (`KindMemory::Heap { bytes, .. }`).
+///
+/// A capacity refusal whose `required` fits within this ceiling is transient
+/// contention (another process currently holds the memory, Issue #448); one
+/// whose `required` exceeds this ceiling is structurally impossible on this
+/// hardware and MUST count toward `ENDED_JOBS = 2` so measurement terminates
+/// instead of retrying forever as `MeasureFailure::Busy` (Issue #539).
+fn point_physical_capacity(
+    topology: &seismic::DeviceTopology,
+    executor: &seismic::Executor,
+    key: &PointKey,
+) -> u64 {
+    let max_alloc = executor.limits().max_allocation.bytes();
+    let cap = if let Some(route_id) = key
+        .point
+        .get("route")
+        .and_then(|&id| u32::try_from(id).ok())
+    {
+        topology
+            .kinds()
+            .iter()
+            .find(|kind| kind.executor() == executor.id() && kind.native().id == route_id)
+            .map(|kind| {
+                let along = paths_static_capacity(topology, kind.paths());
+                match kind.memory() {
+                    seismic::KindMemory::Heap { bytes, .. } => along.min(bytes),
+                    seismic::KindMemory::DeviceMemory | seismic::KindMemory::HostRam => along,
+                }
+            })
+            .unwrap_or_else(|| {
+                paths_static_capacity(topology, executor.paths(seismic::Contract::DeviceOnly))
+            })
+    } else {
+        paths_static_capacity(topology, executor.paths(seismic::Contract::DeviceOnly))
+    };
+    cap.min(max_alloc)
 }
 
 /// Whether `error` is a transient memory-capacity refusal that fits within the
@@ -924,7 +973,6 @@ fn measure_job(request: &MeasureRequest, report: &mut dyn FnMut(MeasureEvent), r
     let deadlines = requests::JobDeadlines::new(std::time::Instant::now(), request.time);
     let records = KernelCache::measurement_records(&request.kernels);
     let (topology, executor) = (device.topology(), device.info());
-    let store_physical_capacity = executor_physical_capacity(topology, executor);
     let costs = StoredCosts::outstanding_of(&ExecutorCosts::stored(topology, executor, &records));
     let outstanding = requests(topology, executor, &records, costs);
     let outstanding = match outstanding {
@@ -1044,30 +1092,33 @@ fn measure_job(request: &MeasureRequest, report: &mut dyn FnMut(MeasureEvent), r
                         reason: Reason::new(reason),
                     })
                 }
-                // Transient capacity refusals (`required <= store_physical_capacity`)
+                // Transient capacity refusals (`required <= point_physical_capacity`)
                 // release this job's attempt marker and emit `MeasureFailure::Busy`
                 // so VRAM contention from another process never increments
                 // `ended_jobs` toward `ENDED_JOBS = 2` or caches `Record::Unobtainable`.
-                // Non-transient failures remain counted toward the two-job rule.
+                // Non-transient failures (e.g. `required` exceeding the route's
+                // physical heap or `max_allocation`) remain counted toward the two-job rule.
                 Outcome::Unmade(error) => {
+                    let capacity = point_physical_capacity(topology, executor, &key);
                     handle_point_failure(
                         &markers,
                         request.job,
                         key,
                         &error,
-                        store_physical_capacity,
+                        capacity,
                         &mut failures,
                         &unrecorded,
                     );
                     return;
                 }
                 Outcome::Failed(error) => {
+                    let capacity = point_physical_capacity(topology, executor, &key);
                     handle_point_failure(
                         &markers,
                         request.job,
                         key,
                         &error,
-                        store_physical_capacity,
+                        capacity,
                         &mut failures,
                         &unrecorded,
                     );
@@ -1554,6 +1605,115 @@ mod tests {
             failures.as_slice(),
             [MeasureFailure::Point { key, .. }] if *key == key1
         ));
+    }
+
+    /// Issue #539: `point_physical_capacity` must bound a confined route's
+    /// capacity by that route's own Vulkan heap size and `max_allocation`
+    /// rather than summing raw `HostRam` + `DeviceMemory` store capacities.
+    ///
+    /// On a Windows 11 Ryzen 5 7530U (16 GB RAM, 256 MiB `heap[0]` DL carve-out,
+    /// 7.45 GiB `heap[1]` shared, 2 GiB `max_allocation`):
+    /// - A 1 GiB allocation refused on `route = 0` (256 MiB heap) exceeds
+    ///   `point_physical_capacity` (256 MiB), so it counts toward `ENDED_JOBS = 2`
+    ///   and becomes `Record::Unobtainable` instead of looping forever as `Busy`.
+    /// - A 256 MiB allocation refused on `route = 1` (7.45 GiB heap, 2 GiB
+    ///   `max_allocation`) is still treated as transient `Busy` (Issue #448).
+    /// - An allocation exceeding `max_allocation` (3 GiB > 2 GiB) on `route = 1`
+    ///   is permanent (`MeasureFailure::Point`), not transient `Busy`.
+    #[test]
+    fn ryzen_7530u_route_capacity_classifies_oversized_carveout_refusal_as_permanent() {
+        use magnitude_executor::assessment::ExecutorCostsError;
+
+        const MIB: u64 = 1 << 20;
+        const GIB: u64 = 1 << 30;
+        let topology = seismic::fixtures::recorded::ryzen_7530u_windows();
+        let gpu = seismic::PhysicalIdentity::Uuid(seismic::fixtures::uuid(
+            seismic::fixtures::RYZEN_7530U_WINDOWS_UUID,
+        ));
+        let executor = seismic::fixtures::executor(&topology, seismic::BackendName::Vulkan, &gpu);
+        let subject = seismic::PointSubject::executor(
+            &topology.executor_identity(executor.id()).unwrap(),
+        );
+        let key_for_route = |route: u64| PointKey {
+            subject: subject.clone(),
+            kernels: Vec::new(),
+            configuration: [("rows".to_owned(), 1)].into(),
+            point: [("storage".to_owned(), 0), ("route".to_owned(), route)].into(),
+        };
+
+        let key_carveout = key_for_route(0);
+        let key_shared = key_for_route(1);
+        assert_eq!(
+            point_physical_capacity(&topology, executor, &key_carveout),
+            256 * MIB,
+            "route 0 is confined to the 256 MiB carve-out heap"
+        );
+        assert_eq!(
+            point_physical_capacity(&topology, executor, &key_shared),
+            2 * GIB,
+            "route 1 on the 7.45 GiB shared heap is capped by max_allocation (2 GiB)"
+        );
+
+        let kernels = tempfile::tempdir().unwrap();
+        let markers = AttemptMarkers::new(kernels.path());
+
+        // Exact refusal from Issue #539 on route 0: 1 GiB + 32 B > 256 MiB -> permanent!
+        let oversized_carveout = ExecutorCostsError::with_capacity_refusal(
+            "rotated operands: allocation requires 1073741856 bytes; 252929328 bytes available",
+            Some((1_073_741_856, 252_929_328)),
+        );
+        let carveout_cap = point_physical_capacity(&topology, executor, &key_carveout);
+        assert!(!is_transient_capacity_refusal(&oversized_carveout, carveout_cap));
+        for job_id in 1..=2 {
+            let job = MeasureJob(job_id);
+            markers.attempting(&key_carveout, job).unwrap();
+            let mut failures = Vec::new();
+            let unrecorded = RefCell::new(Vec::new());
+            handle_point_failure(
+                &markers,
+                job,
+                key_carveout.clone(),
+                &oversized_carveout,
+                carveout_cap,
+                &mut failures,
+                &unrecorded,
+            );
+            assert!(matches!(failures.as_slice(), [MeasureFailure::Point { .. }]));
+        }
+        assert!(
+            markers.unobtainable(&key_carveout).unwrap().is_some(),
+            "structurally oversized refusal on 256 MiB heap must settle as unobtainable after 2 jobs"
+        );
+
+        // Transient refusal on route 1 (256 MiB <= 2 GiB): still Busy (Issue #448).
+        let shared_cap = point_physical_capacity(&topology, executor, &key_shared);
+        let transient_shared = ExecutorCostsError::with_capacity_refusal(
+            "rotated operands: allocation requires 268435456 bytes; 67108864 bytes available",
+            Some((256 * MIB, 64 * MIB)),
+        );
+        assert!(is_transient_capacity_refusal(&transient_shared, shared_cap));
+        let job = MeasureJob(3);
+        markers.attempting(&key_shared, job).unwrap();
+        let mut failures = Vec::new();
+        let unrecorded = RefCell::new(Vec::new());
+        handle_point_failure(
+            &markers,
+            job,
+            key_shared.clone(),
+            &transient_shared,
+            shared_cap,
+            &mut failures,
+            &unrecorded,
+        );
+        assert!(matches!(failures.as_slice(), [MeasureFailure::Busy { .. }]));
+        assert_eq!(markers.record(&key_shared).unwrap().ended_jobs, 0);
+
+        // Oversized refusal exceeding max_allocation (3 GiB > 2 GiB) on route 1: permanent.
+        let over_max_alloc = ExecutorCostsError::with_capacity_refusal(
+            "rotated operands: allocation requires 3221225472 bytes",
+            Some((3 * GIB, 2 * GIB)),
+        );
+        assert!(!is_transient_capacity_refusal(&over_max_alloc, shared_cap));
     }
 
     /// Requests and outcomes cross the process encoding.

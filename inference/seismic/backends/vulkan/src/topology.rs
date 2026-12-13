@@ -11,7 +11,7 @@ use seismic_topology::{
 /// The kinds of `layout`: each memory type a kind on its heap, which the
 /// host maps where the type is mappable, through its caches where it is
 /// host-cached, and only the device reaches otherwise.
-fn layout_kinds(layout: &crate::MemoryLayout) -> Vec<KindReport> {
+pub(crate) fn layout_kinds(layout: &crate::MemoryLayout) -> Vec<KindReport> {
     (0..)
         .zip(&layout.types)
         .map(|(id, memory)| {
@@ -177,6 +177,7 @@ mod tests {
             (fixtures::strix_halo_linux_vulkan(), fixtures::RADV_LAYOUT),
             (only(fixtures::strix_halo_windows()), fixtures::STRIX_HALO_WINDOWS_LAYOUT),
             (only(fixtures::radeon_780m_windows()), fixtures::RADEON_780M_WINDOWS_LAYOUT),
+            (only(fixtures::ryzen_7530u_windows()), fixtures::RADEON_780M_WINDOWS_LAYOUT),
             (only(fixtures::lunar_lake()), fixtures::LUNAR_LAKE_LAYOUT),
             (only(fixtures::arrow_lake_linux()), fixtures::ARROW_LAKE_ANV_LAYOUT),
             (ryzen_igpu, fixtures::RADV_LAYOUT),

@@ -575,6 +575,7 @@ impl ExpertBank {
             decode_reactor,
             mirror,
             home_importer,
+            overflow_reclaimer: Mutex::new(None),
             phase: std::sync::atomic::AtomicU8::new(super::PHASE_LOADING),
         };
         let bank = Arc::new(bank);

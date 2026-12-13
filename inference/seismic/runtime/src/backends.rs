@@ -414,6 +414,7 @@ pub(crate) fn open(
         trace: std::sync::Mutex::new(None),
         artifacts: store,
         native: crate::native::NativeState::default(),
+        pending_slab_repairs: crate::pool::PendingSlabRepairs::default(),
         graph_cost,
         chosen: std::sync::Mutex::new(std::collections::HashMap::new()),
     }))
@@ -691,10 +692,29 @@ impl DeviceInner {
         self.ran_work();
         self.kind.map_read_only_host_region(region, alignment).map_err(crate::api::TensorError::Execution)
     }
+
+    /// Wait until every parked/active host-gated submission on this device's
+    /// compute queue has opened/drained, outside any submission-order or pool
+    /// locks. Used by synchronous pool reclaim (`Pool::return_freed_sync`)
+    /// after non-blocking compaction deferred behind a parked host gate.
+    pub(crate) fn wait_host_gates_open(&self) -> Result<(), ExecutionError> {
+        seismic_memory::assert_blocking_allocation_allowed("DeviceInner::wait_host_gates_open");
+        match &self.kind {
+            #[cfg(not(target_os = "macos"))]
+            OpenedKind::Vulkan(opened) => opened.service().wait_host_gates_open(),
+            OpenedKind::Cuda(opened) => {
+                drop(opened.service().drain_host_gated_flights());
+                Ok(())
+            }
+            OpenedKind::Cpu(_) => Ok(()),
+            #[cfg(target_os = "macos")]
+            OpenedKind::Metal(_) => Ok(()),
+        }
+    }
 }
 
 pub(crate) fn host_cores() -> Result<std::num::NonZeroUsize, String> {
-    seismic_discovery::discover_processors().cores()
+    seismic_discovery::unplaced_processors().cores()
 }
 
 fn open_error(error: ExecutionError) -> OpenError {

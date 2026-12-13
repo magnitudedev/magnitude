@@ -39,6 +39,7 @@ export const NetworkAccessSettings = Schema.Struct({
   enabled: Schema.Boolean,
   bind: optional(Schema.String),
   requireApiKey: Schema.Boolean,
+  remoteApp: Schema.Boolean,
   apiKey: optional(Schema.String),
   interfaces: Schema.Array(NetworkInterfaceAddress),
   port: Schema.Int,
@@ -65,6 +66,7 @@ export const NetworkAccessChange = Schema.Struct({
   enabled: optional(Schema.Boolean),
   bind: optional(NetworkBind),
   requireApiKey: optional(Schema.Boolean),
+  remoteApp: optional(Schema.Boolean),
 })
 export type NetworkAccessChange = typeof NetworkAccessChange.Type
 
@@ -90,6 +92,20 @@ export const GpuDevicesChange = Schema.Struct({
   deviceIds: Schema.optionalWith(Schema.Array(Schema.String), { default: () => [] }),
 })
 export type GpuDevicesChange = typeof GpuDevicesChange.Type
+
+/** Minutes a loaded model stays loaded without requests, or `null` to never unload automatically. */
+export const ModelIdleTimeoutMinutes = Schema.NullOr(Schema.Int.pipe(Schema.between(1, 65_535)))
+export type ModelIdleTimeoutMinutes = typeof ModelIdleTimeoutMinutes.Type
+
+export const ModelIdleTimeoutSettings = Schema.Struct({
+  minutes: ModelIdleTimeoutMinutes,
+})
+export type ModelIdleTimeoutSettings = typeof ModelIdleTimeoutSettings.Type
+
+export const ModelIdleTimeoutChange = Schema.Struct({
+  minutes: ModelIdleTimeoutMinutes,
+})
+export type ModelIdleTimeoutChange = typeof ModelIdleTimeoutChange.Type
 
 export class ServerSettingsFailed extends Schema.TaggedError<ServerSettingsFailed>()("ServerSettingsFailed", {
   message: Schema.String,

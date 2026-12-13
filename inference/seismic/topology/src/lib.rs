@@ -37,7 +37,7 @@ pub use model::{
     PhysicalDevice, PhysicalDeviceId, PhysicalIdentity, Reported, ReportedBy, Revision, Store,
     StoreId, StoreIdentity, StoreKind, TransferPath, TransferPathId, VolumeId,
 };
-pub use placement::{mirrors_upload_to_device, place, Contract, WINDOW_BYTES};
+pub use placement::{is_secondary_window_heap, mirrors_upload_to_device, place, Contract, WINDOW_BYTES};
 pub use processors::{flat_nodes, Core, HostNode, MemoryNode, PciLocation, Processors};
 pub use reports::{
     build, AdapterReport, CpuReport, CudaMemory, CudaPeerReport, CudaReport, DrmMemory,

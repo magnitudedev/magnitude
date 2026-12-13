@@ -243,16 +243,32 @@ pub(super) fn encode(
 /// device addresses `address` names: refused where none of them was
 /// issued.
 ///
+/// For [`super::moves::MoveSubmitMode::IfUnheld`] (`Slots::adopt` Phase 2
+/// copies), atomically checks inside `device.native.order` via non-blocking
+/// [`seismic_cuda::Device::try_drain_host_gated_flights`] that no host-gated
+/// `WAIT_VALUE_32` flight is active before enqueueing `MoveStep::Copy` (so
+/// `AdoptFence` is never trapped behind a parked host gate, while preserving
+/// strict lock order `device.native.order < StackGrowth::memory_gate`).
+/// Ordinary table repoints (`MoveSubmitMode::Normal`, `NoHeldWait`) enqueue
+/// asynchronously without touching `memory_gate`.
+///
 /// # Panics
 /// Where issuing failed after a step was issued (`super::moves::submit`).
-pub(super) fn encode_moves(
+pub(super) fn encode_moves_with(
     device: &seismic_cuda::Device,
     after: &[Arc<dyn DeviceCompletion>],
     steps: &[super::moves::MoveStep<'_>],
+    mode: super::moves::MoveSubmitMode,
     address: impl Fn(&Arc<Allocation>, u64) -> u64,
-) -> Result<Committed, ExecutionError> {
-    use super::moves::MoveStep;
-    let _no_host_gated = device.drain_host_gated_flights();
+) -> Result<Option<Committed>, ExecutionError> {
+    use super::moves::{MoveStep, MoveSubmitMode};
+    let _no_host_gated = match mode {
+        MoveSubmitMode::IfUnheld => match device.try_drain_host_gated_flights() {
+            Some(guard) => Some(guard),
+            None => return Ok(None),
+        },
+        MoveSubmitMode::Normal | MoveSubmitMode::NoHeldWait => None,
+    };
     let mut batch = DirectBatch::unobserved(device, NativeStream::Compute)?;
     follow_fences(&mut batch, after)?;
     for (index, step) in steps.iter().enumerate() {
@@ -273,7 +289,7 @@ pub(super) fn encode_moves(
     let committed = batch
         .commit()
         .unwrap_or_else(|error| panic!("invariant violated: ordered moves were issued but their end was not recorded: {error}"));
-    Ok(Committed::Cuda(committed))
+    Ok(Some(Committed::Cuda(committed)))
 }
 
 /// Encode a batch of host-to-device (`cuMemcpyHtoDAsync`) and device-to-device

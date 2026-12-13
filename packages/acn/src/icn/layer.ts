@@ -170,11 +170,80 @@ const resolveDevicePreference = Effect.gen(function* () {
   );
 });
 
+const parsePinnedEnginePort = (raw: string): number | undefined => {
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) return undefined;
+  const parsed = Number(trimmed);
+  return Number.isSafeInteger(parsed) && parsed >= 1 && parsed <= 65535 ? parsed : undefined;
+};
+
+/**
+ * Resolves the loopback port the inference engine binds on: `MAGNITUDE_ENGINE_PORT` when set to a
+ * valid TCP port (1-65535), else `inference.enginePort` from `config.json`, else `0` (ephemeral).
+ */
+export const resolveEnginePortFrom = (
+  configured: Option.Option<number>,
+  environment: Readonly<Record<string, string | undefined>> = globalThis.process.env,
+) =>
+  Effect.gen(function* () {
+    const raw = environment.MAGNITUDE_ENGINE_PORT?.trim();
+    if (raw !== undefined && raw.length > 0) {
+      const parsed = parsePinnedEnginePort(raw);
+      if (parsed !== undefined) {
+        yield* Effect.logInfo("Inference engine port pinned").pipe(
+          Effect.annotateLogs({ port: parsed, source: "MAGNITUDE_ENGINE_PORT" }),
+        );
+        return parsed;
+      }
+      yield* Effect.logWarning(
+        "Ignoring MAGNITUDE_ENGINE_PORT: must be an integer between 1 and 65535.",
+      ).pipe(Effect.annotateLogs({ value: raw }));
+    }
+    if (Option.isSome(configured)) {
+      yield* Effect.logInfo("Inference engine port pinned").pipe(
+        Effect.annotateLogs({ port: configured.value, source: "config.json" }),
+      );
+      return configured.value;
+    }
+    return 0;
+  });
+
+const resolveEnginePort = Effect.gen(function* () {
+  const storage = yield* MagnitudeStorage;
+  const configured = yield* storage.config.load().pipe(
+    Effect.map((loaded) =>
+      Option.flatMap(loaded.inference, (inference) => Option.fromNullable(inference.enginePort)),
+    ),
+    Effect.tapError((error) =>
+      Effect.logWarning("Could not read inference.enginePort from config.json; using an ephemeral port").pipe(
+        Effect.annotateLogs({ cause: error.message }),
+      ),
+    ),
+    Effect.orElseSucceed(() => Option.none<number>()),
+  );
+  return yield* resolveEnginePortFrom(configured);
+});
+
+const resolveModelIdleTimeout = Effect.gen(function* () {
+  const storage = yield* MagnitudeStorage;
+  return yield* storage.config.load().pipe(
+    Effect.map((loaded) => loaded.modelIdleTimeoutMinutes),
+    Effect.tapError((error) =>
+      Effect.logWarning("Could not read modelIdleTimeoutMinutes from config.json; using one hour").pipe(
+        Effect.annotateLogs({ cause: error.message }),
+      ),
+    ),
+    Effect.orElseSucceed(() => Option.none<number | null>()),
+  );
+});
+
 const makeProcess = (
   dataDir: string,
   modelStore: string,
   localModels: LocalModelsConfiguration,
   devices: Option.Option<{ readonly mode: "automatic" | "custom"; readonly deviceIds: readonly string[] }>,
+  enginePort: number,
+  modelIdleTimeoutMinutes: Option.Option<number | null>,
   container: boolean,
 ) =>
   makeIcnProcess(
@@ -207,7 +276,9 @@ const makeProcess = (
             }
           : {}),
       }),
+      modelIdleTimeoutMinutes,
       host: "127.0.0.1",
+      port: enginePort,
       startupTimeout: Duration.seconds(150),
       gracefulShutdownTimeout: Duration.millis(500),
       forceShutdownTimeout: Duration.millis(500),
@@ -337,10 +408,12 @@ export const makeAcnIcn = (dataDir: string = defaultDataDir()) => {
       resolveModelStore(dataDir),
       resolveLocalModelsSnapshot,
       resolveDevicePreference,
+      resolveEnginePort,
+      resolveModelIdleTimeout,
       isContainerInstallation(),
     ]).pipe(
-      Effect.map(([modelStore, localModels, devices, container]) =>
-        makeProcess(dataDir, modelStore, localModels, devices, container).pipe(Layer.provide(preparation)))
+      Effect.map(([modelStore, localModels, devices, enginePort, modelIdleTimeoutMinutes, container]) =>
+        makeProcess(dataDir, modelStore, localModels, devices, enginePort, modelIdleTimeoutMinutes, container).pipe(Layer.provide(preparation)))
     )
   );
   const supervisedProcess = Layer.provideMerge(makeSupervision(), process);

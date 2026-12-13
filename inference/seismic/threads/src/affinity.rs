@@ -261,22 +261,30 @@ pub fn with_scoped_pin<R>(cpus: &[usize], f: impl FnOnce() -> R) -> R {
     f()
 }
 
+/// The logical CPU IDs currently permitted for the calling thread by
+/// `sched_getaffinity(0, ...)`.
+pub fn allowed_cpus() -> Result<BTreeSet<usize>, std::io::Error> {
+    // SAFETY: a zeroed set the kernel fills for the calling thread.
+    unsafe {
+        let mut set: libc::cpu_set_t = std::mem::zeroed();
+        if libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mut set) != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok((0..libc::CPU_SETSIZE as usize)
+            .filter(|&cpu| libc::CPU_ISSET(cpu, &set))
+            .collect())
+    }
+}
+
 /// Scans the calling thread's current affinity mask, grouping allowed CPUs by
 /// `(physical_package_id, die_id, core_id)` in ascending CPU order: each entry holds
 /// `(primary_cpu, allowed_smt_siblings)`. Returns `None` if `sched_getaffinity`
 /// fails.
 fn allowed_cores_and_siblings() -> Option<Vec<(usize, Vec<usize>)>> {
-    let mut mask: libc::cpu_set_t = unsafe { std::mem::zeroed() };
-    if unsafe { libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mut mask) } != 0
-    {
-        return None;
-    }
+    let allowed = allowed_cpus().ok()?;
     let mut keys: Vec<(u32, u32, u32)> = Vec::new();
     let mut cores: Vec<(usize, Vec<usize>)> = Vec::new();
-    for cpu in 0..libc::CPU_SETSIZE as usize {
-        if !unsafe { libc::CPU_ISSET(cpu, &mask) } {
-            continue;
-        }
+    for cpu in allowed {
         let pkg = std::fs::read_to_string(format!(
             "/sys/devices/system/cpu/cpu{cpu}/topology/physical_package_id"
         ))
@@ -374,5 +382,40 @@ mod tests {
                 "sibling CPU {sib} does not belong to the chosen {chosen} physical cores"
             );
         }
+    }
+
+    #[test]
+    fn allowed_cpus_and_pin_respect_non_contiguous_affinity_mask() {
+        const CHILD: &str = "SEISMIC_AFFINITY_NON_CONTIGUOUS_CHILD";
+        const NAME: &str = "affinity::tests::allowed_cpus_and_pin_respect_non_contiguous_affinity_mask";
+        if std::env::var_os(CHILD).is_some() {
+            let all: Vec<usize> = allowed_cpus().expect("sched_getaffinity").into_iter().collect();
+            if all.len() < 3 {
+                return;
+            }
+            // Pick a non-contiguous subset (skipping at least one intermediate CPU).
+            let subset = vec![all[0], all[all.len() - 1]];
+            let excluded = all[1];
+            assert!(!subset.contains(&excluded));
+            place_process(&subset).expect("narrow process to non-contiguous subset");
+            let observed = allowed_cpus().expect("allowed_cpus after narrowing");
+            assert_eq!(observed, subset.iter().copied().collect());
+            // Pinning to an allowed non-contiguous CPU succeeds; pinning to an
+            // excluded intermediate CPU is refused by `pin_if_permitted`.
+            assert!(!pin_if_permitted(&[excluded]));
+            assert!(pin_if_permitted(&[subset[1]]));
+            return;
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", NAME, "--nocapture", "--test-threads", "1"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "child failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
     }
 }

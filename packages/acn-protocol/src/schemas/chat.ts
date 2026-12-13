@@ -132,12 +132,23 @@ export class ChatBusy extends Schema.TaggedError<ChatBusy>()("ChatBusy", {
   }
 }
 
+export const ChatAttachmentContent = Schema.Struct({
+  mediaType: Schema.String,
+  /** Base64-encoded binary bytes (for images). */
+  data: optional(Schema.String),
+  /** Extracted text content (for text/code files and PDFs). */
+  text: optional(Schema.String),
+})
+export type ChatAttachmentContent = typeof ChatAttachmentContent.Type
+
 export const InvalidChatReason = Schema.Literal(
   "model_unavailable",
   "reasoning_unsupported",
+  "vision_unsupported",
   "ids_in_use",
   "not_latest_response",
   "no_such_response",
+  "no_such_attachment",
   "title_changed"
 )
 export type InvalidChatReason = typeof InvalidChatReason.Type
@@ -145,9 +156,11 @@ export type InvalidChatReason = typeof InvalidChatReason.Type
 const invalidRequests: { readonly [Reason in InvalidChatReason]: string } = {
   model_unavailable: "This model is unavailable for text chat. Choose an installed text model.",
   reasoning_unsupported: "This model does not support that reasoning level.",
+  vision_unsupported: "This model cannot view images. Choose a vision model or remove the attached image.",
   ids_in_use: "These IDs were already used for other messages.",
   not_latest_response: "Only the last response can be retried.",
   no_such_response: "This chat has no such response.",
+  no_such_attachment: "This chat has no such attachment.",
   title_changed: "This conversation was renamed meanwhile. Rename it again from its current title.",
 }
 
@@ -156,6 +169,15 @@ export class InvalidChatRequest extends Schema.TaggedError<InvalidChatRequest>()
 }) {
   get message() {
     return invalidRequests[this.reason]
+  }
+}
+
+/** An uploaded attachment could not be accepted (unsupported type, size limit, corrupt, or unreadable PDF). */
+export class ChatAttachmentRejected extends Schema.TaggedError<ChatAttachmentRejected>()("ChatAttachmentRejected", {
+  detail: Schema.String,
+}) {
+  get message() {
+    return this.detail
   }
 }
 

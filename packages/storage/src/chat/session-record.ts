@@ -34,6 +34,15 @@ export const cacheChange = (events: ReadonlyArray<SessionEvent>): Option.Option<
     updated: latest.time,
   }))
 
+const messageTitle = (message: MessageSent) => {
+  const fromText = titleOf(message.text)
+  if (fromText.length > 0) return fromText
+  const first = message.attachments[0]
+  if (first === undefined) return "New conversation"
+  const name = first._tag === "image" ? first.image.name : first.name
+  return titleOf(name) || "New conversation"
+}
+
 /**
  * The record a commit creates for a session that has none, before its caches apply: titled by the
  * commit's first message, created at its first event, counting nothing yet. A session's log begins
@@ -42,7 +51,7 @@ export const cacheChange = (events: ReadonlyArray<SessionEvent>): Option.Option<
 export const createdRecord = (id: SessionId, events: ReadonlyArray<SessionEvent>): Option.Option<ChatSessionRecord> =>
   Option.map(Option.all([Array.head(events), Array.findFirst(events, isMessage)]), ([first, message]) => ({
     id,
-    title: titleOf(message.text),
+    title: messageTitle(message),
     time: { created: first.time, updated: first.time },
     messageCount: 0,
   }))

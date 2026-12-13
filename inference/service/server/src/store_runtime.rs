@@ -37,8 +37,8 @@ use magnitude_service_contracts::{
     HardwareSnapshot, HuggingFaceCredential, HuggingFaceModelCatalog,
     HuggingFaceModelSearchRequest, HuggingFaceModelSearchResults, HuggingFaceRepositoryCheck,
     HuggingFaceRepositoryCheckRequest, HuggingFaceRepositoryRequest, HuggingFaceRepositorySnapshot,
-    InventoryError, ModelStoreController, ModelStoreLocation, SetHardwareDevicesRequest,
-    SetModelStoreRequest,
+    InventoryError, ModelIdleTimeout, ModelIdleTimeoutController, ModelStoreController,
+    ModelStoreLocation, SetHardwareDevicesRequest, SetModelStoreRequest,
 };
 use magnitude_service_models::lineage::CatalogLineage;
 use magnitude_service_models::{
@@ -58,7 +58,7 @@ use crate::configurations::{LoadBounds, ResolvedConfigurations};
 use crate::device_lock::DeviceLock;
 use crate::hardware::HardwareInventory;
 use crate::model_store::{ServedStore, ServedVolumes, open_served_store};
-use crate::residency::controller::{MODEL_IDLE_TIMEOUT, ModelInstances, ResidencyEnvironment};
+use crate::residency::controller::{ModelInstances, ResidencyEnvironment};
 use crate::serving::ServiceModels;
 use crate::worker_process::WorkerLauncher;
 
@@ -77,6 +77,8 @@ pub struct StoreRuntimeConfig {
     pub worker_launcher: WorkerLauncher,
     pub bounds: LoadBounds,
     pub instance_id: String,
+    /// Initial duration a ready instance with no lease stays resident; `None` disables idle unloading.
+    pub idle_timeout: Option<std::time::Duration>,
 }
 
 /// One complete, immutable store-bound inference service runtime.
@@ -180,6 +182,7 @@ impl PreparedStructure {
     async fn activate(
         self,
         config: &StoreRuntimeConfig,
+        idle_timeout: Arc<RwLock<Option<std::time::Duration>>>,
         reused_measurements: Option<Measurements>,
         initial_instances_revision: u64,
         initial_local_generation: u64,
@@ -255,7 +258,7 @@ impl PreparedStructure {
                 )),
                 assessor: Some(assessor.clone()),
                 catalog: catalog.clone(),
-                idle_timeout: MODEL_IDLE_TIMEOUT,
+                idle_timeout,
                 launcher: config.worker_launcher.clone(),
                 device,
                 measurement: measurement.clone(),
@@ -425,6 +428,7 @@ impl StoreRuntime {
 
     async fn start(
         config: &StoreRuntimeConfig,
+        idle_timeout: Arc<RwLock<Option<std::time::Duration>>>,
         served: ServedStore,
         existing_downloads: Option<Arc<ManagedModelDownloads>>,
         initial_local_generation: u64,
@@ -433,7 +437,7 @@ impl StoreRuntime {
     ) -> anyhow::Result<Self> {
         PreparedStructure::build(served, existing_downloads, hub_token, device_preference)
             .await?
-            .activate(config, None, 0, initial_local_generation)
+            .activate(config, idle_timeout, None, 0, initial_local_generation)
             .await
     }
 
@@ -471,6 +475,8 @@ impl StoreRuntime {
 
 struct SwappableRuntimeInner {
     config: StoreRuntimeConfig,
+    /// Single owner for the live idle-unload timeout shared across every runtime generation.
+    idle_timeout: Arc<RwLock<Option<std::time::Duration>>>,
     current: RwLock<Arc<StoreRuntime>>,
     swap_gate: Mutex<()>,
     generation_tx: watch::Sender<u64>,
@@ -492,11 +498,22 @@ impl SwappableRuntime {
         initial_local_models: LocalModelsConfiguration,
         initial_devices: Option<SetHardwareDevicesRequest>,
     ) -> anyhow::Result<Self> {
+        let idle_timeout = Arc::new(RwLock::new(config.idle_timeout));
         let served = StoreRuntime::open_store(&config, initial_root, initial_local_models).await?;
-        let runtime = StoreRuntime::start(&config, served, None, 0, None, initial_devices).await?;
+        let runtime = StoreRuntime::start(
+            &config,
+            Arc::clone(&idle_timeout),
+            served,
+            None,
+            0,
+            None,
+            initial_devices,
+        )
+        .await?;
         let (generation_tx, _) = watch::channel(0u64);
         Ok(Self(Arc::new(SwappableRuntimeInner {
             config,
+            idle_timeout,
             current: RwLock::new(Arc::new(runtime)),
             swap_gate: Mutex::new(()),
             generation_tx,
@@ -637,6 +654,7 @@ impl SwappableRuntime {
             prepared
                 .activate(
                     &self.0.config,
+                    Arc::clone(&self.0.idle_timeout),
                     reused_measurements,
                     next_revision,
                     next_local_generation,
@@ -669,6 +687,7 @@ impl SwappableRuntime {
                     Ok(recovered) => match recovered
                         .activate(
                             &self.0.config,
+                            Arc::clone(&self.0.idle_timeout),
                             reused,
                             next_revision,
                             next_local_generation,
@@ -953,15 +972,10 @@ impl HardwareDeviceController for SwappableRuntime {
                 }
                 let topology = old.catalog.topology();
                 for id in &request.device_ids {
-                    let found = topology.executors().iter().find(|ex| {
-                        ex.selector().to_string() == id.as_str()
-                            && magnitude_executor::platform::unusable_reason(ex).is_none()
-                    });
-                    if found.is_none() {
-                        return Err(InventoryError::InvalidRequest(format!(
-                            "GPU device '{}' is not available on this machine.",
-                            id.as_str()
-                        )));
+                    if let Err(reason) =
+                        crate::assessment::environment::resolve_custom_device(&topology, id.as_str())
+                    {
+                        return Err(InventoryError::InvalidRequest(reason));
                     }
                 }
             }
@@ -1044,6 +1058,38 @@ impl HardwareDeviceController for SwappableRuntime {
                 )
                 .await?;
             Ok(next.serving_device.as_contract())
+        })
+    }
+}
+
+impl ModelIdleTimeoutController for SwappableRuntime {
+    fn current(&self) -> BoxFuture<'_, Result<ModelIdleTimeout, InventoryError>> {
+        let minutes = self
+            .0
+            .idle_timeout
+            .read()
+            .expect("idle timeout lock poisoned")
+            .and_then(|duration| u16::try_from(duration.as_secs() / 60).ok())
+            .and_then(std::num::NonZeroU16::new);
+        Box::pin(async move { Ok(ModelIdleTimeout { minutes }) })
+    }
+
+    fn set_idle_timeout(
+        &self,
+        timeout: ModelIdleTimeout,
+    ) -> BoxFuture<'_, Result<ModelIdleTimeout, InventoryError>> {
+        let next = timeout
+            .minutes
+            .map(|minutes| std::time::Duration::from_secs(u64::from(minutes.get()) * 60));
+        *self
+            .0
+            .idle_timeout
+            .write()
+            .expect("idle timeout lock poisoned") = next;
+        let active = self.active();
+        Box::pin(async move {
+            active.instances.refresh_idle_timeout().await?;
+            Ok(timeout)
         })
     }
 }
@@ -1437,6 +1483,7 @@ mod tests {
             worker_launcher: WorkerLauncher::current().expect("worker launcher"),
             bounds: LoadBounds::default(),
             instance_id: "test-swappable-runtime".to_owned(),
+            idle_timeout: Some(std::time::Duration::from_secs(60 * 60)),
         };
         let runtime = SwappableRuntime::start(
             config,
@@ -1635,6 +1682,70 @@ mod tests {
             .await
             .expect("subsequent set_devices must succeed after recovery");
         assert_eq!(succeeded.mode, DeviceSelectionMode::Custom);
+
+        runtime.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn idle_timeout_updates_live_and_persists_across_store_swaps() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let (runtime, _) = test_swappable_runtime(&temp).await;
+
+        assert_eq!(
+            ModelIdleTimeoutController::current(&runtime)
+                .await
+                .expect("initial idle timeout"),
+            ModelIdleTimeout {
+                minutes: std::num::NonZeroU16::new(60),
+            }
+        );
+
+        let disabled = ModelIdleTimeoutController::set_idle_timeout(
+            &runtime,
+            ModelIdleTimeout { minutes: None },
+        )
+        .await
+        .expect("disable idle timeout");
+        assert_eq!(disabled, ModelIdleTimeout { minutes: None });
+        assert_eq!(
+            ModelIdleTimeoutController::current(&runtime)
+                .await
+                .expect("current disabled"),
+            ModelIdleTimeout { minutes: None }
+        );
+
+        let shortened = ModelIdleTimeoutController::set_idle_timeout(
+            &runtime,
+            ModelIdleTimeout {
+                minutes: std::num::NonZeroU16::new(15),
+            },
+        )
+        .await
+        .expect("set 15-minute idle timeout");
+        assert_eq!(
+            shortened,
+            ModelIdleTimeout {
+                minutes: std::num::NonZeroU16::new(15),
+            }
+        );
+
+        // Switching the model store root live must retain the updated idle timeout.
+        let root_b = temp.path().join("store-b");
+        std::fs::create_dir_all(&root_b).expect("store-b");
+        runtime
+            .set_root(SetModelStoreRequest {
+                root: root_b.to_string_lossy().into_owned(),
+            })
+            .await
+            .expect("swap store root");
+        assert_eq!(
+            ModelIdleTimeoutController::current(&runtime)
+                .await
+                .expect("idle timeout after swap"),
+            ModelIdleTimeout {
+                minutes: std::num::NonZeroU16::new(15),
+            }
+        );
 
         runtime.shutdown().await;
     }

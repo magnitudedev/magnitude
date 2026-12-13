@@ -12,6 +12,7 @@ use crate::programs::SubmittedTarget;
 pub(super) struct HostTurn {
     since: Instant,
     owner: Duration,
+    component_epoch: u64,
     requests: Vec<RequestId>,
 }
 
@@ -23,6 +24,7 @@ struct OpenVerifyTurn {
     head_steps: usize,
     begun_regime: crate::experts::RegimeEpoch,
     begun_epoch: u64,
+    begun_component_epoch: u64,
     requests: Vec<RequestId>,
 }
 
@@ -82,7 +84,13 @@ impl crate::experts::Tally for Turns {
 impl VerifyTurns {
     /// A verify pass of `requests` completed at `since` at `(regime, epoch)`
     /// (none without a bank).
-    pub(super) fn begin(&mut self, since: Instant, epochs: Option<(u64, u64)>, requests: Vec<RequestId>) {
+    pub(super) fn begin(
+        &mut self,
+        since: Instant,
+        epochs: Option<(u64, u64)>,
+        component_epoch: u64,
+        requests: Vec<RequestId>,
+    ) {
         self.open = epochs.map(|(begun_regime, begun_epoch)| OpenVerifyTurn {
             since,
             owner: Duration::ZERO,
@@ -90,6 +98,7 @@ impl VerifyTurns {
             head_steps: 0,
             begun_regime: crate::experts::RegimeEpoch::new(begun_regime),
             begun_epoch,
+            begun_component_epoch: component_epoch,
             requests,
         });
     }
@@ -118,9 +127,15 @@ impl VerifyTurns {
 
     /// A target launch of `requests` submitted at `started` ends the open
     /// turn: timed where it carries one of the turn's requests and neither
-    /// `regime` nor `bank_epoch` changed during the turn, counted into
-    /// `(regime, epoch)` (none without a bank).
-    pub(super) fn launched(&mut self, requests: &[RequestId], started: Instant, epochs: Option<(u64, u64)>) {
+    /// `regime`, `bank_epoch`, nor optional-component residency changed during
+    /// the turn, counted into `(regime, epoch)` (none without a bank).
+    pub(super) fn launched(
+        &mut self,
+        requests: &[RequestId],
+        started: Instant,
+        epochs: Option<(u64, u64)>,
+        component_epoch: u64,
+    ) {
         let Some(turn) = self.open.take() else {
             return;
         };
@@ -128,7 +143,10 @@ impl VerifyTurns {
             return;
         };
         let regime = crate::experts::RegimeEpoch::new(regime);
-        if regime != turn.begun_regime || epoch != turn.begun_epoch {
+        if regime != turn.begun_regime
+            || epoch != turn.begun_epoch
+            || component_epoch != turn.begun_component_epoch
+        {
             return;
         }
         if requests.iter().any(|request| turn.requests.contains(request)) {
@@ -198,26 +216,42 @@ impl VerifyTurns {
 }
 
 impl<F: ProgramFamily> ExecutorDomain<F> {
+    /// Combined heavy lifecycle epoch across optional components (drafter head
+    /// and vision encoder): bumps whenever either component parks to host RAM,
+    /// restores from host RAM, freshly binds, or unloads.
+    pub(super) fn component_lifecycle_epoch(&self) -> u64 {
+        self.head_component
+            .lifecycle_epoch()
+            .wrapping_add(self.vision_component.lifecycle_epoch())
+    }
+
     /// A finished flight of `requests` hands the host its turn.
     pub(super) fn begin_host_turn(&mut self, requests: impl IntoIterator<Item = RequestId>) {
         self.host_turn = Some(HostTurn {
             since: Instant::now(),
             owner: Duration::ZERO,
+            component_epoch: self.component_lifecycle_epoch(),
             requests: requests.into_iter().collect(),
         });
     }
 
     /// When the service of a launch of `requests` submitted at `submitted`
     /// starts: where the flight before it finished, when that flight
-    /// carried one of its requests and the owner did not idle since, so a
-    /// launch is charged the host work that prepared it (a round's host
-    /// time is part of its cost), less the owner's own work in that turn;
-    /// at its submission otherwise, so neither idle time nor another
-    /// request's work is charged to it.
+    /// carried one of its requests, the owner did not idle since, and no
+    /// optional component parked/restored/imported/unloaded during the turn,
+    /// so a launch is charged the steady-state host work that prepared it
+    /// (a round's host time is part of its cost), less the owner's own work
+    /// in that turn; at its submission otherwise, so neither idle time,
+    /// one-time component restore/import latency, nor another request's work
+    /// is charged to it.
     pub(super) fn service_start(&mut self, requests: &[RequestId], submitted: Instant) -> Instant {
+        let component_epoch = self.component_lifecycle_epoch();
         match self.host_turn.take() {
-            Some(turn) if requests.iter().any(|request| turn.requests.contains(request)) => {
-                turn.since + turn.owner
+            Some(turn)
+                if turn.component_epoch == component_epoch
+                    && requests.iter().any(|request| turn.requests.contains(request)) =>
+            {
+                (turn.since + turn.owner).min(submitted)
             }
             _ => submitted,
         }
@@ -568,30 +602,40 @@ mod tests {
         let t0 = Instant::now();
 
         // Clean turn at (regime 0, epoch 0): 10 ms wall time with 7 ms of owner work -> 3 ms.
-        turns.begin(t0, Some((0, 0)), vec![req]);
+        turns.begin(t0, Some((0, 0)), 0, vec![req]);
         turns.owner_worked(Duration::from_millis(7));
-        turns.launched(&[req], t0 + Duration::from_millis(10), Some((0, 0)));
+        turns.launched(&[req], t0 + Duration::from_millis(10), Some((0, 0)), 0);
         let clean = turns.overhead(0, 0).expect("clean turn recorded");
         assert!((clean.fixed - 0.003).abs() < 1e-9, "expected 3 ms after subtracting owner work, got {clean:?}");
         assert_eq!(clean.per_step, 0.0);
 
         // Epoch-spanning turn within same regime (epoch 0 -> epoch 1) with a 25 ms pause must be
         // skipped AND must not roll the window or evict the clean 3 ms turn.
-        turns.begin(t0 + Duration::from_millis(20), Some((0, 0)), vec![req]);
-        turns.launched(&[req], t0 + Duration::from_millis(45), Some((0, 1)));
+        turns.begin(t0 + Duration::from_millis(20), Some((0, 0)), 0, vec![req]);
+        turns.launched(&[req], t0 + Duration::from_millis(45), Some((0, 1)), 0);
         let after_turnover = turns.overhead(0, 1).expect("clean turn survives turnover within same regime");
         assert!(
             (after_turnover.fixed - 0.003).abs() < 1e-9,
             "epoch-spanning turn must not contaminate or evict clean mean: {after_turnover:?}"
         );
 
+        // Optional-component lifecycle transition (e.g. parked drafter restore or park) spanning
+        // an open verify turn must be dropped so restore/park latency never poisons `O(k)`.
+        turns.begin(t0 + Duration::from_millis(46), Some((0, 1)), 0, vec![req]);
+        turns.launched(&[req], t0 + Duration::from_millis(446), Some((0, 1)), 1);
+        let after_component = turns.overhead(0, 1).expect("clean turn survives component transition");
+        assert!(
+            (after_component.fixed - 0.003).abs() < 1e-9,
+            "component-spanning turn must not contaminate clean mean: {after_component:?}"
+        );
+
         // Regime transition (regime 0 -> regime 1) makes old-regime turns inapplicable by construction.
         assert_eq!(turns.overhead(1, 1), None, "prior-regime verify turns must not outlive their regime");
 
         // Owner work exceeding wall time saturates at 0 without panicking.
-        turns.begin(t0 + Duration::from_millis(50), Some((0, 1)), vec![req]);
+        turns.begin(t0 + Duration::from_millis(50), Some((0, 1)), 1, vec![req]);
         turns.owner_worked(Duration::from_millis(10));
-        turns.launched(&[req], t0 + Duration::from_millis(52), Some((0, 1)));
+        turns.launched(&[req], t0 + Duration::from_millis(52), Some((0, 1)), 1);
         let with_zero = turns.overhead(0, 1).expect("clean turn at epoch 1 recorded");
         assert!((with_zero.fixed - 0.0015).abs() < 1e-9, "mean of 3 ms (epoch 0) and 0 ms (epoch 1): {with_zero:?}");
     }
@@ -606,9 +650,9 @@ mod tests {
         let t0 = Instant::now();
 
         // Simulate Verify(15) turn: 227 ms total = 2 ms host + 225 ms for 15 head steps (15 ms/step).
-        turns.begin(t0, Some((0, 0)), vec![req]);
+        turns.begin(t0, Some((0, 0)), 0, vec![req]);
         turns.head_finished(&[req], 15, Duration::from_millis(225));
-        turns.launched(&[req], t0 + Duration::from_millis(227), Some((0, 0)));
+        turns.launched(&[req], t0 + Duration::from_millis(227), Some((0, 0)), 0);
 
         let overhead = turns.overhead(0, 0).expect("turn recorded");
         assert!((overhead.fixed - 0.002).abs() < 1e-9, "fixed={}", overhead.fixed);
@@ -619,9 +663,9 @@ mod tests {
         assert!((turns.mean_turn(0, 0).unwrap() - 0.227).abs() < 1e-9);
 
         // Next turn: Verify(3) with 3 ms host + 45 ms for 3 head steps (15 ms/step).
-        turns.begin(t0 + Duration::from_millis(300), Some((0, 0)), vec![req]);
+        turns.begin(t0 + Duration::from_millis(300), Some((0, 0)), 0, vec![req]);
         turns.head_finished(&[req], 3, Duration::from_millis(45));
-        turns.launched(&[req], t0 + Duration::from_millis(348), Some((0, 0)));
+        turns.launched(&[req], t0 + Duration::from_millis(348), Some((0, 0)), 0);
 
         let refined = turns.overhead(0, 0).expect("refined overhead");
         assert!((refined.fixed - 0.0025).abs() < 1e-9, "fixed={}", refined.fixed);
@@ -634,9 +678,9 @@ mod tests {
         let req = RequestId(1);
         let t0 = Instant::now();
 
-        turns.begin(t0, Some((1, 0)), vec![req]);
+        turns.begin(t0, Some((1, 0)), 0, vec![req]);
         turns.head_finished(&[req], 7, Duration::from_millis(16));
-        turns.launched(&[req], t0 + Duration::from_millis(18), Some((1, 0)));
+        turns.launched(&[req], t0 + Duration::from_millis(18), Some((1, 0)), 0);
         assert!((turns.mean_turn(1, 0).unwrap() - 0.018).abs() < 1e-9);
 
         // Elastic bank growth advances `bank_epoch` past the 2-epoch window AND

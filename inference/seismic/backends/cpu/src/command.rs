@@ -63,10 +63,39 @@ fn invalidate_instructions(address: *const u8, bytes: usize) {
 }
 
 /// Makes the instruction caches of every core agree with the data written
+/// to `bytes` bytes at `address`.
+#[cfg(all(target_arch = "aarch64", target_os = "windows"))]
+fn invalidate_instructions(address: *const u8, bytes: usize) {
+    use windows_sys::Win32::Foundation::HANDLE;
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn FlushInstructionCache(
+            hprocess: HANDLE,
+            lpbaseaddress: *const std::ffi::c_void,
+            dwsize: usize,
+        ) -> i32;
+    }
+
+    // SAFETY: cache maintenance over memory this provider allocated.
+    let ok = unsafe { FlushInstructionCache(GetCurrentProcess(), address.cast(), bytes) };
+    assert!(
+        ok != 0,
+        "FlushInstructionCache({address:p}, {bytes}) failed: {}",
+        std::io::Error::last_os_error()
+    );
+}
+
+/// Makes the instruction caches of every core agree with the data written
 /// to `bytes` bytes at `address`: clean the data lines to the point of
 /// unification, then invalidate the instruction lines, both broadcast to
 /// the inner-shareable domain.
-#[cfg(all(target_arch = "aarch64", not(target_vendor = "apple")))]
+#[cfg(all(
+    target_arch = "aarch64",
+    not(target_vendor = "apple"),
+    not(target_os = "windows")
+))]
 fn invalidate_instructions(address: *const u8, bytes: usize) {
     let start = address as usize;
     let end = start + bytes;

@@ -253,6 +253,8 @@ pub(crate) struct Shared {
     /// Optional device-VRAM mirror for `policy`, `tier`, and `map` tables on
     /// discrete CUDA, marked dirty on host-shadow policy updates.
     pub(super) mirror: Option<Arc<crate::experts::mirror::DeviceTableMirror>>,
+    /// Pageable RAM overflow cache shared with `Look`, `Core`, and `ExpertBank`.
+    pub(crate) overflow: Arc<crate::experts::overflow::HostOverflow>,
 }
 
 /// The policy words a run's encoding reads ([`Shared::stage_policy`]): the
@@ -302,6 +304,7 @@ impl Shared {
         transport: Arc<crate::experts::transport::ExpertTransport>,
         read_line: Option<magnitude_cost_model::ReadLine>,
         mirror: Option<Arc<crate::experts::mirror::DeviceTableMirror>>,
+        overflow: Arc<crate::experts::overflow::HostOverflow>,
     ) -> Arc<Self> {
         Arc::new(Self {
             steps,
@@ -331,6 +334,7 @@ impl Shared {
             read_line,
             policy: Mutex::default(),
             mirror,
+            overflow,
         })
     }
 
@@ -842,6 +846,13 @@ impl Shared {
         self.telemetry.live_steps()
     }
 
+    /// Whether streamed layer `layer` currently has `POLICY_RESOLVED == 1`
+    /// published on the device (either whole in VRAM or its group's host tier
+    /// is settled outside `0..lent`, so zero file misses can occur). Lock-free.
+    pub(crate) fn layer_resolved(&self, layer: usize) -> bool {
+        self.telemetry.is_resolved(layer)
+    }
+
     /// What the decode's passes measured, which the regime bit is decided
     /// on (`passes::Measured`); none before a pass is timed.
     pub fn measured(&self) -> Option<Measured> {
@@ -944,6 +955,18 @@ impl Shared {
 
     pub(in crate::experts) fn record_growth_refusal(&self) {
         self.telemetry.engagement().record_growth_refusal();
+    }
+
+    /// Pageable RAM overflow cache beside a discrete `HostTier`.
+    pub(in crate::experts) fn overflow(&self) -> &Arc<crate::experts::overflow::HostOverflow> {
+        &self.overflow
+    }
+
+    /// Wake the residency thread (e.g. after enabling pageable `HostOverflow`
+    /// capacity so idle warming starts immediately even if pinned `HostTier`
+    /// backed 0 slots).
+    pub(in crate::experts) fn wake_residency(&self) {
+        self.events().notify();
     }
 }
 
@@ -1145,6 +1168,24 @@ impl Watcher {
                 );
             }
         }
+        let overflow = match extents.placer {
+            crate::planning::Placer::Tier => {
+                let group_entry_bytes: Vec<u64> = groups
+                    .iter()
+                    .map(|g| {
+                        g.tier
+                            .as_ref()
+                            .map_or(0, |tensors| tensors.iter().map(|t| t.records.bytes()).sum())
+                    })
+                    .collect();
+                Arc::new(crate::experts::overflow::HostOverflow::new(
+                    &stack_experts,
+                    &stack_groups,
+                    &group_entry_bytes,
+                ))
+            }
+            crate::planning::Placer::Bank => Arc::new(crate::experts::overflow::HostOverflow::empty()),
+        };
         let mut core = Core {
             table: Arc::new(ReadTable::new(source, pools, &layers)),
             directory,
@@ -1156,6 +1197,7 @@ impl Watcher {
             steps: steps.clone(),
             taken: Vec::new(),
             owned_experts: None,
+            overflow: overflow.clone(),
         };
         let reads = telemetry::GroupReadWords { layers: group_reads, places: flags.len() };
         // Beside a host tier, the resident bytes the fill's tier copy reads
@@ -1217,7 +1259,7 @@ impl Watcher {
         // The ledger's queue: told from any thread, drained by `Prefetch`.
         let (told, inbox) = std::sync::mpsc::channel();
         let time = core.directory.time().clone();
-        let shared = Shared::new(steps, time.clone(), telemetry, told, compute.handle(), parks, transport, line, mirror);
+        let shared = Shared::new(steps, time.clone(), telemetry, told, compute.handle(), parks, transport, line, mirror, overflow);
         crate::settle::owe_shared(Arc::downgrade(&shared));
         // The transfer queue the promotions queue on, whose completions its
         // watch announces.

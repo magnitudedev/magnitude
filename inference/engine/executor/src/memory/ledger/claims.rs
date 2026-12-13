@@ -168,6 +168,39 @@ impl Ledger {
     /// # Panics
     /// Where `kind` is not pooled or incompatible with `class`.
     pub fn cache_in_pool(&self, kind: CacheKind, class: PoolClass, bytes: u64, reclaim: Reclaim) -> Result<Cached, Short> {
+        self.cache_in_pool_inner(kind, class, bytes, reclaim, false)
+            .map(|cached| cached.expect("exact cache_in_pool always returns a Cached handle"))
+    }
+
+    /// Hold up to `bytes` of available room (`spare_of(class)` plus bounded
+    /// free room) as pooled cache of `kind` explicitly bound to `class`,
+    /// returning `None` only when zero room is available.
+    ///
+    /// Used by `StateSlabs::settle` so already-allocated pool spare granules
+    /// always transfer from `Holding::Pool` into `CacheKind::Prefix` /
+    /// `CacheKind::Spare` (attaching their synchronous `StateStore` /
+    /// `PrefixCache` reclaimers) instead of failing all-or-nothing when
+    /// `bytes > spare_of(class) + bank_free()` and stranding slabs in
+    /// `Holding::Pool`.
+    ///
+    /// # Panics
+    /// Where `kind` is not pooled or incompatible with `class`.
+    pub fn cache_up_to_in_pool(&self, kind: CacheKind, class: PoolClass, bytes: u64, reclaim: Reclaim) -> Option<Cached> {
+        if bytes == 0 {
+            return None;
+        }
+        self.cache_in_pool_inner(kind, class, bytes, reclaim, true)
+            .expect("clamped cache_up_to_in_pool never returns Short")
+    }
+
+    fn cache_in_pool_inner(
+        &self,
+        kind: CacheKind,
+        class: PoolClass,
+        bytes: u64,
+        reclaim: Reclaim,
+        clamp: bool,
+    ) -> Result<Option<Cached>, Short> {
         let holding = Holding::Cache(kind);
         assert!(holding.pooled(), "invariant violated: cache_in_pool called on non-pooled {kind:?}");
         assert!(
@@ -200,18 +233,27 @@ impl Ledger {
         } else {
             state.room_for_in_pool(&self.store.identity, holding, Some(key), bytes, self.rank)
         };
-        if room < bytes {
-            return Err(Over { bytes: bytes - room }.of(&self.store.identity, bytes));
-        }
-        let id = state.insert_in_pool(holding, bytes, key);
+        let admitted = if clamp {
+            let capped = bytes.min(room);
+            if capped == 0 {
+                return Ok(None);
+            }
+            capped
+        } else {
+            if room < bytes {
+                return Err(Over { bytes: bytes - room }.of(&self.store.identity, bytes));
+            }
+            bytes
+        };
+        let id = state.insert_in_pool(holding, admitted, key);
         state.reclaim.insert(id, reclaim);
         drop(state);
-        Ok(Cached {
+        Ok(Some(Cached {
             record: Holder::new(self.clone(), id),
             kind,
             #[cfg(test)]
             _reclaimer: None,
-        })
+        }))
     }
 
     /// Hold `bytes` as a [`CommittedKind::Backing`] claim in `class`'s pool:
@@ -260,6 +302,11 @@ impl Ledger {
             let state = self.state();
             (state.graph_slots_yield_to_bank(), state.prefix_yields_to_bank())
         };
+        // On a discrete GPU's `HostRam` ledger (`AdmitBudget::Pinned`),
+        // `CacheKind::Table` exclusively holds pageable `HostOverflow`
+        // (`HostOverflowReclaimer`), which yields synchronously whenever
+        // pinned `HostTier` expands into newly freed driver aperture.
+        let reclaim_overflow = matches!(budget, AdmitBudget::Pinned);
         self.admit_or_reclaim(AdmitPolicy {
             at: None,
             kind: CommittedKind::Backing(class),
@@ -268,6 +315,7 @@ impl Ledger {
             exact_alloc: None,
             of: |ck: CacheKind| {
                 ck == CacheKind::Spare
+                    || (reclaim_overflow && ck == CacheKind::Table)
                     || (reclaim_graph && ck == CacheKind::GraphSlots)
                     || (reclaim_prefix && ck == CacheKind::Prefix)
             },

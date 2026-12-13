@@ -9,6 +9,7 @@ import {
   BunCommandExecutor,
 } from "@effect/platform-bun"
 import { Error as PlatformError, FetchHttpClient, FileSystem, HttpServerResponse, Socket as PlatformSocket } from "@effect/platform"
+import { createServer } from "node:net"
 import { join } from "node:path"
 import * as HttpLayerRouter from "@effect/platform/HttpLayerRouter"
 import * as HttpServer from "@effect/platform/HttpServer"
@@ -46,6 +47,7 @@ import {
   makeConfigStorage,
   admitsRequestHost,
   authorizesRemoteInference,
+  LOOPBACK_BIND,
   LOOPBACK_ONLY,
   ALL_INTERFACES_BIND,
   type NetworkAccess,
@@ -137,6 +139,15 @@ class InferenceProxyFailed extends Data.TaggedError("InferenceProxyFailed")<{
 export class AcnRestartRequired extends Data.TaggedError("AcnRestartRequired")<{
   readonly reason: "fatal" | "icn-exited" | "startup-failed"
   readonly message: string
+}> {}
+
+/** The HTTP server could not bind its configured address or port, classified via OS socket errors. */
+export class AcnServerBindError extends Data.TaggedError("AcnServerBindError")<{
+  readonly hostname: string
+  readonly port: number
+  readonly code: Option.Option<string>
+  readonly message: string
+  readonly cause: unknown
 }> {}
 
 const CORS_ALLOWED_HEADERS =
@@ -384,7 +395,7 @@ const keyOnlyNetwork = (): NetworkAccessConfig => ({ enabled: false, requireApiK
  * except in a container, whose network access is always on and whose output is where people look.
  */
 const ensureNetworkKey = (dataDir: string, network: NetworkAccess, container: Option.Option<ContainerInstallation>) => {
-  if (!network.enabled || !network.requireApiKey || Option.isSome(network.apiKey)) return Effect.succeed(network)
+  if (!network.enabled || (!network.requireApiKey && !network.remoteApp) || Option.isSome(network.apiKey)) return Effect.succeed(network)
   const storage = makeGlobalStorage({ root: dataDir })
   const apiKey = generateApiKey()
   return makeConfigStorage().pipe(
@@ -417,7 +428,7 @@ export const readNetworkAccess = (dataDir: string, container: Option.Option<Cont
     Effect.flatMap((network) => ensureNetworkKey(dataDir, network, container)),
     Effect.tap((network) => Option.isSome(network.warning) ? Effect.logWarning(network.warning.value) : Effect.void),
     Effect.tap((network) => Effect.logInfo("Network access resolved").pipe(
-      Effect.annotateLogs({ bind: network.bind, requireApiKey: network.requireApiKey }),
+      Effect.annotateLogs({ bind: network.bind, requireApiKey: network.requireApiKey, remoteApp: network.remoteApp }),
     )),
   )
 
@@ -673,7 +684,8 @@ const REMOTE_WEB_APP_FORBIDDEN_BODY = [
   "OpenAI-compatible API:     /inference/v1",
   "Anthropic-compatible API:  /inference/anthropic",
   "",
-  "The Magnitude app is available only on the computer running Magnitude, or through an SSH tunnel.",
+  "The Magnitude web interface is disabled for remote devices.",
+  "Enable Remote web interface in Settings → Network (or set network.remoteApp: true in config.json), or use an SSH tunnel.",
   "Documentation: https://docs.magnitude.dev/api/network-access",
   "",
 ].join("\n")
@@ -699,7 +711,7 @@ export const installAcnHealthRoutes = (
   }))
   yield* router.add("OPTIONS", "/*", OptionsRouteHandler)
   // The browser app is served even while the service starts, so it can show that state.
-  // On native installations, network access exposes inference only; remote callers cannot load the app.
+  // Unless remoteApp is enabled (opt-in on native, always on in containers), remote callers cannot load the app.
   const fs = yield* FileSystem.FileSystem
   const webApp = yield* resolveWebAppSource
   const webAppRoute = Effect.gen(function* () {
@@ -748,7 +760,7 @@ export const installAcnPublicRoutes = (
     }
     if (!remote.allowRemoteApp) {
       return HttpServerResponse.text(
-        "Magnitude application control is available only on this computer. Use an SSH tunnel to open Magnitude from another device.",
+        "Magnitude application control is disabled for remote devices. Enable Remote web interface in Settings → Network, or use an SSH tunnel.",
         { status: 403 },
       )
     }
@@ -784,6 +796,90 @@ const allInterfacesListenAddress = Effect.try(() => Bun.serve({ hostname: "::", 
   Effect.as("::"),
   Effect.orElseSucceed(() => ALL_INTERFACES_BIND),
 )
+
+const socketErrorCode = (error: unknown): Option.Option<string> =>
+  typeof error === "object" && error !== null && "code" in error && typeof error.code === "string"
+    ? Option.some(error.code)
+    : Option.none()
+
+/** Probes a host/port via `node:net` to get the real OS listen error code (`Bun.serve` collapses all failures to `EADDRINUSE`). */
+const probeSocketBindError = (hostname: string, port: number): Effect.Effect<Option.Option<string>> =>
+  Effect.scoped(Effect.gen(function* () {
+    const server = yield* Effect.acquireRelease(
+      Effect.sync(() => createServer(socket => socket.destroy())),
+      server => Effect.async<void>(resume => {
+        if (!server.listening) {
+          resume(Effect.void)
+          return
+        }
+        server.close(() => resume(Effect.void))
+      }),
+    )
+    return yield* Effect.async<Option.Option<string>>(resume => {
+      const failed = (error: unknown) => resume(Effect.succeed(socketErrorCode(error)))
+      server.once("error", failed)
+      server.once("listening", () => resume(Effect.succeed(Option.none())))
+      try {
+        server.listen({ host: hostname, port, exclusive: true })
+      } catch (error) {
+        failed(error)
+      }
+    })
+  }))
+
+/**
+ * Classifies why `Bun.serve` could not bind `hostname:port`. Probing port 0 first separates an
+ * address missing from local interfaces (`EADDRNOTAVAIL`) from port conflicts even when another
+ * listener holds `port` on loopback (including Windows `SO_EXCLUSIVEADDRUSE`).
+ */
+const diagnoseBindError = (hostname: string, port: number): Effect.Effect<Option.Option<string>> =>
+  probeSocketBindError(hostname, 0).pipe(
+    Effect.flatMap(addressProbe => Option.contains(addressProbe, "EADDRNOTAVAIL")
+      ? Effect.succeed(addressProbe)
+      : port === 0
+        ? Effect.succeed(addressProbe)
+        : probeSocketBindError(hostname, port).pipe(
+            Effect.map(portProbe => Option.orElse(portProbe, () => addressProbe)),
+          )),
+  )
+
+const formatBindError = (hostname: string, port: number, code: Option.Option<string>, cause: unknown): string => {
+  const endpoint = `${hostname.includes(":") ? `[${hostname}]` : hostname}:${port}`
+  if (Option.contains(code, "EADDRNOTAVAIL")) {
+    return `Cannot bind to ${endpoint}: address is not available on any local network interface.`
+  }
+  if (Option.contains(code, "EADDRINUSE")) {
+    return `Cannot bind to ${endpoint}: port ${port} is already in use.`
+  }
+  if (Option.contains(code, "EACCES")) {
+    return `Cannot bind to ${endpoint}: permission denied.`
+  }
+  const detail = Option.getOrElse(code, () => cause instanceof Error ? cause.message : String(cause))
+  return `Cannot bind to ${endpoint}: ${detail}`
+}
+
+export const bindHttpServer = (hostname: string, port: number, scope: Scope.Scope) =>
+  Layer.buildWithScope(
+    BunHttpServer.layer({ port, hostname, idleTimeout: 0 }),
+    scope,
+  ).pipe(
+    Effect.catchAllCause(cause => {
+      if (Cause.isInterruptedOnly(cause)) return Effect.failCause(cause)
+      const defect = Cause.squash(cause)
+      return diagnoseBindError(hostname, port).pipe(
+        Effect.flatMap(code => Effect.fail(new AcnServerBindError({
+          hostname,
+          port,
+          code,
+          message: formatBindError(hostname, port, code, defect),
+          cause: defect,
+        }))),
+      )
+    }),
+  )
+
+const unavailableBindWarning = (bind: string) =>
+  `Configured network.bind "${bind}" is not available on this computer. Listening on ${LOOPBACK_BIND} only until you choose an available address and restart.`
 
 export const launchAcnServer = (options: AcnServerOptions, owner: AcnOwnerControl) =>
   Effect.scoped(Effect.gen(function* () {
@@ -826,28 +922,47 @@ export const launchAcnServer = (options: AcnServerOptions, owner: AcnOwnerContro
     const container = yield* readContainerInstallation().pipe(Effect.provide(BunFileSystem.layer))
     const inContainer = Option.isSome(container)
     const network = yield* readNetworkAccess(dataDir, container).pipe(Effect.provide(BunFileSystem.layer))
+    const requestedPort = options.port ?? ACN_PUBLIC_PORT
     // Loopback always listens; all-interfaces subsumes it, any other address is added beside it.
-    const primaryBind = network.bind === ALL_INTERFACES_BIND ? yield* allInterfacesListenAddress : "127.0.0.1"
+    const primaryBind = network.bind === ALL_INTERFACES_BIND ? yield* allInterfacesListenAddress : LOOPBACK_BIND
     const baseInfrastructure = yield* Layer.buildWithScope(
       makeAcnBaseInfrastructure(options, lifecycle),
       baseScope,
     )
-    const primaryHttp = yield* Layer.buildWithScope(
-      BunHttpServer.layer({
-        port: options.port ?? ACN_PUBLIC_PORT,
-        hostname: primaryBind,
-        idleTimeout: 0,
-      }),
-      httpScope,
-    )
+    const primaryHttp = yield* bindHttpServer(primaryBind, requestedPort, httpScope)
     const router = Context.get(baseInfrastructure, HttpLayerRouter.HttpRouter)
     const server = Context.get(primaryHttp, HttpServer.HttpServer)
-    const sessions = inContainer
-      ? yield* fileSessionStore(join(dataDir, REMOTE_SESSIONS_FILE), network).pipe(
+    const boundPort = server.address._tag === "TcpAddress" ? server.address.port : requestedPort
+    let activeNetwork: NetworkAccess = network
+    let additionalHttp = Option.none<Context.Context<HttpServer.HttpServer>>()
+    if (network.enabled && network.bind !== ALL_INTERFACES_BIND && network.bind !== primaryBind) {
+      const bound = yield* bindHttpServer(network.bind, boundPort, httpScope).pipe(
+        Effect.map(Option.some),
+        Effect.catchTag("AcnServerBindError", error => {
+          if (!Option.contains(error.code, "EADDRNOTAVAIL")) return Effect.fail(error)
+          const warning = unavailableBindWarning(network.bind)
+          activeNetwork = {
+            ...network,
+            enabled: false,
+            remoteApp: false,
+            bind: LOOPBACK_BIND,
+            warning: Option.some(warning),
+          }
+          return Effect.logWarning(warning).pipe(
+            Effect.annotateLogs({ configuredBind: network.bind, fallbackBind: LOOPBACK_BIND, port: boundPort }),
+            Effect.as(Option.none<Context.Context<HttpServer.HttpServer>>()),
+          )
+        }),
+      )
+      additionalHttp = bound
+    }
+    const allowRemoteApp = activeNetwork.remoteApp
+    const sessions = allowRemoteApp
+      ? yield* fileSessionStore(join(dataDir, REMOTE_SESSIONS_FILE), activeNetwork).pipe(
           Effect.provideService(FileSystem.FileSystem, Context.get(baseInfrastructure, FileSystem.FileSystem)),
         )
       : memorySessionStore
-    const remote = yield* makeRemoteAccess(network, sessions, inContainer)
+    const remote = yield* makeRemoteAccess(activeNetwork, sessions)
     yield* installAcnHealthRoutes(router, lifecycle, remote, inContainer).pipe(
       Effect.provideService(FileSystem.FileSystem, Context.get(baseInfrastructure, FileSystem.FileSystem)),
     )
@@ -855,15 +970,10 @@ export const launchAcnServer = (options: AcnServerOptions, owner: AcnOwnerContro
       Effect.provide(Context.merge(baseInfrastructure, primaryHttp)),
       Scope.extend(httpScope),
     )
-    if (network.enabled && network.bind !== ALL_INTERFACES_BIND && network.bind !== primaryBind) {
-      const additional = yield* Layer.buildWithScope(BunHttpServer.layer({
-        port: options.port ?? ACN_PUBLIC_PORT,
-        hostname: network.bind,
-        idleTimeout: 0,
-      }), httpScope)
-      const additionalServer = Context.get(additional, HttpServer.HttpServer)
+    if (Option.isSome(additionalHttp)) {
+      const additionalServer = Context.get(additionalHttp.value, HttpServer.HttpServer)
       yield* additionalServer.serve(router.asHttpEffect()).pipe(
-        Effect.provide(Context.merge(baseInfrastructure, additional)),
+        Effect.provide(Context.merge(baseInfrastructure, additionalHttp.value)),
         Scope.extend(httpScope),
       )
     }
@@ -885,7 +995,7 @@ export const launchAcnServer = (options: AcnServerOptions, owner: AcnOwnerContro
       const builtServices = yield* Layer.buildWithScope(
         withServerOwnedServices(
           AcnServicesLayer(dataDir),
-          { dataDir, port: options.port ?? ACN_PUBLIC_PORT, activeNetwork: network, container },
+          { dataDir, port: boundPort, activeNetwork, container },
           owner,
         ),
         servicesScope,
@@ -908,8 +1018,8 @@ export const launchAcnServer = (options: AcnServerOptions, owner: AcnOwnerContro
         Effect.provide(applicationContext),
         Effect.forkIn(servicesScope),
       )
-      // Container browser sessions get a separate RpcServer built strictly from RemoteAcnRpcGroup.
-      const remoteRpc = inContainer
+      // Remote browser sessions get a separate RpcServer built strictly from RemoteAcnRpcGroup.
+      const remoteRpc = allowRemoteApp
         ? yield* Effect.gen(function* () {
             const remoteRpcRouter = yield* HttpLayerRouter.make
             const remoteRawProtocol = yield* RpcServer.makeProtocolHttpRouter({ path: "/rpc" }).pipe(

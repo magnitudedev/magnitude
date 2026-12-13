@@ -1371,10 +1371,79 @@ impl HostRecords {
         self.records() as usize - self.lent as usize >= self.experts
     }
 
+    /// Total owned experts tracked by this group's host tier.
+    pub fn experts(&self) -> usize {
+        self.experts
+    }
+
+    /// Cut-in pool records kept ready below the reserve.
+    pub fn pool(&self) -> usize {
+        self.pool
+    }
+
+    /// Whether a disjoint (`!covers()`) background cover landing can be
+    /// admitted right now without ever causing `refill_tier` to evict a
+    /// `Kept::Alone` resident: either a free ready slot exists above
+    /// `reserve + pool`, or a ready slot exists past `pool` and strictly more
+    /// unheld unprotected `Kept::Banked` duplicates remain than the reserve
+    /// refill deficit already owed.
+    pub fn can_accept_disjoint_cover(&self) -> bool {
+        if self.takes_for(self.reserve, Taking::Ahead) {
+            return true;
+        }
+        if !self.beyond(self.ready_count(Taking::Ahead), self.pool) {
+            return false;
+        }
+        let deficit = (self.reserve + self.pool).saturating_sub(self.reserved_for(Taking::Ahead));
+        let mut unheld_banked = 0usize;
+        for &record in &self.banked {
+            if self.unheld_whole(record) && !self.layer_protected(record) {
+                unheld_banked += 1;
+                if unheld_banked > deficit {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     /// The experts the tier lacks that `skip` does not pass over, in layer
     /// and expert order.
     pub fn lacking_unskipped<'a>(&'a self, skip: impl Fn(Staged) -> bool + 'a) -> impl Iterator<Item = Staged> + 'a {
         self.lacking.iter().copied().filter(move |&staged| !skip(staged))
+    }
+
+    /// Up to `count` experts the tier lacks that `skip` does not pass over,
+    /// ordered round-robin across layers so partial-tier and overflow idle
+    /// warming distributes coverage evenly across all layers rather than
+    /// saturating early layers while leaving later layers cold.
+    pub fn lacking_round_robin(&self, count: usize, skip: impl Fn(Staged) -> bool) -> Vec<Staged> {
+        if count == 0 || self.lacking.is_empty() {
+            return Vec::new();
+        }
+        let mut by_layer: Vec<std::collections::btree_set::Range<'_, Staged>> = (0..self.maps.len())
+            .map(|layer| self.lacking.range((layer, 0)..=(layer, usize::MAX)))
+            .collect();
+        let mut out = Vec::with_capacity(count.min(self.lacking.len()));
+        while out.len() < count {
+            let mut progressed = false;
+            for iter in &mut by_layer {
+                for &staged in iter.by_ref() {
+                    if !skip(staged) {
+                        out.push(staged);
+                        progressed = true;
+                        break;
+                    }
+                }
+                if out.len() >= count {
+                    break;
+                }
+            }
+            if !progressed {
+                break;
+            }
+        }
+        out
     }
 
     /// Whether every expert of the group is kept, mapped for every step

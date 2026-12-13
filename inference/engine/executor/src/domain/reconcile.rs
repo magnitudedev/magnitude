@@ -221,6 +221,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                 self.resident_mut(request)
                     .expect("resident request has entry")
                     .boundary = boundary;
+                self.sync_protected_steps();
                 Ok(())
             }
         }
@@ -240,6 +241,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                 );
                 if let Some(advance) = advance {
                     self.put_head_state(request, advance.abort());
+                    self.sync_protected_steps();
                 }
                 Ok(())
             }
@@ -261,7 +263,9 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                     bank.discarded(step, request);
                 }
                 self.return_head_advances(request, head);
-                self.abort_target(request, advance)
+                let result = self.abort_target(request, advance);
+                self.sync_protected_steps();
+                result
             }
         }
     }

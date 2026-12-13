@@ -302,11 +302,12 @@ impl ResizeHandoff {
         self.resized.notify_all();
     }
 
-    /// Wake an owner waiting for an answer: serving ended. Taken under the
-    /// resize's lock, so an owner that found serving going on is already
-    /// waiting. Closes the handoff so post-close asks never leave `pending`
-    /// set (which would spin `Residency::keep` at 100% CPU).
-    pub(super) fn wake(&self) {
+    /// Close the handoff permanently and wake any owner waiting for an answer:
+    /// serving ended or the watcher stopped. Taken under the resize's lock, so
+    /// an owner that found serving going on is already waiting. Post-close asks
+    /// fail immediately instead of leaving `pending` set (which would spin
+    /// `Residency::keep` at 100% CPU) or blocking on `resized`.
+    pub(super) fn close(&self) {
         let mut resize = self.resize.lock().expect("watcher resize");
         resize.state = Resize::Closed;
         resize.waiting = None;
@@ -412,7 +413,10 @@ impl Shared {
         let resizing = &self.resizing;
         let post = |ask: Ask| {
             let mut resize = resizing.resize.lock().expect("watcher resize");
-            if matches!(resize.state, Resize::Closed) || self.life.ended().is_some() {
+            if matches!(resize.state, Resize::Closed)
+                || self.life.ended().is_some()
+                || self.life.stopping()
+            {
                 resize.state = Resize::Closed;
                 resize.waiting = None;
                 resizing.pending.store(false, std::sync::atomic::Ordering::Release);
@@ -439,8 +443,8 @@ impl Shared {
                 self.events().notify();
             }
         }
-        // The watcher answers, or ends serving (`Shared::end_serving`), and
-        // either notifies under this lock.
+        // The watcher answers, or ends/stops serving (`Shared::end_serving`,
+        // `Shared::stop_serving`), and either notifies under this lock.
         let mut resize = resizing.resize.lock().expect("watcher resize");
         loop {
             if let Some(reason) = self.life.ended() {
@@ -451,6 +455,12 @@ impl Shared {
             }
             match std::mem::replace(&mut resize.state, Resize::None) {
                 Resize::Answered(answer) => return Ok(answer),
+                Resize::Closed => {
+                    resize.state = Resize::Closed;
+                    resize.waiting = None;
+                    resizing.pending.store(false, std::sync::atomic::Ordering::Release);
+                    return Err("the expert watcher stopped serving: resize handoff closed".into());
+                }
                 asked => resize.state = asked,
             }
             resize = resizing.resized.wait(resize).expect("watcher resize");

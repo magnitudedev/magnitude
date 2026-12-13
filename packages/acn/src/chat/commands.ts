@@ -1,6 +1,7 @@
 import { DateTime, Effect, Either, HashMap, Option } from "effect"
 import type { ProjectionReader, ProjectionReadError, Transaction } from "@magnitudedev/event-engine"
 import {
+  type ChatAttachment,
   ChatBusy,
   type ChatMessagePayload,
   ChatNotFound,
@@ -88,11 +89,16 @@ const startUse = (states: States, input: ChatMessagePayload): Use =>
     ? "replayed"
     : "in_use"
 
-const messageSent = (input: ChatMessagePayload, time: DateTime.Utc): MessageSent => ({
+const messageSent = (
+  input: ChatMessagePayload,
+  attachments: ReadonlyArray<ChatAttachment>,
+  time: DateTime.Utc,
+): MessageSent => ({
   _tag: "message_sent",
   time,
   messageId: input.messageId,
   text: input.text,
+  attachments,
 })
 
 const responseStarted = (
@@ -122,7 +128,10 @@ export const retryReplayed = (input: ChatRetryPayload) => (states: States) => re
  * Starts a chat with its first message: its first events, whose commit creates the session's record.
  * Only a session that does not exist starts; one this start already started is left as it is.
  */
-export const start = (input: ChatMessagePayload): Command<InvalidChatRequest> =>
+export const start = (
+  input: ChatMessagePayload,
+  attachments: ReadonlyArray<ChatAttachment> = [],
+): Command<InvalidChatRequest> =>
   decided<InvalidChatRequest>((states, time) => {
     switch (startUse(states, input)) {
       case "replayed":
@@ -130,11 +139,14 @@ export const start = (input: ChatMessagePayload): Command<InvalidChatRequest> =>
       case "in_use":
         return reject(idsInUse)
       case "unused":
-        return accept([messageSent(input, time), responseStarted(input, Option.none(), time)])
+        return accept([messageSent(input, attachments, time), responseStarted(input, Option.none(), time)])
     }
   })
 
-export const send = (input: ChatMessagePayload): Command<ChatNotFound | ChatBusy | InvalidChatRequest> =>
+export const send = (
+  input: ChatMessagePayload,
+  attachments: ReadonlyArray<ChatAttachment> = [],
+): Command<ChatNotFound | ChatBusy | InvalidChatRequest> =>
   decided<ChatNotFound | ChatBusy | InvalidChatRequest>((states, time) => {
     if (!states.exists) return reject(new ChatNotFound({ chatId: input.chatId }))
     switch (sendUse(states, input)) {
@@ -145,7 +157,7 @@ export const send = (input: ChatMessagePayload): Command<ChatNotFound | ChatBusy
       case "unused":
         return Option.isSome(runningResponse(states.transcript))
           ? reject(new ChatBusy({ chatId: input.chatId }))
-          : accept([messageSent(input, time), responseStarted(input, Option.none(), time)])
+          : accept([messageSent(input, attachments, time), responseStarted(input, Option.none(), time)])
     }
   })
 

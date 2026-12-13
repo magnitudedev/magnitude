@@ -166,6 +166,14 @@ pub mod recorded {
         super::topology(&super::radeon_780m_windows())
     }
 
+    /// Windows 11 Ryzen 5 7530U integrated Radeon with 256 MiB BIOS UMA
+    /// carve-out and 16 GB system RAM (#539): 256 MiB unmapped `DL` heap 0,
+    /// 7.45 GiB (`8,000,634,880` B) shared `HV|HC`/`HV|HC|C` heap 1, and
+    /// 256 MiB `DL|HV|HC` BAR heap 2.
+    pub fn ryzen_7530u_windows() -> DeviceTopology {
+        super::topology(&super::ryzen_7530u_windows())
+    }
+
     /// Lunar Lake (#206, ANV heap of report 52450).
     pub fn lunar_lake() -> DeviceTopology {
         super::topology(&super::lunar_lake())
@@ -716,6 +724,37 @@ pub fn radeon_780m_windows() -> Reports {
         RADEON_780M_WINDOWS_LAYOUT,
         STRIX_HALO_WINDOWS_MAX_ALLOCATION,
         Some(RADEON_780M_WINDOWS_LUID),
+    );
+    reports.vulkan.push(vk);
+    reports
+}
+
+/// Windows 11 Ryzen 5 7530U integrated Radeon (16 GB RAM, 256 MiB BIOS
+/// carve-out, #539): exact 3-heap topology from `inference.log`:
+/// `heap[0]` = 256 MiB unmapped `DL`, `heap[1]` = 8,000,634,880 B shared
+/// `HV|HC`/`HV|HC|C`, `heap[2]` = 256 MiB `DL|HV|HC` BAR window.
+pub const RYZEN_7530U_WINDOWS_OS_RAM: u64 = 16_001_269_760;
+pub const RYZEN_7530U_WINDOWS_UUID: &str = "00000000753000000000000000000000";
+pub const RYZEN_7530U_WINDOWS_LUID: [u8; 8] = [0x30, 0x75, 0x01, 0, 0, 0, 0, 0];
+pub const RYZEN_7530U_WINDOWS_HEAPS: [u64; 3] = [268_435_456, 8_000_634_880, 268_435_456];
+
+pub fn ryzen_7530u_windows() -> Reports {
+    let [local, shared, bar] = RYZEN_7530U_WINDOWS_HEAPS;
+    let mut reports = windows_host(RYZEN_7530U_WINDOWS_OS_RAM, STRIX_HALO_WINDOWS_OS);
+    reports.adapters.push(AdapterReport {
+        luid: RYZEN_7530U_WINDOWS_LUID,
+        dedicated: local,
+        shared,
+    });
+    let vk = vulkan(
+        uuid(RYZEN_7530U_WINDOWS_UUID),
+        "AMD Radeon(TM) Graphics",
+        "AMD proprietary driver 26.11.2",
+        true,
+        &[(local, true), (shared, false), (bar, true)],
+        RADEON_780M_WINDOWS_LAYOUT,
+        STRIX_HALO_WINDOWS_MAX_ALLOCATION,
+        Some(RYZEN_7530U_WINDOWS_LUID),
     );
     reports.vulkan.push(vk);
     reports

@@ -212,6 +212,9 @@ pub struct InsufficientMemory {
 
 impl fmt::Display for InsufficientMemory {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.required == 0 {
+            return formatter.write_str("insufficient memory");
+        }
         write!(
             formatter,
             "{} bytes are required but {} are available",
@@ -535,18 +538,28 @@ impl From<magnitude_scheduler::publication::RequestError> for RequestError {
             Scheduled::State(magnitude_state::Error::Capacity {
                 required,
                 available_bytes,
-            }) => Self::InsufficientMemory(InsufficientMemory {
-                required,
-                available: available_bytes,
-            }),
+            }) => {
+                if required == 0 {
+                    Self::Overloaded
+                } else {
+                    Self::InsufficientMemory(InsufficientMemory {
+                        required,
+                        available: available_bytes,
+                    })
+                }
+            }
             Scheduled::State(error) => Self::internal(error.to_string()),
             Scheduled::Capacity(capacity) => match capacity.resource {
                 CapacityResource::Execution(resource) => match resource.measure() {
                     magnitude_executor::ResourceMeasure::Bytes => {
-                        Self::InsufficientMemory(InsufficientMemory {
-                            required: capacity.required,
-                            available: capacity.available,
-                        })
+                        if capacity.required == 0 {
+                            Self::Overloaded
+                        } else {
+                            Self::InsufficientMemory(InsufficientMemory {
+                                required: capacity.required,
+                                available: capacity.available,
+                            })
+                        }
                     }
                     magnitude_executor::ResourceMeasure::Count { .. } => Self::Overloaded,
                 },
@@ -1096,6 +1109,30 @@ mod tests {
                     required: 12_701_536_596,
                     available: 10_595_991_552,
                 })
+            );
+        }
+
+        // Unsized driver memory pressure refusals (`required == 0`) must map to
+        // retryable `Overloaded`, never `"0 bytes are required but 0 are available"`.
+        for resource in [
+            ResourceKind::DeviceMemory,
+            ResourceKind::HostStaging,
+            ResourceKind::RequestState,
+        ] {
+            let unsized_cap = Scheduled::Capacity(ServiceCapacityError {
+                resource: CapacityResource::Execution(resource),
+                required: 0,
+                available: 0,
+            });
+            let error = RequestError::from(unsized_cap);
+            assert_eq!(
+                error,
+                RequestError::Overloaded,
+                "unsized {resource:?} refusal must map to Overloaded, not InsufficientMemory (got: {error})"
+            );
+            assert!(
+                !error.to_string().contains("0 bytes"),
+                "unsized {resource:?} display must never claim 0 bytes: {error}"
             );
         }
     }

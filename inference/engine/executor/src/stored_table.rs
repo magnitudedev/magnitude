@@ -869,16 +869,14 @@ impl StoredTable {
             match self.shared.store.store.add_slab(seismic::SlabFill::Zeroed) {
                 Ok(slab) => added.push(slab),
                 Err(error) => {
-                    for slab in &added {
-                        self.shared
-                            .store
-                            .store
-                            .free_slab(*slab)
-                            .map_err(|e| format!("a stored table could not roll back slab {slab}: {e}"))?;
-                    }
+                    self.shared
+                        .store
+                        .store
+                        .free_slabs(&added)
+                        .map_err(|e| format!("a stored table could not roll back slabs {added:?}: {e}"))?;
                     if !added.is_empty() {
                         let pool = self.shared.store.store.pool();
-                        pool.return_freed(added.len() as u64 * pool.granule())
+                        pool.return_freed_sync(added.len() as u64 * pool.granule())
                             .map_err(|e| format!("a stored table could not return rolled-back slabs: {e}"))?;
                     }
                     return Ok(Err(error));
@@ -1587,10 +1585,8 @@ impl Shared {
         let State { holds, directory, .. } = &mut *state;
         holds.retain(|row, _| directory.slot(*row).is_some());
         self.publish(state)?;
-        for record in evicted {
-            if let Err(error) = self.store.store.free_slab(record) {
-                return Ok(Err(error));
-            }
+        if let Err(error) = self.store.store.free_slabs(&evicted) {
+            return Ok(Err(error));
         }
         Ok(Ok(()))
     }

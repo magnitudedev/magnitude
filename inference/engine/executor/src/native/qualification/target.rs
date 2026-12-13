@@ -255,6 +255,10 @@ impl<'a> QualificationView<'a> {
         let banks = std::time::Instant::now();
         let mut qualified = std::collections::HashMap::<_, Option<crate::assessment::Priced<()>>>::new();
         let mut admitted = Vec::new();
+        let qualify_round = self
+            .load
+            .expert_bank()
+            .is_some_and(crate::planning::ExpertBankPlan::launches_routed_round);
         for (index, ((slot, attested), block)) in self
             .plan
             .target()
@@ -283,7 +287,17 @@ impl<'a> QualificationView<'a> {
                         bank.site.as_ref().and_then(|site| site.form.activation.dtype()),
                         weights,
                     );
-                    let admission = super::bank::qualify_bank(charges, banked, binding, bank, feed_forward, rows, requirement.as_ref(), self.cache)?;
+                    let admission = super::bank::qualify_bank(
+                        charges,
+                        banked,
+                        binding,
+                        bank,
+                        feed_forward,
+                        rows,
+                        requirement.as_ref(),
+                        qualify_round,
+                        self.cache,
+                    )?;
                     vacant.insert(admission).clone()
                 }
             };

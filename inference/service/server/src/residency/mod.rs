@@ -374,6 +374,9 @@ enum ResidencyCommand<R> {
         model_id: ModelId,
         reply: tokio::sync::oneshot::Sender<Result<(), InventoryError>>,
     },
+    RefreshIdleTimeout {
+        reply: tokio::sync::oneshot::Sender<()>,
+    },
     Snapshot {
         reply: tokio::sync::oneshot::Sender<ModelInstancesSnapshot>,
     },
@@ -544,6 +547,16 @@ impl<R: Send + 'static> ResidencyClient<R> {
             .send(ResidencyCommand::ReleaseIdleModel { model_id, reply })
             .map_err(|_| owner_stopped())?;
         response.await.map_err(|_| owner_stopped())?
+    }
+
+    /// Recompute the active idle-unload deadline from the driver's current timeout without
+    /// unloading or restarting the resident model.
+    pub async fn refresh_idle_timeout(&self) -> Result<(), InventoryError> {
+        let (reply, response) = tokio::sync::oneshot::channel();
+        self.commands
+            .send(ResidencyCommand::RefreshIdleTimeout { reply })
+            .map_err(|_| owner_stopped())?;
+        response.await.map_err(|_| owner_stopped())
     }
 
     pub async fn snapshot(&self) -> Result<ModelInstancesSnapshot, InventoryError> {
@@ -838,7 +851,7 @@ pub trait ModelResidencyDriver: Clone + Send + Sync + 'static {
         worker: Arc<dyn ResidencyWorker>,
         resident: Self::Resident,
     );
-    fn idle_timeout(&self) -> std::time::Duration;
+    fn idle_timeout(&self) -> Option<std::time::Duration>;
     /// Residency's demand for the device (an instance loading, ready or releasing, or a load
     /// queued) ended: the driver lets go of the device it held across the gaps between a release
     /// and the next load.
@@ -949,6 +962,10 @@ impl<D: ModelResidencyDriver> ModelResidency<D> {
             ResidencyCommand::Stop { instance_id, reply } => self.stop(instance_id, reply),
             ResidencyCommand::ReleaseIdleModel { model_id, reply } => {
                 self.release_idle_model(model_id, reply);
+            }
+            ResidencyCommand::RefreshIdleTimeout { reply } => {
+                self.refresh_idle_deadline();
+                let _ = reply.send(());
             }
             ResidencyCommand::Snapshot { reply } => {
                 let _ = reply.send(self.snapshot());
@@ -1841,11 +1858,11 @@ impl<D: ModelResidencyDriver> ModelResidency<D> {
         let ResidencyState::Ready(ready) = &mut self.state else {
             return;
         };
-        ready.idle_deadline = ready
-            .resources
-            .leases
-            .is_empty()
-            .then(|| tokio::time::Instant::now() + timeout);
+        ready.idle_deadline = if ready.resources.leases.is_empty() {
+            timeout.map(|duration| tokio::time::Instant::now() + duration)
+        } else {
+            None
+        };
     }
 
     fn finish_stopped(&mut self, instance_id: ModelInstanceId) {
@@ -2221,7 +2238,7 @@ mod tests {
         loads: tokio::sync::mpsc::UnboundedSender<(ModelInstanceId, String)>,
         auto_ready: bool,
         workers: Arc<Mutex<Vec<Arc<TestResidencyWorker>>>>,
-        idle_timeout: std::time::Duration,
+        idle_timeout: Arc<Mutex<Option<std::time::Duration>>>,
         /// Every idleness published, in order.
         idles: Arc<Mutex<Vec<Published>>>,
         /// Each load's sequence, held by its load's task until the task ends or is aborted.
@@ -2376,8 +2393,8 @@ mod tests {
         ) {
         }
 
-        fn idle_timeout(&self) -> std::time::Duration {
-            self.idle_timeout
+        fn idle_timeout(&self) -> Option<std::time::Duration> {
+            *self.idle_timeout.lock().expect("test idle timeout lock")
         }
 
         fn demand_ended(&self) {
@@ -2404,34 +2421,57 @@ mod tests {
         Arc<Mutex<Vec<Arc<TestResidencyWorker>>>>,
         tokio::task::JoinHandle<()>,
     ) {
-        test_residency_with_idle_timeout(auto_ready, std::time::Duration::from_secs(600))
+        test_residency_with_idle_timeout(auto_ready, Some(std::time::Duration::from_secs(600)))
+    }
+
+    struct MutableTestResidency {
+        client: ResidencyClient<TestResident>,
+        loads: tokio::sync::mpsc::UnboundedReceiver<(ModelInstanceId, String)>,
+        workers: Arc<Mutex<Vec<Arc<TestResidencyWorker>>>>,
+        idle_timeout: Arc<Mutex<Option<std::time::Duration>>>,
+        actor: tokio::task::JoinHandle<()>,
     }
 
     fn test_residency_with_idle_timeout(
         auto_ready: bool,
-        idle_timeout: std::time::Duration,
+        idle_timeout: Option<std::time::Duration>,
     ) -> (
         ResidencyClient<TestResident>,
         tokio::sync::mpsc::UnboundedReceiver<(ModelInstanceId, String)>,
         Arc<Mutex<Vec<Arc<TestResidencyWorker>>>>,
         tokio::task::JoinHandle<()>,
     ) {
+        let harness = test_residency_with_mutable_idle_timeout(auto_ready, idle_timeout);
+        (harness.client, harness.loads, harness.workers, harness.actor)
+    }
+
+    fn test_residency_with_mutable_idle_timeout(
+        auto_ready: bool,
+        idle_timeout: Option<std::time::Duration>,
+    ) -> MutableTestResidency {
         let (client, inbox) = ResidencyClient::channel();
         let (loads, load_events) = tokio::sync::mpsc::unbounded_channel();
         let workers = Arc::new(Mutex::new(Vec::new()));
+        let timeout_cell = Arc::new(Mutex::new(idle_timeout));
         let driver = TestResidencyDriver {
             client: client.clone(),
             next_instance_id: Arc::new(AtomicU64::new(1)),
             loads,
             auto_ready,
             workers: Arc::clone(&workers),
-            idle_timeout,
+            idle_timeout: Arc::clone(&timeout_cell),
             idles: Arc::default(),
             sequences: Arc::default(),
             demand_ends: Arc::default(),
         };
         let actor = tokio::spawn(ModelResidency::new(driver).run(inbox));
-        (client, load_events, workers, actor)
+        MutableTestResidency {
+            client,
+            loads: load_events,
+            workers,
+            idle_timeout: timeout_cell,
+            actor,
+        }
     }
 
     /// The ready instance is published idle while no lease holds it, and no longer once one does
@@ -2447,7 +2487,7 @@ mod tests {
             loads,
             auto_ready: true,
             workers: Arc::default(),
-            idle_timeout: std::time::Duration::from_secs(600),
+            idle_timeout: Arc::new(Mutex::new(Some(std::time::Duration::from_secs(600)))),
             idles: Arc::clone(&idles),
             sequences: Arc::default(),
             demand_ends: Arc::default(),
@@ -2493,7 +2533,7 @@ mod tests {
             loads,
             auto_ready: true,
             workers: Arc::default(),
-            idle_timeout: std::time::Duration::from_secs(600),
+            idle_timeout: Arc::new(Mutex::new(Some(std::time::Duration::from_secs(600)))),
             idles: Arc::default(),
             sequences: Arc::default(),
             demand_ends: Arc::clone(&demand_ends),
@@ -2951,7 +2991,7 @@ mod tests {
                 loads,
                 auto_ready: false,
                 workers: Arc::default(),
-                idle_timeout: std::time::Duration::from_secs(600),
+                idle_timeout: Arc::new(Mutex::new(Some(std::time::Duration::from_secs(600)))),
                 idles: Arc::default(),
                 sequences: Arc::clone(&sequences),
                 demand_ends: Arc::default(),
@@ -3188,7 +3228,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn inference_lease_blocks_idle_release_and_final_release_starts_a_full_interval() {
         let timeout = std::time::Duration::from_secs(60);
-        let (client, mut loads, workers, actor) = test_residency_with_idle_timeout(true, timeout);
+        let (client, mut loads, workers, actor) = test_residency_with_idle_timeout(true, Some(timeout));
         let lease = match client
             .acquire(
                 test_target("model-a"),
@@ -3254,7 +3294,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn equivalent_warm_demand_restarts_the_idle_interval() {
         let timeout = std::time::Duration::from_secs(60);
-        let (client, mut loads, _, actor) = test_residency_with_idle_timeout(true, timeout);
+        let (client, mut loads, _, actor) = test_residency_with_idle_timeout(true, Some(timeout));
         let first = client
             .acquire(test_target("model-a"), ResidencyAcquisition::Warm)
             .await
@@ -3285,7 +3325,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn unrelated_package_removal_does_not_restart_the_idle_interval() {
         let timeout = std::time::Duration::from_secs(60);
-        let (client, mut loads, _, actor) = test_residency_with_idle_timeout(true, timeout);
+        let (client, mut loads, _, actor) = test_residency_with_idle_timeout(true, Some(timeout));
         let ready = client
             .acquire(test_target("model-a"), ResidencyAcquisition::Warm)
             .await
@@ -3301,6 +3341,170 @@ mod tests {
         tokio::task::yield_now().await;
 
         tokio::time::advance(timeout / 2).await;
+        tokio::task::yield_now().await;
+        tokio::task::yield_now().await;
+        assert!(matches!(
+            client
+                .snapshot()
+                .await
+                .unwrap()
+                .instances
+                .last()
+                .map(|instance| &instance.lifecycle),
+            Some(ModelInstanceLifecycle::Stopped {
+                reason: ModelReleaseReason::IdleTimeout
+            })
+        ));
+        actor.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn disabled_idle_timeout_keeps_resident_model_loaded_indefinitely() {
+        let (client, mut loads, _, actor) = test_residency_with_idle_timeout(true, None);
+        let ready = client
+            .acquire(test_target("model-a"), ResidencyAcquisition::Warm)
+            .await
+            .expect("warm acquisition");
+        assert!(matches!(ready, ResidencyGrant::Ready(_)));
+        let _ = loads.recv().await.expect("model load");
+
+        tokio::time::advance(std::time::Duration::from_secs(24 * 60 * 60)).await;
+        tokio::task::yield_now().await;
+        assert!(matches!(
+            client
+                .snapshot()
+                .await
+                .unwrap()
+                .instances
+                .last()
+                .map(|instance| &instance.lifecycle),
+            Some(ModelInstanceLifecycle::Ready { .. })
+        ));
+        actor.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn live_idle_timeout_update_applies_immediately_without_unloading_resident_model() {
+        let MutableTestResidency {
+            client,
+            mut loads,
+            idle_timeout: timeout_cell,
+            actor,
+            ..
+        } = test_residency_with_mutable_idle_timeout(
+            true,
+            Some(std::time::Duration::from_secs(60 * 60)),
+        );
+        let ready = client
+            .acquire(test_target("model-a"), ResidencyAcquisition::Warm)
+            .await
+            .expect("warm acquisition");
+        assert!(matches!(ready, ResidencyGrant::Ready(_)));
+        let _ = loads.recv().await.expect("model load");
+
+        // Advance 30 minutes, then switch to Never (None) -> model stays loaded well past 60m.
+        tokio::time::advance(std::time::Duration::from_secs(30 * 60)).await;
+        *timeout_cell.lock().unwrap() = None;
+        client.refresh_idle_timeout().await.unwrap();
+
+        tokio::time::advance(std::time::Duration::from_secs(10 * 60 * 60)).await;
+        tokio::task::yield_now().await;
+        assert!(matches!(
+            client
+                .snapshot()
+                .await
+                .unwrap()
+                .instances
+                .last()
+                .map(|instance| &instance.lifecycle),
+            Some(ModelInstanceLifecycle::Ready { .. })
+        ));
+
+        // Switch from Never to 15 minutes -> stays loaded right away, unloads after 15 minutes.
+        *timeout_cell.lock().unwrap() = Some(std::time::Duration::from_secs(15 * 60));
+        client.refresh_idle_timeout().await.unwrap();
+
+        tokio::time::advance(std::time::Duration::from_secs(15 * 60 - 1)).await;
+        assert!(matches!(
+            client
+                .snapshot()
+                .await
+                .unwrap()
+                .instances
+                .last()
+                .map(|instance| &instance.lifecycle),
+            Some(ModelInstanceLifecycle::Ready { .. })
+        ));
+
+        tokio::time::advance(std::time::Duration::from_secs(1)).await;
+        tokio::task::yield_now().await;
+        tokio::task::yield_now().await;
+        assert!(matches!(
+            client
+                .snapshot()
+                .await
+                .unwrap()
+                .instances
+                .last()
+                .map(|instance| &instance.lifecycle),
+            Some(ModelInstanceLifecycle::Stopped {
+                reason: ModelReleaseReason::IdleTimeout
+            })
+        ));
+        actor.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn live_idle_timeout_update_during_active_lease_takes_effect_after_release() {
+        let MutableTestResidency {
+            client,
+            mut loads,
+            idle_timeout: timeout_cell,
+            actor,
+            ..
+        } = test_residency_with_mutable_idle_timeout(true, None);
+        let ResidencyGrant::Lease(lease) = client
+            .acquire(
+                test_target("model-a"),
+                ResidencyAcquisition::Inference { progress: None },
+            )
+            .await
+            .expect("inference acquisition")
+        else {
+            panic!("inference acquisition must return lease");
+        };
+        let _ = loads.recv().await.expect("model load");
+
+        *timeout_cell.lock().unwrap() = Some(std::time::Duration::from_secs(5 * 60));
+        client.refresh_idle_timeout().await.unwrap();
+
+        tokio::time::advance(std::time::Duration::from_secs(10 * 60)).await;
+        assert!(matches!(
+            client
+                .snapshot()
+                .await
+                .unwrap()
+                .instances
+                .last()
+                .map(|instance| &instance.lifecycle),
+            Some(ModelInstanceLifecycle::Ready { .. })
+        ));
+
+        drop(lease);
+        tokio::task::yield_now().await;
+        tokio::time::advance(std::time::Duration::from_secs(5 * 60 - 1)).await;
+        assert!(matches!(
+            client
+                .snapshot()
+                .await
+                .unwrap()
+                .instances
+                .last()
+                .map(|instance| &instance.lifecycle),
+            Some(ModelInstanceLifecycle::Ready { .. })
+        ));
+
+        tokio::time::advance(std::time::Duration::from_secs(1)).await;
         tokio::task::yield_now().await;
         tokio::task::yield_now().await;
         assert!(matches!(
@@ -3568,7 +3772,7 @@ mod tests {
             loads: loads_tx,
             auto_ready: false,
             workers: Arc::default(),
-            idle_timeout: std::time::Duration::from_secs(600),
+            idle_timeout: Arc::new(Mutex::new(Some(std::time::Duration::from_secs(600)))),
             idles: Arc::default(),
             sequences: Arc::clone(&sequences),
             demand_ends: Arc::default(),

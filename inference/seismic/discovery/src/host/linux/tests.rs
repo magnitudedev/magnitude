@@ -1141,3 +1141,149 @@ fn kernel_misc_reclaimable_counts_as_clean_cache_outside_cma() {
         "NR_KERNEL_MISC_RECLAIMABLE must survive CMA exclusion and count as clean_cache"
     );
 }
+
+/// Regression for issue #536: Proxmox/Debian LXC containers with `lxcfs`
+/// virtualize `MemTotal`, `MemFree`, LRU file/anon counts, and `SReclaimable`
+/// to the container's cgroup (e.g. 64 GiB = 68,719,476,736 bytes) while passing
+/// host-wide `KReclaimable` (and `CmaFree` / `/proc/zoneinfo`) through from
+/// the larger physical host (e.g. 187 GiB).
+///
+/// 1. When `/proc/self/mountinfo` shows `/proc/meminfo` mounted on `fuse.lxcfs`,
+///    host-wide `KReclaimable` and host CMA/zoneinfo are excluded so container
+///    supply stays exact (both near-empty and half-full) and never exceeds
+///    `MemTotal`.
+/// 2. Even without `/proc/self/mountinfo`, disjoint-bucket bounding of
+///    `kernel_misc_reclaimable` and capping `clean_cache <= total - raw_free`
+///    guarantee `supply.total() <= sample.total` by construction, preventing
+///    the startup `SIGABRT` in `memory/supply.rs`.
+#[test]
+fn lxcfs_host_wide_kreclaimable_never_exceeds_container_memtotal_or_inflates_supply() {
+    const TOTAL_KIB: u64 = 67_108_864; // 64 GiB = 68,719,476,736 bytes (exact #536 figure)
+    const TOTAL: u64 = TOTAL_KIB * 1024;
+    const LXCFS_MOUNTINFO: &str = "\
+        29 22 0:26 / /sys/fs/cgroup rw,nosuid,nodev,noexec,relatime - cgroup2 cgroup2 rw\n\
+        88 21 0:42 /proc/meminfo /proc/meminfo rw,nosuid,nodev,relatime - fuse.lxcfs lxcfs rw,user_id=0,group_id=0,allow_other\n";
+
+    // Case 1: Near-empty 64 GiB Proxmox LXC container where raw
+    // `MemFree + file_cache + (host KReclaimable - container SReclaimable)`
+    // exceeds 64 GiB (~68.24 GiB, matching #536's 73,270,541,312 > 68,719,476,736).
+    let lxc = Machine::new("lxcfs-64g-near-empty");
+    lxc.file("/proc/self/mountinfo", LXCFS_MOUNTINFO);
+    lxc.file(
+        "/proc/zoneinfo",
+        // Unvirtualized 187 GiB host zoneinfo with 4 GiB host CMA.
+        "Node 0, zone Normal\n\
+                 low      131072\n\
+                 high     163840\n\
+                 cma      1048576\n\
+               nr_free_cma 1048576\n",
+    );
+    lxc.file(
+        "/proc/meminfo",
+        &format!(
+            "MemTotal:       {TOTAL_KIB} kB\n\
+             MemFree:        62914560 kB\n\
+             MemAvailable:   65011712 kB\n\
+             Active(file):    1048576 kB\n\
+             Inactive(file):  1048576 kB\n\
+             Active(anon):    1572864 kB\n\
+             Inactive(anon):   262144 kB\n\
+             Dirty:                 0 kB\n\
+             Writeback:             0 kB\n\
+             SReclaimable:     131072 kB\n\
+             SUnreclaim:       131072 kB\n\
+             KReclaimable:    8388608 kB\n\
+             CmaTotal:              0 kB\n\
+             CmaFree:         4194304 kB\n\
+             SwapTotal:       4194304 kB\n\
+             SwapFree:        4194304 kB\n"
+        ),
+    );
+    let s = sample(&*lxc);
+    assert_eq!(s.total, TOTAL);
+    assert!(
+        s.supply.total() <= s.total,
+        "supply {} must never exceed total {}",
+        s.supply.total(),
+        s.total
+    );
+    // Container has 2 GiB clean file cache; host's 8 GiB KReclaimable and
+    // 4 GiB CmaFree must neither inflate clean_cache nor subtract from MemFree.
+    assert_eq!(s.supply.clean_cache, 2 * GB);
+    assert!(
+        s.supply.free_beyond_target > (59 * GB) as i64,
+        "host CmaFree must not subtract 4 GiB from lxcfs container MemFree (got {})",
+        s.supply.free_beyond_target
+    );
+
+    // Case 2: Half-full 64 GiB LXC container (MemFree = 30 GiB) where host's
+    // 16 GiB KReclaimable would NOT exceed MemTotal, yet still must not inflate
+    // container clean_cache under fuse.lxcfs.
+    lxc.file(
+        "/proc/meminfo",
+        &format!(
+            "MemTotal:       {TOTAL_KIB} kB\n\
+             MemFree:        31457280 kB\n\
+             Active(file):    1048576 kB\n\
+             Inactive(file):  1048576 kB\n\
+             Dirty:                 0 kB\n\
+             Writeback:             0 kB\n\
+             SReclaimable:     131072 kB\n\
+             KReclaimable:   16777216 kB\n\
+             SwapTotal:       4194304 kB\n\
+             SwapFree:        4194304 kB\n"
+        ),
+    );
+    let half = sample(&*lxc);
+    assert_eq!(half.supply.clean_cache, 2 * GB);
+    assert!(half.supply.total() <= half.total);
+
+    // Case 3: Synthetic inconsistent `/proc/meminfo` WITHOUT `/proc/self/mountinfo`
+    // (e.g. restricted sandbox or unit fixture where MemFree + file_cache +
+    // KReclaimable > MemTotal): supply MUST still stay <= total by construction.
+    let no_mount = Machine::new("lxcfs-no-mountinfo");
+    no_mount.file("/proc/zoneinfo", "Node 0, zone Normal\n        low 1\n");
+    no_mount.file(
+        "/proc/meminfo",
+        &format!(
+            "MemTotal:       {TOTAL_KIB} kB\n\
+             MemFree:        62914560 kB\n\
+             Active(file):    1048576 kB\n\
+             Inactive(file):  1048576 kB\n\
+             Dirty:                 0 kB\n\
+             Writeback:             0 kB\n\
+             SReclaimable:     131072 kB\n\
+             KReclaimable:   16777216 kB\n\
+             SwapTotal:       4194304 kB\n\
+             SwapFree:        4194304 kB\n"
+        ),
+    );
+    let capped = sample(&*no_mount);
+    assert_eq!(capped.total, TOTAL);
+    assert!(
+        capped.supply.total() <= capped.total,
+        "supply {} must stay <= total {} even without mountinfo",
+        capped.supply.total(),
+        capped.total
+    );
+
+    // Case 4: Pathological `/proc/meminfo` where MemFree + file_cache alone
+    // exceeds MemTotal (e.g. per-CPU vmstat skew or broken virtualizer).
+    no_mount.file(
+        "/proc/meminfo",
+        &format!(
+            "MemTotal:       {TOTAL_KIB} kB\n\
+             MemFree:        67108864 kB\n\
+             Active(file):    4194304 kB\n\
+             Inactive(file):  4194304 kB\n\
+             Dirty:                 0 kB\n\
+             Writeback:             0 kB\n\
+             SwapTotal:       4194304 kB\n\
+             SwapFree:        4194304 kB\n"
+        ),
+    );
+    let skewed = sample(&*no_mount);
+    assert_eq!(skewed.total, TOTAL);
+    assert_eq!(skewed.supply.clean_cache, 0);
+    assert!(skewed.supply.total() <= skewed.total);
+}

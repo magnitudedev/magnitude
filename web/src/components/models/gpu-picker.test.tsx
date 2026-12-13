@@ -10,6 +10,7 @@ import {
   type LocalInferenceHardware,
 } from "@magnitudedev/sdk"
 import { gpuPickerErrorMessage, useMachineGpuPicker } from "./gpu-picker"
+import { RemoteAccessProvider, type RemoteAccess } from "../../remote-access"
 import type { MachineGpuPickerProps } from "./parts"
 
 const fake = vi.hoisted(() => {
@@ -102,13 +103,13 @@ const dualGpuHardware: LocalInferenceHardware = {
   modelStorage: Option.some({ freeBytes: 500 * GiB }),
 }
 
-function capturePicker(hardware: LocalInferenceHardware | null): MachineGpuPickerProps | undefined {
+function capturePicker(hardware: LocalInferenceHardware | null, access?: RemoteAccess): MachineGpuPickerProps | undefined {
   let captured: MachineGpuPickerProps | undefined
   function Harness() {
     captured = useMachineGpuPicker(hardware)
     return null
   }
-  renderToStaticMarkup(<Harness />)
+  renderToStaticMarkup(access ? <RemoteAccessProvider access={access}><Harness /></RemoteAccessProvider> : <Harness />)
   return captured
 }
 
@@ -160,5 +161,14 @@ describe("useMachineGpuPicker", () => {
 
     picker?.onToggleGpu("cuda:1", false)
     expect(fake.setter).toHaveBeenCalledWith({ mode: "custom", deviceIds: ["cuda:0"] })
+  })
+
+  it("hides the GPU picker for remote browser sessions where SetGpuDevices is loopback-only", () => {
+    const picker = capturePicker(dualGpuHardware, {
+      origin: "http://100.64.1.5:10100",
+      canSignIn: true,
+      remote: true,
+    })
+    expect(picker).toBeUndefined()
   })
 })

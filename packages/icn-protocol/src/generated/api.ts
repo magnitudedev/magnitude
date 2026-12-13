@@ -339,6 +339,16 @@ export const getModelAssessments = HttpApiEndpoint.get("getModelAssessments", "/
   { status: 200 },
 )
 
+export const getModelIdleTimeout = HttpApiEndpoint.get("getModelIdleTimeout", "/api/v1/residency/idle-timeout")
+  .addSuccess(
+    S.suspend((): S.Schema<Schemas.ModelIdleTimeout, Schemas.ModelIdleTimeoutEncoded> => Schemas.ModelIdleTimeout),
+    { status: 200 },
+  )
+  .addError(
+    S.suspend((): S.Schema<Schemas.ErrorResponse, Schemas.ErrorResponseEncoded> => Schemas.ErrorResponse),
+    { status: 500 },
+  )
+
 export const getModelInstance = HttpApiEndpoint.get("getModelInstance", "/api/v1/instances/:instance_id")
   .setPath(S.Struct({ instance_id: S.String }))
   .addSuccess(
@@ -730,6 +740,23 @@ export const setHardwareDevices = HttpApiEndpoint.put("setHardwareDevices", "/ap
     { status: 500 },
   )
 
+export const setModelIdleTimeout = HttpApiEndpoint.put("setModelIdleTimeout", "/api/v1/residency/idle-timeout")
+  .setPayload(
+    S.suspend((): S.Schema<Schemas.ModelIdleTimeout, Schemas.ModelIdleTimeoutEncoded> => Schemas.ModelIdleTimeout),
+  )
+  .addSuccess(
+    S.suspend((): S.Schema<Schemas.ModelIdleTimeout, Schemas.ModelIdleTimeoutEncoded> => Schemas.ModelIdleTimeout),
+    { status: 200 },
+  )
+  .addError(
+    S.suspend((): S.Schema<Schemas.ErrorResponse, Schemas.ErrorResponseEncoded> => Schemas.ErrorResponse),
+    { status: 400 },
+  )
+  .addError(
+    S.suspend((): S.Schema<Schemas.ErrorResponse, Schemas.ErrorResponseEncoded> => Schemas.ErrorResponse),
+    { status: 500 },
+  )
+
 export const setModelStore = HttpApiEndpoint.put("setModelStore", "/api/v1/model-store")
   .setPayload(
     S.suspend(
@@ -850,9 +877,11 @@ export const ModelsGroup = HttpApiGroup.make("models")
 export const SystemGroup = HttpApiGroup.make("system")
   .add(getHardware)
   .add(getHardwareDevices)
+  .add(getModelIdleTimeout)
   .add(getModelStore)
   .add(health)
   .add(setHardwareDevices)
+  .add(setModelIdleTimeout)
   .add(setModelStore)
 
 export const IcnApi = HttpApi.make("IcnApi")

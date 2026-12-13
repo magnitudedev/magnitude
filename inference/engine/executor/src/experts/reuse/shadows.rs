@@ -285,6 +285,11 @@ pub(crate) struct Shadows {
     /// Any physical regime transition makes prior-regime deltas inapplicable
     /// by construction.
     deltas: Vec<RegimeAged<DeltaTally>>,
+    /// Single shared live front-pass delta `Δ_front = U_real − U_shadow(k)`
+    /// across all front depths in the current physical [`RegimeEpoch`], mirror
+    /// of [`Self::verify_delta`]: eliminates per-depth `n = 1` winner's-curse
+    /// freezing where single-step noise at depth `k >= 1` locks out `Front(0)`.
+    front_delta: RegimeWindow<DeltaTally>,
     /// Single shared live verify-pass per-row delta
     /// `Δ_verify = (missed_total / (1 + k)) − U_shadow(k)` across all verify
     /// depths in the current physical [`RegimeEpoch`]. Aggregating across every
@@ -338,6 +343,7 @@ impl Shadows {
             log: VecDeque::new(),
             depths: (0..max_depths).map(|_| DepthShadow::with_pools(pools.clone())).collect(),
             deltas: (0..max_depths).map(|_| RegimeAged::new(RegimeEpoch::ZERO, 0)).collect(),
+            front_delta: RegimeWindow::new(RegimeEpoch::ZERO, 0),
             verify_delta: RegimeWindow::new(RegimeEpoch::ZERO, 0),
             last_executed: None,
             pending_reentry: vec![None; max_depths],
@@ -431,7 +437,16 @@ impl Shadows {
         if let Some(pending) = &mut self.pending_reentry[depth] {
             pending.fresh.add(diff);
         }
+        self.front_delta.count(regime, epoch).add(diff);
         self.deltas[depth].count(regime, epoch, now).add(diff);
+    }
+
+    /// Single shared live front-pass delta `Δ_front` in physical `regime` at
+    /// bank-wide `epoch`, eliminating per-depth `n = 1` winner's-curse freezing.
+    pub(crate) fn live_front_delta(&mut self, regime: RegimeEpoch, epoch: u64) -> Option<f64> {
+        self.front_delta
+            .read(regime, epoch)
+            .map(|(previous, current)| DeltaTally::mean(previous, current))
     }
 
     /// Every `(form, depth)`'s `(U_shadow, Δ, age)` (`0 = front`, `1 = verify`)
@@ -522,6 +537,7 @@ impl Shadows {
         // count are invalid after a resize; clearing them returns unexecuted
         // depths to `Needed::Shadow(U_shadow(k))` priced at the new bank size.
         self.deltas = (0..self.max_depths).map(|_| RegimeAged::new(RegimeEpoch::ZERO, 0)).collect();
+        self.front_delta = RegimeWindow::new(RegimeEpoch::ZERO, 0);
         self.verify_delta = RegimeWindow::new(RegimeEpoch::ZERO, 0);
         self.pending_reentry.fill(None);
         self.last_executed = None;
@@ -945,9 +961,10 @@ mod tests {
         assert_eq!(gaps_r0[1][1].unwrap().delta, gaps_r0[1][4].unwrap().delta);
         assert!(matches!(gaps_r0[1][4].unwrap().delta, Delta::Measured { regime, .. } if regime == r0));
 
-        // Front depth 2 also recorded a delta in r0.
+        // Front depth 2 also recorded a delta in r0, updating shared live_front_delta.
         shadows.executed(false, 2, u4 + 1.0, r0, 0, Tokens::new(10.0));
         assert!(matches!(shadows.gaps(r0, 0, Tokens::new(10.0))[0][2].unwrap().delta, Delta::Measured { .. }));
+        assert!(shadows.live_front_delta(r0, 0).is_some());
 
         // Advancing RegimeEpoch (e.g. tier_complete / policy / link_staging)
         // makes ALL r0 deltas Delta::Unmeasured by construction — no reset needed.
@@ -955,6 +972,7 @@ mod tests {
         assert_eq!(gaps_r1[1][1].unwrap().delta, Delta::Unmeasured);
         assert_eq!(gaps_r1[1][4].unwrap().delta, Delta::Unmeasured);
         assert_eq!(gaps_r1[0][2].unwrap().delta, Delta::Unmeasured);
+        assert_eq!(shadows.live_front_delta(r1, 0), None);
     }
 
     /// Seeding `Shadows` with the live bank's warm `Pools` (`new_with_pools`)

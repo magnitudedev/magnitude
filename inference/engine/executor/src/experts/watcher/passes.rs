@@ -451,17 +451,25 @@ impl Passes {
                 record_depth = false;
             } else if self.verify_reprobe_active {
                 // Pass 2 (pipelined) of the plain re-probe: replace a
-                // stale/poisoned `T(0)` baseline when plain compute genuinely
-                // improved beyond noise; otherwise accumulate and back off
-                // exponentially so genuinely fast verify pays near-zero overhead.
+                // stale/poisoned `T(0)` baseline when plain compute or
+                // per-pass misses genuinely improved beyond noise; otherwise
+                // accumulate and back off exponentially so genuinely fast
+                // verify / front passes pay near-zero overhead.
                 self.verify_reprobe_active = false;
-                let old_compute = self.depth(false, 0, regime, epoch).terms().map(|terms| terms.compute);
-                let improved = match (new_compute, old_compute) {
+                let old_sums = self.depth(false, 0, regime, epoch);
+                let old_compute = old_sums.terms().map(|terms| terms.compute);
+                let compute_improved = match (new_compute, old_compute) {
                     (Some(new), Some(old)) => new < old * REPROBE_IMPROVE_RATIO,
                     (_, None) => true,
                     (None, Some(_)) => false,
                 };
-                if improved {
+                let old_missed = (old_sums.passes > 0.0).then(|| old_sums.pass.missed / old_sums.passes);
+                let new_missed = (one.passes > 0.0).then(|| one.pass.missed / one.passes);
+                let missed_improved = match (new_missed, old_missed) {
+                    (Some(new), Some(old)) if old > 0.0 => new < old * REPROBE_IMPROVE_RATIO,
+                    _ => false,
+                };
+                if compute_improved || missed_improved {
                     self.sums[0][0] = RegimeWindow::new(regime, epoch);
                     self.verify_reprobe_backoff = 0;
                 } else {
@@ -474,9 +482,12 @@ impl Passes {
             self.verify_streak = 0;
             self.plain_streak = self.plain_streak.saturating_add(1);
         } else {
+            // Sustained `Form::Front(k >= 1)` passes also advance `verify_streak`
+            // so a poisoned cold-start `Plain(0)` baseline cannot permanently
+            // trap decode in multi-row front passes.
             self.plain_streak = 0;
-            self.verify_streak = 0;
             self.verify_reprobe_active = false;
+            self.verify_streak = self.verify_streak.saturating_add(1);
         }
         *self.all.count(regime, epoch) += one;
         if record_depth {
@@ -1471,5 +1482,66 @@ mod tests {
             assert_eq!(backed.verify_reprobe_interval, next, "verify reprobe backs off {cur} -> {next}");
             assert!((backed.terms[0].unwrap().compute - 0.045).abs() < 1e-12);
         }
+    }
+
+    /// Regression for issue #382: sustained `Form::Front(k >= 1)` passes must
+    /// also advance `verify_streak` so a stale cold-start `Plain(0)` baseline
+    /// (with high cold-VRAM misses) is reprobed and replaced once misses drop.
+    #[test]
+    fn front_streak_reprobes_plain_and_replaces_stale_missed_baseline() {
+        let (mut passes, time) = passes();
+        let needed = [[None; DEPTHS]; 2];
+        let stands = unjudged(time);
+
+        // Cold-start Plain(0) with high misses (111) and 15 ms compute.
+        passes.timed(Pass {
+            rows: 1,
+            depth: 0,
+            verifies: false,
+            seconds: 0.015,
+            missed: 111.0,
+            ..Pass::default()
+        });
+        for step in 0..VERIFY_REPROBE_INTERVAL {
+            passes.timed(Pass {
+                rows: 4,
+                depth: 3,
+                verifies: false,
+                seconds: 0.018,
+                missed: 56.0,
+                ..Pass::default()
+            });
+            let m = passes.measured(40, needed, &stands).expect("passes timed");
+            assert_eq!(
+                m.verify_reprobe_due(),
+                step + 1 >= VERIFY_REPROBE_INTERVAL,
+                "Front(3) streak must trigger plain reprobe at VERIFY_REPROBE_INTERVAL"
+            );
+        }
+        // Pass 1 (transition) + Pass 2 (steady-state Plain(0) with same 15 ms compute
+        // but warmed misses = 56 < 0.90 * 111) replaces the stale Plain(0) window.
+        passes.timed(Pass {
+            rows: 1,
+            depth: 0,
+            verifies: false,
+            seconds: 0.016,
+            missed: 56.0,
+            ..Pass::default()
+        });
+        assert!(passes.measured(40, needed, &stands).expect("mid").verify_reprobe_active);
+        passes.timed(Pass {
+            rows: 1,
+            depth: 0,
+            verifies: false,
+            seconds: 0.015,
+            missed: 56.0,
+            ..Pass::default()
+        });
+        let refreshed = passes.measured(40, needed, &stands).expect("refreshed");
+        assert!(!refreshed.verify_reprobe_active);
+        assert_eq!(
+            refreshed.verify_reprobe_interval, VERIFY_REPROBE_INTERVAL,
+            "improved missed count must reset reprobe backoff instead of backing off"
+        );
     }
 }

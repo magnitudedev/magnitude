@@ -51,8 +51,11 @@ const MOST_UNITS: u64 = 1 << 16;
 
 /// The empty kernel a calibration node launches, taking one word, as PTX
 /// (NUL-terminated, as the driver's loader reads it), and its entry.
+/// Targets `PtxTarget::BASELINE` (`sm_80` / PTX 7.1), matching the backend's
+/// admission floor (`ComputeCapability::SM80`) rather than deprecated Maxwell
+/// (`sm_50`) PTX targets.
 const KERNEL: (&str, &str) = (
-    ".version 7.0\n.target sm_50\n.address_size 64\n.visible .entry seismic_graph(.param .u64 seismic_word)\n{\n\tret;\n}\n\0",
+    ".version 7.1\n.target sm_80\n.address_size 64\n.visible .entry seismic_graph(.param .u64 seismic_word)\n{\n\tret;\n}\n\0",
     "seismic_graph",
 );
 
@@ -126,6 +129,24 @@ fn classify_driver_error(error: driver::DriverError) -> GraphSupportError {
     }
 }
 
+fn classify_jit_error(error: driver::JitError) -> GraphSupportError {
+    match error {
+        driver::JitError::Driver(err) => classify_driver_error(err),
+        driver::JitError::Toolchain { error: err, log } => match classify_driver_error(err) {
+            GraphSupportError::ProbeFailed(detail) => {
+                let log = log.trim();
+                if log.is_empty() {
+                    GraphSupportError::ProbeFailed(detail)
+                } else {
+                    GraphSupportError::ProbeFailed(format!("{detail}: {log}"))
+                }
+            }
+            other => other,
+        },
+        driver::JitError::MalformedImage(detail) => GraphSupportError::ProbeFailed(detail),
+    }
+}
+
 /// Exercise the minimal CUDA graph lifecycle on `ordinal` in a temporary
 /// primary context: module load of the empty calibration kernel, graph create,
 /// kernel node add, instantiate, kernel-node param update, node enable toggle,
@@ -138,14 +159,8 @@ fn probe_graph_support_live(ordinal: u32) -> Result<(), GraphSupportError> {
         .map_err(|_| GraphSupportError::ProbeFailed(format!("ordinal {ordinal} exceeds the driver ABI")))?;
     let context = driver::Context::retain(driver, ordinal_c).map_err(classify_driver_error)?;
     let (source, entry) = KERNEL;
-    let (_module, functions) = driver::load_module(&context, source.as_bytes(), &[entry]).map_err(|error| {
-        match error {
-            driver::JitError::Driver(err) | driver::JitError::Toolchain { error: err, .. } => {
-                classify_driver_error(err)
-            }
-            driver::JitError::MalformedImage(detail) => GraphSupportError::ProbeFailed(detail),
-        }
-    })?;
+    let (_module, functions) = driver::load_module(&context, source.as_bytes(), &[entry])
+        .map_err(classify_jit_error)?;
     let mut word = [0u8; 8];
     let mut parameters = [word.as_mut_ptr().cast::<c_void>()];
     let launch = node(functions[0], &mut parameters);
@@ -675,7 +690,7 @@ mod tests {
         let context = device.context();
         let load = |parameters: u64| {
             let source = format!(
-                ".version 7.0\n.target sm_50\n.address_size 64\n\
+                ".version 7.1\n.target sm_80\n.address_size 64\n\
                  .visible .entry seismic_graph(.param .align 8 .b8 seismic_words[{parameters}])\n{{\n\tret;\n}}\n\0"
             );
             let (module, functions) = driver::load_module(context, source.as_bytes(), &["seismic_graph"]).unwrap();
@@ -747,7 +762,7 @@ mod tests {
         // `value`, from a module of its own; `spin` runs for `cycles`.
         let source = |name: &str, scale: u32| {
             format!(
-                ".version 7.0\n.target sm_50\n.address_size 64\n\
+                ".version 7.1\n.target sm_80\n.address_size 64\n\
                  .visible .entry {name}(.param .u64 out, .param .u32 value)\n{{\n\
                  \t.reg .u64 %a, %o;\n\t.reg .u32 %v, %t, %b, %d, %i;\n\
                  \tld.param.u64 %a, [out];\n\tld.param.u32 %v, [value];\n\tmul.lo.u32 %v, %v, {scale};\n\
@@ -760,7 +775,7 @@ mod tests {
         let fill = fill_fns[0];
         let (_twice_module, twice_fns) = driver::load_module(context, source("twice", 2).as_bytes(), &["twice"]).unwrap();
         let twice = twice_fns[0];
-        let spin_source = ".version 7.0\n.target sm_50\n.address_size 64\n\
+        let spin_source = ".version 7.1\n.target sm_80\n.address_size 64\n\
              .visible .entry spin(.param .u64 cycles)\n{\n\t.reg .u64 %s, %n, %c;\n\t.reg .pred %p;\n\
              \tld.param.u64 %n, [cycles];\n\tmov.u64 %s, %clock64;\nLOOP:\n\tmov.u64 %c, %clock64;\n\
              \tsub.u64 %c, %c, %s;\n\tsetp.lt.u64 %p, %c, %n;\n\t@%p bra LOOP;\n\tret;\n}\n\0";
@@ -924,7 +939,7 @@ mod tests {
         let stream = device.stream();
         let params = (0..POINTERS).map(|index| format!(".param .u64 p{index}")).collect::<Vec<_>>().join(", ");
         let source = format!(
-            ".version 7.0\n.target sm_50\n.address_size 64\n\
+            ".version 7.1\n.target sm_80\n.address_size 64\n\
              .visible .entry decode_node({params}, .param .align 8 .b8 words[{WORDS}])\n{{\n\tret;\n}}\n\0"
         );
         let (_module, functions) = driver::load_module(context, source.as_bytes(), &["decode_node"]).unwrap();
@@ -1165,6 +1180,38 @@ mod tests {
             Err(GraphSupportError::Unsupported(not_supported))
         );
         assert_eq!(zluda_calls, 1);
+    }
+
+    #[test]
+    fn graph_support_probe_targets_baseline_sm80_and_preserves_jit_log() {
+        assert!(
+            KERNEL.0.starts_with(&crate::PtxTarget::BASELINE.header()),
+            "graph probe kernel must target PtxTarget::BASELINE (sm_80), got:\n{}",
+            KERNEL.0
+        );
+        let jit_error = driver::JitError::Toolchain {
+            error: driver::DriverError {
+                operation: "native image loading",
+                code: 218,
+                description: "a PTX JIT compilation failed".into(),
+            },
+            log: "  ptxas fatal : Unsupported target  \n".into(),
+        };
+        assert_eq!(
+            classify_jit_error(jit_error),
+            GraphSupportError::ProbeFailed(
+                "CUDA native image loading: a PTX JIT compilation failed (218): ptxas fatal : Unsupported target".into()
+            )
+        );
+        let busy_jit = driver::JitError::Toolchain {
+            error: driver::DriverError {
+                operation: "native image loading",
+                code: 2,
+                description: "out of memory".into(),
+            },
+            log: "transient".into(),
+        };
+        assert!(matches!(classify_jit_error(busy_jit), GraphSupportError::Busy(_)));
     }
 
     /// On a live CUDA device, the graph-support probe completes cleanly end to

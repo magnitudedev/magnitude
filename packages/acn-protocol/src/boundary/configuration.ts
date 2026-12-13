@@ -5,6 +5,8 @@ import {
   DirectoryListing,
   GpuDevicesChange,
   GpuDevicesSettings,
+  ModelIdleTimeoutChange,
+  ModelIdleTimeoutSettings,
   ModelStorageChange,
   ModelStorageSettings,
   NetworkAccessChange,
@@ -85,9 +87,24 @@ const SetGpuDevices = Rpc.make("SetGpuDevices", {
   error: ServerSettingsFailed,
 }).pipe(atMostOnce)
 
+const GetModelIdleTimeout = Rpc.make("GetModelIdleTimeout", {
+  payload: Schema.Struct({}),
+  success: ModelIdleTimeoutSettings,
+  error: ServerSettingsFailed,
+}).pipe(replaySafe)
+
+/** Updates how long a loaded model stays loaded without requests, applying immediately without restarting. */
+const SetModelIdleTimeout = Rpc.make("SetModelIdleTimeout", {
+  payload: ModelIdleTimeoutChange,
+  success: ModelIdleTimeoutSettings,
+  error: ServerSettingsFailed,
+}).pipe(atMostOnce)
+
 export const Configuration = {
   getModelStorage: GetModelStorage,
   setModelStorage: SetModelStorage,
+  getModelIdleTimeout: GetModelIdleTimeout,
+  setModelIdleTimeout: SetModelIdleTimeout,
   getGpuDevices: GetGpuDevices,
   setGpuDevices: SetGpuDevices,
   browseDirectories: BrowseDirectories,

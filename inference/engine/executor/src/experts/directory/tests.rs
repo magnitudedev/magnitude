@@ -5388,3 +5388,73 @@ fn directory_rehome_plan_and_commit_reaches_all_groups_at_home_on_tier_and_uma()
     assert!(uma.all_groups_at_home());
     assert!(!uma.any_group_needs_rehome());
 }
+
+/// Regression for issue #382: on `Placer::Tier` when `host.covers()` is false
+/// (`host < total_experts`) yet `vram + host >= total_experts` (e.g. 12 GB VRAM
+/// + 32 GB RAM holding 256 experts disjointly), background cover MUST cover all
+/// non-VRAM experts into host RAM without evicting `Kept::Alone` residents,
+/// must skip VRAM-held experts, must stop (`cover_pending() == false`) when
+/// host RAM has no free/banked cover room before VRAM populates (never hanging
+/// `wait_covered()`), and must cover the remaining experts once VRAM populates
+/// (displacing `Kept::Banked` duplicates or using surrendered slots).
+#[test]
+fn disjoint_vram_plus_ram_cover_fills_all_non_vram_experts_without_thrash() {
+    use crate::experts::host_records::{Claim, Taking};
+
+    // 1 group, 1 layer, 8 experts: VRAM = 4 slots, Host = 6 slots (reserve = 1).
+    // `host.covers()` is false (6 < 8), while `4 + 6 = 10 >= 8` covers disjointly.
+    let map_words = magnitude_kernels::constants::MAP_WORDS;
+    let bank_maps = vec![StampedMap::new(cpu_words(&[8, map_words], 0))];
+    let tier_maps = vec![crate::experts::map::LandingMap::Tier(cpu_words(&[8], -1))];
+    let mut dir = Directory::new(
+        &[4],
+        &[0],
+        &[8],
+        HostTier {
+            records: vec![6],
+            lent: vec![0],
+            reserve: 1,
+            placement: Placement::Tier { bank_maps, tier_maps, lent: (0, 0), stage_slots: vec![0] },
+        },
+    );
+    assert!(!dir.host(0).covers(), "host alone does not cover all 8 experts");
+    // Before VRAM populates (`bank_held == 0`), `0 + (6 - 1) = 5 < 8`: there is
+    // still a choice of which experts belong in RAM, so disjoint cover stays off.
+    assert!(
+        !dir.cover_pending(),
+        "before VRAM populates, a partial host tier must not guess which experts to cover"
+    );
+    assert!(dir.cover_order(8, |_| false).is_empty());
+
+    // Now populate VRAM with experts 0..4 (`bank_held = 4`): `4 + (6 - 1) = 9 >= 8`
+    // covers every remaining non-VRAM expert disjointly with zero choice left!
+    dir.commit_group_home_experts(0, &[((0, 0), 0), ((0, 1), 1), ((0, 2), 2), ((0, 3), 3)]);
+    for e in 0..4 {
+        assert!(dir.held(0, e).is_some(), "expert {e} held in VRAM");
+    }
+
+    // Cover order must skip VRAM-held experts (0..4) and cover remaining (4, 5, 6, 7)!
+    assert!(dir.cover_pending(), "remaining non-VRAM experts 4..8 must be covered");
+    let order = dir.cover_order(8, |_| false);
+    assert_eq!(order, vec![(0, 4), (0, 5), (0, 6), (0, 7)]);
+    for e in 4..8 {
+        let Claim::Taken(grant) = dir.claim_cover(0, e, 0, Taking::Ahead) else {
+            panic!("expected slot for non-VRAM expert {e}");
+        };
+        grant.map();
+        dir.landed(0, HostRecord(grant.record()), e, None);
+    }
+    // All 8 experts are now resident in VRAM (0..4) ∪ RAM (4..8): zero experts on disk!
+    assert!(!dir.cover_pending(), "all 8 experts covered across VRAM ∪ RAM");
+    assert!(dir.cover_order(8, |_| false).is_empty());
+    assert!(
+        matches!(dir.claim_cover(0, 0, 0, Taking::Ahead), Claim::Short),
+        "disjoint cover must skip VRAM-held experts"
+    );
+    for e in 0..8 {
+        assert!(
+            dir.held(0, e).is_some() || dir.in_tier(0, e),
+            "expert {e} must be resident in either VRAM or RAM"
+        );
+    }
+}

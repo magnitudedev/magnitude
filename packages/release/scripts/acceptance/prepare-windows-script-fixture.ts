@@ -27,7 +27,7 @@ const run = Effect.gen(function* () {
     Command.env({ MAGNITUDE_ACCEPTANCE_VERSION: version, MAGNITUDE_ACCEPTANCE_OUTPUT: build, MAGNITUDE_ACCEPTANCE_CONFIG: configPath }),
     Command.stdout("inherit"), Command.stderr("inherit"), Command.exitCode)
   if (code !== 0) return yield* new AcceptanceFailed({ message: "Signed package compilation failed" })
-  const filename = windowsDesktopInstaller(version)
+  const filename = windowsDesktopInstaller("windows-x64-msvc", version)
   const installer = join(build, "artifacts", filename)
   const manifest = yield* Schema.decodeUnknown(UpdateManifest)({ protocol: 1, version, tag: `@magnitudedev/cli@${version}`, commit: "a".repeat(40),
     artifact: { id: "desktop-windows-x64-msvc", target: { os: "windows", arch: "x64", package: "windows-exe" }, filename,

@@ -194,7 +194,7 @@ impl ComputeCapability {
         minor: 0,
     };
 
-    /// Unified-memory Blackwell (`sm_121`, e.g. NVIDIA GB10).
+    /// Unified-memory Blackwell (`sm_121`, e.g. NVIDIA GB10, RTX Spark N1X).
     pub const SM121: Self = Self {
         major: 12,
         minor: 1,
@@ -237,8 +237,8 @@ pub struct DriverApiVersion(pub u32);
 impl DriverApiVersion {
     /// The oldest driver guaranteed to load the bundled NVRTC's CUBIN: the
     /// first driver of the bundled CUDA major (minor-version compatibility;
-    /// R525 for CUDA 12). It also covers the PTX 7.1 of generated kernels
-    /// (CUDA 11.1).
+    /// R525 for CUDA 12 on Linux and Windows x64, R580 for CUDA 13 on Windows
+    /// ARM64). It also covers the PTX 7.1 of generated kernels (CUDA 11.1).
     pub const MINIMUM: Self = Self(nvrtc::BUNDLED_MAJOR * 1000);
     /// The 32 KiB kernel parameter space arrived with CUDA 12.1.
     pub const LARGE_PARAMETERS_MINIMUM: Self = Self(12_010);
@@ -2714,15 +2714,18 @@ mod floor_tests {
 
     #[test]
     fn the_driver_floor_is_the_bundled_nvrtc_major() {
-        assert_eq!(DriverApiVersion::MINIMUM, DriverApiVersion(12_000));
-        for rejected in [11_010, 11_080, 11_090] {
+        let major = nvrtc::BUNDLED_MAJOR;
+        let floor = major * 1000;
+        let expected_version = format!("{major}.0");
+        assert_eq!(DriverApiVersion::MINIMUM, DriverApiVersion(floor));
+        for rejected in [floor - 990, floor - 920, floor - 910] {
             let error = admit_driver(DriverApiVersion(rejected)).unwrap_err();
             assert!(
-                matches!(&error, TargetError::UnsupportedDriver(reason) if reason.contains("12.0")),
+                matches!(&error, TargetError::UnsupportedDriver(reason) if reason.contains(&expected_version)),
                 "{error:?}"
             );
         }
-        for admitted in [12_000, 12_020, 12_090, 13_000] {
+        for admitted in [floor, floor + 20, floor + 90, floor + 1000] {
             admit_driver(DriverApiVersion(admitted)).unwrap();
         }
     }
@@ -2818,41 +2821,44 @@ mod floor_tests {
             Err(TargetError::UnsupportedDriver(_))
         ));
 
-        // Direct CUBIN architecture (sm_89) is admitted on any CUDA 12.0+ driver
-        // once graph support is verified.
+        // Direct CUBIN architecture (sm_89) is admitted on any driver meeting
+        // DriverApiVersion::MINIMUM once graph support is verified.
+        let major = nvrtc::BUNDLED_MAJOR;
         admit_device_with(
             "RTX 4090",
             ComputeCapability { major: 8, minor: 9 },
-            DriverApiVersion(12_000),
-            || formation_for(89, (12, 9), &nvrtc_12_9),
+            DriverApiVersion::MINIMUM,
+            || formation_for(89, (major, 9), &nvrtc_12_9),
             || Ok(()),
         )
-        .expect("direct CUBIN sm_89 passes on CUDA 12.0 driver");
+        .expect("direct CUBIN sm_89 passes on DriverApiVersion::MINIMUM");
 
-        // Jetson AGX Thor (sm_110) with NVRTC 12.9 + CUDA 13.0 driver (580.00):
+        // Jetson AGX Thor (sm_110) with NVRTC M.9 + driver (M+1).0:
         // resolves to forward-compatible compute_100 PTX and passes admission.
         let thor = ComputeCapability { major: 11, minor: 0 };
         admit_device_with(
             "NVIDIA Jetson AGX Thor",
             thor,
-            DriverApiVersion(13_000),
-            || formation_for(110, (12, 9), &nvrtc_12_9),
+            DriverApiVersion((major + 1) * 1000),
+            || formation_for(110, (major, 9), &nvrtc_12_9),
             || Ok(()),
         )
-        .expect("sm_110 passes admission via forward-compatible PTX on CUDA 13.0 driver");
+        .expect("sm_110 passes admission via forward-compatible PTX on newer driver");
 
-        // Same sm_110 PTX formation on an older CUDA 12.6 driver is rejected at
-        // discovery time before running the graph probe.
+        // Same sm_110 PTX formation on an older M.6 driver (above MINIMUM M.0
+        // but below the PTX M.9 floor) is rejected at discovery time before
+        // running the graph probe.
         let old_driver_err = admit_device_with(
             "NVIDIA Jetson AGX Thor",
             thor,
-            DriverApiVersion(12_060),
-            || formation_for(110, (12, 9), &nvrtc_12_9),
+            DriverApiVersion(major * 1000 + 60),
+            || formation_for(110, (major, 9), &nvrtc_12_9),
             || panic!("driver below PTX floor must not run graph probe"),
         )
         .unwrap_err();
+        let expected_floor = format!("{major}.9");
         assert!(
-            matches!(&old_driver_err, TargetError::UnsupportedDriver(reason) if reason.contains("12.9") && reason.contains("sm_110")),
+            matches!(&old_driver_err, TargetError::UnsupportedDriver(reason) if reason.contains(&expected_floor) && reason.contains("sm_110")),
             "unexpected error: {old_driver_err:?}"
         );
 

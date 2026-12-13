@@ -29,17 +29,19 @@ describe("Desktop distribution", () => {
   })
 
   it("compiles the publisher into a signed Windows build and rejects a missing one", async () => {
-    const distribution = await Effect.runPromise(resolveDesktopDistribution("windows-x64-msvc").pipe(
-      Effect.withConfigProvider(config([...artifactSigning, ["MAGNITUDE_WINDOWS_PUBLISHER", "Magnitude"]])),
-    ))
-    expect(Option.getOrThrow(distribution.windowsPublisher)).toBe("Magnitude")
-    await expect(Effect.runPromise(resolveDesktopDistribution("windows-x64-msvc").pipe(
-      Effect.withConfigProvider(config(artifactSigning)),
-    ))).rejects.toThrow()
+    for (const host of ["windows-x64-msvc", "windows-arm64-msvc"] as const) {
+      const distribution = await Effect.runPromise(resolveDesktopDistribution(host).pipe(
+        Effect.withConfigProvider(config([...artifactSigning, ["MAGNITUDE_WINDOWS_PUBLISHER", "Magnitude"]])),
+      ))
+      expect(Option.getOrThrow(distribution.windowsPublisher)).toBe("Magnitude")
+      await expect(Effect.runPromise(resolveDesktopDistribution(host).pipe(
+        Effect.withConfigProvider(config(artifactSigning)),
+      ))).rejects.toThrow()
+    }
   })
 
   it("carries no publisher identity in unsigned builds", async () => {
-    for (const host of ["darwin-arm64", "windows-x64-msvc"] as const) {
+    for (const host of ["darwin-arm64", "windows-x64-msvc", "windows-arm64-msvc"] as const) {
       const distribution = await Effect.runPromise(resolveDesktopDistribution(host).pipe(Effect.withConfigProvider(config([]))))
       expect(Option.isNone(distribution.appleTeam) && Option.isNone(distribution.windowsPublisher)).toBe(true)
     }

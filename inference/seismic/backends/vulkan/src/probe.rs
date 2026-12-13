@@ -65,12 +65,18 @@ fn form(
     body: &str,
     environment: Environment,
     threads: u32,
+    capture_statistics: bool,
 ) -> Result<DirectModule, String> {
     let source = format!("#version 460\n{defines}{extensions}{HEAD}{body}");
     let entry = ProgramEntry { symbol: "main".into(), group_size: Some([threads, 1, 1]), constants: Vec::new() };
     let words = formation::form(&source, &entry, environment)
         .unwrap_or_else(|error| panic!("a probe kernel does not form on the host: {error}\n{source}"));
-    DirectModule::compile(device, &[(&words[..], &entry)]).map(|(module, _)| module).map_err(|error| error.to_string())
+    let compiled = if capture_statistics {
+        DirectModule::compile_with_statistics(device, &[(&words[..], &entry)])
+    } else {
+        DirectModule::compile(device, &[(&words[..], &entry)])
+    };
+    compiled.map(|(module, _)| module).map_err(|error| error.to_string())
 }
 
 /// Run `module`'s one pipeline over `groups` workgroups with `buffers` and
@@ -140,7 +146,7 @@ fn ulps(expected: f32, actual: f32) -> u64 {
 fn rte_32_division(device: &Device) -> Result<ProbeResult<u64>, String> {
     const COUNT: usize = 4096;
     let environment = Environment { rounding_rte_32: true, ..device.formation().environment() };
-    let module = match form(device, "", "", include_str!("probe/rte_32_division.glsl"), environment, 64) {
+    let module = match form(device, "", "", include_str!("probe/rte_32_division.glsl"), environment, 64, false) {
         Ok(module) => module,
         Err(reason) => {
             eprintln!("rte_32_division does not form: {reason}");
@@ -226,6 +232,7 @@ fn check_coopmat_attention(device: &Device, width: usize) -> Result<Result<bool,
         include_str!("probe/wide_accumulators.glsl"),
         target.environment(),
         SUBGROUPS as u32 * crate::SUBGROUP_WIDTH,
+        false,
     ) {
         Ok(module) => module,
         Err(reason) => return Ok(Err(format!("width {width} does not form: {reason}"))),
@@ -328,6 +335,7 @@ fn registers(device: &Device, threads: u32) -> ProbeResult<u64> {
             include_str!("probe/registers.glsl"),
             device.formation().environment(),
             threads,
+            true,
         )
         .inspect_err(|reason| eprintln!("registers: {live} live at {threads} threads does not form: {reason}"))
         .ok()?;

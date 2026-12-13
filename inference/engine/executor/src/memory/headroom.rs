@@ -485,6 +485,15 @@ pub struct StoreHeadroom {
     /// Ceiling for elastic bank holdings (`Estimate::bank_budget` /
     /// `MemoryBudget::for_elastic_bank`).
     pub elastic_bank_budget: u64,
+    /// Hard ceiling above which external budget/supply pressure triggers
+    /// elastic bank shrink (`Estimate::bank_hold_ceiling`): equals
+    /// `elastic_bank_budget` on discrete/unwired/host stores, and adds back
+    /// the `unit`-wide cushion on `WiredUnified` (`min(immediate_budget -
+    /// reclaim_band, wired_cap)`) so sub-`unit` macOS `others_wired` /
+    /// `immediate_supply` jitter never thrashes small-block `Table` holdings
+    /// or oscillates `Experts` while still preserving `reclaim_band` and
+    /// `wired_cap` intact.
+    pub elastic_bank_hold_ceiling: u64,
     /// Ceiling for unreclaimable pinned / wired host allocations
     /// (`Estimate::pinned_budget` / `wired_immediate_available`).
     pub pinned_budget: u64,
@@ -767,6 +776,7 @@ impl StoreReservePolicy {
                 StoreHeadroom {
                     resident_budget,
                     elastic_bank_budget: resident_budget,
+                    elastic_bank_hold_ceiling: resident_budget,
                     pinned_budget,
                     max_allocation_bytes: self.max_allocation_bytes,
                 }
@@ -781,18 +791,25 @@ impl StoreReservePolicy {
                     .grant
                     .unwrap_or_else(|| wired_limit.saturating_sub(reclaim_band.min(wired_limit)));
                 let pinned_budget = pinned_supply.min(wired_cap);
-                let elastic_bank_budget = if input.allow_critical_veto
+                let vetoed = input.allow_critical_veto
                     && matches!(
                         input.pressure,
                         Some(PressureLevel::Warn | PressureLevel::Critical)
-                    ) {
+                    );
+                let elastic_bank_budget = if vetoed {
                     0
                 } else {
                     pinned_supply.min(wired_cap.saturating_sub(input.unit))
                 };
+                let elastic_bank_hold_ceiling = if vetoed {
+                    0
+                } else {
+                    input.immediate_budget.saturating_sub(reclaim_band).min(wired_cap)
+                };
                 StoreHeadroom {
                     resident_budget,
                     elastic_bank_budget,
+                    elastic_bank_hold_ceiling,
                     pinned_budget,
                     max_allocation_bytes: self.max_allocation_bytes,
                 }
@@ -829,6 +846,7 @@ impl StoreReservePolicy {
                 StoreHeadroom {
                     resident_budget: unwired_cap,
                     elastic_bank_budget,
+                    elastic_bank_hold_ceiling: elastic_bank_budget,
                     pinned_budget,
                     max_allocation_bytes: self.max_allocation_bytes,
                 }
@@ -842,6 +860,7 @@ impl StoreReservePolicy {
                 StoreHeadroom {
                     resident_budget,
                     elastic_bank_budget,
+                    elastic_bank_hold_ceiling: elastic_bank_budget,
                     pinned_budget: resident_budget,
                     max_allocation_bytes: self.max_allocation_bytes,
                 }

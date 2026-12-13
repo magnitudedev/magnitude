@@ -1,6 +1,7 @@
 import { Schema } from "effect"
+import { ImageMediaType } from "./attachments"
 import { Millis, optional, tagged, versioned } from "./codec"
-import { MessageId } from "./identifier"
+import { AttachmentId, MessageId } from "./identifier"
 import { ServingModelId } from "./serving-usage"
 
 // The observations a session's log is made of (spec section 3.2). These shapes are the stored
@@ -82,6 +83,37 @@ export const ResponseTimings = Schema.Struct({
 })
 export type ResponseTimings = typeof ResponseTimings.Type
 
+/** A saved image attached to a chat message; its bytes live in the chat attachment store. */
+export const SavedImage = Schema.Struct({
+  id: AttachmentId,
+  name: Schema.String,
+  mediaType: ImageMediaType,
+  bytes: Schema.NonNegativeInt,
+  width: Schema.NonNegativeInt,
+  height: Schema.NonNegativeInt,
+})
+export type SavedImage = typeof SavedImage.Type
+
+/** What a user message carries besides its text, captured when it was sent. */
+export const ChatAttachment = Schema.Union(
+  tagged("image", { image: SavedImage }),
+  tagged("text_file", {
+    id: AttachmentId,
+    name: Schema.String,
+    bytes: Schema.NonNegativeInt,
+    truncated: Schema.Boolean,
+  }),
+  tagged("file", {
+    id: AttachmentId,
+    name: Schema.String,
+    mediaType: Schema.String,
+    bytes: Schema.NonNegativeInt,
+    pageCount: optional(Schema.NonNegativeInt),
+    truncated: Schema.Boolean,
+  }),
+)
+export type ChatAttachment = typeof ChatAttachment.Type
+
 // Every event is observed at one time. Its session is the log that holds it.
 const envelope = { time: Millis }
 
@@ -89,6 +121,7 @@ export const MessageSent = tagged("message_sent", {
   ...envelope,
   messageId: MessageId,
   text: Schema.String,
+  attachments: Schema.Array(ChatAttachment),
 })
 export type MessageSent = typeof MessageSent.Type
 
@@ -139,7 +172,19 @@ export type SessionEvent = typeof SessionEvent.Type
 
 // Each type's stored versions. A breaking change to a type adds its new version here and lists the
 // previous one, with a schema that decodes it to the current shape (spec section 8).
-export const StoredMessageSent = versioned({ version: 1, schema: MessageSent })
+const MessageSentV1 = Schema.transform(
+  tagged("message_sent", { ...envelope, messageId: MessageId, text: Schema.String }),
+  Schema.typeSchema(MessageSent),
+  {
+    strict: true,
+    decode: (v1) => ({ ...v1, attachments: [] }),
+    encode: ({ attachments: _attachments, ...v1 }) => v1,
+  },
+)
+export const StoredMessageSent = versioned(
+  { version: 2, schema: MessageSent },
+  [{ version: 1, schema: MessageSentV1 }],
+)
 export const StoredResponseStarted = versioned({ version: 1, schema: ResponseStarted })
 export const StoredResponseOutput = versioned({ version: 1, schema: ResponseOutput })
 export const StoredResponseEnded = versioned({ version: 1, schema: ResponseEnded })

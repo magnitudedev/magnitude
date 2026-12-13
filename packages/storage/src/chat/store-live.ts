@@ -1,7 +1,7 @@
 import { FileSystem, Path } from "@effect/platform"
 import type { PlatformError } from "@effect/platform/Error"
 import { Array, Cause, Chunk, DateTime, Duration, Effect, Layer, Option, type ParseResult, Schema, ScopedCache, Stream } from "effect"
-import type { SessionEvent, SessionId } from "@magnitudedev/acn-protocol"
+import { AttachmentId, type SessionEvent, type SessionId } from "@magnitudedev/acn-protocol"
 import { GlobalStorage } from "../services/global-storage"
 import { enableWal, type SqliteCheckpointIncomplete, type SqliteWalRefused, transaction, truncateWal, userVersion } from "../sqlite/database"
 import { type SqliteBinding, type SqliteConnection, SqliteDriver, type SqliteDriverError } from "../sqlite/driver"
@@ -13,6 +13,7 @@ import {
   ChatStoreRejected,
   ChatStoreUnavailable,
   type ChatSessionRecord,
+  type StoredChatAttachment,
   chatStoreVersion,
 } from "./store"
 import { StoredEvent } from "./stored-event"
@@ -25,7 +26,16 @@ import { StoredSession } from "./stored-session"
 // format or an earlier one opens, upgraded to this one; a file of a later format is refused as
 // newer, since this build cannot know what that format added and would misread it.
 
-const tables = ["events", "sessions"]
+const tables = ["chat_attachments", "events", "sessions"]
+
+const chatAttachmentsTable = `CREATE TABLE chat_attachments (
+    session_id     TEXT NOT NULL,
+    attachment_id  TEXT NOT NULL,
+    media_type     TEXT NOT NULL,
+    bytes          BLOB,
+    extracted_text TEXT,
+    PRIMARY KEY (session_id, attachment_id)
+  )`
 
 // `events` is a rowid table: output rows are kilobytes, and its `position` rowid is commit order;
 // AUTOINCREMENT never reuses one. `version` is the event type's schema version and `created_at` the
@@ -34,7 +44,7 @@ const tables = ["events", "sessions"]
 // deletion. `sessions` holds each session's record (`stored-session.ts`), created in the transaction
 // of the commit that holds its first message; `message_count` and `updated_at` cache the session's
 // log, and are updated in the transaction of each commit to it. `sessions_updated_at` serves the list
-// order.
+// order. `chat_attachments` holds out-of-band attachment bytes (images) and extracted document text.
 const schema = [
   `CREATE TABLE events (
     position   INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -53,6 +63,7 @@ const schema = [
     updated_at    INTEGER NOT NULL
   )`,
   "CREATE INDEX sessions_updated_at ON sessions (updated_at DESC, session_id)",
+  chatAttachmentsTable,
 ]
 
 /** How a file of one format becomes the next: that format's tables, which recognise it, and the statements that upgrade it. */
@@ -63,7 +74,9 @@ interface Upgrade {
 // One upgrade for each earlier format, oldest first: a version bump does not compile until it adds its upgrade.
 type Upgrades<Version extends number, Earlier extends ReadonlyArray<Upgrade> = []> =
   [...Earlier, Upgrade]["length"] extends Version ? Earlier : Upgrades<Version, [...Earlier, Upgrade]>
-const upgrades: Upgrades<typeof chatStoreVersion> = []
+const upgrades: Upgrades<typeof chatStoreVersion> = [
+  { tables: ["events", "sessions"], statements: [chatAttachmentsTable] },
+]
 const earlier: ReadonlyArray<Upgrade> = upgrades
 // Each format's tables, by version from 1.
 const formats = [...earlier.map((upgrade) => upgrade.tables), tables]
@@ -87,6 +100,19 @@ const page = 1000
 const Tables = Schema.Array(Schema.Struct({ name: Schema.String }))
 const Positioned = Schema.Struct({ position: Schema.Number })
 const Titled = Schema.Array(Schema.Struct({ title: Schema.String }))
+const AttachmentRow = Schema.Struct({
+  attachment_id: AttachmentId,
+  media_type: Schema.String,
+  bytes: Schema.NullOr(Schema.Uint8ArrayFromSelf),
+  extracted_text: Schema.NullOr(Schema.String),
+})
+const decodeAttachmentRows = Schema.decodeUnknown(Schema.Array(AttachmentRow))
+const toStoredAttachment = (row: typeof AttachmentRow.Type): StoredChatAttachment => ({
+  id: row.attachment_id,
+  mediaType: row.media_type,
+  bytes: Option.fromNullable(row.bytes),
+  text: Option.fromNullable(row.extracted_text),
+})
 
 type Statement = readonly [sql: string, bindings: readonly SqliteBinding[]]
 type DatabaseError = SqliteDriverError | SqliteWalRefused | SqliteCheckpointIncomplete
@@ -206,6 +232,49 @@ export const ChatStoreLive = Layer.scoped(
             Effect.map(([events, next]) => [Chunk.fromIterable(events), next] as const),
           )),
       }),
+      saveAttachments: (id, attachments) =>
+        attachments.length === 0
+          ? Effect.void
+          : write(
+              attachments.map((attachment): Statement => [
+                "INSERT OR REPLACE INTO chat_attachments (session_id, attachment_id, media_type, bytes, extracted_text) VALUES (?, ?, ?, ?, ?)",
+                [
+                  id,
+                  attachment.id,
+                  attachment.mediaType,
+                  Option.getOrNull(attachment.bytes),
+                  Option.getOrNull(attachment.text),
+                ],
+              ]),
+            ),
+      deleteAttachments: (id, ids) =>
+        ids.length === 0
+          ? Effect.void
+          : write(
+              ids.map((attachmentId): Statement => [
+                "DELETE FROM chat_attachments WHERE session_id = ? AND attachment_id = ?",
+                [id, attachmentId],
+              ]),
+            ),
+      readAttachment: (id, attachmentId) =>
+        query(
+          "SELECT attachment_id, media_type, bytes, extracted_text FROM chat_attachments WHERE session_id = ? AND attachment_id = ?",
+          [id, attachmentId],
+        ).pipe(
+          Effect.flatMap((rows) => Effect.catchAll(decodeAttachmentRows(rows), corrupt)),
+          Effect.map((rows) => Option.map(Array.head(rows), toStoredAttachment)),
+        ),
+      readAttachments: (id, ids) => {
+        if (ids.length === 0) return Effect.succeed(new Map<AttachmentId, StoredChatAttachment>())
+        const placeholders = ids.map(() => "?").join(", ")
+        return query(
+          `SELECT attachment_id, media_type, bytes, extracted_text FROM chat_attachments WHERE session_id = ? AND attachment_id IN (${placeholders})`,
+          [id, ...ids],
+        ).pipe(
+          Effect.flatMap((rows) => Effect.catchAll(decodeAttachmentRows(rows), corrupt)),
+          Effect.map((rows) => new Map(rows.map((row) => [row.attachment_id, toStoredAttachment(row)] as const))),
+        )
+      },
       record: (id) => query(`${recorded} WHERE session_id = ?`, [id]).pipe(
         Effect.flatMap((rows) => Effect.transposeMapOption(Array.head(rows), decodeRecord)),
       ),
@@ -221,6 +290,7 @@ export const ChatStoreLive = Layer.scoped(
       page: ({ offset, limit }) => Effect.flatMap(query(listed, [limit, offset]), (rows) => Effect.forEach(rows, decodeRecord)),
       delete: (id) => Effect.zipRight(
         write([
+          ["DELETE FROM chat_attachments WHERE session_id = ?", [id]],
           ["DELETE FROM events WHERE session_id = ?", [id]],
           ["DELETE FROM sessions WHERE session_id = ?", [id]],
         ]),

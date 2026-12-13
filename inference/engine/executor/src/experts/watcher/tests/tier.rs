@@ -140,20 +140,118 @@ fn a_resize_ask_cancels_the_covers_queued_reads() {
     assert_eq!(shared.cover().begun, 1, "one cover, paused and resumed");
 }
 
-/// A host tier short of a record for every expert reads nothing ahead of
-/// use: there is no expert it must keep, so it fills by its misses and
-/// hints, and its records stay ready for them.
+/// End-to-end `HostOverflow` integration test (#460, #377): when pinned
+/// `HostTier` is capped below total experts and pageable `HostOverflow` holds
+/// the remaining capacity, idle warming populates `HostOverflow` round-robin
+/// across layers without clogging pinned `HostTier`'s empty slots or flipping
+/// full-tier cover state, and a demand miss for an overflow-resident expert
+/// restores directly from pageable RAM with zero SSD reads, byte-exact payload,
+/// and strict `HostTier ⊥ HostOverflow` disjointness.
 #[test]
-fn a_tier_short_of_every_expert_reads_nothing_ahead_of_use() {
-    // Two layers' 16 experts in one group, its tier of 15 records.
-    let harness = lending("not-covered", EXPERTS, 2, 2, 3 * STAGING, DECODE, 15, Placer::Tier, false);
-    std::thread::sleep(Duration::from_millis(50));
-    let kept = (0..2).flat_map(|layer| (0..EXPERTS).map(move |expert| (layer, expert)));
-    let tiered = kept.filter(|&(layer, expert)| harness.in_tier(layer, expert).is_some()).count();
-    assert_eq!(tiered, 0, "no expert is kept before a request");
-    let resolved = |layer: usize| harness.layers[layer].5.load(constants::POLICY_RESOLVED as usize);
-    let absentable = "a tier short of every expert leaves its layers' experts absentable";
-    assert_eq!((resolved(0), resolved(1)), (0, 0), "{absentable}");
+fn host_overflow_idle_warms_and_restores_demand_without_ssd_reads() {
+    // 2 layers of `EXPERTS` (= 16 experts total), staging = `3 * STAGING`
+    // (= 12, leaving cover room beyond demand reserve), pinned HostTier = 14
+    // (> 12 reserve -> 2 kept slots, and < 16 total -> partial `!covers()`),
+    // HostOverflow = 16 entries warmed round-robin across both layers while idle.
+    let harness = lending("overflow-e2e", EXPERTS, 1, 2, 3 * STAGING, DECODE, 14, Placer::Tier, false);
+    let shared = harness.watcher.shared().clone();
+    eventually("initial partial tier settles cover=false", || !shared.cover().reading);
+    let cover_before = shared.cover();
+    shared.overflow().set_capacities(&[2 * EXPERTS]);
+    shared.events().notify();
+
+    // Wait until idle warming fills pageable HostOverflow across both layers.
+    eventually("idle warmup populates HostOverflow beyond pinned HostTier", || {
+        shared.overflow().held_entries() >= 2 * EXPERTS
+    });
+    // Pinned HostTier remains unclogged and cover state never flips.
+    assert!(
+        (0..2).all(|l| (0..EXPERTS).all(|e| harness.in_tier(l, e).is_none())),
+        "HostOverflow idle warming must leave partial pinned HostTier empty for real prefill/decode seeding"
+    );
+    assert_eq!(
+        shared.cover(),
+        cover_before,
+        "HostOverflow idle warming must never flip full-tier cover state or bump regime_epoch"
+    );
+
+    let e0 = (0..EXPERTS)
+        .find(|&e| shared.overflow().contains((0, e)))
+        .expect("layer 0 must be warmed in HostOverflow");
+    let e1 = (0..EXPERTS)
+        .find(|&e| shared.overflow().contains((1, e)))
+        .expect("layer 1 must be warmed in HostOverflow");
+
+    let _ = shared.overflow().take_request_summary();
+
+    // Issue a real 2-layer decode demand step for overflow-resident experts:
+    // Look::post skips NVMe read_demand and Decode::resume restores directly
+    // from HostOverflow into pinned HostTier.
+    let step = harness.step();
+    harness.request_at(&step, 0, &[e0]);
+    harness.request_at(&step, 1, &[e1]);
+    step.complete().unwrap();
+
+    let summary_after = shared.overflow().take_request_summary();
+    assert!(
+        summary_after.hits >= 2 && summary_after.bytes_saved > 0,
+        "demand misses for overflow-resident experts must hit HostOverflow with 0 SSD reads: {summary_after:?}"
+    );
+    assert!(
+        harness.in_tier(0, e0).is_some() && harness.in_tier(1, e1).is_some(),
+        "restored experts must now be mapped in pinned HostTier"
+    );
+    assert!(
+        !shared.overflow().contains((0, e0)) && !shared.overflow().contains((1, e1)),
+        "restored experts must be removed from HostOverflow to keep HostTier ⊥ HostOverflow"
+    );
+    // Verify restored payload bytes match the stored file bytes exactly.
+    harness.tiering(0, &[e0]);
+    harness.tiering(1, &[e1]);
+}
+
+/// End-to-end eviction capture + zero-SSD restore test (#460, #377): when
+/// pinned `HostTier` evicts a cold `Host::Kept` expert via `refill_tier`,
+/// `capture_to_overflow` saves its converted bytes into `HostOverflow`, and a
+/// subsequent demand request restores it from RAM with zero SSD reads and
+/// byte-exact payload.
+#[test]
+fn host_overflow_captures_evicted_tier_record_and_restores_without_ssd_reads() {
+    // 1 layer of `EXPERTS` (= 8) experts, staging = `STAGING` (= 4, so idle
+    // warming has 0 room and every entry in HostOverflow comes strictly from
+    // eviction capture!), pinned HostTier = `STAGING + 2` (= 6: 4 reserve + 2
+    // kept), HostOverflow = 4 entries.
+    let harness = lending("overflow-evict", EXPERTS, 1, 1, STAGING, DECODE, (STAGING + 2) as u32, Placer::Tier, false);
+    let shared = harness.watcher.shared().clone();
+    shared.overflow().set_capacities(&[4]);
+
+    // Populate pinned HostTier via sequential demand requests exceeding its 2
+    // non-reserve kept slots so `refill_tier` evicts early experts and captures
+    // them into `HostOverflow`.
+    harness.request(&[0, 1]).complete().unwrap();
+    harness.request(&[2, 3]).complete().unwrap();
+    harness.request(&[4, 5]).complete().unwrap();
+    harness.request(&[6, 7]).complete().unwrap();
+
+    // At least one evicted expert must now live in HostOverflow (absent from
+    // pinned HostTier) via `capture_to_overflow`.
+    let captured = (0..EXPERTS)
+        .find(|&e| harness.in_tier(0, e).is_none() && shared.overflow().contains((0, e)))
+        .expect("evicted HostTier expert must be captured into HostOverflow");
+
+    let _ = shared.overflow().take_request_summary();
+    harness.request(&[captured]).complete().unwrap();
+
+    let summary = shared.overflow().take_request_summary();
+    assert!(
+        summary.hits >= 1 && summary.bytes_saved > 0,
+        "re-demanding evicted expert must hit HostOverflow with 0 SSD reads: {summary:?}"
+    );
+    assert!(
+        harness.in_tier(0, captured).is_some(),
+        "restored expert must be mapped in pinned HostTier"
+    );
+    harness.tiering(0, &[captured]);
 }
 
 /// A host tier whose records keep every expert only with its lent records
