@@ -446,6 +446,7 @@ fn structure_identity(structure: &AssessmentStructure) -> serde_json::Value {
         "devices": devices,
         "topology": structure.topology.normalized(),
         "host_scope_bytes": structure.status.sample.host.total,
+        "memory_limits": structure.status.sample.memory_limits,
         "policy": structure.policy,
         "service": structure.service,
     })

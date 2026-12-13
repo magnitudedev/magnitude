@@ -2174,6 +2174,7 @@ fn unopened(topology: &DeviceTopology) -> Status {
                 .map(|executor| executor.id())
                 .collect(),
             grants: Vec::new(),
+            memory_limits: seismic::MemoryLimits::default(),
         },
         runtime: Default::default(),
     }

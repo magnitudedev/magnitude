@@ -45,6 +45,7 @@ import { SettingsGroup, SettingsRow } from "./components/settings-row"
 import {
   activeLocalModel,
   deriveHardwareRoles,
+  formatLocalModelDisplayName,
   useAgentClient,
   type ApplicationPage,
   type MainPage,
@@ -73,7 +74,8 @@ import { ModelIdleTimeoutRow } from "./components/model-idle-timeout"
 import { HostNotices } from "./components/host-notices"
 import { ModelsScreen } from "./components/models/models-screen"
 import { MachineCard, MachineStrip } from "./components/models/parts"
-import { useMachineGpuPicker } from "./components/models/gpu-picker"
+import type { LocalInferenceHardware } from "@magnitudedev/sdk"
+import { useMachineMemoryLimits } from "./components/models/memory-limits"
 import { machineView } from "./components/models/machine"
 import { Explore, exploreFirst, PopularModelsPreloader } from "./components/models/explore"
 import { HuggingFaceLogo } from "./components/model-logo"
@@ -95,12 +97,24 @@ const moveModelsCommand = (platform: string, from: string, to: string) => platfo
   : `mv "${from}/"* "${to}/"`
 
 /** The computer Magnitude runs on: its photo, name, memory and free disk. */
+function ThisMachineLocal({ hardware }: { readonly hardware: LocalInferenceHardware }) {
+  const models = useLocalModels()
+  const active = Result.isSuccess(models) ? Option.getOrUndefined(activeLocalModel(models.value)) : undefined
+  const loadedModelName = active
+    && (active.residency._tag === "Ready" || active.residency._tag === "Loading" || active.residency._tag === "Requested")
+    ? formatLocalModelDisplayName(active.model)
+    : null
+  const memoryLimits = useMachineMemoryLimits(hardware, loadedModelName)
+  return <MachineCard machine={machineView(hardware)} {...(memoryLimits ? { memoryLimits } : {})} />
+}
+
 function ThisMachine() {
+  const { remote } = useRemoteAccess()
   const hardware = useLocalInferenceHardware()
-  const gpuPicker = useMachineGpuPicker(Result.isSuccess(hardware) ? hardware.value : null)
-  return Result.isSuccess(hardware)
-    ? <MachineCard machine={machineView(hardware.value)} {...(gpuPicker ? { gpuPicker } : {})} />
-    : <MachineCardSkeleton />
+  if (!Result.isSuccess(hardware)) return <MachineCardSkeleton />
+  return remote
+    ? <MachineCard machine={machineView(hardware.value)} />
+    : <ThisMachineLocal hardware={hardware.value} />
 }
 
 /**

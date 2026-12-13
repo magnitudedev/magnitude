@@ -5,7 +5,7 @@ use crate::memory::{DeviceStores, Store, Tally};
 use seismic_discovery::{DiscoveryError, Inventory, RuntimeStatus, Status};
 use seismic_topology::{
     Availability, BackendName, DeviceMemory, DeviceTopology, DiagnosticSource, ExecutorId,
-    ExecutorSelector, Reported, ReportedBy,
+    ExecutorSelector, MemoryLimits, Reported, ReportedBy,
 };
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -41,7 +41,22 @@ impl Devices {
     /// probe answers (Metal's capability probes) read from and kept in the
     /// process's store ([`crate::artifacts::ProgramStore::user`]).
     pub fn discover(paths: &[PathBuf]) -> Result<Self, DiscoveryError> {
-        Inventory::discover(paths, crate::artifacts::ProgramStore::user()).map(|inventory| Self::new(Arc::new(inventory)))
+        Self::discover_with_limits(paths, MemoryLimits::default())
+    }
+
+    /// Devices over a newly discovered inventory serving `paths` with
+    /// configured [`MemoryLimits`] overlaid onto all samples and opened devices.
+    pub fn discover_with_limits(
+        paths: &[PathBuf],
+        limits: MemoryLimits,
+    ) -> Result<Self, DiscoveryError> {
+        Inventory::discover_with_limits(paths, crate::artifacts::ProgramStore::user(), limits)
+            .map(|inventory| Self::new(Arc::new(inventory)))
+    }
+
+    /// Configured memory limits active on these devices' inventory.
+    pub fn memory_limits(&self) -> &Arc<MemoryLimits> {
+        self.inventory.memory_limits()
     }
 
     /// The inventory these devices are over.
@@ -123,7 +138,13 @@ impl Devices {
         let shared_in = stores.is_some();
         let stores = stores.unwrap_or_else(|| tallies(&topology, &info));
         let memory = DeviceStores::new(&topology, &info, stores, shared_in);
-        let device = crate::backends::open(info, topology, memory, options)?;
+        let device = crate::backends::open(
+            info,
+            topology,
+            memory,
+            Arc::clone(self.inventory.memory_limits()),
+            options,
+        )?;
         opened.insert(id, Arc::downgrade(&device));
         Ok(device)
     }
@@ -147,7 +168,13 @@ impl Devices {
             });
         }
         let memory = DeviceStores::new(&topology, &info, stores, false);
-        crate::backends::open(info, topology, memory, options)
+        crate::backends::open(
+            info,
+            topology,
+            memory,
+            Arc::clone(self.inventory.memory_limits()),
+            options,
+        )
     }
 
     /// The measurement job's running of executor `id`'s probes: each its

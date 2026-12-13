@@ -107,6 +107,8 @@ pub(crate) fn host_sample(total: u64, available: u64) -> seismic::HostSample {
         harm: Some(seismic::Harm { machine: 0, own: 0 }),
         pressure: Some(seismic::PressureLevel::Normal),
         lag: NOW,
+        user_reserve: 0,
+        user_cap: None,
     }
 }
 
@@ -1972,6 +1974,8 @@ fn linux_unified_host_prices_cuda_and_vulkan_grants_without_wired_figures() {
         harm: None,
         pressure: None,
         lag: seismic::Lag { release: Duration::ZERO, growth: Duration::ZERO },
+        user_reserve: 0,
+        user_cap: None,
     };
 
     // Unified CUDA on GB10: `path.grant()` is `CudaTotalMemory` (`GB10_CUDA_TOTAL`), `wired` is `None`.
@@ -5409,6 +5413,8 @@ fn wired_metal_prefix_and_bank_caches_exclude_cold_reclaimable() {
         harm: Some(seismic::Harm { machine: 0, own: 0 }),
         pressure: Some(seismic::PressureLevel::Normal),
         lag: seismic::Lag { release: Duration::ZERO, growth: Duration::ZERO },
+        user_reserve: 0,
+        user_cap: None,
     };
     ledger.read(ledger.sampled(at), Reading::unified(&sample, 48 * GB));
 

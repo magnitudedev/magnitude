@@ -191,4 +191,40 @@ describe("hardware roles", () => {
       ["gpu1", { _tag: "InUse", backend: "cuda" }],
     ])
   })
+  it("projects configured memory limit overlay without inflating Other apps", () => {
+    const limited = Schema.decodeUnknownSync(LocalInferenceHardwareSchema)({
+      platform: "MacOS",
+      architecture: "Arm64",
+      productName: "MacBook Pro",
+      processor: "Apple M3 Max",
+      identity: { _tag: "Unavailable", formFactor: "Portable" },
+      chipCores: 16,
+      logicalCpus: 16,
+      cpuPoolCores: 12,
+      totalSystemMemoryBytes: 64 * GiB,
+      accelerators: [
+        { acceleratorId: "gpu0", name: "Apple M3 Max", executors: [{ deviceId: "metal:0", backend: "metal", memoryDomainIds: ["unified"] }] },
+      ],
+      activeDeviceId: "metal:0",
+      memoryDomains: [
+        {
+          memoryDomainId: "unified",
+          kind: "UnifiedMemory",
+          totalBytes: 64 * GiB,
+          availableBytes: 54 * GiB,
+          allocationCapacityBytes: 44 * GiB,
+          configuredLimit: { maxBytes: 44 * GiB },
+        },
+      ],
+    })
+    const view = deriveHardwareMemoryView(limited, Option.none())
+    const domain = view.domains[0]!
+    expect(domain.totalBytes).toBe(64 * GiB)
+    expect(domain.systemAndAppsBytes).toBe(10 * GiB)
+    expect(domain.freeBytes).toBe(54 * GiB)
+    expect(domain.limitOverlay).not.toBeNull()
+    expect(domain.limitOverlay!.limitBytes).toBe(44 * GiB)
+    expect(domain.limitOverlay!.tickLeftPct).toBeCloseTo((44 / 64) * 100, 4)
+    expect(domain.limitOverlay!.shadedWidthPct).toBeCloseTo((20 / 64) * 100, 4)
+  })
 })

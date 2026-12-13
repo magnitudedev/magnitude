@@ -1494,6 +1494,31 @@ export const HardwareMachineIdentity = S.Struct({
 export type HardwareMachineIdentity = S.Schema.Type<typeof HardwareMachineIdentity>
 export type HardwareMachineIdentityEncoded = S.Schema.Encoded<typeof HardwareMachineIdentity>
 
+export const HardwareMemoryLimits = S.Struct({
+  devices: S.optionalWith(
+    S.extend(
+      S.Struct({}),
+      S.Record({
+        key: S.String,
+        value: S.suspend(
+          (): S.Schema<HardwareStoreMemoryLimit, HardwareStoreMemoryLimitEncoded> => HardwareStoreMemoryLimit,
+        ),
+      }),
+    ),
+    { exact: true, as: "Option" },
+  ),
+  host: S.optionalWith(
+    S.suspend((): S.Schema<HardwareStoreMemoryLimit, HardwareStoreMemoryLimitEncoded> => HardwareStoreMemoryLimit),
+    { exact: true, as: "Option" },
+  ),
+  vram: S.optionalWith(
+    S.suspend((): S.Schema<HardwareStoreMemoryLimit, HardwareStoreMemoryLimitEncoded> => HardwareStoreMemoryLimit),
+    { exact: true, as: "Option" },
+  ),
+})
+export type HardwareMemoryLimits = S.Schema.Type<typeof HardwareMemoryLimits>
+export type HardwareMemoryLimitsEncoded = S.Schema.Encoded<typeof HardwareMemoryLimits>
+
 export const HardwarePhysicalDevice = S.Struct({
   executors: S.Array(S.suspend((): S.Schema<HardwareExecutor, HardwareExecutorEncoded> => HardwareExecutor)),
   id: S.suspend((): S.Schema<HardwarePhysicalDeviceId, HardwarePhysicalDeviceIdEncoded> => HardwarePhysicalDeviceId),
@@ -1596,11 +1621,24 @@ export type HardwareSnapshotEncoded = S.Schema.Encoded<typeof HardwareSnapshot>
 export const HardwareStore = S.Struct({
   allocation_capacity_bytes: S.Number.pipe(S.int(), S.greaterThanOrEqualTo(0)),
   capacity_basis: S.suspend((): S.Schema<HardwareReportedBy, HardwareReportedByEncoded> => HardwareReportedBy),
+  configured_limit: S.optionalWith(
+    S.suspend((): S.Schema<HardwareStoreMemoryLimit, HardwareStoreMemoryLimitEncoded> => HardwareStoreMemoryLimit),
+    { exact: true, as: "Option" },
+  ),
   id: S.suspend((): S.Schema<MemoryDomainId, MemoryDomainIdEncoded> => MemoryDomainId),
+  os_capacity_bytes: S.optionalWith(S.Number.pipe(S.int(), S.greaterThanOrEqualTo(0)), { exact: true, as: "Option" }),
+  os_limited: S.optionalWith(S.Boolean, { exact: true, as: "Option" }),
   total_capacity_bytes: S.Number.pipe(S.int(), S.greaterThanOrEqualTo(0)),
 })
 export type HardwareStore = S.Schema.Type<typeof HardwareStore>
 export type HardwareStoreEncoded = S.Schema.Encoded<typeof HardwareStore>
+
+export const HardwareStoreMemoryLimit = S.Struct({
+  maxBytes: S.optionalWith(S.Number.pipe(S.int(), S.greaterThanOrEqualTo(0)), { exact: true, as: "Option" }),
+  reserveBytes: S.optionalWith(S.Number.pipe(S.int(), S.greaterThanOrEqualTo(0)), { exact: true, as: "Option" }),
+})
+export type HardwareStoreMemoryLimit = S.Schema.Type<typeof HardwareStoreMemoryLimit>
+export type HardwareStoreMemoryLimitEncoded = S.Schema.Encoded<typeof HardwareStoreMemoryLimit>
 
 export const HardwareTransferPath = S.Struct({
   executor: S.suspend((): S.Schema<HardwareDeviceId, HardwareDeviceIdEncoded> => HardwareDeviceId),

@@ -809,6 +809,7 @@ pub mod device {
         pub(crate) info: Executor,
         pub(crate) topology: Arc<DeviceTopology>,
         pub(crate) memory: Arc<crate::memory::DeviceStores>,
+        pub(crate) memory_limits: Arc<seismic_topology::MemoryLimits>,
         pub(crate) capabilities: std::sync::OnceLock<Vec<String>>,
         pub(crate) kind: OpenedKind,
         /// The device's properties, described once by its backend when it
@@ -871,6 +872,15 @@ pub mod device {
         }
         pub fn info(&self) -> &Executor {
             &self.info
+        }
+        /// Configured RAM/VRAM limits active on the inventory this device was
+        /// opened from.
+        pub fn memory_limits(&self) -> &Arc<seismic_topology::MemoryLimits> {
+            &self.memory_limits
+        }
+        /// Fresh host RAM sample read with this device's configured host limits.
+        pub fn host_sample(&self) -> seismic_discovery::HostSample {
+            seismic_discovery::host_sample_with_limits(&self.memory_limits.host)
         }
         /// Process-unique monotonic identifier of this opened device.
         pub fn device_id(&self) -> u64 {
@@ -954,7 +964,7 @@ pub mod device {
             if !own_memory {
                 return None;
             }
-            match &self.kind {
+            let raw = match &self.kind {
                 OpenedKind::Cuda(opened) => {
                     let service = opened.service();
                     let dxgi = service.luid().and_then(seismic_discovery::dxgi_local_video_memory);
@@ -984,7 +994,21 @@ pub mod device {
                     })
                 }
                 _ => None,
+            }?;
+            let limit = self
+                .memory_limits
+                .for_physical(&self.topology, self.info.physical());
+            let mut budget = raw.budget;
+            let mut left = raw.left;
+            if let Some(reserve) = limit.reserve_bytes {
+                budget = budget.saturating_sub(reserve);
+                left = left.saturating_sub(reserve);
             }
+            if let Some(max_bytes) = limit.max_bytes {
+                budget = budget.min(max_bytes);
+                left = left.min(max_bytes.saturating_sub(self.allocated()));
+            }
+            Some(crate::DeviceLocalHeadroom { budget, left })
         }
         /// The device's properties (`seismic_lang::device`).
         pub fn properties(&self) -> &seismic_lang::device::DeviceProperties {

@@ -228,8 +228,11 @@ fn prepare_only(
             ))
         })
         .and_then(|package| {
-            let catalog =
-                seismic::Devices::discover(&[]).map_err(|error| internal(error.to_string()))?;
+            let catalog = seismic::Devices::discover_with_limits(
+                &[],
+                manifest.memory_limits.clone(),
+            )
+            .map_err(|error| internal(error.to_string()))?;
             crate::execution::search(
                 Rc::new(catalog),
                 &manifest,
@@ -589,7 +592,8 @@ fn load(
         Stopped,
     > {
         let catalog = Rc::new(
-            seismic::Devices::discover(&[]).map_err(|error| internal(error.to_string()))?,
+            seismic::Devices::discover_with_limits(&[], manifest.memory_limits.clone())
+                .map_err(|error| internal(error.to_string()))?,
         );
         let selected_single = match &manifest.device_selection {
             crate::options::DeviceSelection::Single(_) => None,

@@ -708,5 +708,6 @@ mod tests;
 /// No cross-sample history is latched on Windows.
 pub(crate) fn reset_sample_history() {}
 
-pub(crate) use memory::{commit_headroom, sample};
+#[cfg_attr(not(test), allow(unused_imports))]
+pub(crate) use memory::{commit_headroom, sample, sample_with_limits};
 pub(crate) use topology::{device_drm_memory, device_node, firmware, pin, place_process, processors};

@@ -1595,7 +1595,7 @@ impl ExpertBank {
                 if delta == 0 {
                     return true;
                 }
-                let sample = seismic::host_sample();
+                let sample = device.host_sample();
                 let estimate = tier_ledger
                     .as_ref()
                     .expect("invariant violated: host tier growth without HostRam ledger")
@@ -1688,7 +1688,7 @@ impl ExpertBank {
                     }
                     return fits;
                 }
-                let sample = seismic::host_sample();
+                let sample = device.host_sample();
                 let headroom = if unwired_uma {
                     estimate.live_uma_bank_headroom(
                         &sample,
@@ -2565,6 +2565,8 @@ mod rise_gate_tests {
                 harm: monitored.then_some(seismic::Harm { machine: 0, own: 0 }),
                 pressure: monitored.then_some(seismic::PressureLevel::Normal),
                 lag: seismic::Lag { release: Duration::ZERO, growth: Duration::ZERO },
+                user_reserve: 0,
+                user_cap: None,
             }
         };
 
@@ -2678,6 +2680,8 @@ mod rise_gate_tests {
             harm: Some(seismic::Harm { machine: 0, own: 0 }),
             pressure: Some(pressure),
             lag: seismic::Lag { release: Duration::ZERO, growth: Duration::ZERO },
+            user_reserve: 0,
+            user_cap: None,
         };
 
         let ledgers = Ledgers::scripted(move || t0);

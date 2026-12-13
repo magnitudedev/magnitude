@@ -9,7 +9,14 @@ import { nativeWindowsJobOwnerLayer, nativeWindowsPrivatePipesLayer } from "@mag
 import { WindowsIcnChildSpawner } from "./windows-child";
 import { Clock, Duration, Effect, Layer, Option, Ref, Schema } from "effect";
 import type { LocalModelsConfiguration } from "@magnitudedev/icn-protocol/schemas";
-import { EMPTY_CUSTOM_MODELS_CONFIG, MagnitudeStorage, resolveUsableModelStoreLocation } from "@magnitudedev/storage";
+import {
+  EMPTY_CUSTOM_MODELS_CONFIG,
+  MagnitudeStorage,
+  normalizeMemoryLimitsConfig,
+  parseMemorySizeBytes,
+  resolveUsableModelStoreLocation,
+  type MemoryLimitsConfig,
+} from "@magnitudedev/storage";
 import {
   type AcnInstallationPlan,
   type AcnStartupProgress,
@@ -237,6 +244,69 @@ const resolveModelIdleTimeout = Effect.gen(function* () {
   );
 });
 
+export const applyMemoryLimitEnvOverrides = (
+  configured: Option.Option<MemoryLimitsConfig>,
+  env: Readonly<Record<string, string | undefined>> = globalThis.process.env,
+): { readonly limits: Option.Option<MemoryLimitsConfig>; readonly warnings: readonly string[] } => {
+  const warnings: string[] = [];
+  const readEnvBytes = (name: string): number | undefined => {
+    const raw = env[name]?.trim();
+    if (!raw) return undefined;
+    const parsed = parseMemorySizeBytes(raw);
+    if (Option.isNone(parsed)) {
+      warnings.push(`Ignoring invalid ${name}="${raw}": expected a byte count or size such as 44G, 16GiB, or 512M`);
+      return undefined;
+    }
+    return parsed.value;
+  };
+  const ramMax = readEnvBytes("MAGNITUDE_RAM_MAX");
+  const ramReserve = readEnvBytes("MAGNITUDE_RAM_RESERVE");
+  const vramMax = readEnvBytes("MAGNITUDE_VRAM_MAX");
+  const vramReserve = readEnvBytes("MAGNITUDE_VRAM_RESERVE");
+  const base = Option.getOrUndefined(configured);
+  const host = (ramMax !== undefined || ramReserve !== undefined || base?.host !== undefined)
+    ? {
+        ...(base?.host ?? {}),
+        ...(ramMax !== undefined ? { maxBytes: ramMax } : {}),
+        ...(ramReserve !== undefined ? { reserveBytes: ramReserve } : {}),
+      }
+    : undefined;
+  const vram = (vramMax !== undefined || vramReserve !== undefined || base?.vram !== undefined)
+    ? {
+        ...(base?.vram ?? {}),
+        ...(vramMax !== undefined ? { maxBytes: vramMax } : {}),
+        ...(vramReserve !== undefined ? { reserveBytes: vramReserve } : {}),
+      }
+    : undefined;
+  const merged: MemoryLimitsConfig = {
+    ...(host !== undefined ? { host } : {}),
+    ...(vram !== undefined ? { vram } : {}),
+    ...(base?.devices !== undefined ? { devices: base.devices } : {}),
+  };
+  return {
+    limits: normalizeMemoryLimitsConfig(merged),
+    warnings,
+  };
+};
+
+const resolveMemoryLimits = Effect.gen(function* () {
+  const storage = yield* MagnitudeStorage;
+  const configured = yield* storage.config.load().pipe(
+    Effect.map((loaded) => loaded.memoryLimits),
+    Effect.tapError((error) =>
+      Effect.logWarning("Could not read memory limits from config.json; using automatic").pipe(
+        Effect.annotateLogs({ cause: error.message }),
+      ),
+    ),
+    Effect.orElseSucceed(() => Option.none<MemoryLimitsConfig>()),
+  );
+  const resolved = applyMemoryLimitEnvOverrides(configured);
+  for (const warning of resolved.warnings) {
+    yield* Effect.logWarning(warning);
+  }
+  return resolved.limits;
+});
+
 const makeProcess = (
   dataDir: string,
   modelStore: string,
@@ -244,6 +314,7 @@ const makeProcess = (
   devices: Option.Option<{ readonly mode: "automatic" | "custom"; readonly deviceIds: readonly string[] }>,
   enginePort: number,
   modelIdleTimeoutMinutes: Option.Option<number | null>,
+  memoryLimits: Option.Option<MemoryLimitsConfig>,
   container: boolean,
 ) =>
   makeIcnProcess(
@@ -273,6 +344,12 @@ const makeProcess = (
           ? {
               devicesConfigurationFile: join(dataDir, "cache", "devices-configuration.json"),
               devices: devices.value,
+            }
+          : {}),
+        ...(Option.isSome(memoryLimits)
+          ? {
+              memoryLimitsConfigurationFile: join(dataDir, "cache", "memory-limits-configuration.json"),
+              memoryLimits: memoryLimits.value,
             }
           : {}),
       }),
@@ -410,10 +487,11 @@ export const makeAcnIcn = (dataDir: string = defaultDataDir()) => {
       resolveDevicePreference,
       resolveEnginePort,
       resolveModelIdleTimeout,
+      resolveMemoryLimits,
       isContainerInstallation(),
     ]).pipe(
-      Effect.map(([modelStore, localModels, devices, enginePort, modelIdleTimeoutMinutes, container]) =>
-        makeProcess(dataDir, modelStore, localModels, devices, enginePort, modelIdleTimeoutMinutes, container).pipe(Layer.provide(preparation)))
+      Effect.map(([modelStore, localModels, devices, enginePort, modelIdleTimeoutMinutes, memoryLimits, container]) =>
+        makeProcess(dataDir, modelStore, localModels, devices, enginePort, modelIdleTimeoutMinutes, memoryLimits, container).pipe(Layer.provide(preparation)))
     )
   );
   const supervisedProcess = Layer.provideMerge(makeSupervision(), process);

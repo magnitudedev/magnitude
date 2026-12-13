@@ -287,13 +287,15 @@ fn v1_limit(sys: &impl Sys, mount: &CgroupMount) -> Option<Limit> {
     .min(raw_used);
     let swap_disabled =
         read_bytes(sys, &setter.join("memory.memsw.limit_in_bytes")) == Some(limit_bytes);
+    let floor_bytes = oom_floor(limit_bytes, swap_disabled);
     Some(Limit {
         kind: ProcessLimitKind::CgroupV1 {
             cgroup: mount.name(setter),
         },
         limit_bytes,
-        used_bytes: raw_used.saturating_add(oom_floor(limit_bytes, swap_disabled)),
+        used_bytes: raw_used.saturating_add(floor_bytes),
         reclaimable_bytes,
+        floor_bytes,
     })
 }
 
@@ -346,13 +348,15 @@ fn v2_limits(sys: &impl Sys, directory: &Path, cgroup: &str) -> Vec<Limit> {
         let swap_disabled = sys
             .text(&directory.join("memory.swap.max"))
             .is_some_and(|value| value.trim() == "0");
+        let floor_bytes = oom_floor(limit_bytes, swap_disabled);
         out.push(Limit {
             kind: ProcessLimitKind::CgroupV2 {
                 cgroup: cgroup.to_owned(),
             },
             limit_bytes,
-            used_bytes: raw_used.saturating_add(oom_floor(limit_bytes, swap_disabled)),
+            used_bytes: raw_used.saturating_add(floor_bytes),
             reclaimable_bytes,
+            floor_bytes,
         });
     }
     if let Some(limit_bytes) = high_limit {
@@ -364,6 +368,7 @@ fn v2_limits(sys: &impl Sys, directory: &Path, cgroup: &str) -> Vec<Limit> {
                 limit_bytes,
                 used_bytes: raw_used,
                 reclaimable_bytes,
+                floor_bytes: 0,
             });
         }
     }
@@ -405,6 +410,7 @@ fn address_space(sys: &impl Sys, status: Option<&str>) -> Option<Limit> {
         limit_bytes,
         used_bytes,
         reclaimable_bytes: 0,
+        floor_bytes: 0,
     })
 }
 
@@ -484,6 +490,7 @@ fn allowed_nodes(sys: &impl Sys, status: &str) -> Option<Limit> {
         limit_bytes: total,
         used_bytes: total.saturating_sub(free).saturating_add(floor),
         reclaimable_bytes: cache,
+        floor_bytes: floor,
     })
 }
 

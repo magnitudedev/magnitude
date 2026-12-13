@@ -39,8 +39,8 @@ use magnitude_service_contracts::models::{
 };
 use magnitude_service_contracts::{
     DeviceSelectionMode, ExecutionBackend, HardwareDeviceController, HardwareDeviceSelection,
-    HardwareInterconnect, HardwareProvider, HardwareSnapshot, HuggingFaceCredential,
-    HuggingFaceModelCatalog, HuggingFaceModelSearchRequest, HuggingFaceModelSearchResults,
+    HardwareInterconnect, HardwareMemoryLimits, HardwareMemoryLimitsController, HardwareProvider,
+    HardwareSnapshot, HardwareStoreMemoryLimit, HuggingFaceCredential, HuggingFaceModelCatalog, HuggingFaceModelSearchRequest, HuggingFaceModelSearchResults,
     HuggingFaceRepositoryCheck, HuggingFaceRepositoryCheckRequest, HuggingFaceRepositoryRequest,
     HuggingFaceRepositorySnapshot, InventoryError, ModelIdleTimeout, ModelIdleTimeoutController,
     ModelStoreController, ModelStoreLocation, SetHardwareDevicesRequest, SetModelStoreRequest,
@@ -91,6 +91,7 @@ pub struct AppState {
     model_candidates: Option<Arc<dyn ModelCandidates>>,
     hardware: Option<Arc<dyn HardwareProvider>>,
     hardware_devices: Option<Arc<dyn HardwareDeviceController>>,
+    hardware_memory_limits: Option<Arc<dyn HardwareMemoryLimitsController>>,
     model_store: Option<Arc<dyn ModelStoreController>>,
     model_idle_timeout: Option<Arc<dyn ModelIdleTimeoutController>>,
     hugging_face_catalog: Option<Arc<dyn HuggingFaceModelCatalog>>,
@@ -220,6 +221,7 @@ impl AppState {
             model_candidates: None,
             hardware: None,
             hardware_devices: None,
+            hardware_memory_limits: None,
             model_store: None,
             model_idle_timeout: None,
             hugging_face_catalog: None,
@@ -265,6 +267,14 @@ impl AppState {
         hardware_devices: Arc<dyn HardwareDeviceController>,
     ) -> Self {
         self.hardware_devices = Some(hardware_devices);
+        self
+    }
+
+    pub fn with_hardware_memory_limits(
+        mut self,
+        hardware_memory_limits: Arc<dyn HardwareMemoryLimitsController>,
+    ) -> Self {
+        self.hardware_memory_limits = Some(hardware_memory_limits);
         self
     }
 
@@ -314,6 +324,10 @@ pub fn app(state: AppState, serving: magnitude_serving::Serving) -> Router {
         .route(
             "/api/v1/hardware/devices",
             get(get_hardware_devices).put(set_hardware_devices),
+        )
+        .route(
+            "/api/v1/hardware/memory-limits",
+            get(get_hardware_memory_limits).put(set_hardware_memory_limits),
         )
         .route(
             "/api/v1/model-store",
@@ -950,6 +964,50 @@ async fn set_hardware_devices(
         .ok_or_else(|| ApiError::server("GPU device selection is not configured"))?;
     controller
         .set_devices(request)
+        .await
+        .map(Json)
+        .map_err(ApiError::from_inventory)
+}
+
+#[utoipa::path(get, path = "/api/v1/hardware/memory-limits", operation_id = "getHardwareMemoryLimits", tag = "system", responses(
+    (status = 200, description = "Active RAM and VRAM memory limits on the inference host", body = HardwareMemoryLimits),
+    (status = 500, description = "Memory limits control unavailable", body = ErrorResponse)
+))]
+#[tracing::instrument(name = "icn.hardware.memory_limits.get", skip_all, err(Debug))]
+async fn get_hardware_memory_limits(
+    State(state): State<AppState>,
+) -> Result<Json<HardwareMemoryLimits>, ApiError> {
+    let controller = state
+        .hardware_memory_limits
+        .as_ref()
+        .ok_or_else(|| ApiError::server("memory limits control is not configured"))?;
+    controller
+        .current()
+        .await
+        .map(Json)
+        .map_err(ApiError::from_inventory)
+}
+
+#[utoipa::path(put, path = "/api/v1/hardware/memory-limits", operation_id = "setHardwareMemoryLimits", tag = "system",
+    request_body = HardwareMemoryLimits,
+    responses(
+        (status = 200, description = "Updated RAM and VRAM memory limits without restarting", body = HardwareMemoryLimits),
+        (status = 400, description = "Invalid memory limits", body = ErrorResponse),
+        (status = 409, description = "Cannot update memory limits right now", body = ErrorResponse),
+        (status = 500, description = "Failed to update memory limits", body = ErrorResponse)
+    )
+)]
+#[tracing::instrument(name = "icn.hardware.memory_limits.set", skip_all, err(Debug))]
+async fn set_hardware_memory_limits(
+    State(state): State<AppState>,
+    Json(request): Json<HardwareMemoryLimits>,
+) -> Result<Json<HardwareMemoryLimits>, ApiError> {
+    let controller = state
+        .hardware_memory_limits
+        .as_ref()
+        .ok_or_else(|| ApiError::server("memory limits control is not configured"))?;
+    controller
+        .set_memory_limits(request)
         .await
         .map(Json)
         .map_err(ApiError::from_inventory)
@@ -1833,6 +1891,8 @@ mod document {
             hardware,
             get_hardware_devices,
             set_hardware_devices,
+            get_hardware_memory_limits,
+            set_hardware_memory_limits,
             get_model_store,
             set_model_store,
             get_model_idle_timeout,
@@ -1977,6 +2037,8 @@ mod document {
             DeviceSelectionMode,
             HardwareDeviceSelection,
             SetHardwareDevicesRequest,
+            HardwareMemoryLimits,
+            HardwareStoreMemoryLimit,
             ModelStoreLocation,
             SetModelStoreRequest,
             ModelIdleTimeout

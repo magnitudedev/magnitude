@@ -3026,6 +3026,7 @@ pub(crate) mod tests {
                 volumes: Vec::new(),
                 executors: topology.executors().iter().map(|executor| executor.id()).collect(),
                 grants: Vec::new(),
+                memory_limits: seismic::MemoryLimits::default(),
             },
             runtime: Default::default(),
         };
@@ -3410,6 +3411,7 @@ pub(crate) mod tests {
                 volumes: Vec::new(),
                 executors: topology.executors().iter().map(|executor| executor.id()).collect(),
                 grants: Vec::new(),
+                memory_limits: seismic::MemoryLimits::default(),
             },
             runtime: Default::default(),
         };

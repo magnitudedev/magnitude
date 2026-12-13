@@ -292,6 +292,8 @@ fn pinned_host_budget_clamping_and_per_slot_guard_agree_on_64g_linux_container()
         harm: Some(seismic::Harm { machine: 0, own: 0 }),
         pressure: Some(seismic::PressureLevel::Normal),
         lag: seismic::Lag { release: Duration::ZERO, growth: Duration::ZERO },
+        user_reserve: 0,
+        user_cap: None,
     };
 
     let scope = Ledgers::new();
@@ -383,6 +385,8 @@ fn head_upload_reserve_prevents_host_tier_from_starving_drafter_upload() {
         harm: Some(seismic::Harm { machine: 0, own: 0 }),
         pressure: Some(seismic::PressureLevel::Normal),
         lag: seismic::Lag { release: Duration::ZERO, growth: Duration::ZERO },
+        user_reserve: 0,
+        user_cap: None,
     };
 
     let scope = Ledgers::new();
@@ -476,6 +480,8 @@ fn tight_ram_swapless_cma_host_clamps_and_guards_host_tier_below_oom() {
         harm: None,
         pressure: Some(seismic::PressureLevel::Normal),
         lag: seismic::Lag { release: Duration::ZERO, growth: Duration::ZERO },
+        user_reserve: 0,
+        user_cap: None,
     };
     ledger.read(ledger.sampled(t0), Reading::host(&post_warmup));
     let landing = ledger
@@ -565,6 +571,8 @@ fn other_cache_jitter_never_shrinks_while_falling_grant_relieves_without_double_
         harm: None,
         pressure: Some(seismic::PressureLevel::Normal),
         lag: now,
+        user_reserve: 0,
+        user_cap: None,
     };
     let (ledgers, _init) = DeviceLedgers::unified_in(&scope, std::sync::Arc::new(LoadShape { stores: Vec::new() }))
         .read_granted(&Sample::scripted(scope.changes(), init_sample), DeviceGrant::Host);
@@ -731,6 +739,8 @@ fn uma_guarantee_pulse_never_oscillates_bank_slots() {
         harm: None,
         pressure: Some(seismic::PressureLevel::Normal),
         lag,
+        user_reserve: 0,
+        user_cap: None,
     };
 
     // Total held at 81 slots = 40.941 GB (17.654 GB committed + 73*319 MB bank cache).
@@ -909,6 +919,8 @@ fn multi_slot_uma_pulse_never_oscillates_and_decays_after_sustained_calm() {
         harm: None,
         pressure: Some(seismic::PressureLevel::Normal),
         lag,
+        user_reserve: 0,
+        user_cap: None,
     };
 
     let bank_above_323 = (323 - FLOOR_SLOTS) * SLOT_BYTES;
@@ -1057,6 +1069,8 @@ fn linux_uma_bank_reserves_compaction_floor_and_excludes_cold_reclaimable() {
         harm: Some(seismic::Harm { machine: 0, own: 0 }),
         pressure: None,
         lag,
+        user_reserve: 0,
+        user_cap: None,
     };
 
     let bank_at = 300u64;
@@ -1202,6 +1216,8 @@ fn linux_uma_bank_guard_reserves_unallocated_prefill_without_double_counting() {
         harm: Some(seismic::Harm { machine: 0, own: 0 }),
         pressure: None,
         lag,
+        user_reserve: 0,
+        user_cap: None,
     };
 
     let bank_at = 250u64;
@@ -1364,6 +1380,8 @@ fn unwired_uma_single_owner_admission_420_to_421_with_shortlist_graph_yield_and_
         harm: Some(seismic::Harm { machine: 0, own: 0 }),
         pressure,
         lag,
+        user_reserve: 0,
+        user_cap: None,
     };
 
     // Up to `BANK_AT` (420), average bank charge is ~270 MB/slot (~113.4 GB);
@@ -1546,6 +1564,8 @@ fn unwired_uma_guard_credits_own_claim_without_hiding_competing_unbacked() {
         harm: Some(seismic::Harm { machine: 0, own: 0 }),
         pressure: Some(seismic::PressureLevel::Normal),
         lag,
+        user_reserve: 0,
+        user_cap: None,
     };
     let charge = |slots: u64| {
         if slots <= BANK_AT {
@@ -1671,6 +1691,8 @@ fn unwired_uma_binding_cap_reserves_unallocated_prefill_under_abundant_supply() 
         harm: Some(seismic::Harm { machine: 0, own: 0 }),
         pressure,
         lag,
+        user_reserve: 0,
+        user_cap: None,
     };
     let charge = |slots: u64| {
         if slots <= BANK_AT {
@@ -1841,6 +1863,8 @@ fn unwired_uma_settlement_room_counts_records_spare_once_and_survives_critical_t
         harm: Some(seismic::Harm { machine: 0, own: 0 }),
         pressure,
         lag,
+        user_reserve: 0,
+        user_cap: None,
     };
     let shape = std::sync::Arc::new(LoadShape { stores: Vec::new() });
     let probe = mk_sample(start, 0, Some(seismic::PressureLevel::Normal));
@@ -1938,6 +1962,8 @@ fn unwired_uma_import_slots_with_demand_prices_tables_and_layout_for_deferred_an
         harm: Some(seismic::Harm { machine: 0, own: 0 }),
         pressure: Some(seismic::PressureLevel::Normal),
         lag,
+        user_reserve: 0,
+        user_cap: None,
     };
     let probe = mk_sample(start, 0);
     let expected_reserve = crate::memory::supply::unified_gpu_bank_reserve(probe.reclaim_band, probe.page_bytes, TOTAL);
@@ -2147,6 +2173,8 @@ fn discrete_and_wired_stores_do_not_withhold_prefill_idle_class_and_match_bank_g
         harm: Some(seismic::Harm { machine: 0, own: 0 }),
         pressure: None,
         lag,
+        user_reserve: 0,
+        user_cap: None,
     };
 
     let wired_at = |at: Instant, wire_count: u64| {
@@ -2324,6 +2352,8 @@ fn discrete_pressure_bank_shrinks_against_bank_budget_without_oscillation() {
         harm: None,
         pressure: Some(seismic::PressureLevel::Normal),
         lag,
+        user_reserve: 0,
+        user_cap: None,
     };
     let grant_with_free = |free: u64| DeviceGrant::Own {
         capacity: VRAM,
@@ -2492,6 +2522,8 @@ fn parked_drafter_device_reserve_blocks_blind_bank_growth_without_shrinking_held
         harm: Some(seismic::Harm { machine: 0, own: 0 }),
         pressure: None,
         lag,
+        user_reserve: 0,
+        user_cap: None,
     };
     let own_grant = |free: u64| DeviceGrant::Own {
         capacity: TOTAL,
@@ -2609,6 +2641,8 @@ fn linked_host_tier_derive_reserves_prefill_host_headroom_and_shrinks_on_heap_ex
         harm: Some(seismic::Harm { machine: 0, own: 0 }),
         pressure: None,
         lag,
+        user_reserve: 0,
+        user_cap: None,
     };
     let own_grant = DeviceGrant::Own {
         capacity: 4 * GIB,
@@ -2808,6 +2842,8 @@ fn shared_host_import_room_partitions_pinned_room_across_sharded_ranks() {
         harm: Some(seismic::Harm { machine: 0, own: 0 }),
         pressure: Some(seismic::PressureLevel::Normal),
         lag: seismic::Lag { release: Duration::ZERO, growth: Duration::ZERO },
+        user_reserve: 0,
+        user_cap: None,
     };
 
     let scope = Ledgers::new();
@@ -2890,6 +2926,8 @@ fn gated_growth_never_lets_experts_steal_table_cache() {
         harm: Some(seismic::Harm { machine: 0, own: 0 }),
         pressure: Some(seismic::PressureLevel::Normal),
         lag: seismic::Lag { release: Duration::ZERO, growth: Duration::ZERO },
+        user_reserve: 0,
+        user_cap: None,
     };
 
     let scope = Ledgers::new();
@@ -3010,6 +3048,8 @@ fn wired_unified_hold_ceiling_absorbs_wired_jitter_for_small_tables_and_startup_
         harm: Some(seismic::Harm { machine: 0, own: 0 }),
         pressure: Some(seismic::PressureLevel::Normal),
         lag: seismic::Lag { release: Duration::ZERO, growth: Duration::ZERO },
+        user_reserve: 0,
+        user_cap: None,
     };
 
     let scope = Ledgers::new();
@@ -3199,6 +3239,8 @@ fn overflow_host_slots_exceeds_aperture_capped_plan_host_slots_up_to_host_ceilin
             harm: Some(seismic::Harm { machine: 0, own: 0 }),
             pressure: Some(seismic::PressureLevel::Normal),
             lag: seismic::Lag { release: Duration::ZERO, growth: Duration::ZERO },
+            user_reserve: 0,
+            user_cap: None,
         };
         let scope = Ledgers::new();
         let ledger = scope.ledger(seismic::StoreIdentity::HostRam, Arc::new(LoadShape { stores: Vec::new() }));

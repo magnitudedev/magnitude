@@ -5098,6 +5098,8 @@ mod tests {
                 release: at_once,
                 growth: at_once,
             },
+            user_reserve: 0,
+            user_cap: None,
         };
         Status {
             sample: seismic::Sample {
@@ -5106,6 +5108,7 @@ mod tests {
                 volumes: Vec::new(),
                 executors: topology.executors().iter().map(|e| e.id()).collect(),
                 grants: Vec::new(),
+                memory_limits: seismic::MemoryLimits::default(),
             },
             runtime: Default::default(),
         }

@@ -2,10 +2,11 @@
 //! snapshots paired with task paging, and Apple Silicon IOGPU wired limits.
 
 use super::super::{
-    beyond, resolve, ColdPages, Counted, Harm, HostSample, Lag, OwnReclaimed, PressureLevel,
-    Supply, Widened, WiredFigures, WiredLimit,
+    apply_host_user_limit, beyond, resolve, ColdPages, Counted, Harm, HostSample, Lag,
+    OwnReclaimed, PressureLevel, Supply, Widened, WiredFigures, WiredLimit,
 };
 use super::{capacity, sysctl_always, sysctl_count, Sys};
+use seismic_topology::StoreMemoryLimit;
 use std::ffi::{c_char, c_void};
 use std::time::{Duration, Instant};
 
@@ -500,7 +501,12 @@ pub(super) fn compressed_stored(bytes: u64, stored: u64, logical: u64) -> u64 {
 /// # Panics
 /// Where `hw.memsize`, `vm.page_free_count` or `vm.vm_page_free_target` is
 /// not reported.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn sample(sys: &impl Sys) -> HostSample {
+    sample_with_limits(sys, &StoreMemoryLimit::default())
+}
+
+pub(crate) fn sample_with_limits(sys: &impl Sys, limit: &StoreMemoryLimit) -> HostSample {
     let at = Instant::now();
     let page = sys.page();
     let pages = |count: u64| {
@@ -612,15 +618,21 @@ pub(crate) fn sample(sys: &impl Sys) -> HostSample {
     // remaining in compressed segment counts); taking `.max(swap_used)` also
     // reflects live swap-file growth immediately.
     let evicted_anon = logical.saturating_sub(stored).max(swap_used);
-    HostSample {
-        at,
-        page_bytes: page,
+    let (total, supply, user_reserve, user_cap) = apply_host_user_limit(
         total,
-        supply: Supply {
+        Supply {
             free_beyond_target,
             clean_cache,
             cold_reclaimable,
         },
+        pages(free_target),
+        limit,
+    );
+    HostSample {
+        at,
+        page_bytes: page,
+        total,
+        supply,
         reclaim_band,
         counted,
         cold: ColdPages {
@@ -677,5 +689,7 @@ pub(crate) fn sample(sys: &impl Sys) -> HostSample {
             release: Duration::ZERO,
             growth: Duration::ZERO,
         },
+        user_reserve,
+        user_cap,
     }
 }

@@ -469,13 +469,13 @@ pub fn device_block_packing(backend: BackendName) -> Option<DeviceBlockPacking> 
 }
 mod slab;
 pub use seismic_discovery::{
-    device_node, discover_processors, host_commit_headroom, host_sample, pin, place_process,
-    reset_host_sample_history, unplaced_processors,
-    volume_available, volume_identity, ColdPages, Core, Counted, DiscoveryError, FormFactor,
-    HardwareIdentity, Harm, HostNode, HostSample, Inventory, Lag, MemoryNode, ObservationError,
-    OwnReclaimed, PciLocation, PressureEvents, PressureLevel, PressureWaker, ProcessPlacement,
-    Processors, RuntimeStatus, Sample, Status, Supply, SystemIdentity, Wake, WiredFigures,
-    WiredLimit,
+    device_node, discover_processors, host_commit_headroom, host_sample, host_sample_with_limits,
+    parse_gpu_physical_identity, pin, place_process, reset_host_sample_history,
+    unplaced_processors, volume_available, volume_identity, ColdPages, Core, Counted,
+    DiscoveryError, FormFactor, HardwareIdentity, Harm, HostNode, HostSample, Inventory, Lag,
+    MemoryLimits, MemoryNode, ObservationError, OwnReclaimed, PciLocation, PressureEvents,
+    PressureLevel, PressureWaker, ProcessPlacement, Processors, RuntimeStatus, Sample, Status,
+    StoreMemoryLimit, Supply, SystemIdentity, Wake, WiredFigures, WiredLimit,
 };
 pub use seismic_lang::forms::MetalPacking;
 /// The threads this process may run at once (`seismic-threads`): its share
@@ -541,6 +541,21 @@ impl Devices {
     /// Devices over a newly discovered inventory serving `paths`.
     pub fn discover(paths: &[std::path::PathBuf]) -> Result<Self, DiscoveryError> {
         seismic_runtime::devices::Devices::discover(paths).map(|inner| Self { inner })
+    }
+
+    /// Devices over a newly discovered inventory serving `paths` with
+    /// configured [`MemoryLimits`] overlaid onto all samples and opened devices.
+    pub fn discover_with_limits(
+        paths: &[std::path::PathBuf],
+        limits: MemoryLimits,
+    ) -> Result<Self, DiscoveryError> {
+        seismic_runtime::devices::Devices::discover_with_limits(paths, limits)
+            .map(|inner| Self { inner })
+    }
+
+    /// Configured memory limits active on these devices' inventory.
+    pub fn memory_limits(&self) -> &Arc<MemoryLimits> {
+        self.inner.memory_limits()
     }
 
     /// The inventory the devices are opened over.
@@ -926,6 +941,14 @@ impl Device {
     /// discrete device; `None` on non-WDDM or unified devices.
     pub fn device_local_headroom(&self) -> Option<DeviceLocalHeadroom> {
         self.inner.device_local_headroom()
+    }
+    /// Configured RAM/VRAM limits active on the inventory this device was opened from.
+    pub fn memory_limits(&self) -> &Arc<MemoryLimits> {
+        self.inner.memory_limits()
+    }
+    /// Fresh host RAM sample read with this device's configured host limits.
+    pub fn host_sample(&self) -> HostSample {
+        self.inner.host_sample()
     }
     /// Ensure the device's command queue can hold at least `count` uncompleted
     /// command buffers at once. On Metal, sizes or grows the idle

@@ -4,7 +4,10 @@ import { existingAcnConnection } from "../server/acn-connection"
 import { MODEL_REFERENCE_MESSAGE, ModelCommandError, parseModelIdReference, type ModelIdReference } from "./model-references"
 
 export type CliModelsClient = Pick<MagnitudeClient, "models" | "huggingFace"> & {
-  readonly configuration?: Pick<MagnitudeClient["configuration"], "getGpuDevices" | "setGpuDevices">
+  readonly configuration?: Pick<
+    MagnitudeClient["configuration"],
+    "getGpuDevices" | "setGpuDevices" | "getMemoryLimits" | "setMemoryLimits"
+  >
 }
 
 /** How inference commands reach the service; by default the running Magnitude service, acquired only when a command needs it. */

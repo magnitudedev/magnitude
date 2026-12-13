@@ -11,9 +11,12 @@ import {
   type DirectoryListing,
   type GpuDevicesChange,
   type GpuDevicesSettings,
+  type MemoryLimitsChange,
+  type MemoryLimitsSettings,
   type ModelIdleTimeoutMinutes,
   type ModelIdleTimeoutSettings,
   type ModelStorageSettings,
+  type StoreMemoryLimit,
   type NetworkAccessChange,
   type NetworkAccessSettings,
   type NetworkInterfaceAddress,
@@ -30,6 +33,7 @@ import {
   generateApiKey,
   makeConfigStorage,
   makeGlobalStorage,
+  normalizeMemoryLimitsConfig,
   readStructuredFile,
   canWriteModelStore,
   resolveModelStoreLocation,
@@ -58,6 +62,8 @@ export interface ServerSettingsApi {
   readonly setModelIdleTimeout: (minutes: ModelIdleTimeoutMinutes) => Effect.Effect<ModelIdleTimeoutSettings, ServerSettingsFailed>
   readonly gpuDevices: Effect.Effect<GpuDevicesSettings, ServerSettingsFailed>
   readonly setGpuDevices: (change: GpuDevicesChange) => Effect.Effect<GpuDevicesSettings, ServerSettingsFailed>
+  readonly memoryLimits: Effect.Effect<MemoryLimitsSettings, ServerSettingsFailed>
+  readonly setMemoryLimits: (change: MemoryLimitsChange) => Effect.Effect<MemoryLimitsSettings, ServerSettingsFailed>
   readonly browseDirectories: (path: Option.Option<string>) => Effect.Effect<DirectoryListing, ServerSettingsFailed>
   readonly networkAccess: Effect.Effect<NetworkAccessSettings, ServerSettingsFailed>
   readonly setNetworkAccess: (change: NetworkAccessChange) => Effect.Effect<void, ServerSettingsFailed>
@@ -286,6 +292,128 @@ export const ServerSettingsLive = Layer.effect(ServerSettings, Effect.gen(functi
         return result
       }))
       yield* poke(Configuration.getGpuDevices._tag)
+      yield* poke(Models.getLocalEnvironment._tag)
+      return applied
+    }),
+    memoryLimits: Effect.gen(function* () {
+      const fromIcnLimit = (limit: {
+        readonly maxBytes: Option.Option<number>
+        readonly reserveBytes: Option.Option<number>
+      }): StoreMemoryLimit | undefined => {
+        const maxBytes = Option.getOrUndefined(limit.maxBytes)
+        const reserveBytes = Option.getOrUndefined(limit.reserveBytes)
+        if (maxBytes === undefined && (reserveBytes === undefined || reserveBytes <= 0)) return undefined
+        return {
+          ...(maxBytes !== undefined ? { maxBytes } : {}),
+          ...(reserveBytes !== undefined && reserveBytes > 0 ? { reserveBytes } : {}),
+        }
+      }
+      if (Option.isSome(icnClient)) {
+        const current = yield* icnClient.value.system.getHardwareMemoryLimits({}).pipe(
+          Effect.mapError((error) => new ServerSettingsFailed({
+            message: icnErrorMessage(error, "Magnitude couldn't read the active memory limits."),
+          })),
+        )
+        const hostLimit = Option.match(current.host, { onNone: () => undefined, onSome: fromIcnLimit })
+        const vramLimit = Option.match(current.vram, { onNone: () => undefined, onSome: fromIcnLimit })
+        const devicesRecord = Option.match(current.devices, {
+          onNone: () => undefined,
+          onSome: (record) => {
+            const entries = Object.entries(record)
+              .map(([key, val]) => [key, fromIcnLimit(val)] as const)
+              .filter((entry): entry is readonly [string, StoreMemoryLimit] => entry[1] !== undefined)
+            return entries.length > 0 ? Object.fromEntries(entries) : undefined
+          },
+        })
+        return Option.getOrElse(
+          normalizeMemoryLimitsConfig({
+            ...(hostLimit !== undefined ? { host: hostLimit } : {}),
+            ...(vramLimit !== undefined ? { vram: vramLimit } : {}),
+            ...(devicesRecord !== undefined ? { devices: devicesRecord } : {}),
+          }),
+          (): MemoryLimitsSettings => ({}),
+        )
+      }
+      const saved = yield* readStructuredFile(storage.paths.configFile, MagnitudeConfigSchema.pick("memoryLimits")).pipe(
+        Effect.provideService(FileSystem.FileSystem, fs),
+        Effect.map((result) => result._tag === "Present" ? result.value.memoryLimits : Option.none()),
+        Effect.mapError(() => new ServerSettingsFailed({ message: "The saved memory limits could not be read." })),
+      )
+      return Option.getOrElse(
+        Option.flatMap(saved, normalizeMemoryLimitsConfig),
+        (): MemoryLimitsSettings => ({}),
+      )
+    }),
+    setMemoryLimits: (change) => Effect.gen(function* () {
+      const normalized = normalizeMemoryLimitsConfig(change)
+      const toIcnLimit = (limit: StoreMemoryLimit) => ({
+        maxBytes: Option.fromNullable(limit.maxBytes),
+        reserveBytes: Option.fromNullable(limit.reserveBytes),
+      })
+      const fromIcnLimit = (limit: {
+        readonly maxBytes: Option.Option<number>
+        readonly reserveBytes: Option.Option<number>
+      }): StoreMemoryLimit | undefined => {
+        const maxBytes = Option.getOrUndefined(limit.maxBytes)
+        const reserveBytes = Option.getOrUndefined(limit.reserveBytes)
+        if (maxBytes === undefined && (reserveBytes === undefined || reserveBytes <= 0)) return undefined
+        return {
+          ...(maxBytes !== undefined ? { maxBytes } : {}),
+          ...(reserveBytes !== undefined && reserveBytes > 0 ? { reserveBytes } : {}),
+        }
+      }
+      const applied = yield* writes.withPermits(1)(Effect.gen(function* () {
+        let nextNormalized = normalized
+        if (Option.isSome(icnClient)) {
+          const raw = Option.getOrUndefined(normalized)
+          const updated = yield* icnClient.value.system.setHardwareMemoryLimits({
+            payload: {
+              host: raw?.host !== undefined ? Option.some(toIcnLimit(raw.host)) : Option.none(),
+              vram: raw?.vram !== undefined ? Option.some(toIcnLimit(raw.vram)) : Option.none(),
+              devices: raw?.devices !== undefined && Object.keys(raw.devices).length > 0
+                ? Option.some(Object.fromEntries(
+                    Object.entries(raw.devices).map(([key, val]) => [key, toIcnLimit(val)]),
+                  ))
+                : Option.none(),
+            },
+          }).pipe(
+            Effect.mapError((error) => new ServerSettingsFailed({
+              message: icnErrorMessage(error, "Magnitude couldn't update memory limits."),
+            })),
+          )
+          const hostLimit = Option.match(updated.host, { onNone: () => undefined, onSome: fromIcnLimit })
+          const vramLimit = Option.match(updated.vram, { onNone: () => undefined, onSome: fromIcnLimit })
+          const devicesRecord = Option.match(updated.devices, {
+            onNone: () => undefined,
+            onSome: (record) => {
+              const entries = Object.entries(record)
+                .map(([key, val]) => [key, fromIcnLimit(val)] as const)
+                .filter((entry): entry is readonly [string, StoreMemoryLimit] => entry[1] !== undefined)
+              return entries.length > 0 ? Object.fromEntries(entries) : undefined
+            },
+          })
+          nextNormalized = normalizeMemoryLimitsConfig({
+            ...(hostLimit !== undefined ? { host: hostLimit } : {}),
+            ...(vramLimit !== undefined ? { vram: vramLimit } : {}),
+            ...(devicesRecord !== undefined ? { devices: devicesRecord } : {}),
+          })
+        }
+        yield* Effect.uninterruptible(Effect.gen(function* () {
+          yield* config.update((current) => ({
+            ...current,
+            memoryLimits: nextNormalized,
+          })).pipe(
+            Effect.mapError(() => new ServerSettingsFailed({
+              message: "Memory limits could not be saved. Check access to the Magnitude configuration and try again.",
+            })),
+          )
+          if (Option.isSome(icnClient) && Option.isSome(localHardware)) {
+            yield* localHardware.value.refresh
+          }
+        }))
+        return Option.getOrElse(nextNormalized, (): MemoryLimitsSettings => ({}))
+      }))
+      yield* poke(Configuration.getMemoryLimits._tag)
       yield* poke(Models.getLocalEnvironment._tag)
       return applied
     }),

@@ -606,6 +606,7 @@ impl Session {
                         .map(|reading| StoreHeadroom {
                             store: reading.identity.clone(),
                             headroom_bytes: reading.headroom_bytes,
+                            physical_free_bytes: Some(reading.physical_free_bytes),
                         })
                         .collect();
                     self.send(WorkerMessage::Observed {

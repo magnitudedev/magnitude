@@ -101,6 +101,25 @@ export const IcnDevicePreferenceSchema = Schema.Struct({
 });
 export type IcnDevicePreference = typeof IcnDevicePreferenceSchema.Type;
 
+const NonNegativeSafeInt = Schema.Number.pipe(
+  Schema.int(),
+  Schema.nonNegative(),
+  Schema.lessThanOrEqualTo(Number.MAX_SAFE_INTEGER),
+);
+
+export const IcnStoreMemoryLimitSchema = Schema.Struct({
+  maxBytes: Schema.optional(NonNegativeSafeInt),
+  reserveBytes: Schema.optional(NonNegativeSafeInt),
+});
+export type IcnStoreMemoryLimit = typeof IcnStoreMemoryLimitSchema.Type;
+
+export const IcnMemoryLimitsSchema = Schema.Struct({
+  host: Schema.optional(IcnStoreMemoryLimitSchema),
+  vram: Schema.optional(IcnStoreMemoryLimitSchema),
+  devices: Schema.optional(Schema.Record({ key: Schema.String, value: IcnStoreMemoryLimitSchema })),
+});
+export type IcnMemoryLimits = typeof IcnMemoryLimitsSchema.Type;
+
 export class IcnStorageConfig extends Schema.Class<IcnStorageConfig>(
   "IcnStorageConfig"
 )({
@@ -110,6 +129,8 @@ export class IcnStorageConfig extends Schema.Class<IcnStorageConfig>(
   localModels: LocalModelsConfiguration,
   devicesConfigurationFile: Schema.optional(NonEmpty),
   devices: Schema.optional(IcnDevicePreferenceSchema),
+  memoryLimitsConfigurationFile: Schema.optional(NonEmpty),
+  memoryLimits: Schema.optional(IcnMemoryLimitsSchema),
 }) {}
 
 export class IcnLifecycleConfig extends Schema.Class<IcnLifecycleConfig>(
@@ -401,6 +422,9 @@ export const renderIcnArguments = (
     onNone: () => [],
     onSome: (minutes) => ["--model-idle-timeout-minutes", minutes === null ? "0" : String(minutes)],
   }),
+  ...(config.storage.memoryLimitsConfigurationFile !== undefined && config.storage.memoryLimits !== undefined
+    ? ["--memory-limits-config", config.storage.memoryLimitsConfigurationFile]
+    : []),
 ];
 
 /**
@@ -426,6 +450,10 @@ export const writeLocalModelsConfiguration = (storage: IcnStorageConfig) =>
     if (storage.devicesConfigurationFile !== undefined && storage.devices !== undefined) {
       const devicesJson = yield* Schema.encode(Schema.parseJson(IcnDevicePreferenceSchema))(storage.devices);
       yield* writeFileAtomic(storage.devicesConfigurationFile, devicesJson);
+    }
+    if (storage.memoryLimitsConfigurationFile !== undefined && storage.memoryLimits !== undefined) {
+      const memoryLimitsJson = yield* Schema.encode(Schema.parseJson(IcnMemoryLimitsSchema))(storage.memoryLimits);
+      yield* writeFileAtomic(storage.memoryLimitsConfigurationFile, memoryLimitsJson);
     }
   });
 

@@ -31,16 +31,39 @@
 .settings-memory-domains { display: flex; flex-direction: column; gap: 12px; }
 .settings-memory-header { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; margin-bottom: 6px; font-size: 11px; line-height: 17px; color: var(--status-quiet); }
 .settings-memory-domain-label { color: var(--status-soft); font-weight: 500; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.settings-memory-bar { display: flex; width: 100%; height: 7px; overflow: hidden; border-radius: 3px; background: var(--status-track); }
-.settings-memory-segment { height: 100%; flex-shrink: 0; }
+.settings-memory-bar { position: relative; display: flex; width: 100%; height: 7px; overflow: hidden; border-radius: 3px; background: var(--status-track); }
+.settings-memory-bar.has-limit { overflow: visible; }
+.settings-memory-bar-clip { position: relative; display: flex; width: 100%; height: 100%; overflow: hidden; border-radius: 3px; }
+.settings-memory-segment { height: 100%; flex-shrink: 0; transition: width 150ms ease; }
 .settings-memory-segment.model + .settings-memory-segment.model { border-left: 2px solid var(--status-bg); }
 .settings-memory-segment.other { margin-left: auto; background: var(--memory-other); }
 .settings-memory-segment.other.flush { border-left: 2px solid var(--status-bg); }
 .settings-memory-segment.weights, .settings-memory-key.weights { background: var(--memory-weights); }
 .settings-memory-segment.cache, .settings-memory-key.cache { background: var(--memory-cache); }
 .settings-memory-segment.runtime, .settings-memory-key.runtime { background: var(--memory-runtime); }
+.settings-memory-reserved { position: absolute; top: 0; bottom: 0; pointer-events: none; background-image: repeating-linear-gradient(-45deg, color-mix(in srgb, var(--magnitude-orange-500) 24%, transparent) 0px, color-mix(in srgb, var(--magnitude-orange-500) 24%, transparent) 3px, color-mix(in srgb, var(--magnitude-orange-500) 6%, transparent) 3px, color-mix(in srgb, var(--magnitude-orange-500) 6%, transparent) 6px); transition: left 150ms ease, width 150ms ease; }
+[data-theme=dark] .settings-memory-reserved { background-image: repeating-linear-gradient(-45deg, color-mix(in srgb, var(--magnitude-orange-400) 28%, transparent) 0px, color-mix(in srgb, var(--magnitude-orange-400) 28%, transparent) 3px, color-mix(in srgb, var(--magnitude-orange-400) 8%, transparent) 3px, color-mix(in srgb, var(--magnitude-orange-400) 8%, transparent) 6px); }
+.settings-memory-limit-tick { position: absolute; top: -2px; bottom: -2px; width: 2px; border-radius: 1px; background: var(--magnitude-orange-500); transform: translateX(-50%); pointer-events: none; transition: left 150ms ease; }
+[data-theme=dark] .settings-memory-limit-tick { background: var(--magnitude-orange-400); }
 .settings-memory-key.other { background: var(--memory-other); }
 .settings-memory-key.free { background: var(--status-track); box-shadow: inset 0 0 0 1px var(--memory-free-border); }
+.settings-memory-key.reserved { background-image: repeating-linear-gradient(-45deg, var(--magnitude-orange-500) 0px, var(--magnitude-orange-500) 1.5px, transparent 1.5px, transparent 3px); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--magnitude-orange-500) 55%, transparent); }
+[data-theme=dark] .settings-memory-key.reserved { background-image: repeating-linear-gradient(-45deg, var(--magnitude-orange-400) 0px, var(--magnitude-orange-400) 1.5px, transparent 1.5px, transparent 3px); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--magnitude-orange-400) 60%, transparent); }
+.settings-limit-slider { -webkit-appearance: none; appearance: none; width: 100%; height: 18px; background: transparent; cursor: pointer; margin: 0; position: relative; z-index: 2; }
+.settings-limit-slider:focus-visible { outline: none; }
+.settings-limit-slider::-webkit-slider-runnable-track { height: 4px; border-radius: 999px; background: transparent; }
+.settings-limit-slider::-moz-range-track { height: 4px; border-radius: 999px; background: transparent; }
+.settings-limit-slider::-webkit-slider-thumb { -webkit-appearance: none; appearance: none; width: 14px; height: 14px; margin-top: -5px; border-radius: 999px; background: white; border: 1.5px solid var(--magnitude-slate-400); box-shadow: 0 1px 2px rgb(0 0 0 / 0.16); transition: transform 120ms ease, border-color 120ms ease, box-shadow 120ms ease; }
+.settings-limit-slider:hover::-webkit-slider-thumb { border-color: var(--magnitude-blue-600); transform: scale(1.08); }
+.settings-limit-slider:active::-webkit-slider-thumb { border-color: var(--magnitude-blue-700); transform: scale(1.12); box-shadow: 0 0 0 3px color-mix(in srgb, var(--magnitude-blue-500) 20%, transparent); }
+.settings-limit-slider:focus-visible::-webkit-slider-thumb { border-color: var(--magnitude-blue-600); box-shadow: 0 0 0 3px color-mix(in srgb, var(--magnitude-blue-500) 28%, transparent); }
+.settings-limit-slider::-moz-range-thumb { width: 14px; height: 14px; border-radius: 999px; background: white; border: 1.5px solid var(--magnitude-slate-400); box-shadow: 0 1px 2px rgb(0 0 0 / 0.16); transition: transform 120ms ease, border-color 120ms ease, box-shadow 120ms ease; }
+.settings-limit-slider:hover::-moz-range-thumb { border-color: var(--magnitude-blue-600); transform: scale(1.08); }
+.settings-limit-slider:focus-visible::-moz-range-thumb { border-color: var(--magnitude-blue-600); box-shadow: 0 0 0 3px color-mix(in srgb, var(--magnitude-blue-500) 28%, transparent); }
+[data-theme=dark] .settings-limit-slider::-webkit-slider-thumb { background: var(--magnitude-slate-100); border-color: var(--magnitude-slate-500); box-shadow: 0 1px 3px rgb(0 0 0 / 0.45); }
+[data-theme=dark] .settings-limit-slider:hover::-webkit-slider-thumb { border-color: var(--magnitude-blue-400); }
+[data-theme=dark] .settings-limit-slider::-moz-range-thumb { background: var(--magnitude-slate-100); border-color: var(--magnitude-slate-500); box-shadow: 0 1px 3px rgb(0 0 0 / 0.45); }
+[data-theme=dark] .settings-limit-slider:hover::-moz-range-thumb { border-color: var(--magnitude-blue-400); }
 .settings-memory-legend { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 6px 16px; margin-top: 8px; font-size: 11px; line-height: 17px; color: var(--status-quiet); }
 .settings-memory-total { display: inline-flex; align-items: baseline; gap: 5px; white-space: nowrap; color: var(--status-quiet); font-variant-numeric: tabular-nums; }
 .settings-memory-total > strong { font-size: 12px; font-weight: 600; color: var(--status-ink); font-variant-numeric: tabular-nums; }

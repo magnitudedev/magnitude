@@ -230,6 +230,9 @@ pub struct Reading {
     /// store is host RAM and the OS reports them
     /// ([`seismic::HostSample::own_reclaimed`]).
     own_reclaimed: Option<seismic::OwnReclaimed>,
+    /// Hard ceiling on bytes Magnitude itself may hold in this store
+    /// (`MemoryLimits::max_bytes`). Never shifts `used = total - supply`.
+    user_cap: Option<u64>,
     lag: seismic::Lag,
 }
 
@@ -321,6 +324,7 @@ impl Reading {
                 counted: sample.counted,
             }),
             own_reclaimed: sample.own_reclaimed,
+            user_cap: sample.user_cap,
             lag: sample.lag,
         }
     }
@@ -424,9 +428,53 @@ impl Reading {
     /// # Panics
     /// Where the grant leaves more than the store's capacity.
     pub fn device(capacity: u64, free: u64, lag: seismic::Lag) -> Self {
-        assert!(free <= capacity, "invariant violated: a device's grant leaves {free} of its {capacity} bytes");
-        let supply = seismic::Supply { free_beyond_target: i64::try_from(free).expect("a store's bytes fit i64"), clean_cache: 0, cold_reclaimable: 0 };
-        Self { total: capacity, dedicated: 0, supply, reclaim_band: 0, cache_reserve: 0, reserve_policy: DiscreteCacheReservePolicy::Fixed, unwired_uma: false, grant: None, paging: None, own_reclaimed: None, lag }
+        Self::device_with_limits(capacity, free, lag, seismic::StoreMemoryLimit::default())
+    }
+
+    /// A discrete device store's reading with configured `limit`
+    /// (`reserve_bytes` shifts both `total` and signed `free_beyond_target`
+    /// equally so `used = total - supply` stays exact; `max_bytes` sets
+    /// `user_cap` without shifting `used`).
+    ///
+    /// # Panics
+    /// Where the grant leaves more than the store's physical capacity.
+    pub fn device_with_limits(
+        physical_capacity: u64,
+        raw_free: u64,
+        lag: seismic::Lag,
+        limit: seismic::StoreMemoryLimit,
+    ) -> Self {
+        assert!(
+            raw_free <= physical_capacity,
+            "invariant violated: a device's grant leaves {raw_free} of its {physical_capacity} bytes"
+        );
+        let reserve = limit.reserve_bytes.unwrap_or(0).min(physical_capacity);
+        let total = physical_capacity.saturating_sub(reserve);
+        let free_beyond_target = (i128::from(raw_free) - i128::from(reserve))
+            .clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64;
+        let supply = seismic::Supply {
+            free_beyond_target,
+            clean_cache: 0,
+            cold_reclaimable: 0,
+        };
+        Self {
+            total,
+            dedicated: 0,
+            supply,
+            reclaim_band: 0,
+            cache_reserve: 0,
+            reserve_policy: DiscreteCacheReservePolicy::Fixed,
+            unwired_uma: false,
+            grant: None,
+            paging: None,
+            own_reclaimed: None,
+            user_cap: limit.max_bytes,
+            lag,
+        }
+    }
+
+    pub(crate) fn user_cap(&self) -> Option<u64> {
+        self.user_cap
     }
 
     /// Attach an elastic-cache-only headroom reserve to a discrete device
@@ -467,14 +515,15 @@ impl Reading {
     /// [`Ceiling::execution_reserve`] so structural capacity agrees with live
     /// `Read::grant` and static assessment (`MemoryBudget::stable`).
     pub fn capacity(&self) -> u64 {
-        match self.grant {
+        let base = match self.grant {
             Some(HostGrant::Wired { ceiling, .. }) => {
                 self.total.min(ceiling.limit).saturating_sub(ceiling.execution_reserve())
             }
             Some(HostGrant::Limit(limit)) => self.total.min(limit),
             Some(HostGrant::Budget { capacity, .. }) => self.total.min(capacity),
             None => self.total,
-        }
+        };
+        self.user_cap.map_or(base, |cap| base.min(cap))
     }
 
     pub(crate) fn supply(&self) -> seismic::Supply {
@@ -592,6 +641,7 @@ impl Reading {
                 unit,
                 guarantee,
                 cap: None,
+                user_cap: self.user_cap,
                 pressure: self.paging.and_then(|p| p.pressure),
                 allow_critical_veto: false,
             })

@@ -710,6 +710,30 @@ export const getHardwareDevicesOperation = {
   ],
 } as const
 
+export const getHardwareMemoryLimitsOperation = {
+  operationId: "getHardwareMemoryLimits",
+  transport: "http",
+  method: "GET",
+  path: "/api/v1/hardware/memory-limits",
+  group: "system",
+  successes: [
+    {
+      status: 200,
+      schema: S.suspend(
+        (): S.Schema<Schemas.HardwareMemoryLimits, Schemas.HardwareMemoryLimitsEncoded> => Schemas.HardwareMemoryLimits,
+      ),
+      mediaType: "application/json",
+    },
+  ],
+  errors: [
+    {
+      status: 500,
+      schema: S.suspend((): S.Schema<Schemas.ErrorResponse, Schemas.ErrorResponseEncoded> => Schemas.ErrorResponse),
+      mediaType: "application/json",
+    },
+  ],
+} as const
+
 export const getLocalModelsConfigurationOperation = {
   operationId: "getLocalModelsConfiguration",
   transport: "http",
@@ -1406,6 +1430,45 @@ export const setHardwareDevicesOperation = {
   payload: S.suspend(
     (): S.Schema<Schemas.SetHardwareDevicesRequest, Schemas.SetHardwareDevicesRequestEncoded> =>
       Schemas.SetHardwareDevicesRequest,
+  ),
+  payloadMediaType: "application/json",
+  payloadRequired: true,
+} as const
+
+export const setHardwareMemoryLimitsOperation = {
+  operationId: "setHardwareMemoryLimits",
+  transport: "http",
+  method: "PUT",
+  path: "/api/v1/hardware/memory-limits",
+  group: "system",
+  successes: [
+    {
+      status: 200,
+      schema: S.suspend(
+        (): S.Schema<Schemas.HardwareMemoryLimits, Schemas.HardwareMemoryLimitsEncoded> => Schemas.HardwareMemoryLimits,
+      ),
+      mediaType: "application/json",
+    },
+  ],
+  errors: [
+    {
+      status: 400,
+      schema: S.suspend((): S.Schema<Schemas.ErrorResponse, Schemas.ErrorResponseEncoded> => Schemas.ErrorResponse),
+      mediaType: "application/json",
+    },
+    {
+      status: 409,
+      schema: S.suspend((): S.Schema<Schemas.ErrorResponse, Schemas.ErrorResponseEncoded> => Schemas.ErrorResponse),
+      mediaType: "application/json",
+    },
+    {
+      status: 500,
+      schema: S.suspend((): S.Schema<Schemas.ErrorResponse, Schemas.ErrorResponseEncoded> => Schemas.ErrorResponse),
+      mediaType: "application/json",
+    },
+  ],
+  payload: S.suspend(
+    (): S.Schema<Schemas.HardwareMemoryLimits, Schemas.HardwareMemoryLimitsEncoded> => Schemas.HardwareMemoryLimits,
   ),
   payloadMediaType: "application/json",
   payloadRequired: true,

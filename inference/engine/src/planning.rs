@@ -4121,10 +4121,13 @@ mod tests {
                         release: std::time::Duration::ZERO,
                         growth: std::time::Duration::ZERO,
                     },
+                    user_reserve: 0,
+                    user_cap: None,
                 },
                 volumes: Vec::new(),
                 executors: topo.executors().iter().map(seismic::Executor::id).collect(),
                 grants: Vec::new(),
+                memory_limits: seismic::MemoryLimits::default(),
             },
             runtime: Default::default(),
         };
@@ -4364,6 +4367,8 @@ mod tests {
                 release: at_once,
                 growth: at_once,
             },
+            user_reserve: 0,
+            user_cap: None,
         };
         seismic::Status {
             sample: seismic::Sample {
@@ -4372,6 +4377,7 @@ mod tests {
                 volumes: Vec::new(),
                 executors: topology.executors().iter().map(|e| e.id()).collect(),
                 grants: Vec::new(),
+                memory_limits: seismic::MemoryLimits::default(),
             },
             runtime: Default::default(),
         }
@@ -4885,10 +4891,13 @@ mod tests {
                         release: std::time::Duration::ZERO,
                         growth: std::time::Duration::ZERO,
                     },
+                    user_reserve: 0,
+                    user_cap: None,
                 },
                 volumes: Vec::new(),
                 executors: cuda_execs.iter().map(seismic::Executor::id).collect(),
                 grants,
+                memory_limits: seismic::MemoryLimits::default(),
             },
             runtime: Default::default(),
         };

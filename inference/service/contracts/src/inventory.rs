@@ -11,9 +11,10 @@ pub use schema::{
     HardwareAccessPath, HardwareBackendDiagnostic, HardwareDeviceId, HardwareDeviceKind,
     HardwareDeviceMemory, HardwareDeviceSelection, HardwareDiagnosticSource, HardwareExecutor,
     HardwareExecutorAvailability, HardwareFormFactor, HardwareGrant, HardwareHostRam,
-    HardwareInterconnect, HardwareMachineIdentity, HardwarePhysicalDevice,
-    HardwarePhysicalDeviceId, HardwareReportedBy, HardwareSnapshot,
-    HardwareStore, HardwareTransferPath, HardwareVolume, HardwareVolumeRole, HuggingFaceAccess,
+    HardwareInterconnect, HardwareMachineIdentity, HardwareMemoryLimits, HardwarePhysicalDevice,
+    HardwarePhysicalDeviceId, HardwareReportedBy, HardwareSnapshot, HardwareStore,
+    HardwareStoreMemoryLimit, HardwareTransferPath, HardwareVolume, HardwareVolumeRole,
+    HuggingFaceAccess,
     HuggingFaceBaseRelation, HuggingFaceCredential, HuggingFaceModelBase,
     HuggingFaceModelSearchRequest, HuggingFaceModelSearchResult, HuggingFaceModelSearchResults,
     HuggingFaceRecommendedVersion, HuggingFaceRepositoryCheck, HuggingFaceRepositoryCheckRequest,
@@ -136,6 +137,47 @@ mod schema {
         pub executors: Vec<HardwareExecutor>,
     }
 
+    /// Configured memory limit for one store (host RAM / unified memory, or a GPU's VRAM).
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    pub struct HardwareStoreMemoryLimit {
+        /// Hard ceiling on bytes Magnitude itself may hold in this store.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "openapi", schema(nullable = false))]
+        pub max_bytes: Option<u64>,
+        /// Minimum bytes kept free in this store for OS / other workloads.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "openapi", schema(nullable = false))]
+        pub reserve_bytes: Option<u64>,
+    }
+
+    impl HardwareStoreMemoryLimit {
+        #[must_use]
+        pub const fn is_empty(self) -> bool {
+            self.max_bytes.is_none() && self.reserve_bytes.is_none()
+        }
+    }
+
+    /// Configured RAM and VRAM limits across the inference host's memory stores.
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    pub struct HardwareMemoryLimits {
+        /// System RAM (or unified memory on Apple Silicon / APUs).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "openapi", schema(nullable = false))]
+        pub host: Option<HardwareStoreMemoryLimit>,
+        /// Default limit for discrete GPUs unless overridden in `devices`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "openapi", schema(nullable = false))]
+        pub vram: Option<HardwareStoreMemoryLimit>,
+        /// Per-physical-GPU overrides keyed by backend-independent physical ID
+        /// (`uuid:...` / `registry:...`). Replaces `vram` for that GPU.
+        #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+        pub devices: std::collections::BTreeMap<String, HardwareStoreMemoryLimit>,
+    }
+
     /// A place bytes live, and what the service plans against in it.
     #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -145,8 +187,21 @@ mod schema {
         pub total_capacity_bytes: u64,
         /// The interface that reported the capacity.
         pub capacity_basis: HardwareReportedBy,
-        /// The capacity within process limits.
+        /// The capacity within OS/cgroup process limits and configured memory limits.
         pub allocation_capacity_bytes: u64,
+        /// True when an OS, cgroup, or job limit caps this store below physical
+        /// `total_capacity_bytes` (independent of user-configured limits).
+        #[serde(default)]
+        pub os_limited: bool,
+        /// OS/cgroup-capped store capacity when `os_limited` is true (before
+        /// applying user-configured memory limits).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "openapi", schema(nullable = false))]
+        pub os_capacity_bytes: Option<u64>,
+        /// Active user-configured limit governing this store, when any.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "openapi", schema(nullable = false))]
+        pub configured_limit: Option<HardwareStoreMemoryLimit>,
     }
 
     /// Host RAM, memory the OS manages, with what the OS reports of it.
@@ -1164,6 +1219,15 @@ pub trait HardwareDeviceController: Send + Sync + 'static {
         &self,
         request: SetHardwareDevicesRequest,
     ) -> BoxFuture<'_, Result<HardwareDeviceSelection, InventoryError>>;
+}
+
+/// Manages the configured RAM and VRAM limits of a running inference service.
+pub trait HardwareMemoryLimitsController: Send + Sync + 'static {
+    fn current(&self) -> BoxFuture<'_, Result<HardwareMemoryLimits, InventoryError>>;
+    fn set_memory_limits(
+        &self,
+        request: HardwareMemoryLimits,
+    ) -> BoxFuture<'_, Result<HardwareMemoryLimits, InventoryError>>;
 }
 
 /// Active Magnitude-owned model store root directory on the inference host.

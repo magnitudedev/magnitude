@@ -259,6 +259,7 @@ pub(crate) fn open(
     info: Executor,
     topology: Arc<DeviceTopology>,
     memory: Arc<DeviceStores>,
+    memory_limits: Arc<seismic_topology::MemoryLimits>,
     options: crate::artifacts::DeviceOptions,
 ) -> Result<Arc<DeviceInner>, OpenError> {
     let selector = info.selector();
@@ -407,6 +408,7 @@ pub(crate) fn open(
         info,
         topology,
         memory,
+        memory_limits,
         capabilities: std::sync::OnceLock::new(),
         kind,
         properties,

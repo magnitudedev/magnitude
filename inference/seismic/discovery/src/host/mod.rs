@@ -22,7 +22,9 @@ pub(crate) use platform::{LiveSys, Sys};
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) use linux::Tree;
 
-use seismic_topology::{CacheSize, DrmMemory, Firmware, HostNode, PciLocation, Processors, Reported};
+use seismic_topology::{
+    CacheSize, DrmMemory, Firmware, HostNode, PciLocation, Processors, Reported, StoreMemoryLimit,
+};
 use std::fmt;
 #[cfg(any(target_os = "macos", test))]
 use std::sync::Mutex;
@@ -120,7 +122,13 @@ pub(crate) fn pin(cpus: &[usize]) -> Result<(), String> {
 /// Host RAM at one instant ([`HostSample`]), read now: every figure from
 /// its sources in order, or its documented value where none answers.
 pub fn host_sample() -> HostSample {
-    sample(&LiveSys)
+    host_sample_with_limits(&StoreMemoryLimit::default())
+}
+
+/// Host RAM at one instant ([`HostSample`]), read now with configured host
+/// memory limits applied on top of OS / cgroup / job limits.
+pub fn host_sample_with_limits(limit: &StoreMemoryLimit) -> HostSample {
+    sample_with_limits(&LiveSys, limit)
 }
 
 /// Remaining host virtual commit headroom above the OS safety floor (or above
@@ -138,8 +146,50 @@ pub fn reset_host_sample_history() {
 }
 
 /// Host RAM at one instant from `sys` ([`host_sample`]).
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn sample(sys: &impl Sys) -> HostSample {
-    platform::sample(sys)
+    sample_with_limits(sys, &StoreMemoryLimit::default())
+}
+
+/// Host RAM at one instant from `sys` with configured host memory limits.
+pub(crate) fn sample_with_limits(sys: &impl Sys, limit: &StoreMemoryLimit) -> HostSample {
+    platform::sample_with_limits(sys, limit)
+}
+
+/// Apply user-configured host memory limits (`reserve_bytes` and `max_bytes`)
+/// onto the post-binding `(total, supply)` scope without accounting drift:
+/// - `extra = reserve_bytes.saturating_sub(applied_floor).min(total)`
+/// - shifts `total -= extra` and `supply.free_beyond_target -= extra` so
+///   `used = total - supply` stays invariant (zero accounting drift)
+/// - re-clamps `cold_reclaimable` so `supply.total() <= total` holds by construction
+/// - carries `user_cap = limit.max_bytes` without shifting `used`.
+pub(crate) fn apply_host_user_limit(
+    total: u64,
+    mut supply: Supply,
+    applied_floor: u64,
+    limit: &StoreMemoryLimit,
+) -> (u64, Supply, u64, Option<u64>) {
+    let extra = limit
+        .reserve_bytes
+        .unwrap_or(0)
+        .saturating_sub(applied_floor)
+        .min(total);
+    if extra > 0 {
+        let effective_total = total - extra;
+        let extra_i64 = i64::try_from(extra).unwrap_or(i64::MAX);
+        supply.free_beyond_target = supply.free_beyond_target.saturating_sub(extra_i64);
+        let max_cold = u64::try_from(
+            (i128::from(effective_total)
+                - i128::from(supply.free_beyond_target)
+                - i128::from(supply.clean_cache))
+            .max(0),
+        )
+        .unwrap_or(0);
+        supply.cold_reclaimable = supply.cold_reclaimable.min(max_cold);
+        (effective_total, supply, extra, limit.max_bytes)
+    } else {
+        (total, supply, 0, limit.max_bytes)
+    }
 }
 
 /// Host RAM at one instant: what the OS can give a taker without writing
@@ -232,6 +282,14 @@ pub struct HostSample {
     /// or booted without PSI, `psi=0`).
     pub pressure: Option<PressureLevel>,
     pub lag: Lag,
+    /// Extra bytes beyond the OS/cgroup floor deducted from [`Self::total`] and
+    /// [`Supply::free_beyond_target`] by configured `MemoryLimits::host.reserve_bytes`.
+    /// `0` when automatic or already covered by the OS/cgroup floor.
+    pub user_reserve: u64,
+    /// Hard ceiling on bytes Magnitude itself may hold in host RAM (and unified
+    /// memory), from configured `MemoryLimits::host.max_bytes`. Never shifts
+    /// `used = total - supply`.
+    pub user_cap: Option<u64>,
 }
 
 /// What the OS can give a taker without writing anyone's dirty data, in
@@ -278,6 +336,14 @@ impl Supply {
     pub fn balance(&self) -> i64 {
         let rest = i64::try_from(self.clean_cache.saturating_add(self.cold_reclaimable)).expect("a store's bytes fit i64");
         self.free_beyond_target.saturating_add(rest)
+    }
+
+    /// The three parts together in signed 128-bit arithmetic (never saturating
+    /// around large negative `free_beyond_target` + large cache).
+    pub fn signed_total(&self) -> i128 {
+        i128::from(self.free_beyond_target)
+            + i128::from(self.clean_cache)
+            + i128::from(self.cold_reclaimable)
     }
 
     /// What a taker can have now: the balance, none where it is short.
@@ -574,6 +640,10 @@ pub(crate) struct Limit {
     /// limit of address space or commit, where reclaiming physical pages
     /// does not release the accounted resource.
     pub(crate) reclaimable_bytes: u64,
+    /// Safety floor already added to `used_bytes` (e.g. Linux cgroup `oom_floor`
+    /// or `AllowedNodes` zone floor), so user `reserve_bytes` deducts only the
+    /// excess above it without double-reserving.
+    pub(crate) floor_bytes: u64,
 }
 
 #[cfg(any(not(target_os = "macos"), test))]
@@ -649,6 +719,7 @@ mod tests {
             limit_bytes: limit,
             used_bytes: used,
             reclaimable_bytes: reclaimable,
+            floor_bytes: 0,
         }
     }
 
@@ -704,6 +775,7 @@ mod tests {
             limit_bytes: 32 * GB,
             used_bytes: 35 * GB,
             reclaimable_bytes: GB,
+            floor_bytes: 0,
         };
         let overrun = binding(host(64 * GB, 40 * GB, 0, 0), &[high]);
         let supply = Supply { free_beyond_target: -3 * GB as i64, clean_cache: GB, cold_reclaimable: 0 };
@@ -720,6 +792,7 @@ mod tests {
             limit_bytes: 14 * GB,
             used_bytes: 10 * GB,
             reclaimable_bytes: GB,
+            floor_bytes: 0,
         };
         let bound = binding(host(32 * GB, 20 * GB, 0, 0), &[high]);
         assert_eq!(bound.scope.total, 32 * GB, "soft memory.high must not clamp host RAM capacity");
@@ -759,5 +832,54 @@ mod tests {
         assert_eq!(count.of(u32::MAX - 1), u64::from(u32::MAX - 1));
         assert_eq!(count.of(3), u64::from(u32::MAX) + 4);
         assert_eq!(count.of(3), u64::from(u32::MAX) + 4);
+    }
+
+    #[test]
+    fn apply_host_user_limit_preserves_used_and_handles_max_and_reserve() {
+        let base_total = 64 * GB;
+        let base_supply = Supply {
+            free_beyond_target: (2 * GB) as i64,
+            clean_cache: 20 * GB,
+            cold_reclaimable: 5 * GB,
+        };
+        let base_used = i128::from(base_total) - i128::from(base_supply.balance());
+
+        // Default limit is a strict no-op.
+        let (t0, s0, r0, c0) =
+            apply_host_user_limit(base_total, base_supply, 256 << 20, &StoreMemoryLimit::default());
+        assert_eq!((t0, s0, r0, c0), (base_total, base_supply, 0, None));
+
+        // Reserve below applied OS floor is a no-op.
+        let (t1, s1, r1, c1) = apply_host_user_limit(
+            base_total,
+            base_supply,
+            512 << 20,
+            &StoreMemoryLimit {
+                max_bytes: Some(40 * GB),
+                reserve_bytes: Some(256 << 20),
+            },
+        );
+        assert_eq!((t1, s1, r1, c1), (base_total, base_supply, 0, Some(40 * GB)));
+
+        // Reserve exceeding applied floor shifts total and free_beyond_target equally,
+        // keeping `used = total - supply.balance()` strictly invariant (zero drift).
+        let os_floor = 256 << 20;
+        let reserve = 10 * GB;
+        let expected_extra = reserve - os_floor;
+        let (t2, s2, r2, c2) = apply_host_user_limit(
+            base_total,
+            base_supply,
+            os_floor,
+            &StoreMemoryLimit {
+                max_bytes: Some(44 * GB),
+                reserve_bytes: Some(reserve),
+            },
+        );
+        assert_eq!(r2, expected_extra);
+        assert_eq!(t2, base_total - expected_extra);
+        assert_eq!(c2, Some(44 * GB));
+        assert!(s2.total() <= t2);
+        let used2 = i128::from(t2) - i128::from(s2.balance());
+        assert_eq!(used2, base_used, "reserve_bytes must never shift used/others");
     }
 }

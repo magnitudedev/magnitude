@@ -109,6 +109,8 @@ mod m5_estimate_derivation_tests {
             harm: None,
             pressure: None,
             lag: seismic::Lag { release: Duration::ZERO, growth: Duration::ZERO },
+            user_reserve: 0,
+            user_cap: None,
         };
         let dxgi_bumped = 15_765_368_832u64;
         let dxgi_normal = 14_720_036_864u64;
@@ -305,6 +307,8 @@ pub(super) struct Read {
     evicted_anon: u64,
     /// The boundary B the reading left standing (`memory::supply`).
     cap: Option<u64>,
+    /// User-configured hard ceiling (`MemoryLimits::max_bytes`), if any.
+    user_cap: Option<u64>,
     /// Growth is admissible at the reading: the store reads no paging
     /// signals, or a baseline judges harm and no growth step's window λ_h
     /// is open.
@@ -515,30 +519,35 @@ impl Estimate {
     }
 
     /// Total physical bytes of the store (`Reading::total`), without applying
-    /// a GPU wired ceiling. On unified Metal (`HostGrant::Wired`), this bounds
-    /// wired allocations plus unwired host heap (`allocation_bytes + host_bytes`).
+    /// a GPU wired ceiling, bounded by any configured `user_cap`. On unified
+    /// Metal (`HostGrant::Wired`), this bounds wired allocations plus unwired
+    /// host heap (`allocation_bytes + host_bytes`).
     pub fn host_capacity(&self) -> u64 {
-        self.read.total
+        self.read
+            .user_cap
+            .map_or(self.read.total, |cap| self.read.total.min(cap))
     }
 
     /// Room in the store's own supply without the wired GPU grant ceiling:
-    /// `(in_use + supply).max(0) - committed - guarantee`.
+    /// `min(user_cap, (in_use + supply).max(0)) - committed - guarantee`.
     pub fn host_room(&self) -> u64 {
         let room = u64::try_from(
             (i128::from(self.read.in_use()) + i128::from(self.read.supply)).max(0),
         )
         .expect("a store's bytes fit u64");
+        let room = self.read.user_cap.map_or(room, |cap| room.min(cap));
         room.saturating_sub(self.committed.saturating_add(self.guarantee()))
     }
 
-    /// What the process may hold in the store: `min(grant, in_use +
+    /// What the process may hold in the store: `min(user_cap, grant, in_use +
     /// supply)`, `in_use` what the store's use holds of the process's
     /// allocated bytes as the sample shows them (those out of RAM come
     /// back only into the supply), the grant the wired ceiling's where one
     /// bounds the store (§4.3).
     pub fn budget(&self) -> u64 {
         let room = u64::try_from((i128::from(self.read.in_use()) + i128::from(self.read.supply)).max(0)).expect("a store's bytes fit u64");
-        self.read.grant.map_or(room, |grant| grant.min(room))
+        let base = self.read.grant.map_or(room, |grant| grant.min(room));
+        self.read.user_cap.map_or(base, |cap| base.min(cap))
     }
 
     /// Room a new holding may take: the budget less everything held and
@@ -578,7 +587,8 @@ impl Estimate {
             (i128::from(self.read.in_use()) + i128::from(self.read.immediate_supply)).max(0),
         )
         .expect("a store's bytes fit u64");
-        self.read.grant.map_or(room, |grant| grant.min(room))
+        let base = self.read.grant.map_or(room, |grant| grant.min(room));
+        self.read.user_cap.map_or(base, |cap| base.min(cap))
     }
 
     /// Room a new optional elastic cache holding (`CacheKind::Prefix`,
@@ -696,12 +706,20 @@ impl Estimate {
     /// (`pinned_reserve`).
     fn pinned_supply_budget(&self) -> u64 {
         let supply = i128::from(self.read.immediate_supply) - i128::from(self.read.pinned_reserve);
-        u64::try_from((i128::from(self.read.in_use()) + supply).max(0)).expect("a store's bytes fit u64")
+        let raw = u64::try_from((i128::from(self.read.in_use()) + supply).max(0)).expect("a store's bytes fit u64");
+        self.read.user_cap.map_or(raw, |cap| raw.min(cap))
     }
 
     /// Single-owner headroom snapshot from [`StoreReservePolicy::compute`].
     fn headroom(&self, allow_critical_veto: bool) -> StoreHeadroom {
-        let budget = self.budget();
+        let unclamped_room = u64::try_from(
+            (i128::from(self.read.in_use()) + i128::from(self.read.supply)).max(0),
+        )
+        .expect("a store's bytes fit u64");
+        let budget = self
+            .read
+            .grant
+            .map_or(unclamped_room, |grant| grant.min(unclamped_room));
         let immediate_budget = u64::try_from(
             (i128::from(self.read.in_use()) + i128::from(self.read.immediate_supply)).max(0),
         )
@@ -716,6 +734,7 @@ impl Estimate {
             unit: self.read.unit,
             guarantee: self.guarantee(),
             cap: self.read.cap,
+            user_cap: self.read.user_cap,
             pressure: self.read.pressure,
             allow_critical_veto,
         })
@@ -932,6 +951,7 @@ impl Estimate {
                 wired_room: None,
                 grant: None,
                 cap: self.read.cap,
+                user_cap: self.read.user_cap.or(sample.user_cap),
                 discrete_live: None,
                 total: sample.total,
                 others: self.read.others,
@@ -992,6 +1012,7 @@ impl Estimate {
             wired_room: None,
             grant: None,
             cap: self.read.cap,
+            user_cap: self.read.user_cap,
             discrete_live: Some((live_budget, live_left)),
             total: self.read.total,
             others: self.read.others,
@@ -1069,6 +1090,7 @@ impl Estimate {
             wired_room: None,
             grant: self.read.grant,
             cap: self.read.cap,
+            user_cap: self.read.user_cap,
             discrete_live: None,
             total: self.read.total,
             others: self.read.others,
@@ -1233,6 +1255,7 @@ impl Estimate {
             wired_room,
             grant: self.read.grant,
             cap: self.read.cap,
+            user_cap: self.read.user_cap.or(sample.user_cap),
             discrete_live: None,
             total: sample.total,
             others: self.read.others,
@@ -1749,6 +1772,7 @@ impl State {
             pressure: reading.paging().and_then(|p| p.pressure),
             evicted_anon: reading.paging().map_or(0, |p| p.evicted_anon),
             cap,
+            user_cap: reading.user_cap(),
             grows,
         };
         self.folded = Some(FoldedReading { read, wired_others, answered: prev.and_then(|before| before.answered) });

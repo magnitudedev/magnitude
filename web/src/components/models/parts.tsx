@@ -1,4 +1,5 @@
 import { useState, type ReactNode } from "react"
+import { Button } from "../ui/button"
 import { Skeleton } from "../ui/skeleton"
 import { ActionTooltip } from "../ui/tooltip"
 import { Switch } from "../ui/switch"
@@ -483,6 +484,194 @@ export interface MachineGpuPickerProps {
   readonly defaultExpanded?: boolean
 }
 
+export interface MachineMemoryLimitDomain {
+  readonly domainId: string
+  readonly kind: "UnifiedMemory" | "System" | "PhysicalDevice"
+  readonly label: string
+  readonly shortLabel: string
+  readonly systemLabel: string
+  readonly totalGb: number
+  readonly minGb: number
+  readonly maxGb: number
+  readonly stepGb: number
+  readonly autoMaxGb: number
+  readonly tightHeadroomGb: number
+  readonly active: boolean
+  readonly isCustom: boolean
+  readonly configuredMaxGb: number
+  readonly leftForSystemGb: number
+  readonly gpuIndex?: number
+  readonly gpuDeviceId?: string
+  readonly sharePercent?: number
+}
+
+export interface MachineMemoryLimitsProps {
+  readonly severalGpus: boolean
+  readonly disclosureLabel: string
+  readonly collapsedSummary: string
+  readonly customized: boolean
+  readonly domains: readonly MachineMemoryLimitDomain[]
+  readonly isDirty: boolean
+  readonly pending: boolean
+  readonly justSaved: boolean
+  readonly error: string | null
+  readonly loadedModelName: string | null
+  readonly defaultExpanded?: boolean
+  readonly onToggleGpu: (gpuDeviceId: string, enabled: boolean) => void
+  readonly onChangeMaxGb: (domainId: string, nextGb: number | null) => void
+  readonly onResetToAuto: () => void
+  readonly onCancelDraft: () => void
+  readonly onApply: () => void
+}
+
+function MemoryLimitSliderRow({
+  domain,
+  showGpuToggle,
+  disableGpuToggle,
+  disabled,
+  onToggleGpu,
+  onChangeMaxGb,
+}: {
+  readonly domain: MachineMemoryLimitDomain
+  readonly showGpuToggle: boolean
+  readonly disableGpuToggle: boolean
+  readonly disabled: boolean
+  readonly onToggleGpu?: (enabled: boolean) => void
+  readonly onChangeMaxGb: (next: number | null) => void
+}) {
+  const DomainIcon = domain.kind === "PhysicalDevice" ? GraphicsCardIcon : MemoryIcon
+  const rangeSpan = domain.maxGb - domain.minGb
+  const fillPct = rangeSpan > 0
+    ? Math.max(0, Math.min(100, ((domain.configuredMaxGb - domain.minGb) / rangeSpan) * 100))
+    : 100
+  const autoPct = rangeSpan > 0
+    ? Math.max(0, Math.min(100, ((domain.autoMaxGb - domain.minGb) / rangeSpan) * 100))
+    : 100
+  const tightHeadroom = domain.isCustom && domain.leftForSystemGb < domain.tightHeadroomGb
+
+  return (
+    <div className="space-y-1.5">
+      <div className="flex items-center justify-between gap-3">
+        <div className="flex min-w-0 items-center gap-2">
+          <DomainIcon
+            className={cn(
+              "size-3.5 shrink-0",
+              domain.active ? "text-slate-400 dark:text-slate-500" : "text-slate-300 dark:text-slate-600",
+            )}
+          />
+          <span
+            className={cn(
+              "truncate text-[13px] font-medium",
+              domain.active ? "text-slate-800 dark:text-slate-200" : "text-slate-400 dark:text-slate-500",
+            )}
+          >
+            {domain.shortLabel}
+          </span>
+          {domain.active && domain.sharePercent !== undefined && (
+            <span className="shrink-0 text-xs tabular-nums text-slate-400 dark:text-slate-500">
+              · {domain.sharePercent}% share
+            </span>
+          )}
+        </div>
+
+        <div className="flex shrink-0 items-center gap-3">
+          {domain.active ? (
+            <span className="text-xs tabular-nums">
+              {domain.isCustom ? (
+                <>
+                  <strong className="font-semibold text-slate-900 dark:text-slate-100">
+                    {domain.configuredMaxGb} GB
+                  </strong>
+                  <span className="text-slate-400 dark:text-slate-500"> of {domain.totalGb} GB</span>
+                </>
+              ) : (
+                <>
+                  <span className="font-medium text-slate-600 dark:text-slate-300">Auto</span>
+                  <span className="text-slate-400 dark:text-slate-500">
+                    {" "}· up to {domain.autoMaxGb} GB
+                  </span>
+                </>
+              )}
+            </span>
+          ) : (
+            <span className="text-xs text-slate-400 dark:text-slate-500">Off</span>
+          )}
+
+          {showGpuToggle && onToggleGpu && (
+            <Switch
+              aria-label={`Use ${domain.shortLabel}`}
+              checked={domain.active}
+              disabled={disabled || disableGpuToggle}
+              onCheckedChange={onToggleGpu}
+            />
+          )}
+        </div>
+      </div>
+
+      {domain.active && (
+        <div className="pl-5.5">
+          <div className="relative flex h-5 items-center">
+            <div className="pointer-events-none absolute inset-x-0 h-1 rounded-full bg-slate-200 dark:bg-slate-750">
+              <div
+                className={cn(
+                  "h-full rounded-full transition-[width] duration-75",
+                  domain.isCustom
+                    ? "bg-blue-600 dark:bg-blue-400"
+                    : "bg-slate-400 dark:bg-slate-500",
+                )}
+                style={{ width: `${fillPct}%` }}
+              />
+              <span
+                aria-hidden="true"
+                className="absolute top-1/2 h-2.5 w-px -translate-x-1/2 -translate-y-1/2 bg-slate-400/75 dark:bg-slate-500/80"
+                style={{ left: `${autoPct}%` }}
+              />
+            </div>
+            <input
+              type="range"
+              aria-label={`Maximum ${domain.shortLabel} for Magnitude`}
+              min={domain.minGb}
+              max={domain.maxGb}
+              step={domain.stepGb}
+              disabled={disabled}
+              value={Math.max(domain.minGb, Math.min(domain.maxGb, domain.configuredMaxGb))}
+              onChange={event => {
+                const next = Number(event.target.value)
+                onChangeMaxGb(next === domain.autoMaxGb ? null : next)
+              }}
+              className="settings-limit-slider"
+            />
+          </div>
+
+          <div className="flex items-center justify-between gap-2 text-[11px] tabular-nums">
+            <span
+              className={
+                tightHeadroom
+                  ? "text-orange-700 dark:text-orange-300"
+                  : "text-slate-500 dark:text-slate-400"
+              }
+            >
+              {tightHeadroom
+                ? `Only ${domain.leftForSystemGb} GB left for ${domain.systemLabel} — may cause slowdown`
+                : `${domain.leftForSystemGb} GB left for ${domain.systemLabel}`}
+            </span>
+            {domain.isCustom && (
+              <button
+                type="button"
+                disabled={disabled}
+                onClick={() => onChangeMaxGb(null)}
+                className="cursor-pointer text-[11px] font-medium text-slate-500 transition-colors hover:text-slate-800 focus-visible:outline-2 focus-visible:outline-blue-500 dark:text-slate-400 dark:hover:text-slate-200"
+              >
+                Auto
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+    </div>
+  )
+}
+
 /** Single-line summary of the machine for the Models page: name, memory tiers and free disk, separated by spacing. */
 export function MachineStrip({ machine, formFactor }: { machine: MachineView; formFactor?: string }) {
   const active = activeMachineGpus(machine)
@@ -522,11 +711,21 @@ export function MachineStrip({ machine, formFactor }: { machine: MachineView; fo
 }
 
 /** The machine everything is measured against: what it is and its numbers. */
-export function MachineCard({ machine, gpuPicker }: { machine: MachineView; gpuPicker?: MachineGpuPickerProps }) {
-  const [drawerOpen, setDrawerOpen] = useState(gpuPicker?.defaultExpanded ?? false)
+export function MachineCard({
+  machine,
+  gpuPicker,
+  memoryLimits,
+}: {
+  machine: MachineView
+  gpuPicker?: MachineGpuPickerProps
+  memoryLimits?: MachineMemoryLimitsProps
+}) {
+  const [drawerOpen, setDrawerOpen] = useState(
+    memoryLimits?.defaultExpanded ?? gpuPicker?.defaultExpanded ?? false,
+  )
   const active = activeMachineGpus(machine)
   const several = machine.gpus.length > 1
-  const canManage = several && Boolean(gpuPicker)
+  const canManage = several && Boolean(gpuPicker) && !memoryLimits
   const pooledBytes = active.reduce((sum, gpu) => sum + gpu.memoryBytes, 0)
   const link = interconnectLabel(machine.interconnect)
   const chipDetail = machine.chip && machine.chip !== machine.name ? machine.chip : null
@@ -551,6 +750,9 @@ export function MachineCard({ machine, gpuPicker }: { machine: MachineView; gpuP
   const gpuLine = several ? formatMultiGpuLine(machine, active) : singleGpuLine
   const pending = Boolean(gpuPicker?.pending)
   const pickerError = gpuPicker?.error ?? null
+  const activeLimitGpuCount = memoryLimits
+    ? memoryLimits.domains.filter(d => d.kind === "PhysicalDevice" && d.active).length
+    : 0
 
   return <div className={cn(cardClass, "overflow-hidden")}>
     <div className="flex flex-wrap items-start justify-between gap-x-6 gap-y-3 px-5 py-4">
@@ -596,12 +798,152 @@ export function MachineCard({ machine, gpuPicker }: { machine: MachineView; gpuP
         </div>)}
       </div>
     </div>
-    {several && gpuPicker && !drawerOpen && pickerError && (
+    {memoryLimits && (
+      <>
+        <button
+          type="button"
+          aria-expanded={drawerOpen}
+          onClick={() => setDrawerOpen(value => !value)}
+          className="flex w-full cursor-pointer items-center justify-between gap-4 border-t border-slate-200/80 px-5 py-2.5 text-left transition-colors hover:bg-slate-50/80 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-blue-500 dark:border-slate-750/80 dark:hover:bg-slate-800/40"
+        >
+          <span className="text-xs font-medium text-slate-500 dark:text-slate-400">
+            {memoryLimits.disclosureLabel}
+          </span>
+          <span className="inline-flex min-w-0 items-center gap-1.5 text-xs tabular-nums">
+            <span
+              className={cn(
+                "truncate",
+                memoryLimits.customized
+                  ? "font-medium text-slate-700 dark:text-slate-200"
+                  : "text-slate-400 dark:text-slate-500",
+              )}
+            >
+              {memoryLimits.collapsedSummary}
+            </span>
+            <CaretDownIcon
+              aria-hidden="true"
+              className={cn(
+                "size-3 shrink-0 text-slate-400 transition-transform duration-150 dark:text-slate-500",
+                drawerOpen && "rotate-180",
+              )}
+            />
+          </span>
+        </button>
+
+        {!drawerOpen && memoryLimits.error && (
+          <div className="border-t border-slate-200 px-5 py-3 dark:border-slate-750">
+            <ErrorNotice title="Memory limits couldn’t be updated" description={memoryLimits.error} />
+          </div>
+        )}
+
+        {drawerOpen && (
+          <div className="space-y-4 border-t border-slate-200/80 bg-slate-50/50 px-5 py-4 dark:border-slate-750/80 dark:bg-slate-900/25">
+            {memoryLimits.error && (
+              <ErrorNotice title="Memory limits couldn’t be updated" description={memoryLimits.error} />
+            )}
+
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-xs text-slate-500 dark:text-slate-400">
+                Max memory Magnitude can use for models
+              </span>
+              {memoryLimits.customized ? (
+                <button
+                  type="button"
+                  disabled={memoryLimits.pending}
+                  onClick={memoryLimits.onResetToAuto}
+                  className="cursor-pointer text-xs font-medium text-slate-500 transition-colors hover:text-slate-900 focus-visible:outline-2 focus-visible:outline-blue-500 dark:text-slate-400 dark:hover:text-slate-100"
+                >
+                  Reset to Auto
+                </button>
+              ) : memoryLimits.justSaved ? (
+                <span className="inline-flex items-center gap-1 text-xs font-medium text-green-600 dark:text-green-400">
+                  <CheckIcon className="size-3.5" />
+                  Saved
+                </span>
+              ) : null}
+            </div>
+
+            <div className="space-y-4">
+              {memoryLimits.domains.map(domain => {
+                const isMultiGpuDevice = memoryLimits.severalGpus && domain.kind === "PhysicalDevice" && Boolean(domain.gpuDeviceId)
+                const disableGpuToggle = domain.active && activeLimitGpuCount <= 1
+                return (
+                  <MemoryLimitSliderRow
+                    key={domain.domainId}
+                    domain={domain}
+                    showGpuToggle={isMultiGpuDevice}
+                    disableGpuToggle={disableGpuToggle}
+                    disabled={memoryLimits.pending}
+                    {...(isMultiGpuDevice && domain.gpuDeviceId
+                      ? { onToggleGpu: next => memoryLimits.onToggleGpu(domain.gpuDeviceId!, next) }
+                      : {})}
+                    onChangeMaxGb={next => memoryLimits.onChangeMaxGb(domain.domainId, next)}
+                  />
+                )
+              })}
+            </div>
+
+            {memoryLimits.isDirty && (
+              <div className="flex flex-nowrap items-center justify-between gap-3 border-t border-slate-200/80 pt-3 dark:border-slate-750/80">
+                <div
+                  className="flex min-w-0 flex-1 items-center gap-1.5 text-xs"
+                  title={
+                    memoryLimits.loadedModelName
+                      ? `Applying new limits will stop ${memoryLimits.loadedModelName}.`
+                      : "Applies to the next loaded model."
+                  }
+                >
+                  {memoryLimits.loadedModelName ? (
+                    <>
+                      <WarningCircleIcon
+                        aria-hidden="true"
+                        className="size-3.5 shrink-0 text-orange-600 dark:text-orange-400"
+                      />
+                      <span className="min-w-0 truncate text-slate-600 dark:text-slate-300">
+                        Applying stops{" "}
+                        <strong className="font-medium text-slate-900 dark:text-slate-100">
+                          {memoryLimits.loadedModelName}
+                        </strong>
+                      </span>
+                    </>
+                  ) : (
+                    <span className="min-w-0 truncate text-slate-500 dark:text-slate-400">
+                      Applies to the next loaded model.
+                    </span>
+                  )}
+                </div>
+                <div className="flex shrink-0 items-center gap-1.5 whitespace-nowrap">
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    disabled={memoryLimits.pending}
+                    onClick={memoryLimits.onCancelDraft}
+                  >
+                    Cancel
+                  </Button>
+                  <Button size="sm" disabled={memoryLimits.pending} onClick={memoryLimits.onApply}>
+                    {memoryLimits.pending ? (
+                      <>
+                        <CircleNotchIcon className="motion-safe:animate-spin" />
+                        Applying…
+                      </>
+                    ) : (
+                      "Apply"
+                    )}
+                  </Button>
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+      </>
+    )}
+    {!memoryLimits && several && gpuPicker && !drawerOpen && pickerError && (
       <div className="border-t border-slate-200 px-5 py-3 dark:border-slate-750">
         <ErrorNotice title="GPU selection couldn’t be updated" description={pickerError} />
       </div>
     )}
-    {several && gpuPicker && drawerOpen && (
+    {!memoryLimits && several && gpuPicker && drawerOpen && (
       <div className="space-y-3 border-t border-slate-200 bg-slate-50/40 px-5 py-3.5 dark:border-slate-750 dark:bg-slate-900/25">
         {pickerError && <ErrorNotice title="GPU selection couldn’t be updated" description={pickerError} />}
         <div className="flex items-center justify-between gap-4">

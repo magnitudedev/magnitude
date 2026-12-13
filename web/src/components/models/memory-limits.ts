@@ -1,0 +1,485 @@
+import { useEffect, useMemo, useState } from "react"
+import { Result, useAtomSet, useAtomValue } from "@effect-atom/atom-react"
+import { Cause, Option } from "effect"
+import {
+  ServerSettingsFailed,
+  type LocalInferenceHardware,
+  type MemoryLimitsSettings,
+  type StoreMemoryLimit,
+} from "@magnitudedev/sdk"
+import { formatMemoryCapacity, useAgentClient } from "@magnitudedev/client-common"
+import type { MachineMemoryLimitDomain, MachineMemoryLimitsProps } from "./parts"
+
+const GIB = 1024 ** 3
+const MIN_LIMIT_BYTES = 512 * 1024 ** 2
+const FALLBACK_MEMORY_LIMITS_ERROR = "Couldn’t update memory limits. Try again."
+
+export function memoryLimitsErrorMessage(result: Result.Result<unknown, unknown>): string | null {
+  if (result.waiting || !Result.isFailure(result)) return null
+  const refusal = Option.flatMap(Cause.failureOption(result.cause), error =>
+    error instanceof ServerSettingsFailed && error.message.trim().length > 0
+      ? Option.some(error.message)
+      : Option.none(),
+  )
+  return Option.getOrElse(refusal, () => FALLBACK_MEMORY_LIMITS_ERROR)
+}
+
+const platformOsLabel = (platform: LocalInferenceHardware["platform"]): string => {
+  switch (platform) {
+    case "MacOS": return "macOS"
+    case "Windows": return "Windows"
+    case "Linux": return "Linux"
+  }
+}
+
+const shortGpuLabel = (name: string): string =>
+  name.replace(/^NVIDIA\s+GeForce\s+/i, "").replace(/^AMD\s+Radeon\s+/i, "").trim() || name
+
+const roundToStep = (value: number, step: number): number =>
+  Math.round(value / step) * step
+
+interface DomainBounds {
+  readonly totalGb: number
+  readonly minGb: number
+  readonly maxGb: number
+  readonly stepGb: number
+  readonly autoMaxGb: number
+  readonly tightHeadroomGb: number
+}
+
+export function computeSliderBounds(
+  totalBytes: number,
+  kind: "UnifiedMemory" | "System" | "PhysicalDevice",
+  autoBytesHint?: number,
+): DomainBounds {
+  const totalGb = Math.max(1, Math.round(totalBytes / GIB))
+  const stepGb = totalGb >= 128 ? 2 : 1
+  const minGb = kind === "PhysicalDevice"
+    ? Math.max(1, Math.min(4, Math.floor(totalGb / 4)))
+    : Math.max(1, Math.min(8, Math.floor(totalGb / 4)))
+  const topMargin = kind === "PhysicalDevice"
+    ? (totalGb > 4 ? 1 : 0)
+    : Math.max(1, Math.min(4, Math.round(totalGb * 0.06)))
+  const rawMax = Math.max(minGb, totalGb - topMargin)
+  const maxGb = Math.max(minGb, Math.min(totalGb, roundToStep(rawMax, stepGb)))
+
+  const defaultAutoGb = kind === "PhysicalDevice"
+    ? Math.max(minGb, totalGb - Math.min(2, Math.max(1, Math.round(totalGb * 0.08))))
+    : Math.max(minGb, Math.round(totalGb * 0.75))
+  const hintGb = autoBytesHint !== undefined && autoBytesHint > 0
+    ? Math.round(autoBytesHint / GIB)
+    : defaultAutoGb
+  const autoMaxGb = Math.max(minGb, Math.min(maxGb, roundToStep(hintGb, stepGb)))
+  const tightHeadroomGb = kind === "PhysicalDevice"
+    ? Math.max(1, Math.min(2, Math.round(totalGb * 0.1)))
+    : Math.max(2, Math.min(12, Math.round(totalGb * 0.125)))
+
+  return { totalGb, minGb, maxGb, stepGb, autoMaxGb, tightHeadroomGb }
+}
+
+interface DraftState {
+  readonly enabledGpuDeviceIds: readonly string[]
+  /** Keyed by domainId (`null` means Automatic). */
+  readonly maxBytesByDomain: Readonly<Record<string, number | null>>
+  readonly resetAll?: boolean
+}
+
+const draftSignature = (draft: DraftState): string =>
+  JSON.stringify({
+    enabledGpuDeviceIds: [...draft.enabledGpuDeviceIds].sort(),
+    maxBytesByDomain: Object.fromEntries(
+      Object.entries(draft.maxBytesByDomain).sort(([a], [b]) => a.localeCompare(b)),
+    ),
+    resetAll: Boolean(draft.resetAll),
+  })
+
+interface ResolvedDomainMeta {
+  readonly domainId: string
+  readonly kind: "UnifiedMemory" | "System" | "PhysicalDevice"
+  readonly label: string
+  readonly shortLabel: string
+  readonly systemLabel: string
+  readonly totalBytes: number
+  readonly bounds: DomainBounds
+  readonly gpuIndex?: number
+  readonly gpuDeviceId?: string
+  readonly physicalDeviceId?: string
+  readonly appliedActive: boolean
+  readonly appliedMaxBytes: number | null
+  readonly appliedReserveBytes: number | null
+}
+
+export function buildMemoryLimitDomains(
+  hardware: LocalInferenceHardware,
+  limits: MemoryLimitsSettings,
+): readonly ResolvedDomainMeta[] {
+  const osLabel = platformOsLabel(hardware.platform)
+  const activeDeviceIds = new Set(
+    hardware.activeDeviceIds && hardware.activeDeviceIds.length > 0
+      ? hardware.activeDeviceIds
+      : [hardware.activeDeviceId],
+  )
+  const discreteDomains = hardware.memoryDomains.filter(d => d.kind === "PhysicalDevice")
+  const severalGpus = discreteDomains.length > 1
+
+  const ordered = [
+    ...discreteDomains,
+    ...hardware.memoryDomains.filter(d => d.kind !== "PhysicalDevice"),
+  ]
+
+  let gpuIndex = 0
+  return ordered.map((domain): ResolvedDomainMeta => {
+    if (domain.kind === "PhysicalDevice") {
+      const idx = gpuIndex
+      gpuIndex += 1
+      const accelerator = hardware.accelerators.find(acc =>
+        acc.executors.some(exec => exec.memoryDomainIds.includes(domain.memoryDomainId)),
+      )
+      const activeExec = accelerator?.executors.find(exec => activeDeviceIds.has(exec.deviceId))
+      const primaryExec = activeExec ?? accelerator?.executors[0]
+      const physicalDeviceId = (domain.physicalDeviceId ?? accelerator?.acceleratorId) as string | undefined
+      const rawName = accelerator?.name ?? `GPU ${idx + 1}`
+      const shortName = shortGpuLabel(rawName)
+      const shortLabel = severalGpus ? `GPU ${idx + 1} · ${shortName}` : shortName
+      const label = severalGpus ? `GPU ${idx + 1} · ${rawName}` : rawName
+      const perDevice = physicalDeviceId ? limits.devices?.[physicalDeviceId] : undefined
+      const effectiveConfig: StoreMemoryLimit | undefined = perDevice ?? limits.vram ?? domain.configuredLimit
+      const appliedMaxBytes = effectiveConfig?.maxBytes ?? null
+      const appliedReserveBytes = effectiveConfig?.reserveBytes ?? null
+      const bounds = computeSliderBounds(domain.totalBytes, "PhysicalDevice")
+      return {
+        domainId: domain.memoryDomainId as string,
+        kind: "PhysicalDevice",
+        label,
+        shortLabel,
+        systemLabel: "display & system",
+        totalBytes: domain.totalBytes,
+        bounds,
+        gpuIndex: idx,
+        ...(primaryExec ? { gpuDeviceId: primaryExec.deviceId as string } : {}),
+        ...(physicalDeviceId ? { physicalDeviceId } : {}),
+        appliedActive: activeExec !== undefined || !severalGpus,
+        appliedMaxBytes,
+        appliedReserveBytes,
+      }
+    }
+
+    const isUnified = domain.kind === "UnifiedMemory"
+    const effectiveConfig: StoreMemoryLimit | undefined = limits.host ?? domain.configuredLimit
+    const appliedMaxBytes = effectiveConfig?.maxBytes ?? null
+    const appliedReserveBytes = effectiveConfig?.reserveBytes ?? null
+    const autoHint = isUnified ? hardware.unifiedGpuCapacityBytes : undefined
+    const bounds = computeSliderBounds(domain.totalBytes, domain.kind, autoHint)
+    return {
+      domainId: domain.memoryDomainId as string,
+      kind: domain.kind,
+      label: isUnified ? "Unified memory" : "System RAM",
+      shortLabel: isUnified ? "Unified memory" : "System RAM",
+      systemLabel: `${osLabel} & other apps`,
+      totalBytes: domain.totalBytes,
+      bounds,
+      appliedActive: true,
+      appliedMaxBytes,
+      appliedReserveBytes,
+    }
+  })
+}
+
+export function buildMemoryLimitsPayload(
+  metas: readonly ResolvedDomainMeta[],
+  currentLimits: MemoryLimitsSettings,
+  draftMaxBytes: Readonly<Record<string, number | null>>,
+): MemoryLimitsSettings {
+  const gpuMetas = metas.filter(m => m.kind === "PhysicalDevice")
+  const singleGpu = gpuMetas.length === 1
+  let nextHost: { maxBytes?: number; reserveBytes?: number } | undefined =
+    currentLimits.host ? { ...currentLimits.host } : undefined
+  let nextVram: { maxBytes?: number; reserveBytes?: number } | undefined =
+    currentLimits.vram ? { ...currentLimits.vram } : undefined
+  const nextDevices: Record<string, StoreMemoryLimit> = { ...(currentLimits.devices ?? {}) }
+
+  for (const meta of metas) {
+    const draftVal = draftMaxBytes[meta.domainId]
+    if (draftVal === undefined) continue
+    const clamped = draftVal === null
+      ? null
+      : Math.max(MIN_LIMIT_BYTES, Math.min(meta.totalBytes, Math.trunc(draftVal)))
+
+    if (meta.kind !== "PhysicalDevice") {
+      const updated: { maxBytes?: number; reserveBytes?: number } = { ...(nextHost ?? {}) }
+      if (clamped === null) {
+        delete updated.maxBytes
+      } else {
+        updated.maxBytes = clamped
+      }
+      nextHost = updated.maxBytes === undefined && updated.reserveBytes === undefined ? undefined : updated
+    } else if (singleGpu) {
+      const updated: { maxBytes?: number; reserveBytes?: number } = { ...(nextVram ?? {}) }
+      if (clamped === null) {
+        delete updated.maxBytes
+      } else {
+        updated.maxBytes = clamped
+      }
+      nextVram = updated.maxBytes === undefined && updated.reserveBytes === undefined ? undefined : updated
+      // Clear any stale single-GPU per-device override when edited via the single-GPU slider.
+      if (meta.physicalDeviceId && nextDevices[meta.physicalDeviceId]) {
+        const devCopy: { maxBytes?: number; reserveBytes?: number } = { ...nextDevices[meta.physicalDeviceId] }
+        delete devCopy.maxBytes
+        if (devCopy.reserveBytes === undefined) {
+          delete nextDevices[meta.physicalDeviceId]
+        } else {
+          nextDevices[meta.physicalDeviceId] = devCopy
+        }
+      }
+    } else if (meta.physicalDeviceId) {
+      // Multi-GPU: store per-GPU overrides under `devices[physicalId]` so turning a GPU off
+      // preserves its custom limit cleanly and asymmetric splits work out of the box.
+      const existing = nextDevices[meta.physicalDeviceId]
+      const updated: { maxBytes?: number; reserveBytes?: number } = { ...(existing ?? {}) }
+      if (clamped === null) {
+        delete updated.maxBytes
+      } else {
+        updated.maxBytes = clamped
+      }
+      if (updated.maxBytes === undefined && updated.reserveBytes === undefined) {
+        delete nextDevices[meta.physicalDeviceId]
+      } else {
+        nextDevices[meta.physicalDeviceId] = updated
+      }
+    }
+  }
+
+  // On multi-GPU, if the user edited any GPU slider while a global `vram.maxBytes` existed,
+  // clear global `vram.maxBytes` if any GPU was explicitly set to Auto so it doesn't silently fall back.
+  if (gpuMetas.length > 1 && nextVram?.maxBytes !== undefined) {
+    const anyAuto = gpuMetas.some(m => (draftMaxBytes[m.domainId] ?? m.appliedMaxBytes) === null)
+    if (anyAuto) {
+      const copy: { maxBytes?: number; reserveBytes?: number } = { ...nextVram }
+      delete copy.maxBytes
+      nextVram = copy.reserveBytes === undefined ? undefined : copy
+    }
+  }
+
+  return {
+    ...(nextHost !== undefined ? { host: nextHost } : {}),
+    ...(nextVram !== undefined ? { vram: nextVram } : {}),
+    ...(Object.keys(nextDevices).length > 0 ? { devices: nextDevices } : {}),
+  }
+}
+
+export function useMachineMemoryLimits(
+  hardware: LocalInferenceHardware | null,
+  loadedModelName: string | null,
+): MachineMemoryLimitsProps | undefined {
+  const client = useAgentClient()
+  const limitsQuery = useAtomValue(client.Configuration.GetMemoryLimits({})).result
+  const setMemoryLimits = useAtomSet(client.Configuration.SetMemoryLimits)
+  const memoryMutation = useAtomValue(client.Configuration.SetMemoryLimits)
+  const setGpuDevices = useAtomSet(client.Configuration.SetGpuDevices)
+  const gpuMutation = useAtomValue(client.Configuration.SetGpuDevices)
+
+  const currentLimits: MemoryLimitsSettings = Result.isSuccess(limitsQuery) ? limitsQuery.value : {}
+
+  const metas = useMemo(
+    () => (hardware ? buildMemoryLimitDomains(hardware, currentLimits) : []),
+    [hardware, currentLimits],
+  )
+
+  const appliedDraft: DraftState = useMemo(() => {
+    const enabledGpuDeviceIds = metas
+      .filter(m => m.kind === "PhysicalDevice" && m.appliedActive && m.gpuDeviceId)
+      .map(m => m.gpuDeviceId!)
+    const maxBytesByDomain: Record<string, number | null> = {}
+    for (const meta of metas) {
+      maxBytesByDomain[meta.domainId] = meta.appliedMaxBytes
+    }
+    return { enabledGpuDeviceIds, maxBytesByDomain }
+  }, [metas])
+
+  const appliedKey = useMemo(() => draftSignature(appliedDraft), [appliedDraft])
+  const [draft, setDraft] = useState<DraftState>(appliedDraft)
+  const [justSaved, setJustSaved] = useState(false)
+
+  useEffect(() => {
+    setDraft(appliedDraft)
+  }, [appliedKey])
+
+  useEffect(() => {
+    if (!justSaved) return
+    const timer = window.setTimeout(() => setJustSaved(false), 2600)
+    return () => window.clearTimeout(timer)
+  }, [justSaved])
+
+  if (!hardware || metas.length === 0) return undefined
+
+  const gpuMetas = metas.filter(m => m.kind === "PhysicalDevice")
+  const severalGpus = gpuMetas.length > 1
+  const allGpuDeviceIds = gpuMetas.flatMap(m => m.gpuDeviceId ? [m.gpuDeviceId] : [])
+  const activeGpuSet = new Set(
+    draft.enabledGpuDeviceIds.length > 0
+      ? draft.enabledGpuDeviceIds
+      : allGpuDeviceIds.slice(0, 1),
+  )
+
+  // Compute asymmetric share percentages across active GPUs when 2+ GPUs are enabled.
+  const activeGpuMetas = gpuMetas.filter(m => !m.gpuDeviceId || activeGpuSet.has(m.gpuDeviceId))
+  const activeGpuBudgets = activeGpuMetas.map(m => {
+    const maxBytes = draft.maxBytesByDomain[m.domainId] ?? null
+    return maxBytes !== null ? Math.min(maxBytes, m.totalBytes) : m.bounds.autoMaxGb * GIB
+  })
+  const totalGpuBudget = activeGpuBudgets.reduce((sum, b) => sum + b, 0)
+  const shareByDomain = new Map<string, number>()
+  if (activeGpuMetas.length >= 2 && totalGpuBudget > 0) {
+    const rounded = activeGpuBudgets.map(b => Math.round((b / totalGpuBudget) * 100))
+    const diff = 100 - rounded.reduce((s, v) => s + v, 0)
+    if (rounded.length > 0) rounded[0] = (rounded[0] ?? 0) + diff
+    const allEqual = rounded.every(p => p === rounded[0])
+    if (!allEqual) {
+      activeGpuMetas.forEach((m, idx) => {
+        const pct = rounded[idx]
+        if (pct !== undefined) shareByDomain.set(m.domainId, pct)
+      })
+    }
+  }
+
+  const domains: MachineMemoryLimitDomain[] = metas.map(meta => {
+    const active = meta.kind !== "PhysicalDevice" || !severalGpus || !meta.gpuDeviceId || activeGpuSet.has(meta.gpuDeviceId)
+    const customBytes = draft.maxBytesByDomain[meta.domainId] ?? null
+    const isCustom = active && customBytes !== null
+    const configuredMaxGb = isCustom
+      ? Math.max(meta.bounds.minGb, Math.min(meta.bounds.totalGb, Math.round(customBytes / GIB)))
+      : meta.bounds.autoMaxGb
+    const leftForSystemGb = Math.max(0, meta.bounds.totalGb - configuredMaxGb)
+    const sharePercent = shareByDomain.get(meta.domainId)
+    return {
+      domainId: meta.domainId,
+      kind: meta.kind,
+      label: meta.label,
+      shortLabel: meta.shortLabel,
+      systemLabel: meta.systemLabel,
+      totalGb: meta.bounds.totalGb,
+      minGb: meta.bounds.minGb,
+      maxGb: meta.bounds.maxGb,
+      stepGb: meta.bounds.stepGb,
+      autoMaxGb: meta.bounds.autoMaxGb,
+      tightHeadroomGb: meta.bounds.tightHeadroomGb,
+      active,
+      isCustom,
+      configuredMaxGb,
+      leftForSystemGb,
+      ...(meta.gpuIndex !== undefined ? { gpuIndex: meta.gpuIndex } : {}),
+      ...(meta.gpuDeviceId !== undefined ? { gpuDeviceId: meta.gpuDeviceId } : {}),
+      ...(sharePercent !== undefined ? { sharePercent } : {}),
+    }
+  })
+
+  const isDirty = draftSignature(draft) !== appliedKey
+  const gpuSelectionDirty = severalGpus
+    && JSON.stringify([...draft.enabledGpuDeviceIds].sort()) !== JSON.stringify([...appliedDraft.enabledGpuDeviceIds].sort())
+  const limitsDirty = JSON.stringify(draft.maxBytesByDomain) !== JSON.stringify(appliedDraft.maxBytesByDomain)
+
+  const hasAppliedReserve = !draft.resetAll && metas.some(m => m.appliedReserveBytes !== null && m.appliedReserveBytes > 0)
+  const customized = (severalGpus && activeGpuMetas.length < gpuMetas.length)
+    || domains.some(d => d.active && d.isCustom)
+    || hasAppliedReserve
+
+  const customParts: string[] = []
+  if (severalGpus && activeGpuMetas.length < gpuMetas.length) {
+    customParts.push(`${activeGpuMetas.length} of ${gpuMetas.length} GPUs`)
+  }
+  for (const d of domains) {
+    if (!d.active || !d.isCustom) continue
+    if (d.kind === "UnifiedMemory") {
+      customParts.push(`${d.configuredMaxGb} GB max`)
+    } else if (d.kind === "PhysicalDevice") {
+      const label = severalGpus ? `GPU ${(d.gpuIndex ?? 0) + 1}` : d.shortLabel
+      customParts.push(`${label} ${d.configuredMaxGb} GB`)
+    } else {
+      customParts.push(`RAM ${d.configuredMaxGb} GB`)
+    }
+  }
+  if (customParts.length === 0 && hasAppliedReserve) {
+    const hostMeta = metas.find(m => m.kind !== "PhysicalDevice")
+    if (hostMeta?.appliedReserveBytes) {
+      customParts.push(`Keep ${formatMemoryCapacity(hostMeta.appliedReserveBytes)} free`)
+    } else {
+      customParts.push("Custom")
+    }
+  }
+
+  const collapsedSummary = customParts.length === 0 ? "Automatic" : customParts.join(" · ")
+  const pending = memoryMutation.waiting || gpuMutation.waiting
+  const error = memoryLimitsErrorMessage(memoryMutation) ?? memoryLimitsErrorMessage(gpuMutation)
+
+  return {
+    severalGpus,
+    disclosureLabel: severalGpus ? "GPUs & memory" : "Memory limits",
+    collapsedSummary,
+    customized,
+    domains,
+    isDirty,
+    pending,
+    justSaved,
+    error,
+    loadedModelName,
+    onToggleGpu: (gpuDeviceId, nextEnabled) => {
+      if (pending) return
+      setJustSaved(false)
+      setDraft(prev => {
+        const nextIds = nextEnabled
+          ? [...new Set([...prev.enabledGpuDeviceIds, gpuDeviceId])]
+          : prev.enabledGpuDeviceIds.filter(id => id !== gpuDeviceId)
+        if (nextIds.length === 0) return prev
+        return { ...prev, enabledGpuDeviceIds: nextIds }
+      })
+    },
+    onChangeMaxGb: (domainId, nextGb) => {
+      if (pending) return
+      setJustSaved(false)
+      setDraft(prev => ({
+        ...prev,
+        resetAll: false,
+        maxBytesByDomain: {
+          ...prev.maxBytesByDomain,
+          [domainId]: nextGb === null ? null : Math.round(nextGb * GIB),
+        },
+      }))
+    },
+    onResetToAuto: () => {
+      if (pending) return
+      setJustSaved(false)
+      const resetMax: Record<string, number | null> = {}
+      for (const meta of metas) {
+        resetMax[meta.domainId] = null
+      }
+      setDraft({
+        enabledGpuDeviceIds: allGpuDeviceIds,
+        maxBytesByDomain: resetMax,
+        resetAll: true,
+      })
+    },
+    onCancelDraft: () => {
+      if (pending) return
+      setDraft(appliedDraft)
+    },
+    onApply: () => {
+      if (pending || !isDirty) return
+      const resetEverything = !customized
+      if (gpuSelectionDirty) {
+        const allEnabled = draft.enabledGpuDeviceIds.length === allGpuDeviceIds.length
+        setGpuDevices(
+          allEnabled
+            ? { mode: "automatic", deviceIds: [] }
+            : { mode: "custom", deviceIds: [...draft.enabledGpuDeviceIds] },
+        )
+      }
+      if (limitsDirty || resetEverything || draft.resetAll) {
+        const payload = resetEverything || draft.resetAll
+          ? {}
+          : buildMemoryLimitsPayload(metas, currentLimits, draft.maxBytesByDomain)
+        setMemoryLimits(payload)
+      }
+      setJustSaved(true)
+    },
+  }
+}

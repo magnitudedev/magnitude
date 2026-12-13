@@ -29,6 +29,8 @@ pub fn m4_pro() -> HostSample {
         harm: Some(Harm { machine: 15_802_606, own: 0 }),
         pressure: Some(PressureLevel::Normal),
         lag: Lag { release: Duration::ZERO, growth: Duration::ZERO },
+        user_reserve: 0,
+        user_cap: None,
     }
 }
 

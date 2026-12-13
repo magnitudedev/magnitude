@@ -13,6 +13,7 @@ mod aperture;
 #[cfg(any(test, feature = "fixtures"))]
 pub mod fixtures;
 mod kind;
+mod limits;
 mod model;
 mod normalized;
 mod placement;
@@ -30,6 +31,7 @@ pub use aperture::{
     wddm_non_local_room,
 };
 pub use kind::{HostReads, Kind, KindMemory, KindReport, NativeKind, Reach};
+pub use limits::{parse_gpu_physical_identity, MemoryLimits, StoreMemoryLimit};
 pub use model::{
     resolve, AccessPath, AccessPathId, AllocationLimit, Availability, CacheSize, DeviceMemory,
     DeviceTopology, Diagnostic, DiagnosticSource, Executor, ExecutorId, ExecutorKind, Grant,

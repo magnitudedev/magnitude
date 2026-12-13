@@ -107,6 +107,30 @@ export const ModelIdleTimeoutChange = Schema.Struct({
 })
 export type ModelIdleTimeoutChange = typeof ModelIdleTimeoutChange.Type
 
+const NonNegativeSafeInt = Schema.Number.pipe(
+  Schema.int(),
+  Schema.nonNegative(),
+  Schema.lessThanOrEqualTo(Number.MAX_SAFE_INTEGER),
+)
+
+/** Per-store memory ceiling and optional OS reserve. Absent fields mean automatic. */
+export const StoreMemoryLimit = Schema.Struct({
+  maxBytes: Schema.optional(NonNegativeSafeInt),
+  reserveBytes: Schema.optional(NonNegativeSafeInt),
+})
+export type StoreMemoryLimit = typeof StoreMemoryLimit.Type
+
+/** Active configured memory limits on the inference host. Empty object means automatic. */
+export const MemoryLimitsSettings = Schema.Struct({
+  host: Schema.optional(StoreMemoryLimit),
+  vram: Schema.optional(StoreMemoryLimit),
+  devices: Schema.optional(Schema.Record({ key: Schema.String, value: StoreMemoryLimit })),
+})
+export type MemoryLimitsSettings = typeof MemoryLimitsSettings.Type
+
+export const MemoryLimitsChange = MemoryLimitsSettings
+export type MemoryLimitsChange = typeof MemoryLimitsChange.Type
+
 export class ServerSettingsFailed extends Schema.TaggedError<ServerSettingsFailed>()("ServerSettingsFailed", {
   message: Schema.String,
 }) {}
