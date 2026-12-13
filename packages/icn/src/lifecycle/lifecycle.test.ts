@@ -30,7 +30,7 @@ import {
   IcnPreparationReporter,
 } from "./index.js";
 
-const config = (host: "127.0.0.1" | "::1" = "127.0.0.1") =>
+const config = (host: "127.0.0.1" | "::1" = "127.0.0.1", port?: number) =>
   new IcnLifecycleConfig({
     binary: new IcnBinaryResolutionConfig({
       source: {
@@ -50,6 +50,7 @@ const config = (host: "127.0.0.1" | "::1" = "127.0.0.1") =>
       localModels: { roots: [], added: [], hidden: [], drafters: [], contexts: Option.none() },
     }),
     host,
+    ...(port !== undefined ? { port } : {}),
     startupTimeout: Duration.seconds(30),
     gracefulShutdownTimeout: Duration.seconds(5),
     forceShutdownTimeout: Duration.seconds(2),
@@ -98,6 +99,15 @@ describe("ICN managed launch", () => {
     ]);
     expect(args).not.toContain("--model");
     expect(args).not.toContain("--context-size");
+  });
+
+  it("renders a pinned loopback port when configured", () => {
+    expect(
+      renderIcnArguments(config("127.0.0.1", 10101), "instance-1", "/opt/magnitude/installation.json").slice(0, 3),
+    ).toEqual(["serve", "--bind", "127.0.0.1:10101"]);
+    expect(
+      renderIcnArguments(config("::1", 10102), "instance-1", "/opt/magnitude/installation.json").slice(0, 3),
+    ).toEqual(["serve", "--bind", "[::1]:10102"]);
   });
 
   it("never gives ICN a Hugging Face token through its environment", () => {

@@ -117,6 +117,9 @@ export class IcnLifecycleConfig extends Schema.Class<IcnLifecycleConfig>(
   binary: IcnBinaryResolutionConfig,
   storage: IcnStorageConfig,
   host: Schema.Literal("127.0.0.1", "::1"),
+  port: Schema.optionalWith(Schema.Int.pipe(Schema.between(0, 65535)), {
+    default: () => 0,
+  }),
   startupTimeout: Schema.DurationFromSelf.pipe(
     Schema.greaterThanDuration(Duration.zero)
   ),
@@ -370,7 +373,7 @@ export const renderIcnArguments = (
 ): ReadonlyArray<string> => [
   "serve",
   "--bind",
-  `${config.host === "::1" ? "[::1]" : config.host}:0`,
+  `${config.host === "::1" ? "[::1]" : config.host}:${config.port}`,
   "--instance-id",
   instanceId,
   "--exit-on-stdin-eof",

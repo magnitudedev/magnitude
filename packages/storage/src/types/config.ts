@@ -44,6 +44,11 @@ const SemverVersionSchema = Schema.String.pipe(
   Schema.pattern(/^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/),
 )
 
+export const InferenceConfigSchema = Schema.Struct({
+  enginePort: Schema.optional(Schema.Int.pipe(Schema.between(1, 65535))),
+})
+export type InferenceConfig = Schema.Schema.Type<typeof InferenceConfigSchema>
+
 export const MagnitudeConfigSchema = Schema.Struct({
   contextLimits: Schema.optional(ContextLimitPolicySchema),
   providers: SerializableOptional(CustomEndpointDeclarationsSchema),
@@ -53,6 +58,7 @@ export const MagnitudeConfigSchema = Schema.Struct({
   modelsDirectory: SerializableOptional(Schema.NonEmptyTrimmedString.pipe(Schema.maxLength(4_096))),
   devices: SerializableOptional(GpuDevicesConfigSchema),
   network: SerializableOptional(NetworkAccessConfigSchema),
+  inference: SerializableOptional(InferenceConfigSchema),
   models: SerializableOptional(CustomModelsConfigSchema),
   chatModelDefaults: SerializableOptional(ChatModelDefaultsConfigSchema),
   onboarding: SerializableOptional(Schema.Literal("Pending", "Completed")),
