@@ -539,7 +539,7 @@ function ChatView({
                     void submit()
                   }
                 }}
-                className="block max-h-48 min-h-14 w-full resize-none bg-transparent px-1 py-1 text-sm leading-6 outline-none dark:placeholder:text-slate-500"
+                className="block max-h-[40vh] min-h-14 w-full resize-none bg-transparent [field-sizing:content] px-1 py-1 text-sm leading-6 outline-none dark:placeholder:text-slate-500"
               />
               <div className="mt-3 flex items-end justify-between gap-2">
                 <div className="flex shrink-0 items-center">
