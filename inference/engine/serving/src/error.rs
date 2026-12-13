@@ -12,6 +12,13 @@ use utoipa::ToSchema;
 
 static NEXT_HTTP_REQUEST_ID: AtomicU64 = AtomicU64::new(1);
 
+pub(crate) fn next_http_request_id() -> String {
+    format!(
+        "req_icn_{}",
+        NEXT_HTTP_REQUEST_ID.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
 /// Why a served model could not be bound, as the model source reports it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ModelUnavailable {
@@ -219,10 +226,7 @@ impl ApiError {
         if transient {
             insert_retry_after(&mut response);
         }
-        let request_id = format!(
-            "req_icn_{}",
-            NEXT_HTTP_REQUEST_ID.fetch_add(1, Ordering::Relaxed)
-        );
+        let request_id = next_http_request_id();
         if let Ok(value) = request_id.parse() {
             response.headers_mut().insert("x-request-id", value);
         }

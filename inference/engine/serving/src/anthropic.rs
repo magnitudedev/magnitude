@@ -1209,23 +1209,35 @@ fn with_anthropic_request_id(mut response: Response, request_id: &str) -> Respon
     response
 }
 
+/// Anthropic's overloaded refusal: HTTP 529 with `error.type = overloaded_error`.
+/// See https://platform.claude.com/docs/en/api/errors.
+fn anthropic_overloaded_status() -> StatusCode {
+    StatusCode::from_u16(529).expect("529 is a valid HTTP status")
+}
+
 /// The Anthropic error type for a classified failure, before or during a stream. Claude Code
 /// retries `overloaded_error` wherever it appears, including before a stream's first content.
 fn anthropic_error_type(status: StatusCode) -> &'static str {
-    match status {
-        StatusCode::BAD_REQUEST => "invalid_request_error",
-        StatusCode::NOT_FOUND => "not_found_error",
-        StatusCode::TOO_MANY_REQUESTS => "rate_limit_error",
-        StatusCode::SERVICE_UNAVAILABLE => "overloaded_error",
+    match status.as_u16() {
+        400 => "invalid_request_error",
+        404 => "not_found_error",
+        429 => "rate_limit_error",
+        503 | 529 => "overloaded_error",
         _ => "api_error",
     }
 }
 
 fn anthropic_error_response(request_id: String, error: ApiError) -> Response {
     let error_type = anthropic_error_type(error.status);
+    // Anthropic publishes overloaded_error as HTTP 529, not 503.
+    let status = if error_type == "overloaded_error" {
+        anthropic_overloaded_status()
+    } else {
+        error.status
+    };
     let transient = error.is_transient_unavailable();
     let mut response = (
-        error.status,
+        status,
         Json(ErrorEnvelope {
             r#type: "error",
             error: ErrorBody {
@@ -1240,6 +1252,11 @@ fn anthropic_error_response(request_id: String, error: ApiError) -> Response {
         insert_retry_after(&mut response);
     }
     with_anthropic_request_id(response, &request_id)
+}
+
+/// Admission shed on an Anthropic route: same envelope handlers use, with HTTP 529.
+pub(crate) fn admission_overloaded() -> Response {
+    anthropic_error_response(crate::error::next_http_request_id(), ApiError::overloaded())
 }
 
 #[utoipa::path(
@@ -1300,7 +1317,7 @@ pub async fn anthropic_count_tokens(
         (status = 404, description = "Requested model is unavailable", body = ErrorEnvelope),
         (status = 409, description = "Model unavailable", body = ErrorEnvelope),
         (status = 500, description = "Inference failed", body = ErrorEnvelope),
-        (status = 503, description = "Memory or request capacity is temporarily unavailable", body = ErrorEnvelope)
+        (status = 529, description = "Server is temporarily overloaded", body = ErrorEnvelope)
     )
 )]
 pub async fn anthropic_messages(

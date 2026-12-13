@@ -3429,6 +3429,175 @@ async fn inference_admission_sheds_beyond_the_concurrency_bound() {
     assert_eq!(admitted.status(), StatusCode::OK);
 }
 
+/// Anthropic routes shed with Anthropic's overloaded_error envelope (HTTP 529),
+/// not the OpenAI-shaped body the shared ApiError uses for other protocols.
+#[tokio::test]
+async fn anthropic_admission_overload_uses_overloaded_error_envelope() {
+    let mut script = Script::text("held");
+    script.hang = true;
+    let app = app(Scripted::new(script));
+    let mut held = Vec::new();
+    for _ in 0..MAX_CONCURRENT_INFERENCE_REQUESTS {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::post("/v1/chat/completions")
+                    .header("content-type", "application/json")
+                    .body(Body::from(minimal_request().to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        held.push(response);
+    }
+    let messages = send(
+        app.clone(),
+        "/anthropic/v1/messages",
+        ANTHROPIC,
+        json!({
+            "model": "test-model",
+            "max_tokens": 16,
+            "messages": [{"role": "user", "content": "hi"}]
+        }),
+    )
+    .await;
+    assert_eq!(messages.status.as_u16(), 529, "{}", messages.body);
+    assert_eq!(messages.headers[axum::http::header::RETRY_AFTER], "1");
+    let body: Value = serde_json::from_str(&messages.body).unwrap();
+    assert_eq!(body["type"], "error");
+    assert_eq!(body["error"]["type"], "overloaded_error");
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("overloaded")
+    );
+    assert!(body["request_id"].as_str().unwrap().starts_with("req_icn_"));
+    assert!(
+        body.get("code").is_none(),
+        "OpenAI error fields must not appear: {body}"
+    );
+
+    let count = send(
+        app,
+        "/anthropic/v1/messages/count_tokens",
+        ANTHROPIC,
+        json!({
+            "model": "test-model",
+            "messages": [{"role": "user", "content": "hi"}]
+        }),
+    )
+    .await;
+    assert_eq!(count.status.as_u16(), 529, "{}", count.body);
+    let body: Value = serde_json::from_str(&count.body).unwrap();
+    assert_eq!(body["type"], "error");
+    assert_eq!(body["error"]["type"], "overloaded_error");
+    drop(held);
+}
+
+/// Model properties is read-only metadata and must stay available when the
+/// inference admission bound is saturated.
+#[tokio::test]
+async fn model_properties_are_not_gated_by_inference_admission() {
+    let mut script = Script::text("held");
+    script.hang = true;
+    let app = app(Scripted::new(script));
+    let mut held = Vec::new();
+    for _ in 0..MAX_CONCURRENT_INFERENCE_REQUESTS {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::post("/v1/chat/completions")
+                    .header("content-type", "application/json")
+                    .body(Body::from(minimal_request().to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        held.push(response);
+    }
+    let shed = send(app.clone(), "/v1/chat/completions", &[], minimal_request()).await;
+    assert_eq!(shed.status, StatusCode::SERVICE_UNAVAILABLE, "{}", shed.body);
+
+    let props = send(app, "/api/v1/models/test-model/properties", &[], json!({})).await;
+    assert_eq!(props.status, StatusCode::OK, "{}", props.body);
+    let body: Value = serde_json::from_str(&props.body).unwrap();
+    assert_eq!(body["default_generation_settings"]["n_ctx"], 4096);
+    drop(held);
+}
+
+/// A Responses WebSocket keeps its admission permit until the socket closes,
+/// so open connections count against the bound the same way hanging streams do.
+#[tokio::test]
+async fn websocket_admission_holds_permit_until_socket_closes() {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = app(Scripted::new(Script::text("ok")));
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let mut sockets = Vec::new();
+    for _ in 0..MAX_CONCURRENT_INFERENCE_REQUESTS {
+        let (ws, response) =
+            tokio_tungstenite::connect_async(format!("ws://{addr}/v1/responses"))
+                .await
+                .expect("websocket upgrade");
+        assert_eq!(response.status(), StatusCode::SWITCHING_PROTOCOLS);
+        sockets.push(ws);
+    }
+
+    let shed = raw_http_post(addr, "/v1/chat/completions", &minimal_request().to_string()).await;
+    assert!(
+        shed.starts_with("HTTP/1.1 503"),
+        "open websockets must occupy admission slots: {shed}"
+    );
+    assert!(shed.contains("\"code\":\"overloaded\""), "{shed}");
+
+    let mut closing = sockets.pop().expect("one socket to close");
+    closing.send(Message::Close(None)).await.unwrap();
+    while let Some(frame) = closing.next().await {
+        if matches!(frame, Ok(Message::Close(_)) | Err(_)) {
+            break;
+        }
+    }
+    drop(closing);
+
+    let mut admitted = None;
+    for _ in 0..50 {
+        let reply = raw_http_post(addr, "/v1/chat/completions", &minimal_request().to_string()).await;
+        if reply.starts_with("HTTP/1.1 200") {
+            admitted = Some(reply);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        admitted.is_some(),
+        "closing a websocket must free its admission permit"
+    );
+    drop(sockets);
+}
+
+async fn raw_http_post(addr: std::net::SocketAddr, path: &str, body: &str) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let request = format!(
+        "POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut reply = Vec::new();
+    stream.read_to_end(&mut reply).await.unwrap();
+    String::from_utf8(reply).unwrap()
+}
+
 #[tokio::test]
 async fn shutdown_ends_committed_responses_stream_and_cancels_generation() {
     let mut script = Script::text("first");
