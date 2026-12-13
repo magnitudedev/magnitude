@@ -25,6 +25,7 @@ import {
   IcnLifecycleConfig,
   IcnStorageConfig,
   renderIcnArguments,
+  enginePortUnavailable,
   icnChildEnvironment,
   writeLocalModelsConfiguration,
   IcnPreparationReporter,
@@ -108,6 +109,31 @@ describe("ICN managed launch", () => {
     expect(
       renderIcnArguments(config("::1", 10102), "instance-1", "/opt/magnitude/installation.json").slice(0, 3),
     ).toEqual(["serve", "--bind", "[::1]:10102"]);
+  });
+
+  it("reports a pinned port already in use with the port to change", () => {
+    const output = "magnitude-inference failed to bind 127.0.0.1:10101: Address already in use (os error 98)";
+    const failure = enginePortUnavailable(config("127.0.0.1", 10101), output);
+    expect(Option.isSome(failure)).toBe(true);
+    if (Option.isSome(failure)) {
+      expect(failure.value._tag).toBe("IcnEnginePortUnavailable");
+      expect(failure.value.message).toContain("127.0.0.1:10101");
+      expect(failure.value.message).toContain("already in use");
+      expect(failure.value.message).toContain("MAGNITUDE_ENGINE_PORT");
+      expect(failure.value.output).toBe(output);
+    }
+  });
+
+  it("leaves an ephemeral port's exit as the plain early-exit error", () => {
+    expect(Option.isNone(
+      enginePortUnavailable(config(), "failed to bind 127.0.0.1:0: Address already in use"),
+    )).toBe(true);
+  });
+
+  it("does not blame the port for an unrelated early exit", () => {
+    expect(Option.isNone(
+      enginePortUnavailable(config("127.0.0.1", 10101), "native startup failure"),
+    )).toBe(true);
   });
 
   it("never gives ICN a Hugging Face token through its environment", () => {
