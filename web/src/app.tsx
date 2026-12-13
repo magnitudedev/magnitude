@@ -81,7 +81,7 @@ import { OnboardingScreen } from "./components/models/onboarding-screen"
 import { onThisComputer } from "./components/models/data"
 import { onboardingCompletedHere, recordOnboardingCompleted } from "./components/models/onboarding-record"
 import { useRecommendations } from "./components/models/recommendations"
-import { ChatModelSettings } from "./components/chat/model-settings"
+import { ChatModelSettings, chatSettingsTarget } from "./components/chat/model-settings"
 import { ChatTabStatus, SidebarChats, type SidebarServiceState } from "./components/chat/sidebar-list"
 import { SidebarUpdatePill, SidebarUpdateProvider, automaticUpdates, buildVersionChoices, compareSemver, pinnedVersionOf, useApplicationOwner, useApplicationUpdateActions, useApplicationUpdateObservation, useSidebarUpdate, versionSwitchInstruction, type UpdateTransfer } from "./components/application-update"
 
@@ -644,7 +644,12 @@ function SettingsModal({ observation, initial, onClose }: { observation: Service
   const navigate = useNavigate()
   const { remote } = useRemoteAccess()
   const narrow = useNarrowViewport()
-  const [tab, setTab] = useState(initial)
+  // A model's "Chat settings" shortcut opens Settings on Chat with that model chosen; opening spends the shortcut.
+  const target = useAtomValue(chatSettingsTarget)
+  const setTarget = useAtomSet(chatSettingsTarget)
+  const [shortcut] = useState(target)
+  useEffect(() => { if (target !== null) setTarget(null) }, [target])
+  const [tab, setTab] = useState<SettingsTab>(shortcut !== null ? "chat" : initial)
   const [locations, setLocations] = useState(false)
   const refreshUpdateState = useAtomSet(client.Application.RefreshApplicationUpdateState)
   useEffect(() => { if (!remote) refreshUpdateState({}) }, [client, remote])
@@ -690,7 +695,7 @@ function SettingsModal({ observation, initial, onClose }: { observation: Service
             actionLabel="Try again"
           >
             {tab === "general" && <><ThisMachine /><div className="mt-4" /><SettingsStatus observation={observation} /><SettingsGroup><ThemeRow /><LaunchAtLoginRow /><AutomaticUpdatesRow /><HuggingFaceRow /><ModelIdleTimeoutRow /></SettingsGroup></>}
-            {tab === "chat" && <ChatModelSettings onOpenModels={() => { onClose(); navigate("models") }} />}
+            {tab === "chat" && <ChatModelSettings initialModel={shortcut ?? undefined} onOpenModels={() => { onClose(); navigate("models") }} />}
             {tab === "storage" && <SettingsGroup><ModelStorageRow /><ModelLocationsRow onManage={() => setLocations(true)} /></SettingsGroup>}
             {tab === "network" && <SettingsGroup><NetworkAccessRows /></SettingsGroup>}
             {tab === "usage" && <ServingUsage />}

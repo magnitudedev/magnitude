@@ -1,5 +1,5 @@
 import { Fragment, useEffect, useRef, useState, type ReactNode } from "react"
-import { ArrowRightIcon, CaretDownIcon, CaretRightIcon, CheckIcon, CubeIcon, DotsThreeIcon, EyeIcon, EyeSlashIcon, FolderOpenIcon, FunnelSimpleIcon, MagnifyingGlassIcon, PlusIcon, TrashIcon, WarningCircleIcon } from "@phosphor-icons/react"
+import { ArrowRightIcon, CaretDownIcon, CaretRightIcon, ChatCircleIcon, CheckIcon, CubeIcon, DotsThreeIcon, EyeIcon, EyeSlashIcon, FolderOpenIcon, FunnelSimpleIcon, MagnifyingGlassIcon, PlusIcon, TrashIcon, WarningCircleIcon } from "@phosphor-icons/react"
 import { formatContext, formatStorageSize } from "@magnitudedev/client-common"
 import { Button } from "../ui/button"
 import { Input } from "../ui/input"
@@ -103,10 +103,10 @@ function FilterMenu({ filters, setFilters, labs }: { filters: ModelFilters; setF
 }
 
 /**
- * A model's ⋯ menu: other quants of it on Hugging Face, and taking this one away: a model found in another app's
- * folder is hidden at once (its files stay), a download is deleted once confirmed.
+ * A model's ⋯ menu: its chat settings, other quants of it on Hugging Face, and taking this one away: a model found in
+ * another app's folder is hidden at once (its files stay), a download is deleted once confirmed.
  */
-function ModelMenu({ model, onExploreQuants, onRemove }: { model: OwnedModel; onExploreQuants: () => void; onRemove: () => void }) {
+function ModelMenu({ model, onChatSettings, onExploreQuants, onRemove }: { model: OwnedModel; onChatSettings?: () => void; onExploreQuants: () => void; onRemove: () => void }) {
   const [open, setOpen] = useState(false)
   const [confirming, setConfirming] = useState(false)
   const ref = useDismiss(open, () => setOpen(false))
@@ -114,6 +114,7 @@ function ModelMenu({ model, onExploreQuants, onRemove }: { model: OwnedModel; on
   return <span ref={ref} className="relative">
     <Button size="icon-sm" variant="ghost" aria-label="More" onClick={() => setOpen(value => !value)}><DotsThreeIcon className="size-4" /></Button>
     {open && <div className="absolute right-0 top-8 z-20 w-48 rounded-lg border border-slate-200 bg-white p-1 text-[13px] text-slate-800 shadow-lg dark:border-slate-750 dark:bg-slate-850 dark:text-slate-200">
+      {onChatSettings && model.unsupported === null && <button type="button" onClick={() => { setOpen(false); onChatSettings() }} className={item}><ChatCircleIcon className="size-3.5" />Chat settings</button>}
       <button type="button" onClick={() => { setOpen(false); onExploreQuants() }} className={item}><MagnifyingGlassIcon className="size-3.5" />Explore other quants</button>
       {model.found
         ? <button type="button" onClick={() => { setOpen(false); onRemove() }} className={item}><EyeSlashIcon className="size-3.5" />Hide</button>
@@ -275,8 +276,9 @@ export function ExploreKickoutCard({ onExplore }: { onExplore: () => void }) {
  * The user's visible models: one row each, opened in place, with search and filters for this list only. It is shown
  * only while some model is visible, so "No models match." means the search or filters left none.
  */
-export function YourModels({ models, action, onExploreQuants, onRemove, onDrafter, onContext, onQuickContext, onOpenFolders, defaultOpen = null }: {
+export function YourModels({ models, action, onChatSettings, onExploreQuants, onRemove, onDrafter, onContext, onQuickContext, onOpenFolders, defaultOpen = null }: {
   models: readonly OwnedModel[]; action: (model: OwnedModel) => ReactNode; onExploreQuants: (model: OwnedModel) => void
+  onChatSettings?: (model: OwnedModel) => void
   onRemove: (model: OwnedModel) => void; onDrafter: (model: OwnedModel) => void
   onContext?: (model: OwnedModel) => void
   onQuickContext?: (model: OwnedModel, tokens: number) => void
@@ -322,7 +324,7 @@ export function YourModels({ models, action, onExploreQuants, onRemove, onDrafte
               <span className="text-right max-lg:hidden">{model.quant.fits && !model.quant.measuring && <Speed quant={model.quant} />}</span>
             </button>
             <span className="flex justify-end">{action(model)}</span>
-            <ModelMenu model={model} onExploreQuants={() => onExploreQuants(model)} onRemove={() => onRemove(model)} />
+            <ModelMenu model={model} onChatSettings={onChatSettings ? () => onChatSettings(model) : undefined} onExploreQuants={() => onExploreQuants(model)} onRemove={() => onRemove(model)} />
           </div>
           {isOpen && <div className="px-4 pb-5 pl-[60px] pr-16"><Details model={model} onDrafter={() => onDrafter(model)} onContext={onContext ? () => onContext(model) : undefined} onQuickContext={onQuickContext ? (tokens) => onQuickContext(model, tokens) : undefined} /></div>}
         </div>

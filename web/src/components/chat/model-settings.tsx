@@ -1,6 +1,6 @@
 import { useRef, useState } from "react"
 import { Option, Schema } from "effect"
-import { Result, useAtomSet, useAtomValue } from "@effect-atom/atom-react"
+import { Atom, Result, useAtomSet, useAtomValue } from "@effect-atom/atom-react"
 import { type InferenceModel, RequestedResponseSettings, type SavedChatModelDefaults, ServingModelId } from "@magnitudedev/sdk"
 import {
   changedChatDefaults,
@@ -24,10 +24,16 @@ import { errorText } from "./shared"
 const SAVE_DELAY_MS = 400
 
 /**
+ * The downloaded model (its local model id) whose chat settings Settings should open on, set by that model's
+ * "Chat settings" shortcut on the Models page and spent when Settings opens.
+ */
+export const chatSettingsTarget = Atom.keepAlive(Atom.make<string | null>(null))
+
+/**
  * Settings → Chat: each model's settings, which every chat with that model uses from its next message. A chat
  * itself chooses only its model and thinking level.
  */
-export function ChatModelSettings({ onOpenModels }: { onOpenModels?: () => void } = {}) {
+export function ChatModelSettings({ onOpenModels, initialModel }: { onOpenModels?: () => void; initialModel?: string } = {}) {
   const client = useAgentClient()
   const { result, local, models, localFor, nameOf, contextFor, contextLimitFor } = useChatModels()
   const savedResult = useAtomValue(client.Chat.ListChatModelDefaults({})).result
@@ -38,7 +44,7 @@ export function ChatModelSettings({ onOpenModels }: { onOpenModels?: () => void 
   if (chatModelsPending({ servable: result, local, defaults: savedResult, models })) return <ChatModelSettingsSkeleton />
   if (!Result.isSuccess(result) || !Result.isSuccess(savedResult)) return null
   const saved = savedResult.value
-  // The picker's rows, in its order: without a choice, Settings opens on the first (a loaded model).
+  // The picker's rows, in its order: without a choice or a shortcut, Settings opens on the first (a loaded model).
   const pickerModels = sortPickerModels(models.map((entry): PickerModel => {
     const found = localFor(entry.id)
     return {
@@ -49,7 +55,8 @@ export function ChatModelSettings({ onOpenModels }: { onOpenModels?: () => void 
       note: ServingModelId.make(entry.id) in saved ? "Custom settings" : null,
     }
   }))
-  const current = pickerModels.find(entry => entry.model.id === (chosen ?? shown.current)) ?? pickerModels[0]
+  const targeted = initialModel === undefined ? undefined : models.find(entry => localFor(entry.id)?.modelId === initialModel)?.id
+  const current = pickerModels.find(entry => entry.model.id === (chosen ?? targeted ?? shown.current)) ?? pickerModels[0]
   const model = current?.model
   if (!current || !model) return <p className="text-sm text-slate-500">Download a model to set its chat settings.</p>
   shown.current = model.id
