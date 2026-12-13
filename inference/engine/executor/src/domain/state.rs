@@ -373,7 +373,27 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             }
             self.open_group(bindings, operations)?;
         }
-        let outcome = self.provision_after_open(bindings, operations, ceiling, lane);
+        let mut outcome = self.provision_after_open(bindings, operations, ceiling, lane);
+        // If `open_group` held a multi-place class (`places > 1` or warm
+        // `buffer_places > 1`) and `provision_after_open` hit a capacity
+        // shortfall (e.g. state growth beside a 2-place prefill arena), step
+        // down to 1 place immediately before returning `Capacity`. Otherwise
+        // `close_group()` parks a wide `IdleClass` (`held_places > 1`) that
+        // `idle_class_required_by` cannot protect, causing `relieve_excluding`
+        // to evict `IdleClass` only for the retry to re-allocate `places = 2`
+        // in an infinite livelock.
+        if matches!(outcome, Err(DomainError::Capacity(_)))
+            && self
+                .group_class
+                .as_ref()
+                .is_some_and(|class| class.places.get() > 1 || class.buffer_places.get() > 1)
+        {
+            let _ = self.close_group();
+            let _ = self.release_idle_class_now();
+            outcome = self
+                .open_group_capped(bindings, operations, Some(1))
+                .and_then(|()| self.provision_after_open(bindings, operations, ceiling, lane));
+        }
         if outcome.is_err() {
             // Roll back any unchained `GroupClass` opened above into `IdleClass`
             // (`CacheKind::GraphSlots`) so a failed `provision()` can never leak
@@ -796,9 +816,60 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                     self.state_slabs
                         .reserve(&keeping.claims(), ledger, history_alloc, recurrent_alloc)
                 }) {
-                    let (after_h, after_r) =
+                    let (mut after_h, mut after_r) =
                         store_growth_alloc_bytes(store, granularity, demands, queued, banks, choice)?;
                     if after_h < history_alloc || after_r < recurrent_alloc {
+                        continue;
+                    }
+                    // When `PrefixCache` holds slabs covered by committed
+                    // `RequestSlot` / `Request` room while `bank_free == 0`,
+                    // `CacheKind::Prefix` can read 0 so `reserve_pool_backing`
+                    // could not invoke `make_prefix_reclaimer`. Evict retained
+                    // prefix(es) directly and shrink/return state pools before
+                    // refusing state growth.
+                    let mut evicted_any = false;
+                    let evict_one = self.prefix_evictor.borrow().clone();
+                    if let Some(evict_one) = evict_one {
+                        while after_h >= history_alloc && after_r >= recurrent_alloc {
+                            if !(evict_one)() {
+                                break;
+                            }
+                            evicted_any = true;
+                            let freed = self.change_state(|this, _| -> Result<u64, DomainError> {
+                                let next = magnitude_state::NextSteps::default();
+                                let mut rel = this.target_store.shrink_by_pool(&next)?;
+                                if let Some(head) = &this.head_store {
+                                    let h = head.shrink_by_pool(&next)?;
+                                    rel.history += h.history;
+                                    rel.recurrent += h.recurrent;
+                                }
+                                let mut returned = if rel.history > 0 {
+                                    this.target_store
+                                        .pool()
+                                        .return_freed_sync(rel.history)
+                                        .map_err(|error| DomainError::invariant(error.to_string()))?
+                                } else {
+                                    0
+                                };
+                                if rel.recurrent > 0 {
+                                    if let Some(r_pool) = this.target_store.recurrent_pool() {
+                                        returned = returned.saturating_add(
+                                            r_pool
+                                                .return_freed_sync(rel.recurrent)
+                                                .map_err(|error| DomainError::invariant(error.to_string()))?,
+                                        );
+                                    }
+                                }
+                                Ok(returned)
+                            })?;
+                            (after_h, after_r) =
+                                store_growth_alloc_bytes(store, granularity, demands, queued, banks, choice)?;
+                            if freed > 0 || after_h < history_alloc || after_r < recurrent_alloc {
+                                break;
+                            }
+                        }
+                    }
+                    if evicted_any {
                         continue;
                     }
                     if choice == GrowthChoice::Preferred {
@@ -1272,6 +1343,176 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                 <= self.family.prefill_arena_bytes_for(1, total_rows)
     }
 
+    /// Whether either state pool (`HistoryState` or `RecurrentState`) can
+    /// currently return at least one whole pool block to the OS/driver via
+    /// `shrink_by_pool` + `return_freed_sync`.
+    fn state_pools_can_reclaim_block(&self) -> bool {
+        let history = self.target_store.pool();
+        if history.can_return_freed() {
+            return true;
+        }
+        if let Some(recurrent) = self.target_store.recurrent_pool() {
+            if recurrent.can_return_freed() {
+                return true;
+            }
+        }
+        let unreferenced = self
+            .target_store
+            .committed_bytes()
+            .saturating_sub(self.target_store.occupied_bytes())
+            + self
+                .head_store
+                .as_ref()
+                .map_or(0, |s| s.committed_bytes().saturating_sub(s.occupied_bytes()));
+        let min_block = self
+            .target_store
+            .recurrent_pool()
+            .map_or(history.block_bytes(), |r| history.block_bytes().min(r.block_bytes()));
+        unreferenced >= min_block
+    }
+
+    /// Largest sealed prefill row count `<= max_rows` whose mandatory 1-place
+    /// prompt-group class (`places == 1`) fits in `device_room` bytes (or in
+    /// the already-held `group_class` / `idle_class` arena when
+    /// `allow_held_reuse` is true).
+    ///
+    /// Returns `(VERIFY_ROWS as usize).min(max_rows)` when even the smallest
+    /// prefill bucket above `VERIFY_ROWS` exceeds `device_room`, because
+    /// batches of `<= VERIFY_ROWS` rows execute inside the startup decode floor
+    /// workspace with zero elastic `prefill_arena`.
+    fn fitting_prefill_rows_for_room(
+        &self,
+        max_rows: usize,
+        device_room: u64,
+        allow_held_reuse: bool,
+    ) -> usize {
+        let floor_rows = (magnitude_kernels::constants::VERIFY_ROWS as usize).min(max_rows);
+        if max_rows <= floor_rows {
+            return max_rows;
+        }
+        let device = self.domain.device();
+        let ledgers = self.resources.ledgers();
+        let held_arena = if allow_held_reuse {
+            self.group_class
+                .as_ref()
+                .map(|class| class.arena_bytes)
+                .or_else(|| {
+                    self.idle_class
+                        .held_places()
+                        .map(|_| self.idle_class.held_arena_bytes())
+                })
+        } else {
+            None
+        };
+        let fits = |rows: usize| -> bool {
+            if rows <= floor_rows {
+                return true;
+            }
+            let r = rows as u64;
+            let arena = self.family.prefill_arena_bytes_for(1, Some(r));
+            if let Some(held) = held_arena {
+                if held >= arena {
+                    return true;
+                }
+            }
+            let Ok(demand) = class_demand(
+                &self.execution,
+                &self.resources,
+                &*self.family,
+                device,
+                1,
+                Some(r),
+            ) else {
+                return false;
+            };
+            let (on_device, _) = ledgers.placed(device, demand);
+            on_device <= device_room
+        };
+        if fits(max_rows) {
+            return max_rows;
+        }
+        for rows in crate::batching::row_classes(max_rows).into_iter().rev() {
+            if rows >= max_rows {
+                continue;
+            }
+            if rows <= floor_rows {
+                return floor_rows;
+            }
+            if fits(rows) {
+                return rows;
+            }
+        }
+        floor_rows
+    }
+
+    /// Largest sealed prefill row budget `<= max_rows` expected to fit within
+    /// the device's free room plus reclaimable caches (and any parkable
+    /// drafter head on a discrete GPU). Preserves full `max_rows` throughput
+    /// whenever the `max_rows` prefill arena can fit after cache reclaim, and
+    /// steps down cleanly to a smaller sealed prefill row bucket (down to the
+    /// zero-arena `VERIFY_ROWS` decode floor) when committed state leaves less
+    /// device room than `max_rows` requires.
+    pub fn fitting_prefill_rows(&self, max_rows: usize) -> usize {
+        let est = self.resources.ledgers().device().estimate();
+        let mut room = est.free().saturating_add(est.cache());
+        if est.cache_of(crate::memory::ledger::CacheKind::Prefix) == 0
+            && !self.state_pools_can_reclaim_block()
+        {
+            room = room.saturating_sub(est.cache_of(crate::memory::ledger::CacheKind::Spare));
+        }
+        if let Some(class) = &self.group_class {
+            let device_store = self.resources.ledgers().device().store();
+            let class_device_bytes: u64 = class
+                .claims
+                .iter()
+                .chain(class.idle.iter())
+                .filter(|claim| claim.store() == device_store)
+                .map(crate::memory::ledger::Claim::bytes)
+                .sum();
+            room = room.saturating_add(class_device_bytes);
+        }
+        if self.parks_drafter_for_prefill()
+            && self.head_component.is_bound()
+            && self.requests.len() <= 1
+            && self.resources.ledgers().has_separate_host()
+        {
+            room = room.saturating_add(self.head_component.own_bytes().unwrap_or(0));
+        }
+        self.fitting_prefill_rows_for_room(max_rows, room, true)
+    }
+
+    /// When `operations` is a single prefill forward requiring a mandatory
+    /// 1-place elastic `prefill_arena` that was refused for device memory,
+    /// returns the largest sealed row budget strictly smaller than its current
+    /// row count that fits within currently available physical device room
+    /// (down to `VERIFY_ROWS`, where `prefill_arena` is 0 bytes).
+    pub fn smaller_prefill_rows(
+        &self,
+        operations: &[Operation],
+        available_device_bytes: u64,
+    ) -> Option<usize> {
+        let [Operation::Forward {
+            kind: WorkKind::Prefill,
+            tokens,
+            ..
+        }] = operations
+        else {
+            return None;
+        };
+        if !self.operations_need_prefill_arena(operations) {
+            return None;
+        }
+        let current_rows = tokens.len();
+        let floor_rows = magnitude_kernels::constants::VERIFY_ROWS as usize;
+        if current_rows <= floor_rows {
+            return None;
+        }
+        let est = self.resources.ledgers().device().estimate();
+        let room = est.free().min(available_device_bytes);
+        let smaller = self.fitting_prefill_rows_for_room(current_rows - 1, room, true);
+        (smaller < current_rows).then_some(smaller.max(1))
+    }
+
     /// Close any open prompt-group class (`group_class`) when no chain is
     /// active (`Queue::Chain` / `Queue::Opening`), moving its claims to
     /// `IdleClass` (`CacheKind::GraphSlots`). Safe to call after any refused,
@@ -1349,6 +1590,15 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
     }
 
     pub(super) fn open_group(&mut self, bindings: &mut StateBindings, operations: &[Operation]) -> Result<(), DomainError> {
+        self.open_group_capped(bindings, operations, None)
+    }
+
+    fn open_group_capped(
+        &mut self,
+        bindings: &mut StateBindings,
+        operations: &[Operation],
+        max_places: Option<usize>,
+    ) -> Result<(), DomainError> {
         let batch_prefill_rows = Self::batch_prefill_rows(operations);
         let needs_prefill_arena = self.operations_need_prefill_arena(operations);
         let needed_1place_arena = batch_prefill_rows
@@ -1391,6 +1641,9 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         if bank_whole {
             capacity = 1;
         }
+        if let Some(cap) = max_places {
+            capacity = capacity.min(cap.max(1));
+        }
         let (chunks, min_places) = match (operations, self.behind_within(operations, capacity)) {
             ([_], super::queue::Behind::Chain { chunks }) => (chunks.len() + 1, if needs_prefill_arena { 1 } else { 2 }),
             _ if needs_prefill_arena => (1, 1),
@@ -1423,6 +1676,17 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             }
             return Ok(());
         };
+        // If a warm `IdleClass` holds a prefill arena strictly smaller than
+        // what this 1-place prefill batch requires, it cannot be reused even
+        // at `places == 1`. Release it BEFORE claiming the larger arena so
+        // upgrading from a small row bucket to a larger one never doubles peak
+        // VRAM (`old_arena + new_arena`).
+        if needs_prefill_arena
+            && self.idle_class.held_places().is_some()
+            && self.idle_class.held_arena_bytes() < needed_1place_arena
+        {
+            let _ = self.release_idle_class_now();
+        }
         // A closed group's idle slots, which this group's class takes up
         // again, are kept in the change's keep phase, their allocation kept
         // (`IdleClass::reclaim`): the class's claims then hold only what it
@@ -1641,10 +1905,9 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                 // Short-circuit so a device refusal never reclaims host cache.
                 let (on_device, on_host) = ledgers.placed(&device, demand);
                 // Never allocate an oversized multi-place `GroupClass` that
-                // leaves insufficient room for its own chained tentative state
-                // slabs (e.g. `Window(128)` slabs across `places` chunks).
+                // exceeds available physical room + cache (or leaves
+                // insufficient room for its own chained tentative state slabs).
                 if places > 1
-                    && state_alloc > 0
                     && on_device.saturating_add(state_alloc) > max_physical_room(self, parked_drafter)
                 {
                     places -= 1;
@@ -1653,16 +1916,37 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                 let mut yielded = true;
                 let mut device_refused = false;
                 let mut claims = Vec::with_capacity(2);
+                // A 1-place prefill arena (`places == min_places == 1`) is
+                // mandatory to serve the batch (refusing it fails the request
+                // with HTTP 503): admit through `claim_at`, which reclaims ALL
+                // caches in `Value` order (including `Prefix` and idle
+                // `Drafter`) and spends guarantee room once cache is gone.
+                // Optional multi-place width (`places > min_places` or
+                // `min_places > 1`) keeps `claim_units` so it steps down
+                // cleanly instead of evicting hot prefixes or spending the
+                // guarantee.
+                let mandatory_single_place = places == 1 && min_places == 1;
                 for (index, (ledger, bytes)) in [(ledgers.device(), on_device), (ledgers.host(), on_host)].into_iter().enumerate() {
                     let Some(unit) = std::num::NonZeroU64::new(bytes) else {
                         continue;
                     };
-                    let (claim, units) = ledger.claim_units(claiming, crate::memory::ledger::CommittedKind::GroupClass, unit, 1);
-                    claims.push(claim);
-                    if units != 1 {
-                        yielded = false;
-                        device_refused = index == 0;
-                        break;
+                    if mandatory_single_place {
+                        match ledger.claim_at(claiming, None, crate::memory::ledger::CommittedKind::GroupClass, bytes) {
+                            Ok(claim) => claims.push(claim),
+                            Err(_) => {
+                                yielded = false;
+                                device_refused = index == 0;
+                                break;
+                            }
+                        }
+                    } else {
+                        let (claim, units) = ledger.claim_units(claiming, crate::memory::ledger::CommittedKind::GroupClass, unit, 1);
+                        claims.push(claim);
+                        if units != 1 {
+                            yielded = false;
+                            device_refused = index == 0;
+                            break;
+                        }
                     }
                 }
                 if !yielded {
@@ -1682,6 +1966,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                     let ledgers = self.resources.ledgers();
                     let dev_est = ledgers.device().estimate();
                     let host_est = ledgers.host().estimate();
+<<<<<<< ours
                     tracing::warn!(
                         places,
                         device_refused,
@@ -1698,6 +1983,42 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                         "claim_group_class ledger admission refused"
                     );
                     last_refused = Some(if device_refused || !split_host {
+=======
+                    if mandatory_single_place {
+                        tracing::warn!(
+                            places,
+                            mandatory_single_place,
+                            device_refused,
+                            on_device,
+                            on_host,
+                            dev_free = dev_est.free(),
+                            dev_guarantee = dev_est.guarantee(),
+                            dev_committed = dev_est.committed(),
+                            dev_bank_cache = dev_est.cache_of(crate::memory::ledger::CacheKind::Bank),
+                            dev_spare_cache = dev_est.cache_of(crate::memory::ledger::CacheKind::Spare),
+                            dev_prefix_cache = dev_est.cache_of(crate::memory::ledger::CacheKind::Prefix),
+                            dev_graph_cache = dev_est.cache_of(crate::memory::ledger::CacheKind::GraphSlots),
+                            dev_vision_cache = dev_est.cache_of(crate::memory::ledger::CacheKind::Vision),
+                            dev_drafter_cache = dev_est.cache_of(crate::memory::ledger::CacheKind::Drafter),
+                            dev_allocated = dev_est.allocated(),
+                            dev_budget = dev_est.budget(),
+                            host_free = host_est.free(),
+                            host_bank_cache = host_est.cache_of(crate::memory::ledger::CacheKind::Bank),
+                            "claim_group_class ledger admission refused"
+                        );
+                    } else {
+                        tracing::debug!(
+                            places,
+                            device_refused,
+                            on_device,
+                            on_host,
+                            dev_free = dev_est.free(),
+                            dev_budget = dev_est.budget(),
+                            "claim_group_class optional multi-place admission stepped down"
+                        );
+                    }
+                    last_refused = if device_refused || !split_host {
+>>>>>>> theirs
                         (ResourceKind::DeviceMemory, on_device, dev_est.free())
                     } else {
                         (ResourceKind::HostStaging, on_host, host_est.free())
@@ -2688,12 +3009,18 @@ impl StateSlabsInner {
             crate::memory::ledger::PoolClass::RecurrentState => &mut self.recurrent,
             _ => return,
         };
-        let cache = match kind {
-            crate::memory::ledger::CacheKind::Spare => &mut slabs.spare,
-            crate::memory::ledger::CacheKind::Prefix => &mut slabs.prefix,
-            _ => return,
-        };
-        cache.shrink_by(freed);
+        match kind {
+            crate::memory::ledger::CacheKind::Spare => slabs.spare.shrink_by(freed),
+            crate::memory::ledger::CacheKind::Prefix => {
+                let prefix_held = slabs.prefix.held();
+                slabs.prefix.shrink_by(freed);
+                let overflow = freed.saturating_sub(prefix_held);
+                if overflow > 0 {
+                    slabs.spare.shrink_by(overflow);
+                }
+            }
+            _ => {}
+        }
     }
 }
 
@@ -2774,17 +3101,9 @@ impl SlabCache {
         self.settled = self.held();
     }
 
-    /// Settle with `slabs`, the bytes the slabs hold of its kind now: what
-    /// yields took since the last settle is owed, the slabs gone pay what
-    /// is owed first, and the pieces hold the rest, cut (the latest first)
-    /// or held anew from the pool's spare granules.
-    #[allow(clippy::too_many_arguments)]
-    fn settle(
-        &mut self,
-        ledger: &crate::memory::ledger::Ledger,
-        slabs: u64,
-        reclaim: crate::memory::ledger::Reclaim,
-    ) {
+    /// Shrink held cache down to `slabs` (paying owed yields first) and return
+    /// the post-owe target byte count for [`Self::grow_to`].
+    fn shrink_to(&mut self, slabs: u64) -> u64 {
         self.owed = self.owed().min(slabs);
         let bytes = slabs - self.owed;
         let mut held = self.held();
@@ -2798,10 +3117,26 @@ impl SlabCache {
             }
             held -= cut;
         }
-        // Refused where the room is held already, so not held twice.
+        self.held.retain(|cached| cached.bytes() > 0);
+        self.settled = self.held();
+        bytes
+    }
+
+    /// Grow held cache toward `bytes` by admitting up to available pool spare
+    /// plus bounded free room (`cache_up_to_in_pool`) so already-allocated pool
+    /// bytes never strand in `Holding::Pool` without this cache's synchronous
+    /// reclaimer.
+    fn grow_to(
+        &mut self,
+        ledger: &crate::memory::ledger::Ledger,
+        bytes: u64,
+        reclaim: crate::memory::ledger::Reclaim,
+    ) {
+        let held = self.held();
         if bytes > held {
-            self.held
-                .extend(ledger.cache_in_pool(self.kind, self.pool, bytes - held, reclaim).ok());
+            if let Some(cached) = ledger.cache_up_to_in_pool(self.kind, self.pool, bytes - held, reclaim) {
+                self.held.push(cached);
+            }
         }
         self.held.retain(|cached| cached.bytes() > 0);
         self.settled = self.held();
@@ -2839,8 +3174,13 @@ impl PoolSlabs {
             let cached = pending.into_backed_cache(crate::memory::ledger::CacheKind::Spare, spare_reclaim.clone());
             self.spare.held.push(cached);
         }
-        self.prefix.settle(ledger, prefix, prefix_reclaim);
-        self.spare.settle(ledger, spare - within, spare_reclaim);
+        // Shrink BOTH caches first so any bytes moving between `Spare` and
+        // `Prefix` (or released from `pending`) return to `spare_of(pool)`
+        // before either cache grows into it.
+        let prefix_target = self.prefix.shrink_to(prefix);
+        let spare_target = self.spare.shrink_to(spare - within);
+        self.prefix.grow_to(ledger, prefix_target, prefix_reclaim);
+        self.spare.grow_to(ledger, spare_target, spare_reclaim);
     }
 }
 

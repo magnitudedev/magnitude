@@ -6053,6 +6053,7 @@ fn cache_in_pool_prefix_respects_bank_budget_without_raiding_reserve() {
     });
 }
 
+<<<<<<< ours
 /// Issue #421 regression: on a discrete GPU's `HostRam` ledger, `CacheKind::Table`
 /// holds pageable `HostOverflow` (`HostOverflowReclaimer`). When driver host
 /// aperture (e.g. Vulkan GTT) frees room and pinned `HostTier` expands via
@@ -6110,5 +6111,68 @@ fn backing_pinned_reclaims_host_overflow_table_cache_synchronously() {
     host.change(|_| {
         drop(grow_claim);
         drop(pinned_bank);
+=======
+/// Regression (#556): `Ledger::cache_up_to_in_pool` (used by `StateSlabs::settle`)
+/// must transfer already-allocated pool spare granules into `CacheKind::Prefix`
+/// even when the total requested `referenced` bytes exceed `spare_of + bank_free`
+/// (e.g. when `RequestSlot` overlaps `referenced` and `bank_free == 0`), instead
+/// of failing all-or-nothing and stranding prefix slabs in `Holding::Pool` as
+/// un-reclaimable `CacheKind::Spare`.
+#[test]
+fn cache_up_to_in_pool_transfers_spare_granules_without_stranding_prefix() {
+    const MIB: u64 = 1 << 20;
+    const VRAM: u64 = 24 * GB;
+    const RESERVE: u64 = 512 * MIB;
+
+    let (_scope, ledger, pools) = host();
+    let mut clock = Clock::new();
+    ledger.read(
+        ledger.sampled(clock.next()),
+        Reading::device(VRAM, VRAM, NOW)
+            .with_cache_reserve(RESERVE)
+            .with_reserve_policy(crate::memory::supply::DiscreteCacheReservePolicy::Fixed),
+    );
+    let bank_budget = ledger.estimate().bank_budget();
+
+    // Physically allocate 1 GiB in `HistoryState` with a 256 MiB `RequestSlot`,
+    // leaving 768 MiB as `Holding::Pool(HistoryState)` spare granules, while
+    // `bank` fills the rest of `bank_budget` so `bank_free() == 0`.
+    ledger.change(|_| {
+        pools.state.took(&pools.state.change(), GB, Pageable);
+    });
+    let slot = ledger
+        .change(|keeping| ledger.claim_at(&keeping.claims(), None, CommittedKind::RequestSlot, 256 * MIB))
+        .expect("RequestSlot fits");
+    let bank = ledger
+        .cache(CacheKind::Bank, bank_budget - GB, Reclaim::Unbacked)
+        .expect("bank fills up to bank_budget");
+    assert_eq!(ledger.estimate().bank_free(), 0);
+    assert_eq!(ledger.estimate().cache_of(CacheKind::Spare), 768 * MIB);
+
+    // Asking for the full 1 GiB of `referenced` prefix slabs in one call MUST
+    // clamp to the 768 MiB of already-allocated `spare_of(HistoryState)`
+    // (preserving `held == bank_budget`) rather than returning `None` and
+    // leaving 768 MiB stranded in `CacheKind::Spare`.
+    let prefix = ledger
+        .cache_up_to_in_pool(CacheKind::Prefix, PoolClass::HistoryState, GB, Reclaim::Unbacked)
+        .expect("cache_up_to_in_pool must admit already-allocated spare granules");
+    assert_eq!(prefix.bytes(), 768 * MIB);
+    assert_eq!(ledger.estimate().held(), bank_budget);
+    assert_eq!(ledger.estimate().cache_of(CacheKind::Prefix), 768 * MIB);
+    assert_eq!(ledger.estimate().cache_of(CacheKind::Spare), 0);
+
+    // Calling again when `spare == 0 && bank_free == 0` admits 0 without
+    // raiding the `budget - bank_budget` reserve band.
+    assert!(ledger
+        .cache_up_to_in_pool(CacheKind::Prefix, PoolClass::HistoryState, 256 * MIB, Reclaim::Unbacked)
+        .is_none());
+    assert_eq!(ledger.estimate().held(), bank_budget);
+
+    ledger.change(|_| {
+        drop(prefix);
+        drop(bank);
+        drop(slot);
+        pools.state.freed(&pools.state.change(), GB, Pageable);
+>>>>>>> theirs
     });
 }

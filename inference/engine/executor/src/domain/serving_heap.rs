@@ -2263,7 +2263,6 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
     /// Synchronously release any idle prompt-group buffers and graph slots
     /// held in `IdleClass` so their device VRAM is physically available
     /// immediately. Must be called outside any active `Changes::change`.
-    #[cfg(test)]
     pub(super) fn release_idle_class_now(&mut self) -> Result<(), DomainError> {
         let retired = if self.idle_class.held_places().is_some() {
             let Some(quiet) = self.quiet() else {
