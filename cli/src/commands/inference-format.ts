@@ -1,12 +1,17 @@
 import { Option } from "effect"
 import {
   deriveHardwareRoles,
+  formatContext,
   formatLocalInferenceBackend,
   formatMemoryCapacity,
 } from "@magnitudedev/client-common"
-
-export { formatContext } from "@magnitudedev/client-common"
 import type { LocalInferenceHardware } from "@magnitudedev/sdk"
+
+export { formatContext }
+
+/** Command arguments must select the exact rung, even when its display label is rounded. */
+export const formatContextArgument = (tokens: number): string =>
+  tokens % 1_024 === 0 ? formatContext(tokens).toLowerCase() : String(tokens)
 
 export interface LocalHardwarePresentation {
   readonly system: { readonly name: string; readonly details: readonly string[] }

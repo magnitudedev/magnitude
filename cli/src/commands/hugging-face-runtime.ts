@@ -48,7 +48,7 @@ import { Effect, Option, Schema, Stream } from "effect"
 import { renderDrafterChoices } from "./drafter-output"
 import { catalogProducts, knowsModel, readCatalog, readHardware, resolveExploreGroupModelId, resolveModelId, withClient, type CliModelsClient } from "./inference-client"
 import { CandidateInspectionJsonSchema, HuggingFaceSearchResponseJsonSchema } from "./json-schemas"
-import { formatContext } from "./inference-format"
+import { formatContext, formatContextArgument } from "./inference-format"
 import {
   absolutePath,
   huggingFaceFileOfModelId,
@@ -339,7 +339,7 @@ const selectedVersionVerdict = (inspection: CandidateInspection, version: Candid
           })
           return Option.match(assessment.tightFitContext, {
             onNone: () => `${refusal} Download it anyway with: ${acquireCommand(inspectedRepository(inspection), version, true)}`,
-            onSome: ({ tokens }) => `${refusal} Fits at ${formatContext(tokens)} context: magnitude models pull ${inspectedRepository(inspection)}:${version.label} --context ${formatContext(tokens).toLowerCase()}`,
+            onSome: ({ tokens }) => `${refusal} Fits at ${formatContext(tokens)} context: magnitude models pull ${inspectedRepository(inspection)}:${version.label} --context ${formatContextArgument(tokens)}`,
           })
         }
         case "Unsupported":
@@ -611,7 +611,7 @@ const versionRefusal = (error: ModelVersionNotRunnable): ModelCommandError => ne
   message: error.verdict._tag === "DoesNotFit"
     ? Option.match(error.verdict.tightFitContextTokens, {
         onNone: () => `${modelVersionNotRunnableMessage(error)} Download it anyway with: magnitude models pull ${error.reference} --force`,
-        onSome: (tokens) => `${modelVersionNotRunnableMessage(error)} Fits at ${formatContext(tokens)} context: magnitude models pull ${error.reference} --context ${formatContext(tokens).toLowerCase()}`,
+        onSome: (tokens) => `${modelVersionNotRunnableMessage(error)} Fits at ${formatContext(tokens)} context: magnitude models pull ${error.reference} --context ${formatContextArgument(tokens)}`,
       })
     : modelVersionNotRunnableMessage(error),
 })

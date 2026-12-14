@@ -46,7 +46,7 @@ import {
 } from "./fixtures/inference"
 import { registerInferenceCommands } from "./inference"
 import { CliModelsConnection, type CliModelsClient } from "./inference-client"
-import { parseDrafterArgument, parsePullReference } from "./model-references"
+import { parseContextArgument, parseDrafterArgument, parsePullReference } from "./model-references"
 import { asJson, jsonDocument, renderCommandError, runCommand } from "./output"
 import { findModel, fitDetailSections } from "./model-format"
 import { describeLocalHardware } from "./inference-format"
@@ -69,6 +69,7 @@ import {
   pullModel,
   removeModel,
   removeModelFolder,
+  renderContextRungs,
   renderFamilies,
   renderDevices,
   renderHardware,
@@ -1336,6 +1337,34 @@ describe("hidden models", () => {
     const all = await run(readModelsList(client, true))
     expect(all._tag === "Right" && renderModelsListResult(all.right)).toMatch(new RegExp(`Hidden\\s+${hiddenId}`))
     expect(all._tag === "Right" && encode(modelsListResultJson, all.right)).toMatchObject({ hidden: [{ modelId: hiddenId }] })
+  })
+})
+
+describe("context options", () => {
+  it.each([
+    { tokens: 131_000, argument: "131000" },
+    { tokens: 131_072, argument: "128k" },
+  ])("suggests an argument that selects the $tokens-token rung", ({ tokens, argument }) => {
+    const output = renderContextRungs({
+      modelId: FOUND_MODEL_ID,
+      current: { _tag: "Auto" },
+      nativeLimit: tokens,
+      autoRung: Option.some(tokens),
+      autoShortfallBytes: Option.none(),
+      rungs: [{
+        tokens,
+        isNative: true,
+        fits: true,
+        memoryBytes: 16 * 1024 ** 3,
+        shortfallBytes: Option.none(),
+        placement: Option.none(),
+        residency: Option.none(),
+        drafterEffect: Option.none(),
+      }],
+    })
+    const suggested = output.match(/Change: magnitude models context \S+ <auto \| (\S+) \|/)?.[1]
+    expect(suggested).toBe(argument)
+    expect(Effect.runSync(parseContextArgument(suggested!))).toEqual({ _tag: "Fixed", tokens })
   })
 })
 
