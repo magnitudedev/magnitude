@@ -961,6 +961,13 @@ impl Shared {
     pub(in crate::experts) fn overflow(&self) -> &Arc<crate::experts::overflow::HostOverflow> {
         &self.overflow
     }
+
+    /// Wake the residency thread (e.g. after enabling pageable `HostOverflow`
+    /// capacity so idle warming starts immediately even if pinned `HostTier`
+    /// backed 0 slots).
+    pub(in crate::experts) fn wake_residency(&self) {
+        self.events().notify();
+    }
 }
 
 /// The running watcher: serving's threads and what they share.

@@ -128,6 +128,7 @@ pub(crate) struct HostOverflow {
     layer_offsets: Vec<usize>,
     layer_groups: Vec<usize>,
     present: Box<[AtomicBool]>,
+    layer_held: Box<[AtomicUsize]>,
     state: Mutex<OverflowState>,
     total_capacity: AtomicUsize,
     held_entries: AtomicUsize,
@@ -152,11 +153,13 @@ impl HostOverflow {
             total_experts += count;
         }
         let present = (0..total_experts).map(|_| AtomicBool::new(false)).collect();
+        let layer_held = (0..layer_experts.len()).map(|_| AtomicUsize::new(0)).collect();
         let groups = group_entry_bytes.iter().map(|&bytes| GroupOverflow::new(bytes)).collect();
         Self {
             layer_offsets,
             layer_groups: layer_groups.to_vec(),
             present,
+            layer_held,
             state: Mutex::new(OverflowState { groups }),
             total_capacity: AtomicUsize::new(0),
             held_entries: AtomicUsize::new(0),
@@ -214,6 +217,12 @@ impl HostOverflow {
         self.held_entries.load(Ordering::Acquire)
     }
 
+    /// Current held expert entries in physical stack `layer`.
+    #[inline]
+    pub fn held_in_layer(&self, layer: usize) -> usize {
+        self.layer_held.get(layer).map_or(0, |c| c.load(Ordering::Acquire))
+    }
+
     /// Total capacity bytes across all groups (`sum(capacity_g * entry_bytes_g)`).
     pub fn capacity_bytes(&self) -> u64 {
         let state = self.state.lock().expect("host overflow state");
@@ -260,6 +269,9 @@ impl HostOverflow {
                     if let Some((staged, payload)) = group.pop_lru() {
                         if let Some(word) = self.presence_word(staged) {
                             word.store(false, Ordering::Release);
+                        }
+                        if let Some(count) = self.layer_held.get(staged.0) {
+                            count.fetch_sub(1, Ordering::AcqRel);
                         }
                         dropped.push(payload);
                     } else {
@@ -321,6 +333,9 @@ impl HostOverflow {
                     if let Some((staged, payload)) = group.pop_lru() {
                         if let Some(word) = self.presence_word(staged) {
                             word.store(false, Ordering::Release);
+                        }
+                        if let Some(count) = self.layer_held.get(staged.0) {
+                            count.fetch_sub(1, Ordering::AcqRel);
                         }
                         group.capacity = group.capacity.saturating_sub(1);
                         freed = freed.saturating_add(group.entry_bytes.max(payload.bytes()));
@@ -441,6 +456,9 @@ impl HostOverflow {
                 evicted = Some(old);
             } else {
                 self.held_entries.fetch_add(1, Ordering::AcqRel);
+                if let Some(count) = self.layer_held.get(staged.0) {
+                    count.fetch_add(1, Ordering::AcqRel);
+                }
                 self.bytes_held.fetch_add(added_bytes, Ordering::AcqRel);
             }
             g.lru.push_back((staged, tick));
@@ -453,6 +471,9 @@ impl HostOverflow {
                         word.store(false, Ordering::Release);
                     }
                     self.held_entries.fetch_sub(1, Ordering::AcqRel);
+                    if let Some(count) = self.layer_held.get(ev_staged.0) {
+                        count.fetch_sub(1, Ordering::AcqRel);
+                    }
                     self.bytes_held.fetch_sub(ev_payload.bytes(), Ordering::AcqRel);
                     evicted = Some(ev_payload);
                 } else {
@@ -512,6 +533,9 @@ impl HostOverflow {
                     word.store(false, Ordering::Release);
                 }
                 self.held_entries.fetch_sub(1, Ordering::AcqRel);
+                if let Some(count) = self.layer_held.get(staged.0) {
+                    count.fetch_sub(1, Ordering::AcqRel);
+                }
                 self.bytes_held.fetch_sub(payload.bytes(), Ordering::AcqRel);
                 Some(payload)
             } else {
@@ -649,6 +673,7 @@ mod tests {
         ov.insert(0, (0, 2), payload(2, 1024), false);
         ov.insert(0, (1, 3), payload(3, 1024), true);
         assert_eq!(ov.held_entries(), 3);
+        assert_eq!((ov.held_in_layer(0), ov.held_in_layer(1)), (2, 1));
         assert_eq!(ov.bytes_held(), 3072);
         assert_eq!(ov.free_slots(0), 0);
         assert!(ov.contains((0, 1)));
@@ -664,17 +689,20 @@ mod tests {
         assert!(ov.contains((1, 3)));
         assert!(ov.contains((1, 4)));
         assert_eq!(ov.held_entries(), 3);
+        assert_eq!((ov.held_in_layer(0), ov.held_in_layer(1)), (1, 2));
 
         // Shrink by 2048 bytes evicts 2 entries and reduces capacity.
         let freed = ov.shrink_bytes(2048);
         assert_eq!(freed, 2048);
         assert_eq!(ov.held_entries(), 1);
+        assert_eq!((ov.held_in_layer(0), ov.held_in_layer(1)), (0, 1));
         assert_eq!(ov.total_capacity(), 1);
         assert_eq!(ov.bytes_held(), 1024);
 
         // Remove last entry.
         ov.remove((1, 4));
         assert_eq!(ov.held_entries(), 0);
+        assert_eq!((ov.held_in_layer(0), ov.held_in_layer(1)), (0, 0));
         assert_eq!(ov.bytes_held(), 0);
     }
 

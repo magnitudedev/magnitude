@@ -1,10 +1,12 @@
 import { describe, expect, it } from "vitest"
+import { Registry } from "@effect-atom/atom-react"
 import { Effect, Option, Schema } from "effect"
-import { ChatAssistantMessage, ChatMessage, MessageId, ServingModelId, SessionId } from "@magnitudedev/sdk"
+import { ChatAssistantMessage, ChatMessage, MAX_MESSAGE_UPLOAD_BYTES, MessageId, ServingModelId, SessionId } from "@magnitudedev/sdk"
 import {
   type ChatDraft,
   chatComposerText,
   chatComposerUploads,
+  chatUploadPreparations,
   chatRequest,
   chatRequestSettings,
   chatRetry,
@@ -12,6 +14,7 @@ import {
   completeChatSubmission,
   defaultResponseSettings,
   type PendingUpload,
+  type PreparingUpload,
   uploadProblem,
 } from "./draft"
 
@@ -39,6 +42,30 @@ const request = { model: ServingModelId.make("qwen3-8b"), reasoningEffort: Optio
 const chatId = SessionId.make("chat")
 
 describe("Chat draft lifecycle", () => {
+  it("keeps in-progress attachment reads isolated to their original chat and counts them toward limits", () => {
+    const registry = Registry.make()
+    const first = chatUploadPreparations(SessionId.make("first"))
+    const second = chatUploadPreparations(SessionId.make("second"))
+    const entry: PreparingUpload = {
+      key: "prep-1",
+      name: "architecture-overview.pdf",
+      size: 1024,
+      kind: "pdf",
+    }
+    registry.set(first, [entry])
+    expect(registry.get(first)).toEqual([entry])
+    expect(registry.get(second)).toEqual([])
+    expect(Option.isNone(uploadProblem(registry.get(first), { name: "notes.txt", size: 64, kind: "text" }))).toBe(true)
+    const almostFull: PreparingUpload = {
+      key: "prep-big",
+      name: "huge.pdf",
+      size: MAX_MESSAGE_UPLOAD_BYTES,
+      kind: "pdf",
+    }
+    expect(Option.isSome(uploadProblem([almostFull], { name: "extra.pdf", size: 1, kind: "pdf" }))).toBe(true)
+    registry.set(first, [])
+    expect(registry.get(first)).toEqual([])
+  })
   it("clears only the submitted text and restores it after a failed response", () => {
     const next = completeChatSubmission(draft, draft.text, id, false)
     expect(next.text).toBe("")

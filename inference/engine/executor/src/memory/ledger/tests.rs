@@ -107,6 +107,8 @@ pub(crate) fn host_sample(total: u64, available: u64) -> seismic::HostSample {
         harm: Some(seismic::Harm { machine: 0, own: 0 }),
         pressure: Some(seismic::PressureLevel::Normal),
         lag: NOW,
+        user_reserve: 0,
+        user_cap: None,
     }
 }
 
@@ -1972,6 +1974,8 @@ fn linux_unified_host_prices_cuda_and_vulkan_grants_without_wired_figures() {
         harm: None,
         pressure: None,
         lag: seismic::Lag { release: Duration::ZERO, growth: Duration::ZERO },
+        user_reserve: 0,
+        user_cap: None,
     };
 
     // Unified CUDA on GB10: `path.grant()` is `CudaTotalMemory` (`GB10_CUDA_TOTAL`), `wired` is `None`.
@@ -5409,6 +5413,8 @@ fn wired_metal_prefix_and_bank_caches_exclude_cold_reclaimable() {
         harm: Some(seismic::Harm { machine: 0, own: 0 }),
         pressure: Some(seismic::PressureLevel::Normal),
         lag: seismic::Lag { release: Duration::ZERO, growth: Duration::ZERO },
+        user_reserve: 0,
+        user_cap: None,
     };
     ledger.read(ledger.sampled(at), Reading::unified(&sample, 48 * GB));
 
@@ -6047,6 +6053,130 @@ fn cache_in_pool_prefix_respects_bank_budget_without_raiding_reserve() {
 
     ledger.change(|_| {
         drop(p1);
+        drop(bank);
+        drop(slot);
+        pools.state.freed(&pools.state.change(), GB, Pageable);
+    });
+}
+
+/// Issue #421 regression: on a discrete GPU's `HostRam` ledger, `CacheKind::Table`
+/// holds pageable `HostOverflow` (`HostOverflowReclaimer`). When driver host
+/// aperture (e.g. Vulkan GTT) frees room and pinned `HostTier` expands via
+/// `Ledger::backing_pinned`, `admit_records_backing` must synchronously reclaim
+/// `CacheKind::Table` instead of returning `Short` / stranding `HostTier` in
+/// `BankStep::Deferred`.
+#[test]
+fn backing_pinned_reclaims_host_overflow_table_cache_synchronously() {
+    use crate::experts::overflow::{HostOverflow, HostOverflowReclaimer};
+
+    let scope = Ledgers::new();
+    let total = 16 * GB;
+    let grant = DeviceGrant::Own {
+        capacity: 12 * GB,
+        free: 12 * GB,
+        cache_reserve: 0,
+        reserve_policy: crate::memory::supply::DiscreteCacheReservePolicy::TtmSpill,
+    };
+    let sample = Sample::scripted(scope.changes(), host_sample(total, 8 * GB));
+    let (ledgers, _) = DeviceLedgers::discrete_in(&scope, shape()).read_granted(&sample, grant);
+    let host = ledgers.host();
+    let _pool = host.pool_block(PoolClass::PRIMARY_RECORDS, NonZeroU64::new(GB).unwrap());
+    // Re-read after opening the records pool so `pinned_reserve` reflects the 1 GiB block unit.
+    ledgers.read_granted(&Sample::scripted(scope.changes(), host_sample(total, 8 * GB)), grant);
+    assert_eq!(host.estimate().pinned_budget(), 7 * GB);
+
+    // Fill 4 GiB with pinned HostTier (`CacheKind::Bank`) and the remaining
+    // ~3 GiB of `pinned_budget()` (8 GiB - 1 GiB unit = 7 GiB) with pageable
+    // `HostOverflow` (`CacheKind::Table`, `Reclaim::Backed`).
+    let pinned_claim = host
+        .change(|keeping| host.backing_pinned(&keeping.claims(), 4 * GB))
+        .expect("4 GiB pinned HostTier fits");
+    let pinned_bank = pinned_claim.into_backed_cache(CacheKind::Bank, Reclaim::Unbacked);
+
+    let ov = Arc::new(HostOverflow::new(&[3], &[0], &[GB]));
+    ov.set_capacities(&[3]);
+    let reclaimer = Arc::new(HostOverflowReclaimer::new(ov.clone()));
+    let dyn_reclaimer: Arc<dyn CacheReclaimer> = reclaimer.clone();
+    let overflow_cached = host
+        .cache(CacheKind::Table, 3 * GB, Reclaim::Backed(Arc::downgrade(&dyn_reclaimer)))
+        .expect("3 GiB pageable HostOverflow fits");
+    reclaimer.attach_claim(overflow_cached);
+    assert_eq!(host.estimate().pinned_free(), 0);
+    assert_eq!(host.estimate().cache_of(CacheKind::Table), 3 * GB);
+
+    // Pinned HostTier expands by 2 GiB into newly freed Vulkan GTT aperture:
+    // `backing_pinned` must synchronously shrink HostOverflow from 3 GiB to 1 GiB.
+    let grow_claim = host
+        .change(|keeping| host.backing_pinned(&keeping.claims(), 2 * GB))
+        .expect("backing_pinned must reclaim pageable HostOverflow (CacheKind::Table)");
+    assert_eq!(ov.capacity_bytes(), GB, "HostOverflow must yield 2 GiB synchronously");
+    assert_eq!(host.estimate().cache_of(CacheKind::Table), GB);
+
+    reclaimer.release_claim();
+    host.change(|_| {
+        drop(grow_claim);
+        drop(pinned_bank);
+    });
+}
+
+/// Regression (#556): `Ledger::cache_up_to_in_pool` (used by `StateSlabs::settle`)
+/// must transfer already-allocated pool spare granules into `CacheKind::Prefix`
+/// even when the total requested `referenced` bytes exceed `spare_of + bank_free`
+/// (e.g. when `RequestSlot` overlaps `referenced` and `bank_free == 0`), instead
+/// of failing all-or-nothing and stranding prefix slabs in `Holding::Pool` as
+/// un-reclaimable `CacheKind::Spare`.
+#[test]
+fn cache_up_to_in_pool_transfers_spare_granules_without_stranding_prefix() {
+    const MIB: u64 = 1 << 20;
+    const VRAM: u64 = 24 * GB;
+    const RESERVE: u64 = 512 * MIB;
+
+    let (_scope, ledger, pools) = host();
+    let mut clock = Clock::new();
+    ledger.read(
+        ledger.sampled(clock.next()),
+        Reading::device(VRAM, VRAM, NOW)
+            .with_cache_reserve(RESERVE)
+            .with_reserve_policy(crate::memory::supply::DiscreteCacheReservePolicy::Fixed),
+    );
+    let bank_budget = ledger.estimate().bank_budget();
+
+    // Physically allocate 1 GiB in `HistoryState` with a 256 MiB `RequestSlot`,
+    // leaving 768 MiB as `Holding::Pool(HistoryState)` spare granules, while
+    // `bank` fills the rest of `bank_budget` so `bank_free() == 0`.
+    ledger.change(|_| {
+        pools.state.took(&pools.state.change(), GB, Pageable);
+    });
+    let slot = ledger
+        .change(|keeping| ledger.claim_at(&keeping.claims(), None, CommittedKind::RequestSlot, 256 * MIB))
+        .expect("RequestSlot fits");
+    let bank = ledger
+        .cache(CacheKind::Bank, bank_budget - GB, Reclaim::Unbacked)
+        .expect("bank fills up to bank_budget");
+    assert_eq!(ledger.estimate().bank_free(), 0);
+    assert_eq!(ledger.estimate().cache_of(CacheKind::Spare), 768 * MIB);
+
+    // Asking for the full 1 GiB of `referenced` prefix slabs in one call MUST
+    // clamp to the 768 MiB of already-allocated `spare_of(HistoryState)`
+    // (preserving `held == bank_budget`) rather than returning `None` and
+    // leaving 768 MiB stranded in `CacheKind::Spare`.
+    let prefix = ledger
+        .cache_up_to_in_pool(CacheKind::Prefix, PoolClass::HistoryState, GB, Reclaim::Unbacked)
+        .expect("cache_up_to_in_pool must admit already-allocated spare granules");
+    assert_eq!(prefix.bytes(), 768 * MIB);
+    assert_eq!(ledger.estimate().held(), bank_budget);
+    assert_eq!(ledger.estimate().cache_of(CacheKind::Prefix), 768 * MIB);
+    assert_eq!(ledger.estimate().cache_of(CacheKind::Spare), 0);
+
+    // Calling again when `spare == 0 && bank_free == 0` admits 0 without
+    // raiding the `budget - bank_budget` reserve band.
+    assert!(ledger
+        .cache_up_to_in_pool(CacheKind::Prefix, PoolClass::HistoryState, 256 * MIB, Reclaim::Unbacked)
+        .is_none());
+    assert_eq!(ledger.estimate().held(), bank_budget);
+
+    ledger.change(|_| {
+        drop(prefix);
         drop(bank);
         drop(slot);
         pools.state.freed(&pools.state.change(), GB, Pageable);

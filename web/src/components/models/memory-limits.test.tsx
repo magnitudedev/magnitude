@@ -1,0 +1,236 @@
+import { renderToStaticMarkup } from "react-dom/server"
+import { describe, expect, it } from "vitest"
+import { MachineCard, type MachineMemoryLimitsProps } from "./parts"
+import { buildMemoryLimitsPayload, computeSliderBounds } from "./memory-limits"
+import type { MachineView } from "./view"
+
+const GiB = 1024 ** 3
+
+const macMachine: MachineView = {
+  name: "16-inch MacBook Pro",
+  chip: "Apple M3 Max",
+  photo: null,
+  unifiedMemoryBytes: 64 * GiB,
+  ramBytes: 64 * GiB,
+  freeDiskBytes: 412 * GiB,
+  servingGpu: 0,
+  gpus: [],
+}
+
+const dualGpuMachine: MachineView = {
+  name: "Linux workstation",
+  chip: "AMD Threadripper PRO 7965WX",
+  photo: null,
+  unifiedMemoryBytes: null,
+  ramBytes: 128 * GiB,
+  freeDiskBytes: 840 * GiB,
+  servingGpu: 0,
+  interconnect: "nvlink",
+  gpuMode: "automatic",
+  gpus: [
+    { id: "cuda:0", name: "NVIDIA GeForce RTX 4090", memoryBytes: 24 * GiB, active: true, backend: "CUDA" },
+    { id: "cuda:1", name: "NVIDIA GeForce RTX 4090", memoryBytes: 24 * GiB, active: true, backend: "CUDA" },
+  ],
+}
+
+const unifiedProps: MachineMemoryLimitsProps = {
+  severalGpus: false,
+  disclosureLabel: "Memory limits",
+  collapsedSummary: "Automatic",
+  customized: false,
+  domains: [
+    {
+      domainId: "host",
+      kind: "UnifiedMemory",
+      label: "Unified memory",
+      shortLabel: "Unified memory",
+      systemLabel: "macOS & other apps",
+      totalGb: 64,
+      minGb: 8,
+      maxGb: 60,
+      stepGb: 1,
+      autoMaxGb: 48,
+      tightHeadroomGb: 8,
+      active: true,
+      isCustom: false,
+      configuredMaxGb: 48,
+      leftForSystemGb: 16,
+    },
+  ],
+  isDirty: false,
+  pending: false,
+  justSaved: false,
+  error: null,
+  loadedModelName: "Qwen3-32B (Q4_K_M)",
+  onToggleGpu: () => {},
+  onChangeMaxGb: () => {},
+  onResetToAuto: () => {},
+  onCancelDraft: () => {},
+  onApply: () => {},
+}
+
+describe("MachineCard memory limits progressive disclosure", () => {
+  it("renders collapsed by default with whisper-quiet footer disclosure strip", () => {
+    const html = renderToStaticMarkup(<MachineCard machine={macMachine} memoryLimits={unifiedProps} />)
+    expect(html).toContain("Memory limits")
+    expect(html).toContain("Automatic")
+    expect(html).toContain('aria-expanded="false"')
+    expect(html).not.toContain("Max memory Magnitude can use for models")
+    expect(html).not.toContain("Apply")
+  })
+
+  it("renders expanded slider, Auto notch, muted caption, and single-line Applying stops bar", () => {
+    const html = renderToStaticMarkup(
+      <MachineCard
+        machine={macMachine}
+        memoryLimits={{
+          ...unifiedProps,
+          defaultExpanded: true,
+          customized: true,
+          collapsedSummary: "44 GB max",
+          isDirty: true,
+          domains: [
+            {
+              ...unifiedProps.domains[0]!,
+              isCustom: true,
+              configuredMaxGb: 44,
+              leftForSystemGb: 20,
+            },
+          ],
+        }}
+      />,
+    )
+    expect(html).toContain('aria-expanded="true"')
+    expect(html).toContain("Max memory Magnitude can use for models")
+    expect(html).toContain("44 GB")
+    expect(html).toContain("of 64 GB")
+    expect(html).toContain("20 GB left for macOS &amp; other apps")
+    expect(html).toContain("Reset to Auto")
+    expect(html).toContain("Applying stops")
+    expect(html).toContain("Qwen3-32B (Q4_K_M)")
+    expect(html).toContain("flex-nowrap")
+    expect(html).toContain("Cancel")
+    expect(html).toContain("Apply")
+  })
+
+  it("renders cohesive GPUs & memory drawer on multi-GPU with asymmetric shares and collapsed off-GPU slider", () => {
+    const html = renderToStaticMarkup(
+      <MachineCard
+        machine={dualGpuMachine}
+        memoryLimits={{
+          ...unifiedProps,
+          severalGpus: true,
+          disclosureLabel: "GPUs & memory",
+          collapsedSummary: "GPU 1 16 GB · GPU 2 8 GB",
+          customized: true,
+          defaultExpanded: true,
+          domains: [
+            {
+              domainId: "gpu-0",
+              kind: "PhysicalDevice",
+              label: "GPU 1 · NVIDIA GeForce RTX 4090",
+              shortLabel: "GPU 1 · RTX 4090",
+              systemLabel: "display & system",
+              totalGb: 24,
+              minGb: 4,
+              maxGb: 23,
+              stepGb: 1,
+              autoMaxGb: 22,
+              tightHeadroomGb: 2,
+              active: true,
+              isCustom: true,
+              configuredMaxGb: 16,
+              leftForSystemGb: 8,
+              gpuIndex: 0,
+              gpuDeviceId: "cuda:0",
+              sharePercent: 67,
+            },
+            {
+              domainId: "gpu-1",
+              kind: "PhysicalDevice",
+              label: "GPU 2 · NVIDIA GeForce RTX 4090",
+              shortLabel: "GPU 2 · RTX 4090",
+              systemLabel: "display & system",
+              totalGb: 24,
+              minGb: 4,
+              maxGb: 23,
+              stepGb: 1,
+              autoMaxGb: 22,
+              tightHeadroomGb: 2,
+              active: false,
+              isCustom: false,
+              configuredMaxGb: 22,
+              leftForSystemGb: 2,
+              gpuIndex: 1,
+              gpuDeviceId: "cuda:1",
+            },
+          ],
+        }}
+      />,
+    )
+    expect(html).toContain("GPUs &amp; memory")
+    expect(html).toContain("· 67% share")
+    expect(html).toContain("Off")
+    // Only 1 range slider rendered since GPU 2 is Off
+    const sliders = html.match(/type="range"/g) ?? []
+    expect(sliders).toHaveLength(1)
+  })
+
+  it("computes sane slider bounds and preserves per-GPU overrides when building payload", () => {
+    const bounds = computeSliderBounds(64 * GiB, "UnifiedMemory", 48 * GiB)
+    expect(bounds.totalGb).toBe(64)
+    expect(bounds.autoMaxGb).toBe(48)
+    expect(bounds.minGb).toBe(8)
+    expect(bounds.maxGb).toBe(60)
+
+    const payload = buildMemoryLimitsPayload(
+      [
+        {
+          domainId: "gpu-0",
+          kind: "PhysicalDevice",
+          label: "GPU 1",
+          shortLabel: "GPU 1",
+          systemLabel: "display & system",
+          totalBytes: 24 * GiB,
+          bounds: computeSliderBounds(24 * GiB, "PhysicalDevice"),
+          gpuIndex: 0,
+          gpuDeviceId: "cuda:0",
+          physicalDeviceId: "uuid:11111111111111111111111111111111",
+          appliedActive: true,
+          appliedMaxBytes: null,
+          appliedReserveBytes: null,
+        },
+        {
+          domainId: "gpu-1",
+          kind: "PhysicalDevice",
+          label: "GPU 2",
+          shortLabel: "GPU 2",
+          systemLabel: "display & system",
+          totalBytes: 24 * GiB,
+          bounds: computeSliderBounds(24 * GiB, "PhysicalDevice"),
+          gpuIndex: 1,
+          gpuDeviceId: "cuda:1",
+          physicalDeviceId: "uuid:22222222222222222222222222222222",
+          appliedActive: false,
+          appliedMaxBytes: 12 * GiB,
+          appliedReserveBytes: null,
+        },
+      ],
+      {
+        devices: {
+          "uuid:22222222222222222222222222222222": { maxBytes: 12 * GiB },
+        },
+      },
+      {
+        "gpu-0": 16 * GiB,
+        "gpu-1": 12 * GiB,
+      },
+    )
+    expect(payload).toEqual({
+      devices: {
+        "uuid:11111111111111111111111111111111": { maxBytes: 16 * GiB },
+        "uuid:22222222222222222222222222222222": { maxBytes: 12 * GiB },
+      },
+    })
+  })
+})

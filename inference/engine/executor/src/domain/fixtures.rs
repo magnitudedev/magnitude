@@ -859,6 +859,8 @@ fn plan_only_fixture(
             waiting: usize::MAX,
             optional: None,
             release_group_retired: false,
+            prefill_arena_bytes: 0,
+            prefill_arena_bytes_per_row: 0,
             pressed,
             clock,
             reading,
@@ -1067,6 +1069,8 @@ fn fixture_over_with_state_block_granules(
             waiting: usize::MAX,
             optional: None,
             release_group_retired: false,
+            prefill_arena_bytes: 0,
+            prefill_arena_bytes_per_row: 0,
             pressed,
             clock,
             reading,
@@ -1731,6 +1735,13 @@ pub struct TestFamily {
     /// Test hook: when true, `release_group` returns `Some` so async detach
     /// surrender accounting in `ServingHeap` can be exercised deterministically.
     pub(crate) release_group_retired: bool,
+    /// Test hook: when non-zero, models a mandatory 1-place elastic prefill
+    /// arena (`group_demand_for(1, Some(_))` / `prefill_arena_bytes_for`).
+    pub prefill_arena_bytes: u64,
+    /// Test hook: when non-zero, models a row-bucketed 1-place elastic prefill
+    /// arena (`row_class(rows) * prefill_arena_bytes_per_row` for
+    /// `rows > VERIFY_ROWS`), overriding `prefill_arena_bytes`.
+    pub prefill_arena_bytes_per_row: u64,
     /// What other programs hold of each store its reader reads ([`press`]).
     pressed: Pressed,
     /// The clock its reader reads memory at ([`clock`]).
@@ -2570,6 +2581,36 @@ impl ProgramFamily for TestFamily {
     fn seal_load(&self, seal: crate::experts::LoadComplete) {
         if let Some(bank) = &self.bank {
             bank.seal_load(seal);
+        }
+    }
+
+    fn group_demand_for(
+        &self,
+        places: usize,
+        max_rows: Option<u64>,
+    ) -> Result<crate::memory::ClaimDemand, String> {
+        let mut demand = self.group_demand(places)?;
+        let arena = self.prefill_arena_bytes_for(places, max_rows);
+        if arena > 0 {
+            demand.device = demand.device.saturating_add(arena);
+        }
+        Ok(demand)
+    }
+
+    fn prefill_arena_bytes_for(&self, places: usize, max_rows: Option<u64>) -> u64 {
+        if places == 0 {
+            return 0;
+        }
+        match max_rows {
+            Some(rows) if rows > magnitude_kernels::constants::VERIFY_ROWS => {
+                if self.prefill_arena_bytes_per_row > 0 {
+                    let bucket = crate::batching::row_class(rows as usize).unwrap_or(rows as usize) as u64;
+                    bucket.saturating_mul(self.prefill_arena_bytes_per_row)
+                } else {
+                    self.prefill_arena_bytes
+                }
+            }
+            _ => 0,
         }
     }
 

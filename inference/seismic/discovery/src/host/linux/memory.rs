@@ -2,12 +2,12 @@
 //! sources in order, or its documented value where none answers.
 
 use super::super::{
-    beyond, binding, resolve, ColdPages, Counted, Harm, HostSample, Lag, Limit, OwnReclaimed,
-    PressureLevel, ProcessLimitKind, Scope, Supply,
+    apply_host_user_limit, beyond, binding, resolve, ColdPages, Counted, Harm, HostSample, Lag,
+    Limit, OwnReclaimed, PressureLevel, ProcessLimitKind, Scope, Supply,
 };
 use super::limits::{self, Cgroups};
 use super::Sys;
-use seismic_topology::{Reported, ReportedBy};
+use seismic_topology::{Reported, ReportedBy, StoreMemoryLimit};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -45,7 +45,12 @@ fn total_of(sys: &impl Sys, meminfo: Option<&str>) -> Reported<u64> {
 /// ([`limits::process_limits`], [`super::super::binding`]). The cgroups
 /// are found again at every sample, so a process moved to another cgroup
 /// is read in the one it is in.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn sample(sys: &impl Sys) -> HostSample {
+    sample_with_limits(sys, &StoreMemoryLimit::default())
+}
+
+pub(crate) fn sample_with_limits(sys: &impl Sys, limit: &StoreMemoryLimit) -> HostSample {
     let at = Instant::now();
     let page = sys.page();
     let meminfo = sys.text(Path::new("/proc/meminfo"));
@@ -173,6 +178,12 @@ pub(crate) fn sample(sys: &impl Sys) -> HostSample {
         },
     };
     let binding = binding(host, &limits);
+    let applied_floor = match binding.supplier {
+        None => floor,
+        Some(index) => limits[index].floor_bytes,
+    };
+    let (effective_total, effective_supply, user_reserve, user_cap) =
+        apply_host_user_limit(binding.scope.total, binding.scope.supply, applied_floor, limit);
     let reclaim_band = match binding.supplier.map(|index| &limits[index]) {
         Some(Limit {
             kind: ProcessLimitKind::AllowedNodes { nodes },
@@ -191,8 +202,8 @@ pub(crate) fn sample(sys: &impl Sys) -> HostSample {
     HostSample {
         at,
         page_bytes: page,
-        total: binding.scope.total,
-        supply: binding.scope.supply,
+        total: effective_total,
+        supply: effective_supply,
         reclaim_band,
         counted,
         cold: ColdPages {
@@ -221,14 +232,16 @@ pub(crate) fn sample(sys: &impl Sys) -> HostSample {
                     ProcessLimitKind::CgroupV1 { .. }
                     | ProcessLimitKind::CgroupV2 { .. }
                     | ProcessLimitKind::CgroupV2High { .. },
-                ) if binding.scope.supply.clean_cache > 0
-                    && binding.scope.supply.free_beyond_target <= 0 =>
+                ) if effective_supply.clean_cache > 0
+                    && effective_supply.free_beyond_target <= 0 =>
                 {
                     FLUSH_TIME
                 }
                 _ => Duration::ZERO,
             },
         },
+        user_reserve,
+        user_cap,
     }
 }
 

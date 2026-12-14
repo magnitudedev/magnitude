@@ -8,7 +8,7 @@ use super::{
     certify::{TargetFamilyCertificate, certify_target_family},
     classes::{
         BlockGraphEnumeration, BlockListings, BlockOutputScales, BlockServed, Holder, LaunchControlLayout,
-        Passes, ServedForm, StagedClass, binding_key, block_sealed_stages, block_stages, carried_forms, chained_once_runs, class_topology, decode_launch, enumerate_block_graphs, LaunchRuns, once_class,
+        Passes, ServedForm, StagedClass, binding_key, block_sealed_stages, block_stages, carried_forms, chained_once_runs, decode_launch, enumerate_block_graphs, LaunchRuns, once_class,
         slot_selection,
     },
     entry::{
@@ -1283,7 +1283,7 @@ impl PreparedTargetGraphs {
     /// Unified elastic prefill workspace arena bytes required for a prompt
     /// group of `places` places beyond `covered_workspace_bytes`, or `0` when
     /// every prefill graph up to `places` fits in the covered arena.
-    pub(super) fn prefill_arena_bytes_beyond(
+    pub(crate) fn prefill_arena_bytes_beyond(
         &self,
         places: usize,
         covered_workspace_bytes: u64,
@@ -1649,7 +1649,7 @@ impl PreparedTargetGraphs {
                 true => &certificate.untapped[index],
                 false => &certificate.blocks[index],
             };
-            layouts.get(&class_topology(staged)).ok_or_else(|| {
+            layouts.get(&outline.block_topology(index, staged)).ok_or_else(|| {
                 format!("target graph class {staged:?} of block {index} (untapped: {untapped}) has no certified layout")
             })
         };

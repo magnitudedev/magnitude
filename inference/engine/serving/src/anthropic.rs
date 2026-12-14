@@ -379,6 +379,7 @@ pub fn adapt(request: MessagesRequest) -> Result<AdaptedRequest, ApiError> {
                 stops: request.stop_sequences,
                 end_of_generation: EndOfGeneration::Stop,
                 reasoning_budget: adapted.reasoning_budget,
+                suppressed_tokens: BTreeSet::new(),
                 prompt_cache: PromptCache::Allowed { partition },
             },
         },

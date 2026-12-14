@@ -91,6 +91,17 @@ export class IcnExitedBeforeReady extends Data.TaggedError("IcnExitedBeforeReady
   }
 }
 
+export class IcnEnginePortUnavailable extends Data.TaggedError("IcnEnginePortUnavailable")<{
+  readonly host: string;
+  readonly port: number;
+  readonly output: string;
+}> {
+  override get message(): string {
+    const host = this.host.includes(":") && !this.host.startsWith("[") ? `[${this.host}]` : this.host;
+    return `The inference engine cannot bind ${host}:${this.port}: the port is already in use. Choose a free port with MAGNITUDE_ENGINE_PORT or inference.enginePort in config.json.`;
+  }
+}
+
 export class IcnStartupRecordTimedOut extends Data.TaggedError(
   "IcnStartupRecordTimedOut",
 )<{ readonly pid: number; readonly timeout: Duration.Duration; readonly output: string }> {
@@ -207,6 +218,7 @@ export type IcnLifecycleError =
   | GeneratedClientError<never>
   | IcnShutdownTimedOut
   | IcnExitedBeforeReady
+  | IcnEnginePortUnavailable
   | IcnStartupRecordTimedOut
   | IcnLocalModelsConfigurationUnwritable
   | IcnStartupIdentityMismatch

@@ -25,12 +25,17 @@ import {
   IcnLifecycleConfig,
   IcnStorageConfig,
   renderIcnArguments,
+  enginePortUnavailable,
   icnChildEnvironment,
   writeLocalModelsConfiguration,
   IcnPreparationReporter,
 } from "./index.js";
 
-const config = (host: "127.0.0.1" | "::1" = "127.0.0.1", port?: number) =>
+const config = (
+  host: "127.0.0.1" | "::1" = "127.0.0.1",
+  port?: number,
+  modelIdleTimeoutMinutes: Option.Option<number | null> = Option.none(),
+) =>
   new IcnLifecycleConfig({
     binary: new IcnBinaryResolutionConfig({
       source: {
@@ -49,6 +54,7 @@ const config = (host: "127.0.0.1" | "::1" = "127.0.0.1", port?: number) =>
       localModelsConfigurationFile: "/data/cache/local-models-configuration.json",
       localModels: { roots: [], added: [], hidden: [], drafters: [], contexts: Option.none() },
     }),
+    modelIdleTimeoutMinutes,
     host,
     ...(port !== undefined ? { port } : {}),
     startupTimeout: Duration.seconds(30),
@@ -108,6 +114,61 @@ describe("ICN managed launch", () => {
     expect(
       renderIcnArguments(config("::1", 10102), "instance-1", "/opt/magnitude/installation.json").slice(0, 3),
     ).toEqual(["serve", "--bind", "[::1]:10102"]);
+  });
+
+  it("reports a pinned port already in use with the port to change", () => {
+    const output = "magnitude-inference failed to bind 127.0.0.1:10101: Address already in use (os error 98)";
+    const failure = enginePortUnavailable(config("127.0.0.1", 10101), output);
+    expect(Option.isSome(failure)).toBe(true);
+    if (Option.isSome(failure)) {
+      expect(failure.value._tag).toBe("IcnEnginePortUnavailable");
+      expect(failure.value.message).toContain("127.0.0.1:10101");
+      expect(failure.value.message).toContain("already in use");
+      expect(failure.value.message).toContain("MAGNITUDE_ENGINE_PORT");
+      expect(failure.value.output).toBe(output);
+    }
+  });
+
+  it("reports a pinned port already in use from Windows bind stderr output", () => {
+    const english =
+      "magnitude-inference failed to bind 127.0.0.1:10101: Only one usage of each socket address (protocol/network address/port) is normally permitted. (os error 10048)";
+    const messageOnly =
+      "magnitude-inference failed to bind 127.0.0.1:10101: Only one usage of each socket address (protocol/network address/port) is normally permitted.";
+    const localized =
+      "magnitude-inference failed to bind 127.0.0.1:10101: Normalerweise darf jede Socketadresse nur jeweils einmal verwendet werden. (os error 10048)";
+
+    for (const output of [english, messageOnly, localized]) {
+      const failure = enginePortUnavailable(config("127.0.0.1", 10101), output);
+      expect(Option.isSome(failure)).toBe(true);
+      if (Option.isSome(failure)) {
+        expect(failure.value._tag).toBe("IcnEnginePortUnavailable");
+        expect(failure.value.message).toContain("127.0.0.1:10101");
+        expect(failure.value.output).toBe(output);
+      }
+    }
+  });
+
+  it("brackets IPv6 hosts when reporting a pinned port already in use", () => {
+    const output = "magnitude-inference failed to bind [::1]:10102: Address already in use (os error 48)";
+    const failure = enginePortUnavailable(config("::1", 10102), output);
+    expect(Option.isSome(failure)).toBe(true);
+    if (Option.isSome(failure)) {
+      expect(failure.value._tag).toBe("IcnEnginePortUnavailable");
+      expect(failure.value.message).toContain("[::1]:10102");
+      expect(failure.value.message).not.toContain("::1:10102");
+    }
+  });
+
+  it("leaves an ephemeral port's exit as the plain early-exit error", () => {
+    expect(Option.isNone(
+      enginePortUnavailable(config(), "failed to bind 127.0.0.1:0: Address already in use"),
+    )).toBe(true);
+  });
+
+  it("does not blame the port for an unrelated early exit", () => {
+    expect(Option.isNone(
+      enginePortUnavailable(config("127.0.0.1", 10101), "native startup failure"),
+    )).toBe(true);
   });
 
   it("never gives ICN a Hugging Face token through its environment", () => {
@@ -186,6 +247,18 @@ describe("ICN managed launch", () => {
         "/opt/magnitude/installation.json",
       ).slice(0, 3)
     ).toEqual(["serve", "--bind", "[::1]:0"]);
+  });
+
+  it("passes a configured model idle timeout, maps null to 0 (never), and leaves the default to ICN", () => {
+    expect(
+      renderIcnArguments(config("127.0.0.1", undefined, Option.some(15)), "instance-3", "/opt/magnitude/installation.json").slice(-2)
+    ).toEqual(["--model-idle-timeout-minutes", "15"]);
+    expect(
+      renderIcnArguments(config("127.0.0.1", undefined, Option.some(null)), "instance-3", "/opt/magnitude/installation.json").slice(-2)
+    ).toEqual(["--model-idle-timeout-minutes", "0"]);
+    expect(
+      renderIcnArguments(config(), "instance-3", "/opt/magnitude/installation.json")
+    ).not.toContain("--model-idle-timeout-minutes");
   });
 
   it.runIf(process.platform !== "win32")(

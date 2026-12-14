@@ -2174,6 +2174,7 @@ fn unopened(topology: &DeviceTopology) -> Status {
                 .map(|executor| executor.id())
                 .collect(),
             grants: Vec::new(),
+            memory_limits: seismic::MemoryLimits::default(),
         },
         runtime: Default::default(),
     }
@@ -4454,58 +4455,47 @@ fn idle_class_demand_deducts_prefill_arena_covered_by_shared_startup_arena() {
         "prefill_arena ({prefill_ws}) > shared arena ({readout_ws_smaller}) must demand full prefill_arena"
     );
 
-    // Context-specific override: a native 262K prefill arena (1.23 GB) exceeds
-    // the 494 MB shared startup arena, but overriding with the 64K arena
-    // (383 MB <= 494 MB) reduces demand to 0, while a 128K arena (664 MB >
-    // 494 MB) charges exactly 664 MB.
+    // Context-resolved bounds: a native 262K prefill arena (1.23 GB) exceeds
+    // the 494 MB shared startup arena, while a 64K context bound (383 MB <=
+    // 494 MB) reduces demand to 0 and a 128K context bound (664 MB > 494 MB)
+    // charges exactly 664 MB.
     let native_262k_ws = 1_227_442_688u64;
     let ctx_128k_ws = 664_000_000u64;
-    let mut native_bounds = make_bounds(readout_ws_covering);
-    native_bounds.target.prefill_arena =
-        crate::planning::ByPass::of(pass, |_| Ok::<_, String>(native_262k_ws)).unwrap();
-    native_bounds.target.group_demand = crate::planning::ByPass::of(pass, |_| {
-        Ok::<_, String>(ClaimDemand {
-            device: native_262k_ws,
-            ..Default::default()
+    let make_ctx_bounds = |arena: u64| {
+        let mut bounds = make_bounds(readout_ws_covering);
+        bounds.target.prefill_arena =
+            crate::planning::ByPass::of(pass, |_| Ok::<_, String>(arena)).unwrap();
+        bounds.target.group_demand = crate::planning::ByPass::of(pass, |_| {
+            Ok::<_, String>(ClaimDemand {
+                device: arena,
+                ..Default::default()
+            })
         })
-    })
-    .unwrap();
+        .unwrap();
+        bounds
+    };
     assert_eq!(
-        native_bounds
+        make_ctx_bounds(native_262k_ws)
             .idle_class_demand(pass, limits, &load, true, seismic::GraphCost::None)
             .unwrap()
             .device,
         native_262k_ws
     );
     assert_eq!(
-        native_bounds
-            .idle_class_demand_with_prefill_arena(
-                pass,
-                limits,
-                &load,
-                true,
-                seismic::GraphCost::None,
-                Some(prefill_ws),
-            )
+        make_ctx_bounds(prefill_ws)
+            .idle_class_demand(pass, limits, &load, true, seismic::GraphCost::None)
             .unwrap()
             .device,
         0,
-        "64K prefill_arena override ({prefill_ws}) <= shared arena ({readout_ws_covering}) must demand 0"
+        "64K prefill_arena ({prefill_ws}) <= shared arena ({readout_ws_covering}) must demand 0"
     );
     assert_eq!(
-        native_bounds
-            .idle_class_demand_with_prefill_arena(
-                pass,
-                limits,
-                &load,
-                true,
-                seismic::GraphCost::None,
-                Some(ctx_128k_ws),
-            )
+        make_ctx_bounds(ctx_128k_ws)
+            .idle_class_demand(pass, limits, &load, true, seismic::GraphCost::None)
             .unwrap()
             .device,
         ctx_128k_ws,
-        "128K prefill_arena override ({ctx_128k_ws}) > shared arena ({readout_ws_covering}) must demand exact override"
+        "128K prefill_arena ({ctx_128k_ws}) > shared arena ({readout_ws_covering}) must demand exact arena"
     );
 }
 

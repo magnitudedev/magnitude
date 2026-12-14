@@ -640,7 +640,7 @@ impl PreparedDrafter {
         let context = u64::from(context);
         let held = |draft: &ExecutionPlanDraft, structure: &StructuralCharge| {
             let charge = structure
-                .charge_at_context_with_pricing(context, draft, pricing)
+                .charge_at_context_with_pricing(execution.definition(), context, draft, pricing)
                 .map_err(ModelAssessmentError::Assessment)?;
             charge
                 .host_bytes()
@@ -1702,6 +1702,7 @@ fn per_rank_device_overhead(
     primary
         .structure
         .charge_at_context_with_pricing(
+            execution.definition(),
             u64::from(context_tokens),
             &primary.draft,
             structure.selected.graph_cost,
@@ -2033,7 +2034,7 @@ fn assess_mesh_pooled_fit(
     for &tier in tiers {
         let charge = primary
             .structure
-            .charge_at_context_with_pricing(u64::from(tier), &primary.draft, pricing)
+            .charge_at_context_with_pricing(execution.definition(), u64::from(tier), &primary.draft, pricing)
             .ok()?;
         let kv_bytes = charge.state_bytes;
         let head_kv = primary
@@ -5098,6 +5099,8 @@ mod tests {
                 release: at_once,
                 growth: at_once,
             },
+            user_reserve: 0,
+            user_cap: None,
         };
         Status {
             sample: seismic::Sample {
@@ -5106,6 +5109,7 @@ mod tests {
                 volumes: Vec::new(),
                 executors: topology.executors().iter().map(|e| e.id()).collect(),
                 grants: Vec::new(),
+                memory_limits: seismic::MemoryLimits::default(),
             },
             runtime: Default::default(),
         }

@@ -72,7 +72,17 @@ describe("Windows installer link registration", () => {
 describe("Windows installer stage", () => {
   const script = Effect.runSync(renderWindowsInstaller(readFileSync(join(import.meta.dirname, "../../resources/windows/desktop.nsi"), "utf8"), input))
   const install = script.slice(script.indexOf('Section "Magnitude"'), script.indexOf("SectionEnd"))
-  it("removes the stage after a fresh install moves the payload out", () => {
+  it("checks native architecture unconditionally before acquiring ownership", () => {
+    const onInit = script.slice(script.indexOf("Function .onInit"), script.indexOf("FunctionEnd", script.indexOf("Function .onInit")))
+    const archCheck = onInit.indexOf('::CheckNativeArchitecture(w "${TARGET_ARCH}")')
+    const lease = onInit.indexOf("!insertmacro Lease")
+    expect(archCheck).toBeGreaterThan(-1)
+    expect(lease).toBeGreaterThan(archCheck)
+    expect(onInit.slice(0, archCheck)).not.toContain('${If} "${TARGET_ARCH}" == "arm64"')
+    expect(onInit).toContain("Download the Windows ARM64 installer instead.")
+    expect(onInit).toContain("Download the Windows x64 installer instead.")
+  })
+    it("removes the stage after a fresh install moves the payload out", () => {
     const fresh = install.slice(install.indexOf('Rename "$Stage" "$INSTDIR"'))
     expect(fresh.slice(0, fresh.indexOf("ClearErrors"))).toContain("Call CleanupStage")
   })
@@ -93,6 +103,17 @@ describe("Windows installer stage", () => {
     const failure = install.slice(install.indexOf("replacementRegistrationFailed:"), install.indexOf("registrationFailed:", install.indexOf("replacementRegistrationFailed:") + 1))
     expect(failure.indexOf("::RollbackReplacement(")).toBeGreaterThan(-1)
     expect(failure.indexOf("Call CleanupStage")).toBeGreaterThan(failure.indexOf("::RollbackReplacement("))
+  })
+  it("sets MUI installer/uninstaller icons, DPI awareness, and DisplayIcon on both fresh install and upgrade", () => {
+    expect(script).toContain("ManifestDPIAware true")
+    expect(script).toContain('!define MUI_ICON "Magnitude.ico"')
+    expect(script).toContain('!define MUI_UNICON "Magnitude.ico"')
+    expect(script).not.toMatch(/^\s*(Icon|UninstallIcon)\s+/m)
+    const update = install.slice(install.indexOf('${If} $PreviousVersion != ""'), install.indexOf('Rename "$Stage" "$INSTDIR"'))
+    const fresh = install.slice(install.indexOf('Rename "$Stage" "$INSTDIR"'), install.indexOf("replacementRegistrationFailed:"))
+    expect(update).toContain('WriteRegStr HKCU "${REGKEY}" "DisplayIcon" "$INSTDIR\\Magnitude.exe,0"')
+    expect(update.indexOf('"DisplayIcon"')).toBeLessThan(update.indexOf('"DisplayVersion"'))
+    expect(fresh).toContain('WriteRegStr HKCU "${REGKEY}" "DisplayIcon" "$INSTDIR\\Magnitude.exe,0"')
   })
 })
 

@@ -2555,6 +2555,7 @@ fn prepared_key(manifest: &ExecutionManifest) -> Result<TuningCacheKey, LoadErro
         kernel_cache: None,
         model_store: None,
         tuning_trace: None,
+        memory_limits: seismic::MemoryLimits::default(),
         tuning: TuningSettings {
             fresh: false,
             ..manifest.tuning
@@ -2611,6 +2612,7 @@ fn prepared_key(manifest: &ExecutionManifest) -> Result<TuningCacheKey, LoadErro
                 ref tuning,
                 ref tuning_trace,
                 ref plan_form,
+                memory_limits: _,
             } = load;
             serde_json::to_string(&LegacySinglePreparedManifest {
                 package,
@@ -4691,7 +4693,7 @@ fn load_memory_record(moment: &str, device: &seismic::Device) -> serde_json::Val
     let large = seismic::large_page_backing();
     // The host the load runs beside: its binding scope, and what the OS
     // can give a taker of it (`seismic::Supply`).
-    let host = seismic::host_sample();
+    let host = device.host_sample();
     let host = serde_json::json!({
         "total_bytes": host.total,
         "supply_bytes": host.supply.total(),
@@ -6173,6 +6175,8 @@ mod tests {
             harm: None,
             pressure: Some(seismic::PressureLevel::Normal),
             lag,
+            user_reserve: 0,
+            user_cap: None,
         };
         let shape = Arc::new(LoadShape { stores: Vec::new() });
         let base_free = total as i64 / 2;
@@ -7456,6 +7460,8 @@ mod tests {
                 release: std::time::Duration::ZERO,
                 growth: std::time::Duration::ZERO,
             },
+            user_reserve: 0,
+            user_cap: None,
         };
         let sample = magnitude_executor::memory::ledger::Sample::scripted(scope.changes(), host);
         let (ledgers, _) = DeviceLedgers::discrete_in(

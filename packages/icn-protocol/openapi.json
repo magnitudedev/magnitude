@@ -1003,6 +1003,94 @@
         }
       }
     },
+    "/api/v1/hardware/memory-limits": {
+      "get": {
+        "tags": [
+          "system"
+        ],
+        "operationId": "getHardwareMemoryLimits",
+        "responses": {
+          "200": {
+            "description": "Active RAM and VRAM memory limits on the inference host",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HardwareMemoryLimits"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Memory limits control unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "system"
+        ],
+        "operationId": "setHardwareMemoryLimits",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/HardwareMemoryLimits"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Updated RAM and VRAM memory limits without restarting",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HardwareMemoryLimits"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid memory limits",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Cannot update memory limits right now",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Failed to update memory limits",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/instances": {
       "get": {
         "tags": [
@@ -1804,6 +1892,84 @@
           },
           "500": {
             "description": "Properties unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/residency/idle-timeout": {
+      "get": {
+        "tags": [
+          "system"
+        ],
+        "operationId": "getModelIdleTimeout",
+        "responses": {
+          "200": {
+            "description": "Active idle-unload timeout for resident models",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ModelIdleTimeout"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Idle-unload timeout control unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "system"
+        ],
+        "operationId": "setModelIdleTimeout",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ModelIdleTimeout"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Updated idle-unload timeout for resident models without restarting",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ModelIdleTimeout"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid idle-unload timeout",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Failed to update idle-unload timeout",
             "content": {
               "application/json": {
                 "schema": {
@@ -3407,6 +3573,17 @@
           "seed": {
             "type": "integer",
             "format": "int64"
+          },
+          "logit_bias": {
+            "type": "object",
+            "description": "Token ids the model never selects, mapped to `-100`. No other bias\nvalue is supported.",
+            "additionalProperties": {
+              "type": "number",
+              "format": "float"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
           },
           "n": {
             "type": "integer",
@@ -5865,6 +6042,31 @@
         },
         "additionalProperties": false
       },
+      "HardwareMemoryLimits": {
+        "type": "object",
+        "description": "Configured RAM and VRAM limits across the inference host's memory stores.",
+        "properties": {
+          "host": {
+            "$ref": "#/components/schemas/HardwareStoreMemoryLimit",
+            "description": "System RAM (or unified memory on Apple Silicon / APUs)."
+          },
+          "vram": {
+            "$ref": "#/components/schemas/HardwareStoreMemoryLimit",
+            "description": "Default limit for discrete GPUs unless overridden in `devices`."
+          },
+          "devices": {
+            "type": "object",
+            "description": "Per-physical-GPU overrides keyed by backend-independent physical ID\n(`uuid:...` / `registry:...`). Replaces `vram` for that GPU.",
+            "additionalProperties": {
+              "$ref": "#/components/schemas/HardwareStoreMemoryLimit"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          }
+        },
+        "additionalProperties": false
+      },
       "HardwarePhysicalDevice": {
         "type": "object",
         "description": "One piece of hardware, with every executor that views it.",
@@ -6096,7 +6298,40 @@
           "allocation_capacity_bytes": {
             "type": "integer",
             "format": "int64",
-            "description": "The capacity within process limits.",
+            "description": "The capacity within OS/cgroup process limits and configured memory limits.",
+            "minimum": 0
+          },
+          "os_limited": {
+            "type": "boolean",
+            "description": "True when an OS, cgroup, or job limit caps this store below physical\n`total_capacity_bytes` (independent of user-configured limits)."
+          },
+          "os_capacity_bytes": {
+            "type": "integer",
+            "format": "int64",
+            "description": "OS/cgroup-capped store capacity when `os_limited` is true (before\napplying user-configured memory limits).",
+            "minimum": 0
+          },
+          "configured_limit": {
+            "$ref": "#/components/schemas/HardwareStoreMemoryLimit",
+            "description": "Active user-configured limit governing this store, when any."
+          }
+        },
+        "additionalProperties": false
+      },
+      "HardwareStoreMemoryLimit": {
+        "type": "object",
+        "description": "Configured memory limit for one store (host RAM / unified memory, or a GPU's VRAM).",
+        "properties": {
+          "maxBytes": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Hard ceiling on bytes Magnitude itself may hold in this store.",
+            "minimum": 0
+          },
+          "reserveBytes": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Minimum bytes kept free in this store for OS / other workloads.",
             "minimum": 0
           }
         },
@@ -8722,6 +8957,25 @@
       "ModelId": {
         "type": "string",
         "description": "A model's identity. Two `local:` IDs are the same model exactly when their hashes match: the\nlabel is for reading only, so equality, order and hashing ignore it."
+      },
+      "ModelIdleTimeout": {
+        "type": "object",
+        "description": "Active idle-unload timeout for resident models on the inference host.\n`None` disables automatic idle unloading.",
+        "required": [
+          "minutes"
+        ],
+        "properties": {
+          "minutes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "maximum": 65535,
+            "minimum": 1
+          }
+        },
+        "additionalProperties": false
       },
       "ModelInstallationOwnership": {
         "type": "string",

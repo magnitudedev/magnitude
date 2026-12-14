@@ -88,14 +88,95 @@ impl StageAxes {
 }
 
 /// The topology a block graph certifies in: its row form, whether it lists
-/// history row tiles, whether it scores, its stage, and a pass's rows
-/// (`Passes::lengths`), whose ports and merged extents are of its rows.
+/// history row tiles, whether it scores, its stage, and its stage-specific
+/// structural tag: a pass's rows (`Passes::lengths`) for `OnceStage::Pass`,
+/// or a tiled sparse indexer's chunk count (`> 1`, else `0`) for `Stage::Run`.
 pub(super) type Topology = (RowForm, bool, bool, Stage, u64);
 
 pub(super) fn class_topology((class, stage): StagedClass) -> Topology {
     let (rows, _, _, listed, scored) = class;
     let pass = if stage == Stage::Once(OnceStage::Pass) { rows } else { 0 };
     (RowForm::of(rows), listed > 0, scored > 0, stage, pass)
+}
+
+/// Per-block sparse-indexer row-tiling geometry, mirroring
+/// `operators::attention::{pooled, graph, selection}` so `FamilyOutline` splits
+/// certified topologies identically to graph construction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) enum BlockIndexerTiling {
+    /// Pooled index-list source (`Picked::Indexed`), active on every attending
+    /// run stage (`Whole`, `Resident`, `Front`).
+    Pooled { scores: u64, align_rows: u64 },
+    /// Selected token read (`attention::graph::select`), active only on scored
+    /// classes (`scored == true`) of attending run stages.
+    Selected { scores: u64, align_rows: u64 },
+}
+
+impl BlockIndexerTiling {
+    fn derive(geometry: &Decoder, state: &StateResourcePlan, block_index: usize) -> Result<Option<Self>, String> {
+        use crate::operators::attention::{self as attn, selection};
+        use crate::operators::{Mixer, paired_block};
+        use magnitude_family_contracts::SublayerIndex;
+
+        let paired = paired_block(&geometry.blocks[block_index]).map_err(|e| e.to_string())?;
+        let Mixer::Attention(operator) = paired.mixer else {
+            return Ok(None);
+        };
+        let block = u32::try_from(block_index).map_err(|_| "block index exceeds u32")?;
+        let site = Some(attn::DecoderSite {
+            decoder: geometry,
+            index: SublayerIndex { block, sublayer: 0 },
+        });
+        if let Some(picked) = attn::picked_source(operator).map_err(|e| e.to_string())? {
+            let context_rows = u64::try_from(state.target_state().context_rows)
+                .map_err(|_| "context rows exceed u64")?;
+            let (part, indexer, rate) = match picked {
+                attn::PickedSource::Reused { .. } => return Ok(None),
+                attn::PickedSource::Reindex { source, part, indexer } => {
+                    let rate = attn::shared_rows(geometry, source, part)
+                        .map_err(|e| e.to_string())?
+                        .rate;
+                    (part, indexer, rate)
+                }
+                attn::PickedSource::Own { part, rows, indexer } => (part, indexer, rows.rate),
+            };
+            let base_scores = attn::list_scores(context_rows, rate);
+            let candidates = attn::candidates(site, u64::from(part), indexer).map_err(|e| e.to_string())?;
+            let (scores, produces) = match candidates {
+                crate::CandidatesBinding::All => (base_scores, false),
+                crate::CandidatesBinding::Produce(_) => (base_scores, true),
+                crate::CandidatesBinding::Restrict(pool) => {
+                    (pool.units().min(base_scores), false)
+                }
+            };
+            let align_rows = selection::pooled_align_rows(indexer.top, produces);
+            return Ok(Some(Self::Pooled { scores, align_rows }));
+        }
+        if let Some(shape) = attn::selection_shape(operator, geometry.context_limit) {
+            let align_rows = selection::selected_align_rows(shape.words);
+            return Ok(Some(Self::Selected {
+                scores: shape.units(),
+                align_rows,
+            }));
+        }
+        Ok(None)
+    }
+
+    pub(super) fn tile_tag(self, rows: u64, scored: bool, stage: Stage) -> u64 {
+        if !matches!(
+            stage,
+            Stage::Run(RunStage::Whole | RunStage::Resident | RunStage::Front)
+        ) {
+            return 0;
+        }
+        let (scores, align_rows) = match self {
+            Self::Pooled { scores, align_rows } => (scores, align_rows),
+            Self::Selected { scores, align_rows } if scored => (scores, align_rows),
+            Self::Selected { .. } => return 0,
+        };
+        let chunks = crate::operators::attention::selection::indexer_tile_chunks(rows, scores, align_rows);
+        if chunks > 1 { chunks } else { 0 }
+    }
 }
 
 /// Static binding deduplication key for a block's run/untapped graphs:
@@ -1156,6 +1237,9 @@ pub(super) struct FamilyOutline {
     /// (`Self::untapped`), which a decode launch's pins hold beside its
     /// tapped ones.
     pub(super) untapped_rows: u64,
+    /// Per-block sparse-indexer row-tiling geometry (`None` when the block has
+    /// no own sparse indexer).
+    pub(super) tiling: Vec<Option<BlockIndexerTiling>>,
 }
 
 impl FamilyOutline {
@@ -1206,6 +1290,9 @@ impl FamilyOutline {
             limits.chain_capacity.get() > 1,
         )?;
         let shapes = block_graph_shapes(load, geometry, state, &tapped, &carries, residual, &served)?;
+        let tiling = (0..geometry.blocks.len())
+            .map(|index| BlockIndexerTiling::derive(geometry, state, index))
+            .collect::<Result<Vec<_>, _>>()?;
         Ok(Self {
             backend,
             row_classes,
@@ -1232,7 +1319,27 @@ impl FamilyOutline {
             tap_width,
             residual,
             untapped_rows: limits.decode_rows(),
+            tiling,
         })
+    }
+
+    /// Structural tile tag (`0` when untiled, `chunks > 1` when row-tiled) for
+    /// `block` at `(rows, scored, stage)`.
+    pub(super) fn tile_tag(&self, block: usize, rows: u64, scored: bool, stage: Stage) -> u64 {
+        self.tiling[block].map_or(0, |tiling| tiling.tile_tag(rows, scored, stage))
+    }
+
+    /// Block-aware topology key (matching `class_topology` for untiled and
+    /// `Once` stages, and splitting tiled sparse-indexer row classes by chunk
+    /// count).
+    pub(super) fn block_topology(&self, block: usize, (class, stage): StagedClass) -> Topology {
+        let (rows, _, _, listed, scored) = class;
+        let tag = match stage {
+            Stage::Once(OnceStage::Pass) => rows,
+            Stage::Once(OnceStage::Fill) => 0,
+            Stage::Run(_) => self.tile_tag(block, rows, scored > 0, stage),
+        };
+        (RowForm::of(rows), listed > 0, scored > 0, stage, tag)
     }
 
     /// The outline of the same target without its drafter's writes: no

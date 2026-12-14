@@ -20,7 +20,7 @@ use magnitude_engine::{
     options::{
         standard_service_limits, ModelPolicy, PackageOptions, ProjectorSelection, ResolvedMethod,
     },
-    worker::{serve_worker, transport::stdio_worker_transport, RequestEvent, RequestOptions},
+    worker::{serve_worker, transport::worker_process_transport, RequestEvent, RequestOptions},
 };
 use magnitude_executor::{
     platform::{DeviceRequest, ReleaseRate},
@@ -264,7 +264,8 @@ fn main() {
 
 fn start() {
     if std::env::args().nth(1).as_deref() == Some("--worker") {
-        let served = serve_worker(stdio_worker_transport());
+        let transport = worker_process_transport().expect("open worker process transport");
+        let served = serve_worker(transport);
         let code = match served.exit {
             magnitude_engine::worker::WorkerExit::Shutdown => 0,
             _ => 1,

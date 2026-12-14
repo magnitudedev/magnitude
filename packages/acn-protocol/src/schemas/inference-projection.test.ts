@@ -173,6 +173,36 @@ it("explains an unused GPU from its own reason, then the backend diagnostic, and
   expect(reason([gpu.executors[0]], { backend_diagnostics: [diagnostic] })).toEqual(Option.some("cuda: no driver"))
   expect(reason([gpu.executors[0]])).toEqual(Option.some("cuda: not selected"))
 })
+it("surfaces rejected higher-priority backend reason when Vulkan falls back on the same GPU (#549)", () => {
+  const cudaRejected = "NVIDIA GB10: NVRTC is unavailable: missing libnvrtc.so.12"
+  const fallbackSnapshot = snapshot({
+    physical_devices: [
+      cpu,
+      {
+        ...gpu,
+        executors: [
+          executor("cuda:0", "cuda", [], cudaRejected),
+          executor("vulkan:0", "vulkan", [1]),
+        ],
+      },
+    ],
+    selected_executor: "vulkan:0",
+    access_paths: [paths[1]],
+  })
+  expect(Effect.runSync(projectInferenceHardware(fallbackSnapshot, none)).gpuUnusedReason)
+    .toBe(`cuda: ${cudaRejected}`)
+  expect(Effect.runSync(summarizeInferenceHardware(fallbackSnapshot, none)).gpuUnusedReason)
+    .toEqual(Option.some(`cuda: ${cudaRejected}`))
+
+  // Healthy CUDA selection produces no unused reason.
+  const healthySnapshot = snapshot({
+    physical_devices: [cpu, gpu],
+    selected_executor: "cuda:0",
+    access_paths: paths,
+  })
+  expect(Effect.runSync(projectInferenceHardware(healthySnapshot, none)).gpuUnusedReason)
+    .toBeUndefined()
+})
 it("falls back to non-CPU backend diagnostics when no physical GPU executor is present", () => {
   const withDiagnostics = snapshot({
     backend_diagnostics: [

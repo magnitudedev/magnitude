@@ -12,6 +12,13 @@ export type HardwareMemoryBreakdownStatus =
   | "inconsistent"
   | "missing_free"
 
+export interface MemoryDomainLimitOverlay {
+  readonly tickLeftPct: number
+  readonly shadedLeftPct: number
+  readonly shadedWidthPct: number
+  readonly limitBytes: number
+}
+
 export interface HardwareMemoryDomainView {
   readonly id: LocalInferenceMemoryDomainId
   readonly label: string
@@ -26,6 +33,9 @@ export interface HardwareMemoryDomainView {
   readonly status: HardwareMemoryBreakdownStatus
   readonly notice: string | null
   readonly participatesInModelServing: boolean
+  readonly allocationCapacityBytes?: number
+  readonly configuredLimit?: LocalInferenceHardware["memoryDomains"][number]["configuredLimit"]
+  readonly limitOverlay: MemoryDomainLimitOverlay | null
 }
 
 export interface HardwareMemoryView {
@@ -53,6 +63,8 @@ export interface MemoryDomainBarLayout {
   readonly rightSegment: MemoryBarSegment | null
   /** Free headroom in the middle, present when observed. */
   readonly freeBytes: number | null
+  /** Hatched reserved/limit zone on the right edge when a user memory limit is configured. */
+  readonly limitOverlay: MemoryDomainLimitOverlay | null
 }
 
 const MIB = 1024 ** 2
@@ -211,12 +223,20 @@ export const deriveHardwareMemoryView = (
       onNone: () => 0,
       onSome: (resident) => resident.contextBytes,
     })
+    const limitOverlay = computeMemoryLimitOverlay(domain.totalBytes, domain.configuredLimit)
     const base = {
       id: domain.memoryDomainId,
       label: labels.get(domain.memoryDomainId)!,
       kind: domain.kind,
       totalBytes: domain.totalBytes,
       participatesInModelServing,
+      ...(domain.allocationCapacityBytes !== undefined
+        ? { allocationCapacityBytes: domain.allocationCapacityBytes }
+        : {}),
+      ...(domain.configuredLimit !== undefined
+        ? { configuredLimit: domain.configuredLimit }
+        : {}),
+      limitOverlay,
     }
     if (freeBytes === null || usedBytes === null) return {
       ...base,
@@ -272,6 +292,28 @@ export const deriveHardwareMemoryView = (
 const capacityPercent = (bytes: number, totalBytes: number): number =>
   totalBytes > 0 ? (bytes / totalBytes) * 100 : 0
 
+export const computeMemoryLimitOverlay = (
+  totalBytes: number,
+  configuredLimit: LocalInferenceHardware["memoryDomains"][number]["configuredLimit"] | undefined,
+): MemoryDomainLimitOverlay | null => {
+  if (!configuredLimit || totalBytes <= 0) return null
+  const { maxBytes, reserveBytes } = configuredLimit
+  if (maxBytes === undefined && (reserveBytes === undefined || reserveBytes <= 0)) return null
+  const fromReserve = reserveBytes !== undefined && reserveBytes > 0
+    ? Math.max(0, totalBytes - reserveBytes)
+    : totalBytes
+  const fromMax = maxBytes !== undefined ? Math.min(totalBytes, maxBytes) : totalBytes
+  const limitBytes = Math.min(fromMax, fromReserve)
+  if (limitBytes >= totalBytes) return null
+  const tickLeftPct = capacityPercent(limitBytes, totalBytes)
+  return {
+    tickLeftPct,
+    shadedLeftPct: tickLeftPct,
+    shadedWidthPct: Math.max(0, 100 - tickLeftPct),
+    limitBytes,
+  }
+}
+
 /**
  * The participating memory domains to display as full-capacity bars, device memory first.
  * Falls back to all domains when none are marked participating.
@@ -317,5 +359,6 @@ export const memoryDomainBarLayout = (domain: HardwareMemoryDomainView): MemoryD
     leftSegments,
     rightSegment,
     freeBytes: domain.freeBytes,
+    limitOverlay: domain.limitOverlay,
   }
 }

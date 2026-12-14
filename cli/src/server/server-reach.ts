@@ -16,7 +16,7 @@ export const withLocalService = <A, E>(origin: string, use: (client: MagnitudeCl
 export interface ServerReach {
   readonly endpoint: string
   readonly network: Option.Option<
-    Pick<NetworkAccessSettings, "enabled" | "bind" | "interfaces" | "port" | "pending" | "container"> & {
+    Pick<NetworkAccessSettings, "enabled" | "bind" | "interfaces" | "port" | "pending" | "container" | "remoteApp"> & {
       readonly reachableAddresses?: ReadonlyArray<string>
       readonly warning?: Option.Option<string>
     }
@@ -61,10 +61,19 @@ export const renderServerReach = (reach: ServerReach): readonly string[] => {
   } else if (network?.enabled && addresses.length > 0) {
     lines.push("From other devices (inference API, send the network access key as a Bearer token):")
     for (const entry of addresses) lines.push(`  http://${host(entry.address)}:${network.port}/inference/v1${entry.kind === "tailscale" ? "  (Tailscale)" : ""}`)
-    lines.push(`Browser app from another device: ${sshTunnel(reach.endpoint)}`)
+    if (network.remoteApp) {
+      lines.push("Browser app from another device (sign in with the network access key):")
+      for (const entry of addresses) lines.push(`  http://${host(entry.address)}:${network.port}${entry.kind === "tailscale" ? "  (Tailscale)" : ""}`)
+    } else {
+      lines.push(`Browser app from another device: ${sshTunnel(reach.endpoint)}`)
+    }
   } else if (network?.enabled) {
     lines.push(`From other devices: http://<this machine>:${network.port}/inference/v1 (send the network access key as a Bearer token).`)
-    lines.push(`Browser app from another device: ${sshTunnel(reach.endpoint)}`)
+    if (network.remoteApp) {
+      lines.push(`Browser app from another device: http://<this machine>:${network.port} (sign in with the network access key).`)
+    } else {
+      lines.push(`Browser app from another device: ${sshTunnel(reach.endpoint)}`)
+    }
   } else {
     lines.push(
       "Only this computer can reach it. To use it from other devices, turn on network access in the browser app",

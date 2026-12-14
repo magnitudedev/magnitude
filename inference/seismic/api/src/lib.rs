@@ -469,13 +469,13 @@ pub fn device_block_packing(backend: BackendName) -> Option<DeviceBlockPacking> 
 }
 mod slab;
 pub use seismic_discovery::{
-    device_node, discover_processors, host_commit_headroom, host_sample, pin, place_process,
-    reset_host_sample_history, unplaced_processors,
-    volume_available, volume_identity, ColdPages, Core, Counted, DiscoveryError, FormFactor,
-    HardwareIdentity, Harm, HostNode, HostSample, Inventory, Lag, MemoryNode, ObservationError,
-    OwnReclaimed, PciLocation, PressureEvents, PressureLevel, PressureWaker, ProcessPlacement,
-    Processors, RuntimeStatus, Sample, Status, Supply, SystemIdentity, Wake, WiredFigures,
-    WiredLimit,
+    device_node, discover_processors, host_commit_headroom, host_sample, host_sample_with_limits,
+    parse_gpu_physical_identity, pin, place_process, reset_host_sample_history,
+    unplaced_processors, volume_available, volume_identity, ColdPages, Core, Counted,
+    DiscoveryError, FormFactor, HardwareIdentity, Harm, HostNode, HostSample, Inventory, Lag,
+    MemoryLimits, MemoryNode, ObservationError, OwnReclaimed, PciLocation, PressureEvents,
+    PressureLevel, PressureWaker, ProcessPlacement, Processors, RuntimeStatus, Sample, Status,
+    StoreMemoryLimit, Supply, SystemIdentity, Wake, WiredFigures, WiredLimit,
 };
 pub use seismic_lang::forms::MetalPacking;
 /// The threads this process may run at once (`seismic-threads`): its share
@@ -541,6 +541,21 @@ impl Devices {
     /// Devices over a newly discovered inventory serving `paths`.
     pub fn discover(paths: &[std::path::PathBuf]) -> Result<Self, DiscoveryError> {
         seismic_runtime::devices::Devices::discover(paths).map(|inner| Self { inner })
+    }
+
+    /// Devices over a newly discovered inventory serving `paths` with
+    /// configured [`MemoryLimits`] overlaid onto all samples and opened devices.
+    pub fn discover_with_limits(
+        paths: &[std::path::PathBuf],
+        limits: MemoryLimits,
+    ) -> Result<Self, DiscoveryError> {
+        seismic_runtime::devices::Devices::discover_with_limits(paths, limits)
+            .map(|inner| Self { inner })
+    }
+
+    /// Configured memory limits active on these devices' inventory.
+    pub fn memory_limits(&self) -> &Arc<MemoryLimits> {
+        self.inner.memory_limits()
     }
 
     /// The inventory the devices are opened over.
@@ -926,6 +941,14 @@ impl Device {
     /// discrete device; `None` on non-WDDM or unified devices.
     pub fn device_local_headroom(&self) -> Option<DeviceLocalHeadroom> {
         self.inner.device_local_headroom()
+    }
+    /// Configured RAM/VRAM limits active on the inventory this device was opened from.
+    pub fn memory_limits(&self) -> &Arc<MemoryLimits> {
+        self.inner.memory_limits()
+    }
+    /// Fresh host RAM sample read with this device's configured host limits.
+    pub fn host_sample(&self) -> HostSample {
+        self.inner.host_sample()
     }
     /// Ensure the device's command queue can hold at least `count` uncompleted
     /// command buffers at once. On Metal, sizes or grows the idle
@@ -1678,6 +1701,13 @@ impl Timeline<timeline::Parks> {
     /// The device's loss where it cannot say.
     pub fn reached(&self, value: u64) -> Result<bool, ExecutionError> {
         self.host.reached(value)
+    }
+
+    /// Wait at most `timeout` for the device to reach the park or publication
+    /// that took `value`, after which every device write before it is visible
+    /// to the host; whether it did, or the device's loss where it cannot say.
+    pub fn wait(&self, value: u64, timeout: std::time::Duration) -> Result<bool, ExecutionError> {
+        self.host.wait(value, timeout)
     }
 
     /// The value the device has raised the timeline to; the device's loss
@@ -3819,6 +3849,29 @@ impl NativeGraphMetadata {
         })
     }
 
+    /// `NativeGraph::local`.
+    pub fn local<D: Clone>(
+        &mut self,
+        element: Element,
+        extents: &[D],
+    ) -> Result<NativePort, NativeGraphMetadataError>
+    where
+        Dim: From<D>,
+    {
+        let extents = extents.iter().cloned().map(Dim::from).collect::<Vec<_>>();
+        let values = extents.iter().map(Dim::recorded).collect::<Vec<_>>();
+        let inner = self
+            .inner
+            .port(element.id(), &values, true, false)
+            .map_err(NativeGraphMetadataError::Tensor)?;
+        Ok(NativePort {
+            tensor: WorkflowTensor {
+                inner: inner.reference(),
+            },
+            inner,
+        })
+    }
+
     fn entry_key<E: Entry>(
         &self,
         elements: &[(&str, Element)],
@@ -4027,6 +4080,18 @@ impl NativeGraphMetadata {
     ) -> Result<(), NativeGraphMetadataError> {
         self.inner
             .store(result.inner, port.inner)
+            .map_err(NativeGraphMetadataError::Workflow)
+    }
+
+    /// `NativeGraph::store_slice`.
+    pub fn store_slice(
+        &mut self,
+        result: &WorkflowTensor,
+        port: &NativePort,
+        leading_offset: u64,
+    ) -> Result<(), NativeGraphMetadataError> {
+        self.inner
+            .store_slice(result.inner, port.inner, leading_offset)
             .map_err(NativeGraphMetadataError::Workflow)
     }
 
@@ -4543,6 +4608,18 @@ impl NativeGraph {
         })
     }
 
+    /// Declare a graph-local workspace tensor descriptor writable by
+    /// [`Self::store_slice`].
+    pub fn local(&mut self, element: Element, extents: &[u64]) -> Result<NativePort, TensorError> {
+        let inner = self.inner.local(element.id(), extents)?;
+        Ok(NativePort {
+            tensor: WorkflowTensor {
+                inner: inner.reference(),
+            },
+            inner,
+        })
+    }
+
     /// Declare graph-owned mutable storage using a checked tensor parameter.
     /// The entry contract derives its representation and extents from the
     /// supplied dimension values; callers provide no independent shape.
@@ -4664,6 +4741,19 @@ impl NativeGraph {
         port: &NativePort,
     ) -> Result<(), WorkflowError> {
         self.inner.store(result.inner, port.inner)
+    }
+
+    /// Write the node result `result` directly into a leading-axis slice of
+    /// `port` (external or graph-local workspace port) starting at
+    /// `leading_offset` rows, zero-copy.
+    pub fn store_slice(
+        &mut self,
+        result: &WorkflowTensor,
+        port: &NativePort,
+        leading_offset: u64,
+    ) -> Result<(), WorkflowError> {
+        self.inner
+            .store_slice(result.inner, port.inner, leading_offset)
     }
 
     /// Declare an operand carry of `rows` rows of `width` values, rounded
@@ -4830,6 +4920,16 @@ impl NativeGraphPlan {
     pub fn new_outputs(&self, charges: &Charges) -> Result<NativeGraphOutputs, TensorError> {
         self.inner
             .new_outputs(charges.inner())
+            .map(|inner| NativeGraphOutputs { inner })
+    }
+    /// A run's outputs backed by the shared `arena` (exact counterpart of
+    /// [`Self::new_slot_in`]).
+    pub fn new_outputs_in(
+        &self,
+        arena: &NativeExecutionArena,
+    ) -> Result<NativeGraphOutputs, WorkflowError> {
+        self.inner
+            .new_outputs_in(&arena.inner)
             .map(|inner| NativeGraphOutputs { inner })
     }
     pub fn bindings(&self) -> NativeGraphBindings {
@@ -5292,6 +5392,13 @@ pub struct NativeGraphOutputs {
 }
 
 impl NativeGraphOutputs {
+    /// Reset a completed run's outputs in place for reuse by the same plan
+    /// after all exported tensor handles have been released.
+    pub fn reuse(self) -> Result<Self, WorkflowError> {
+        self.inner
+            .reuse()
+            .map(|inner| NativeGraphOutputs { inner })
+    }
     pub fn recycle(self) -> Result<NativeGraphFamilyOutputSlot, WorkflowError> {
         self.inner
             .recycle()

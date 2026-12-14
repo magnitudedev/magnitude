@@ -5,7 +5,9 @@ use magnitude_engine::assessment::{AssessmentSetup, AssessmentStructure, Measure
 use magnitude_engine::options::{DeviceSelection, ModelPolicy, standard_service_limits};
 use magnitude_engine::worker::protocol::EngineBuild;
 use magnitude_executor::ExecutionPath;
-use magnitude_executor::platform::{DeviceRequest, ReleaseRate, SelectionError, select, unusable_reason};
+use magnitude_executor::platform::{
+    AUTOMATIC_BACKEND_ORDER, DeviceRequest, ReleaseRate, SelectionError, select, unusable_reason,
+};
 use magnitude_service_contracts::models::AssessmentEnvironmentId;
 use magnitude_service_contracts::{
     DeviceSelectionMode, HardwareDeviceId, HardwareDeviceSelection, HardwareInterconnect,
@@ -44,6 +46,59 @@ pub struct ServingDevice {
     interconnect: Option<HardwareInterconnect>,
 }
 
+/// Resolve one custom device preference entry against `topology`.
+/// Accepts either an exact executor selector (`cuda:<uuid>`, `vulkan:<uuid>`,
+/// `metal:<id>`, `host-cpu`) or a backend name (`cuda`, `vulkan`, `metal`,
+/// `cpu`), delegating directly to `magnitude_executor::platform::select` so
+/// rejected or unavailable devices always surface their exact typed admission
+/// reason.
+pub(crate) fn resolve_custom_device(
+    topology: &seismic::DeviceTopology,
+    id: &str,
+) -> Result<ExecutorSelector, String> {
+    let request = id.parse::<DeviceRequest>().map_err(|error| error.to_string())?;
+    match request {
+        DeviceRequest::Selector(_) | DeviceRequest::Backend(_) => {
+            select(topology, ExecutionPath::Native, request)
+                .map(|executor| executor.selector())
+                .map_err(|error| error.to_string())
+        }
+        DeviceRequest::Automatic => Err(
+            "custom device selection requires a device selector or backend name, not `auto`"
+                .to_owned(),
+        ),
+    }
+}
+
+/// Discovered non-CPU executors on backends strictly ahead of `selected` in
+/// [`AUTOMATIC_BACKEND_ORDER`] that were rejected/unavailable during discovery.
+fn skipped_higher_priority_executors(
+    topology: &seismic::DeviceTopology,
+    selected: seismic::BackendName,
+) -> Vec<(ExecutorSelector, String, seismic::BackendName, String)> {
+    let mut skipped = Vec::new();
+    for backend in AUTOMATIC_BACKEND_ORDER {
+        if backend == selected {
+            break;
+        }
+        for executor in topology
+            .executors()
+            .iter()
+            .filter(|ex| ex.backend() == backend && ex.kind() != ExecutorKind::Cpu)
+        {
+            if let Some(reason) = unusable_reason(executor) {
+                skipped.push((
+                    executor.selector(),
+                    executor.name().to_owned(),
+                    backend,
+                    reason.to_owned(),
+                ));
+            }
+        }
+    }
+    skipped
+}
+
 impl ServingDevice {
     /// Select the serving device set automatically over `devices`' topology.
     pub fn select(devices: &Devices) -> Result<Self, SelectionError> {
@@ -56,39 +111,75 @@ impl ServingDevice {
         devices: &Devices,
         preference: Option<&SetHardwareDevicesRequest>,
     ) -> Result<Self, SelectionError> {
+        Self::select_with_topology(&devices.topology(), preference)
+    }
+
+    /// Select the serving device set over `topology`, honoring an optional user
+    /// preference (`Automatic` or `Custom` device IDs or backend names).
+    pub(crate) fn select_with_topology(
+        topology: &seismic::DeviceTopology,
+        preference: Option<&SetHardwareDevicesRequest>,
+    ) -> Result<Self, SelectionError> {
         tracing::debug!(
             has_preference = preference.is_some(),
             "selecting serving device from discovered topology"
         );
-        let topology = devices.topology();
         let (mode, active) = match preference {
             Some(pref) if pref.mode == DeviceSelectionMode::Custom && !pref.device_ids.is_empty() => {
                 let mut resolved = Vec::new();
+                let mut rejected = Vec::new();
                 for id in &pref.device_ids {
-                    if let Some(ex) = topology.executors().iter().find(|ex| {
-                        ex.selector().to_string() == id.as_str() && unusable_reason(ex).is_none()
-                    }) {
-                        let sel = ex.selector();
-                        if !resolved.contains(&sel) {
-                            resolved.push(sel);
+                    match resolve_custom_device(topology, id.as_str()) {
+                        Ok(sel) => {
+                            if !resolved.contains(&sel) {
+                                resolved.push(sel);
+                            }
+                        }
+                        Err(reason) => {
+                            tracing::warn!(
+                                device_id = %id.as_str(),
+                                reason = %reason,
+                                "requested custom serving device is unusable"
+                            );
+                            rejected.push(format!("{}: {reason}", id.as_str()));
                         }
                     }
                 }
                 if resolved.is_empty() {
-                    // Saved custom IDs no longer match any usable device; fall back safely to automatic.
-                    let primary = select(&topology, ExecutionPath::Native, SERVING_REQUEST)?;
-                    (DeviceSelectionMode::Automatic, auto_pool(&topology, primary.selector()))
+                    // Saved custom IDs no longer match any usable device; warn with the exact
+                    // rejection reasons and fall back safely to automatic.
+                    tracing::warn!(
+                        rejected = %rejected.join("; "),
+                        "no configured custom serving device is usable; falling back to automatic device selection"
+                    );
+                    let primary = select(topology, ExecutionPath::Native, SERVING_REQUEST)?;
+                    (DeviceSelectionMode::Automatic, auto_pool(topology, primary.selector()))
                 } else {
                     (DeviceSelectionMode::Custom, resolved)
                 }
             }
             _ => {
-                let primary = select(&topology, ExecutionPath::Native, SERVING_REQUEST)?;
-                (DeviceSelectionMode::Automatic, auto_pool(&topology, primary.selector()))
+                let primary = select(topology, ExecutionPath::Native, SERVING_REQUEST)?;
+                (DeviceSelectionMode::Automatic, auto_pool(topology, primary.selector()))
             }
         };
         let primary = active[0];
-        let interconnect = detect_interconnect(&topology, &active);
+        if mode == DeviceSelectionMode::Automatic {
+            for (selector, name, backend, reason) in
+                skipped_higher_priority_executors(topology, primary.backend())
+            {
+                tracing::warn!(
+                    selected_backend = primary.backend().as_str(),
+                    selected_device = %primary,
+                    skipped_backend = backend.as_str(),
+                    skipped_device = %selector,
+                    skipped_name = %name,
+                    reason = %reason,
+                    "higher-priority backend device was discovered but not admitted; falling back"
+                );
+            }
+        }
+        let interconnect = detect_interconnect(topology, &active);
         tracing::info!(
             device = %primary,
             device_count = active.len(),
@@ -355,6 +446,7 @@ fn structure_identity(structure: &AssessmentStructure) -> serde_json::Value {
         "devices": devices,
         "topology": structure.topology.normalized(),
         "host_scope_bytes": structure.status.sample.host.total,
+        "memory_limits": structure.status.sample.memory_limits,
         "policy": structure.policy,
         "service": structure.service,
     })
@@ -436,5 +528,49 @@ mod tests {
             reason: "no record".to_owned(),
         };
         assert_ne!(environment_id(cpu_structure(), unavailable), id);
+    }
+
+    #[test]
+    fn custom_backend_name_selects_gb10_cuda_and_unadmitted_cuda_surfaces_reason() {
+        let mut reports = seismic::fixtures::gb10();
+        let healthy = seismic::fixtures::topology(&reports);
+
+        // Backend name ("cuda") resolves to the GB10 CUDA executor in Custom mode
+        // rather than silently falling back to Automatic (#549).
+        let pref = SetHardwareDevicesRequest {
+            mode: DeviceSelectionMode::Custom,
+            device_ids: vec![HardwareDeviceId::new("cuda")],
+        };
+        let selected = ServingDevice::select_with_topology(&healthy, Some(&pref))
+            .expect("healthy GB10 CUDA selects");
+        assert_eq!(selected.mode(), DeviceSelectionMode::Custom);
+        assert_eq!(selected.selector().backend(), BackendName::Cuda);
+        assert!(skipped_higher_priority_executors(&healthy, selected.selector().backend()).is_empty());
+
+        // When CUDA admission fails on GB10, resolve_custom_device surfaces CUDA's
+        // exact typed reason, Automatic falls back to Vulkan, and
+        // skipped_higher_priority_executors identifies the rejected CUDA device.
+        let reason = "NVIDIA GB10: CUDA graph support probe failed: CUDA native image loading: a PTX JIT compilation failed (218)";
+        reports.cuda[0].admission = Err(reason.to_owned());
+        let fallback_topology = seismic::fixtures::topology(&reports);
+
+        let custom_err = resolve_custom_device(&fallback_topology, "cuda")
+            .expect_err("unadmitted CUDA must fail custom resolution with typed reason");
+        assert!(
+            custom_err.contains(reason),
+            "expected typed admission reason in error, got: {custom_err}"
+        );
+
+        let fallback = ServingDevice::select_with_topology(&fallback_topology, Some(&pref))
+            .expect("unusable custom preference falls back safely to automatic Vulkan");
+        assert_eq!(fallback.mode(), DeviceSelectionMode::Automatic);
+        assert_eq!(fallback.selector().backend(), BackendName::Vulkan);
+
+        let skipped =
+            skipped_higher_priority_executors(&fallback_topology, fallback.selector().backend());
+        assert_eq!(skipped.len(), 1);
+        assert_eq!(skipped[0].1, "NVIDIA GB10");
+        assert_eq!(skipped[0].2, BackendName::Cuda);
+        assert_eq!(skipped[0].3, reason);
     }
 }

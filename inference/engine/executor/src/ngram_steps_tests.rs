@@ -387,7 +387,11 @@ fn a_partial_banks_shared_graphs_read_each_layers_own_experts() {
 /// ([`Scores::assert_every_residency`]).
 #[test]
 fn a_partial_banks_general_routed_layers_score_as_resident() {
-    let mut definition = routed_fixture_definition(RoutedShape { layers: 12, experts: 128, selected: 8, hidden: 192, intermediate: 64 });
+    // 12 × 128 × (256 × 128 Q8_0) = 160.4 MB spans 2 CUDA 2 MiB VMM pool blocks
+    // (1024 granules / 107 MB each), so `Banked::Half` settles a true partial
+    // bank (~96/128 slots/layer on CUDA, ~64/128 on Metal) instead of collapsing
+    // to the 10-slot floor where 8-of-8 warm launches are combinatorially impossible.
+    let mut definition = routed_fixture_definition(RoutedShape { layers: 12, experts: 128, selected: 8, hidden: 256, intermediate: 128 });
     // `routed_fixture_definition` defaults to 16K context for planning tests;
     // this test runs a 2-token prompt and 32 decode steps, so 128 matches
     // `fixture_definition` and keeps the bank's floor below the model's weight.
@@ -1150,17 +1154,38 @@ fn scores(
 /// small for a link at their own bytes to lose to a handshake.
 fn test_measures(domain: &ExecutorDomain, pricing: &Pricing) -> crate::LoadMeasures {
     use crate::assessment::Priced;
-    use magnitude_cost_model::{ExpertLines, HostLines};
+    use magnitude_cost_model::{ExpertLines, HostLines, ReadLine};
     let reference = ExpertLines::reference(ExpertLines::REFERENCE_RECORD);
+    let bank_lines = domain.expert_bank_lines().expect("a sited load has a bank");
     let lines = Priced::Measured(
-        domain
-            .expert_bank_lines()
-            .expect("a sited load has a bank")
+        bank_lines
             .iter()
             .map(|bank| ExpertLines { host: HostLines { record_bytes: bank.record_bytes, ..reference.host }, ..reference })
             .collect(),
     );
-    pricing.measures(lines, Priced::Pending(crate::assessment::PendingPrices::standing(crate::assessment::PointRequest::Costs(crate::assessment::CostWalk::Required))))
+    let mut measures = pricing.measures(lines, Priced::Pending(crate::assessment::PendingPrices::standing(crate::assessment::PointRequest::Costs(crate::assessment::CostWalk::Required))));
+    // Also price `tier_copy` at the same 86 µs reference link transfer time
+    // scaled to the fixture's record bytes so `decode_dma_lines` does not
+    // undercut `reference.gpu.link` (keeping the CPU site serving misses) while
+    // `LinkMover` runs real `HostTier -> VRAM` promotions during `scores(...)`.
+    if let (Some(experts), Some(first)) = (measures.experts.as_mut(), bank_lines.first()) {
+        let transfer = ReadLine::new(
+            0.0,
+            reference.gpu.link.weights.get() * 1e-9 / first.record_bytes.max(1) as f64,
+        )
+        .expect("reference tier copy line is valid");
+        experts.tier_copy = Priced::Measured(Some(crate::assessment::TierCopyCosts {
+            blocks: 1,
+            whole_seconds: 1e-3,
+            stall_share: 0.0,
+            transfer,
+            back: transfer,
+            concurrent_host_byte_seconds: None,
+            concurrent_dma_byte_seconds: None,
+            routed_zerocopy_byte_seconds: None,
+        }));
+    }
+    measures
 }
 
 /// The token a step's last row selected.

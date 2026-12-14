@@ -292,6 +292,8 @@ fn pinned_host_budget_clamping_and_per_slot_guard_agree_on_64g_linux_container()
         harm: Some(seismic::Harm { machine: 0, own: 0 }),
         pressure: Some(seismic::PressureLevel::Normal),
         lag: seismic::Lag { release: Duration::ZERO, growth: Duration::ZERO },
+        user_reserve: 0,
+        user_cap: None,
     };
 
     let scope = Ledgers::new();
@@ -383,6 +385,8 @@ fn head_upload_reserve_prevents_host_tier_from_starving_drafter_upload() {
         harm: Some(seismic::Harm { machine: 0, own: 0 }),
         pressure: Some(seismic::PressureLevel::Normal),
         lag: seismic::Lag { release: Duration::ZERO, growth: Duration::ZERO },
+        user_reserve: 0,
+        user_cap: None,
     };
 
     let scope = Ledgers::new();
@@ -476,6 +480,8 @@ fn tight_ram_swapless_cma_host_clamps_and_guards_host_tier_below_oom() {
         harm: None,
         pressure: Some(seismic::PressureLevel::Normal),
         lag: seismic::Lag { release: Duration::ZERO, growth: Duration::ZERO },
+        user_reserve: 0,
+        user_cap: None,
     };
     ledger.read(ledger.sampled(t0), Reading::host(&post_warmup));
     let landing = ledger
@@ -565,6 +571,8 @@ fn other_cache_jitter_never_shrinks_while_falling_grant_relieves_without_double_
         harm: None,
         pressure: Some(seismic::PressureLevel::Normal),
         lag: now,
+        user_reserve: 0,
+        user_cap: None,
     };
     let (ledgers, _init) = DeviceLedgers::unified_in(&scope, std::sync::Arc::new(LoadShape { stores: Vec::new() }))
         .read_granted(&Sample::scripted(scope.changes(), init_sample), DeviceGrant::Host);
@@ -731,6 +739,8 @@ fn uma_guarantee_pulse_never_oscillates_bank_slots() {
         harm: None,
         pressure: Some(seismic::PressureLevel::Normal),
         lag,
+        user_reserve: 0,
+        user_cap: None,
     };
 
     // Total held at 81 slots = 40.941 GB (17.654 GB committed + 73*319 MB bank cache).
@@ -909,6 +919,8 @@ fn multi_slot_uma_pulse_never_oscillates_and_decays_after_sustained_calm() {
         harm: None,
         pressure: Some(seismic::PressureLevel::Normal),
         lag,
+        user_reserve: 0,
+        user_cap: None,
     };
 
     let bank_above_323 = (323 - FLOOR_SLOTS) * SLOT_BYTES;
@@ -1057,6 +1069,8 @@ fn linux_uma_bank_reserves_compaction_floor_and_excludes_cold_reclaimable() {
         harm: Some(seismic::Harm { machine: 0, own: 0 }),
         pressure: None,
         lag,
+        user_reserve: 0,
+        user_cap: None,
     };
 
     let bank_at = 300u64;
@@ -1202,6 +1216,8 @@ fn linux_uma_bank_guard_reserves_unallocated_prefill_without_double_counting() {
         harm: Some(seismic::Harm { machine: 0, own: 0 }),
         pressure: None,
         lag,
+        user_reserve: 0,
+        user_cap: None,
     };
 
     let bank_at = 250u64;
@@ -1364,6 +1380,8 @@ fn unwired_uma_single_owner_admission_420_to_421_with_shortlist_graph_yield_and_
         harm: Some(seismic::Harm { machine: 0, own: 0 }),
         pressure,
         lag,
+        user_reserve: 0,
+        user_cap: None,
     };
 
     // Up to `BANK_AT` (420), average bank charge is ~270 MB/slot (~113.4 GB);
@@ -1546,6 +1564,8 @@ fn unwired_uma_guard_credits_own_claim_without_hiding_competing_unbacked() {
         harm: Some(seismic::Harm { machine: 0, own: 0 }),
         pressure: Some(seismic::PressureLevel::Normal),
         lag,
+        user_reserve: 0,
+        user_cap: None,
     };
     let charge = |slots: u64| {
         if slots <= BANK_AT {
@@ -1671,6 +1691,8 @@ fn unwired_uma_binding_cap_reserves_unallocated_prefill_under_abundant_supply() 
         harm: Some(seismic::Harm { machine: 0, own: 0 }),
         pressure,
         lag,
+        user_reserve: 0,
+        user_cap: None,
     };
     let charge = |slots: u64| {
         if slots <= BANK_AT {
@@ -1841,6 +1863,8 @@ fn unwired_uma_settlement_room_counts_records_spare_once_and_survives_critical_t
         harm: Some(seismic::Harm { machine: 0, own: 0 }),
         pressure,
         lag,
+        user_reserve: 0,
+        user_cap: None,
     };
     let shape = std::sync::Arc::new(LoadShape { stores: Vec::new() });
     let probe = mk_sample(start, 0, Some(seismic::PressureLevel::Normal));
@@ -1938,6 +1962,8 @@ fn unwired_uma_import_slots_with_demand_prices_tables_and_layout_for_deferred_an
         harm: Some(seismic::Harm { machine: 0, own: 0 }),
         pressure: Some(seismic::PressureLevel::Normal),
         lag,
+        user_reserve: 0,
+        user_cap: None,
     };
     let probe = mk_sample(start, 0);
     let expected_reserve = crate::memory::supply::unified_gpu_bank_reserve(probe.reclaim_band, probe.page_bytes, TOTAL);
@@ -2147,6 +2173,8 @@ fn discrete_and_wired_stores_do_not_withhold_prefill_idle_class_and_match_bank_g
         harm: Some(seismic::Harm { machine: 0, own: 0 }),
         pressure: None,
         lag,
+        user_reserve: 0,
+        user_cap: None,
     };
 
     let wired_at = |at: Instant, wire_count: u64| {
@@ -2324,6 +2352,8 @@ fn discrete_pressure_bank_shrinks_against_bank_budget_without_oscillation() {
         harm: None,
         pressure: Some(seismic::PressureLevel::Normal),
         lag,
+        user_reserve: 0,
+        user_cap: None,
     };
     let grant_with_free = |free: u64| DeviceGrant::Own {
         capacity: VRAM,
@@ -2492,6 +2522,8 @@ fn parked_drafter_device_reserve_blocks_blind_bank_growth_without_shrinking_held
         harm: Some(seismic::Harm { machine: 0, own: 0 }),
         pressure: None,
         lag,
+        user_reserve: 0,
+        user_cap: None,
     };
     let own_grant = |free: u64| DeviceGrant::Own {
         capacity: TOTAL,
@@ -2609,6 +2641,8 @@ fn linked_host_tier_derive_reserves_prefill_host_headroom_and_shrinks_on_heap_ex
         harm: Some(seismic::Harm { machine: 0, own: 0 }),
         pressure: None,
         lag,
+        user_reserve: 0,
+        user_cap: None,
     };
     let own_grant = DeviceGrant::Own {
         capacity: 4 * GIB,
@@ -2808,6 +2842,8 @@ fn shared_host_import_room_partitions_pinned_room_across_sharded_ranks() {
         harm: Some(seismic::Harm { machine: 0, own: 0 }),
         pressure: Some(seismic::PressureLevel::Normal),
         lag: seismic::Lag { release: Duration::ZERO, growth: Duration::ZERO },
+        user_reserve: 0,
+        user_cap: None,
     };
 
     let scope = Ledgers::new();
@@ -2890,6 +2926,8 @@ fn gated_growth_never_lets_experts_steal_table_cache() {
         harm: Some(seismic::Harm { machine: 0, own: 0 }),
         pressure: Some(seismic::PressureLevel::Normal),
         lag: seismic::Lag { release: Duration::ZERO, growth: Duration::ZERO },
+        user_reserve: 0,
+        user_cap: None,
     };
 
     let scope = Ledgers::new();
@@ -3010,6 +3048,8 @@ fn wired_unified_hold_ceiling_absorbs_wired_jitter_for_small_tables_and_startup_
         harm: Some(seismic::Harm { machine: 0, own: 0 }),
         pressure: Some(seismic::PressureLevel::Normal),
         lag: seismic::Lag { release: Duration::ZERO, growth: Duration::ZERO },
+        user_reserve: 0,
+        user_cap: None,
     };
 
     let scope = Ledgers::new();
@@ -3125,4 +3165,120 @@ fn wired_unified_hold_ceiling_absorbs_wired_jitter_for_small_tables_and_startup_
     drop(bank_entry);
     drop(table_entry);
     drop(committed);
+}
+
+/// Issue #421 / #460 regression: on discrete GPUs with a driver-capped pinned
+/// host aperture (Linux Vulkan 50% GTT, Windows WDDM 50% `SharedSystemMemory`),
+/// `MemoryBudget::live_ledger` already caps `plan.host_slots` at the pinned
+/// aperture (or even `0` when the aperture is saturated). `clamped_host_slots_for_share`
+/// must stay bounded by `plan.host_slots` for pinned `HostTier`, while
+/// `overflow_host_slots_for_share` must size total host coverage up to
+/// `plan.host_ceiling()` within live `HostRam` headroom so pageable
+/// `HostOverflow` actually activates instead of staying permanently disabled.
+#[test]
+fn overflow_host_slots_exceeds_aperture_capped_plan_host_slots_up_to_host_ceiling() {
+    use crate::memory::ledger::{Ledgers, LoadShape, PoolClass};
+    use crate::memory::supply::Reading;
+    use crate::planning::fixtures::{qwen4exp_fixture_definition_of, streamed_experts_manifest};
+    use crate::planning::{BankSubstrate, FlightDepth, HostTier};
+    use std::num::NonZeroU64;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    const MIB: u64 = 1 << 20;
+    const GIB: u64 = 1 << 30;
+    const EXPERTS: u64 = 128;
+    const VRAM_SLOTS: u64 = 48;
+    const GTT_CAPPED_SLOTS: u64 = 64;
+
+    let definition = qwen4exp_fixture_definition_of(3, EXPERTS);
+    let manifest = streamed_experts_manifest(&definition);
+    let selection = crate::ComponentSelection { head: false, vision: false };
+    let resident = crate::ModelLoadPlan::derive(
+        &manifest,
+        &definition,
+        selection,
+        crate::resident_layout(crate::ExecutionPath::Native, seismic::BackendName::Vulkan),
+        crate::PlannedMethod::Plain,
+        crate::planning::fixtures::LIMITS,
+    )
+    .unwrap();
+    let substrate = BankSubstrate::new(
+        seismic::BackendName::Vulkan,
+        seismic::NativeAllocations::EXACT,
+        HostTier::Linked,
+    );
+    let partial = resident
+        .with_expert_bank(&definition, VRAM_SLOTS, None, 1, FlightDepth::PIPELINED, substrate)
+        .unwrap();
+    let mut plan = partial.expert_bank().unwrap().clone();
+    plan.host_slots = GTT_CAPPED_SLOTS;
+    assert_eq!(plan.host_ceiling(), Some(EXPERTS));
+    let full_charge = plan.host_charge(EXPERTS).unwrap();
+    let floor_charge = plan.host_charge(0).unwrap();
+    let full_above_floor = full_charge - floor_charge;
+
+    let make_estimate = |free_bytes: u64| {
+        let t0 = Instant::now();
+        let total = free_bytes.max(64 * GIB);
+        let sample = seismic::HostSample {
+            at: t0,
+            page_bytes: 4096,
+            total,
+            supply: seismic::Supply {
+                free_beyond_target: free_bytes as i64,
+                clean_cache: 0,
+                cold_reclaimable: 0,
+            },
+            reclaim_band: 64 * MIB,
+            counted: seismic::Counted { at: t0, lag: Duration::ZERO },
+            cold: seismic::ColdPages { machine: 0, own: None },
+            evicted_anon: 0,
+            own_reclaimed: None,
+            wired: None,
+            harm: Some(seismic::Harm { machine: 0, own: 0 }),
+            pressure: Some(seismic::PressureLevel::Normal),
+            lag: seismic::Lag { release: Duration::ZERO, growth: Duration::ZERO },
+            user_reserve: 0,
+            user_cap: None,
+        };
+        let scope = Ledgers::new();
+        let ledger = scope.ledger(seismic::StoreIdentity::HostRam, Arc::new(LoadShape { stores: Vec::new() }));
+        let block = plan.tier_block_bytes(BankTier::Host).max(4096);
+        let _pool = ledger.pool_block(PoolClass::PRIMARY_RECORDS, NonZeroU64::new(block).unwrap());
+        ledger.read(ledger.sampled(t0), Reading::host(&sample));
+        ledger.estimate()
+    };
+
+    // 1. Abundant HostRam: pinned HostTier stays capped at `plan.host_slots` (64),
+    //    while pageable HostOverflow reaches the full `host_ceiling()` (128).
+    let abundant = make_estimate(full_above_floor + 4 * GIB);
+    assert_eq!(clamped_host_slots_for_share(&abundant, &plan, 1, 0), GTT_CAPPED_SLOTS);
+    assert_eq!(
+        overflow_host_slots_for_share(&abundant, &plan, 1, 0),
+        EXPERTS,
+        "overflow_host_slots_for_share must reach host_ceiling() past aperture-capped plan.host_slots"
+    );
+
+    // 2. Partial HostRam (room for ~96 slots): overflow sizes strictly between
+    //    `plan.host_slots` (64) and `host_ceiling()` (128).
+    let target_96_above_floor = plan.host_charge(96).unwrap() - floor_charge;
+    let partial_ram = make_estimate(target_96_above_floor + 64 * MIB + plan.tier_block_bytes(BankTier::Host));
+    assert_eq!(clamped_host_slots_for_share(&partial_ram, &plan, 1, 0), GTT_CAPPED_SLOTS);
+    let overflow_partial = overflow_host_slots_for_share(&partial_ram, &plan, 1, 0);
+    assert!(
+        overflow_partial >= 96 && overflow_partial < EXPERTS,
+        "expected overflow_partial in [96, {EXPERTS}), got {overflow_partial}"
+    );
+
+    // 3. Even when pinned GTT aperture is saturated (`plan.host_slots == 0`),
+    //    `overflow_host_slots_for_share` still covers up to `host_ceiling()`.
+    let mut zero_plan = plan.clone();
+    zero_plan.host_slots = 0;
+    assert_eq!(clamped_host_slots_for_share(&abundant, &zero_plan, 1, 0), 0);
+    assert_eq!(
+        overflow_host_slots_for_share(&abundant, &zero_plan, 1, 0),
+        EXPERTS,
+        "zero pinned host_slots must still admit full HostOverflow up to host_ceiling()"
+    );
 }

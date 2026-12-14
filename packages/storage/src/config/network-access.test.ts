@@ -3,13 +3,19 @@ import { describe, expect, it } from "vitest"
 import { admitsRequestHost, authorizesRemoteInference, generateApiKey, isAllowedHostHeader, isLoopbackAddress, LOOPBACK_ONLY, resolveNetworkAccess, type NetworkAccess } from "./network-access"
 
 const enabled = (overrides: Partial<NetworkAccess> = {}): NetworkAccess => ({
-  enabled: true, bind: "0.0.0.0", apiKey: Option.some("mag-secret"), requireApiKey: true, allowedHosts: [], warning: Option.none(), ...overrides,
+  enabled: true, bind: "0.0.0.0", apiKey: Option.some("mag-secret"), requireApiKey: true, remoteApp: false, allowedHosts: [], warning: Option.none(), ...overrides,
 })
 
 describe("network access resolution", () => {
   it("is loopback only when absent or disabled", () => {
     expect(resolveNetworkAccess(Option.none())).toEqual(LOOPBACK_ONLY)
-    expect(resolveNetworkAccess(Option.some({ enabled: false, bind: "0.0.0.0", apiKey: "k", requireApiKey: false, allowedHosts: ["a"] }))).toEqual(LOOPBACK_ONLY)
+    expect(resolveNetworkAccess(Option.some({ enabled: false, bind: "0.0.0.0", apiKey: "k", requireApiKey: false, remoteApp: true, allowedHosts: ["a"] }))).toEqual(LOOPBACK_ONLY)
+  })
+  it("defaults remoteApp to false and enables it only when network access is also enabled", () => {
+    expect(resolveNetworkAccess(Option.some({ enabled: true, requireApiKey: true, allowedHosts: [] })).remoteApp).toBe(false)
+    expect(resolveNetworkAccess(Option.some({ enabled: true, requireApiKey: true, remoteApp: false, allowedHosts: [] })).remoteApp).toBe(false)
+    expect(resolveNetworkAccess(Option.some({ enabled: true, requireApiKey: false, remoteApp: true, allowedHosts: [] })).remoteApp).toBe(true)
+    expect(resolveNetworkAccess(Option.some({ enabled: false, requireApiKey: true, remoteApp: true, allowedHosts: [] })).remoteApp).toBe(false)
   })
   it("binds all interfaces unless a specific address is configured", () => {
     expect(resolveNetworkAccess(Option.some({ enabled: true, requireApiKey: true, allowedHosts: [] })).bind).toBe("0.0.0.0")

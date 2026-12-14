@@ -84,9 +84,13 @@ int streaming_load_acquire(uint64_t word) {
 }
 
 // One 64-bit access of the u64 at an even word, at device scope: a relaxed
-// load, an acquire load, and a release store.
+// load/store, an acquire load, and a release store.
 uint64_t streaming_load_u64(uint64_t word) {
     return streaming_pair_t(word).v;
+}
+
+void streaming_store_u64(uint64_t word, uint64_t value) {
+    streaming_pair_t(word).v = value;
 }
 
 uint64_t streaming_load_u64_acquire(uint64_t word) {

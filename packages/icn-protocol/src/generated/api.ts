@@ -315,6 +315,18 @@ export const getHardwareDevices = HttpApiEndpoint.get("getHardwareDevices", "/ap
     { status: 500 },
   )
 
+export const getHardwareMemoryLimits = HttpApiEndpoint.get("getHardwareMemoryLimits", "/api/v1/hardware/memory-limits")
+  .addSuccess(
+    S.suspend(
+      (): S.Schema<Schemas.HardwareMemoryLimits, Schemas.HardwareMemoryLimitsEncoded> => Schemas.HardwareMemoryLimits,
+    ),
+    { status: 200 },
+  )
+  .addError(
+    S.suspend((): S.Schema<Schemas.ErrorResponse, Schemas.ErrorResponseEncoded> => Schemas.ErrorResponse),
+    { status: 500 },
+  )
+
 export const getLocalModelsConfiguration = HttpApiEndpoint.get(
   "getLocalModelsConfiguration",
   "/api/v1/local-models/configuration",
@@ -338,6 +350,16 @@ export const getModelAssessments = HttpApiEndpoint.get("getModelAssessments", "/
   ),
   { status: 200 },
 )
+
+export const getModelIdleTimeout = HttpApiEndpoint.get("getModelIdleTimeout", "/api/v1/residency/idle-timeout")
+  .addSuccess(
+    S.suspend((): S.Schema<Schemas.ModelIdleTimeout, Schemas.ModelIdleTimeoutEncoded> => Schemas.ModelIdleTimeout),
+    { status: 200 },
+  )
+  .addError(
+    S.suspend((): S.Schema<Schemas.ErrorResponse, Schemas.ErrorResponseEncoded> => Schemas.ErrorResponse),
+    { status: 500 },
+  )
 
 export const getModelInstance = HttpApiEndpoint.get("getModelInstance", "/api/v1/instances/:instance_id")
   .setPath(S.Struct({ instance_id: S.String }))
@@ -730,6 +752,48 @@ export const setHardwareDevices = HttpApiEndpoint.put("setHardwareDevices", "/ap
     { status: 500 },
   )
 
+export const setHardwareMemoryLimits = HttpApiEndpoint.put("setHardwareMemoryLimits", "/api/v1/hardware/memory-limits")
+  .setPayload(
+    S.suspend(
+      (): S.Schema<Schemas.HardwareMemoryLimits, Schemas.HardwareMemoryLimitsEncoded> => Schemas.HardwareMemoryLimits,
+    ),
+  )
+  .addSuccess(
+    S.suspend(
+      (): S.Schema<Schemas.HardwareMemoryLimits, Schemas.HardwareMemoryLimitsEncoded> => Schemas.HardwareMemoryLimits,
+    ),
+    { status: 200 },
+  )
+  .addError(
+    S.suspend((): S.Schema<Schemas.ErrorResponse, Schemas.ErrorResponseEncoded> => Schemas.ErrorResponse),
+    { status: 400 },
+  )
+  .addError(
+    S.suspend((): S.Schema<Schemas.ErrorResponse, Schemas.ErrorResponseEncoded> => Schemas.ErrorResponse),
+    { status: 409 },
+  )
+  .addError(
+    S.suspend((): S.Schema<Schemas.ErrorResponse, Schemas.ErrorResponseEncoded> => Schemas.ErrorResponse),
+    { status: 500 },
+  )
+
+export const setModelIdleTimeout = HttpApiEndpoint.put("setModelIdleTimeout", "/api/v1/residency/idle-timeout")
+  .setPayload(
+    S.suspend((): S.Schema<Schemas.ModelIdleTimeout, Schemas.ModelIdleTimeoutEncoded> => Schemas.ModelIdleTimeout),
+  )
+  .addSuccess(
+    S.suspend((): S.Schema<Schemas.ModelIdleTimeout, Schemas.ModelIdleTimeoutEncoded> => Schemas.ModelIdleTimeout),
+    { status: 200 },
+  )
+  .addError(
+    S.suspend((): S.Schema<Schemas.ErrorResponse, Schemas.ErrorResponseEncoded> => Schemas.ErrorResponse),
+    { status: 400 },
+  )
+  .addError(
+    S.suspend((): S.Schema<Schemas.ErrorResponse, Schemas.ErrorResponseEncoded> => Schemas.ErrorResponse),
+    { status: 500 },
+  )
+
 export const setModelStore = HttpApiEndpoint.put("setModelStore", "/api/v1/model-store")
   .setPayload(
     S.suspend(
@@ -850,9 +914,13 @@ export const ModelsGroup = HttpApiGroup.make("models")
 export const SystemGroup = HttpApiGroup.make("system")
   .add(getHardware)
   .add(getHardwareDevices)
+  .add(getHardwareMemoryLimits)
+  .add(getModelIdleTimeout)
   .add(getModelStore)
   .add(health)
   .add(setHardwareDevices)
+  .add(setHardwareMemoryLimits)
+  .add(setModelIdleTimeout)
   .add(setModelStore)
 
 export const IcnApi = HttpApi.make("IcnApi")

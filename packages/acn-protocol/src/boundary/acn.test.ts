@@ -50,6 +50,10 @@ describe("ACN boundary lifecycle policy", () => {
     for (const loopbackOnly of [
       "SetNetworkAccess",
       "RegenerateNetworkApiKey",
+      "GetGpuDevices",
+      "SetGpuDevices",
+      "GetMemoryLimits",
+      "SetMemoryLimits",
       "WatchHarnessConnections",
       "ConnectHarness",
       "SyncHarnessConnections",
@@ -59,7 +63,10 @@ describe("ACN boundary lifecycle policy", () => {
       "DownloadApplicationUpdate",
       "DiscardApplicationUpdate",
       "InstallApplicationUpdate",
+      "InstallApplicationVersion",
       "SetApplicationAutoDownload",
+      "SetApplicationUpdatePin",
+      "RefreshApplicationUpdateState",
       "SetLaunchAtLogin",
       "QuitApplication",
     ]) {

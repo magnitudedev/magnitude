@@ -1313,10 +1313,17 @@ impl ExpertBank {
         false
     }
 
-    /// Whether this bank has a linked host tier with planned load-time host
-    /// slots awaiting post-startup backing ([`Self::begin_host_backing`]).
+    /// Whether this bank has a linked host tier eligible for post-startup
+    /// backing or pageable `HostOverflow` activation
+    /// ([`Self::begin_host_backing`]): either planned pinned `host_slots > 0`,
+    /// or a driver-capped host aperture (`device.host_tier_headroom().is_some()`)
+    /// with a non-zero `host_ceiling()` where pageable `HostOverflow` can hold
+    /// experts in remaining `HostRam` even when pinned `host_slots == 0`.
     pub(crate) fn has_planned_host_tier(&self) -> bool {
-        self.plan.host_slots > 0 && self.host_tier().is_some()
+        self.host_tier().is_some()
+            && (self.plan.host_slots > 0
+                || (self.device.host_tier_headroom().is_some()
+                    && self.plan.host_ceiling().is_some_and(|ceiling| ceiling > 0)))
     }
 
     /// Most host slots in `[0, limit]` that fit within the host tier's current
@@ -1385,13 +1392,12 @@ impl ExpertBank {
         let planned = self.plan.host_slots;
         let prefill_host = host_estimate.unallocated_prefill_reserve(self.plan.prefill_idle_host_bytes);
         let device_room = self.device.host_tier_headroom();
-        let unclamped = crate::experts::derived::clamped_host_slots_for_share(
+        let mut clamped = crate::experts::derived::clamped_host_slots_for_share(
             &host_estimate,
             &self.plan,
             shared_host_ranks.max(1),
             extra_host_reserve,
         );
-        let mut clamped = unclamped;
         if let Some(device_room) = device_room {
             clamped = clamped.min(self.device_host_slots(planned, device_room, prefill_host));
         }
@@ -1420,8 +1426,23 @@ impl ExpertBank {
                 device_room,
             );
         }
-        if unclamped > clamped {
-            self.configure_host_overflow(ledgers, clamped, unclamped);
+        // On discrete GPUs with a driver-capped pinned host aperture (Linux
+        // Vulkan 50% GTT, Windows WDDM 50% SharedSystemMemory), `plan.host_slots`
+        // was already bounded by `discrete_host_aperture` during planning. Size
+        // pageable `HostOverflow` against `overflow_host_slots_for_share` (up to
+        // `plan.host_ceiling()`, NOT `plan.host_slots`) so remaining free
+        // `HostRam` holds cold experts in pageable RAM instead of streaming from
+        // SSD (#421, #460, #377).
+        if device_room.is_some() {
+            let overflow_upper = crate::experts::derived::overflow_host_slots_for_share(
+                &host_estimate,
+                &self.plan,
+                shared_host_ranks.max(1),
+                extra_host_reserve,
+            );
+            if overflow_upper > clamped {
+                self.configure_host_overflow(ledgers, clamped, overflow_upper);
+            }
         }
         if clamped > 0 {
             if let Err(error) = self.back_host_to(clamped, ledgers.host().clone()) {
@@ -1478,11 +1499,12 @@ impl ExpertBank {
                     reclaimer.attach_claim(cached);
                     overflow.set_capacities(&caps);
                     *self.overflow_reclaimer.lock().expect("overflow reclaimer") = Some(reclaimer);
+                    self.watcher.shared().wake_residency();
                     tracing::info!(
                         "host overflow pageable RAM cache enabled: {} overflow slots ({bytes} bytes) \
                          beyond {clamped} pinned host slots (total host coverage {target}/{})",
                         target - clamped,
-                        self.plan.host_slots,
+                        self.plan.host_ceiling().unwrap_or(self.plan.host_slots),
                     );
                     return;
                 }
@@ -1573,7 +1595,7 @@ impl ExpertBank {
                 if delta == 0 {
                     return true;
                 }
-                let sample = seismic::host_sample();
+                let sample = device.host_sample();
                 let estimate = tier_ledger
                     .as_ref()
                     .expect("invariant violated: host tier growth without HostRam ledger")
@@ -1666,7 +1688,7 @@ impl ExpertBank {
                     }
                     return fits;
                 }
-                let sample = seismic::host_sample();
+                let sample = device.host_sample();
                 let headroom = if unwired_uma {
                     estimate.live_uma_bank_headroom(
                         &sample,
@@ -2543,6 +2565,8 @@ mod rise_gate_tests {
                 harm: monitored.then_some(seismic::Harm { machine: 0, own: 0 }),
                 pressure: monitored.then_some(seismic::PressureLevel::Normal),
                 lag: seismic::Lag { release: Duration::ZERO, growth: Duration::ZERO },
+                user_reserve: 0,
+                user_cap: None,
             }
         };
 
@@ -2656,6 +2680,8 @@ mod rise_gate_tests {
             harm: Some(seismic::Harm { machine: 0, own: 0 }),
             pressure: Some(pressure),
             lag: seismic::Lag { release: Duration::ZERO, growth: Duration::ZERO },
+            user_reserve: 0,
+            user_cap: None,
         };
 
         let ledgers = Ledgers::scripted(move || t0);

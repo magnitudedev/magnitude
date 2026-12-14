@@ -1152,35 +1152,79 @@ fn select<'a, G: GraphDraft + 'a>(
         spans: &spans,
         complete: &complete,
     };
+    let total_rows = rows.fixed();
+    let align_rows = selection::selected_align_rows(read.words.fixed());
+    let chunk_m = selection::indexer_row_tile(total_rows, source.scores.fixed(), align_rows);
     let selected = if let Some(unit_segments) = fused_unit_segments {
-        let scores = selection::score(graph, &class, entries.indexer, indexer_inputs, constants)?;
         let visible = &controls
             .read
             .as_ref()
             .ok_or("attention read controls are absent")?
             .visible;
-        let segments = graph
-            .enqueue(
-                unit_segments,
+        let visible_view = visible
+            .tensor()
+            .reshape(&[rows.clone(), numbers.segments.clone(), Dim::from(2)]);
+        let form = table.reshape(&[Dim::from(0), top.clone(), read.block.clone()]);
+        if chunk_m >= total_rows {
+            let scores = selection::score(graph, &class, entries.indexer, indexer_inputs, constants)?;
+            let segments = graph
+                .enqueue(
+                    unit_segments,
+                    &[
+                        ("M", rows.clone()),
+                        ("N", source.scores.clone()),
+                        ("R", numbers.segments.clone()),
+                        ("K", top.clone()),
+                        ("BU", read.block.clone()),
+                    ],
+                    select_unit_segments::WorkflowArgs {
+                        scores: (&scores).into(),
+                        complete: (&complete).into(),
+                        spans: (&visible_view).into(),
+                        form: (&form).into(),
+                    },
+                )?
+                .value;
+            Selected::Decode { segments }
+        } else {
+            let prepared = selection::prepare_score(graph, &class, entries.indexer, indexer_inputs, constants)?;
+            let segments_port = graph.local(
+                Element::i32(),
                 &[
-                    ("M", rows.clone()),
-                    ("N", source.scores.clone()),
-                    ("R", numbers.segments.clone()),
-                    ("K", top.clone()),
-                    ("BU", read.block.clone()),
+                    rows.clone(),
+                    selected_segments(top.clone(), numbers.segments.clone()),
+                    Dim::from(2),
                 ],
-                select_unit_segments::WorkflowArgs {
-                    scores: (&scores).into(),
-                    complete: (&complete).into(),
-                    spans: (&visible
-                        .tensor()
-                        .reshape(&[rows.clone(), numbers.segments.clone(), Dim::from(2)]))
-                        .into(),
-                    form: (&table.reshape(&[Dim::from(0), top.clone(), read.block.clone()])).into(),
-                },
-            )?
-            .value;
-        Selected::Decode { segments }
+            )?;
+            let step = usize::try_from(chunk_m).expect("chunk_m fits usize");
+            for start in (0..total_rows).step_by(step) {
+                let end = (start + chunk_m).min(total_rows);
+                let chunk_rows = Dim::from(end - start);
+                let chunk_scores = prepared.score_chunk(graph, entries.indexer, start, end)?;
+                let chunk_segments = graph
+                    .enqueue(
+                        unit_segments,
+                        &[
+                            ("M", chunk_rows),
+                            ("N", source.scores.clone()),
+                            ("R", numbers.segments.clone()),
+                            ("K", top.clone()),
+                            ("BU", read.block.clone()),
+                        ],
+                        select_unit_segments::WorkflowArgs {
+                            scores: (&chunk_scores).into(),
+                            complete: (&complete.slice_leading(start, end)).into(),
+                            spans: (&visible_view.slice_leading(start, end)).into(),
+                            form: (&form).into(),
+                        },
+                    )?
+                    .value;
+                graph.store_slice(&chunk_segments, &segments_port, start)?;
+            }
+            Selected::Decode {
+                segments: segments_port.tensor().clone(),
+            }
+        }
     } else {
         let units = index
             .units
@@ -1188,57 +1232,157 @@ fn select<'a, G: GraphDraft + 'a>(
             .ok_or("unfused selected read is missing unit list control")?
             .tensor()
             .reshape(&[rows.clone(), Dim::from(1), Dim::from(2)]);
-        let indexed = selection::indexer(
-            graph,
-            &class,
-            entries.indexer,
-            indexer_inputs,
-            selection::Picks::Units(&units),
-            constants,
-        )?;
-        // Its reads: the bitmap and the units, then a decode row's segments.
         let words = &read.words;
         let bitmap_words = GraphConstant::u32_zeros(graph, 0, words.clone())?;
-        let reads = graph.enqueue(
-            entries.reads,
-            &[("M", rows.clone()), ("K", top.clone()), ("B", words.clone())],
-            unit_reads::WorkflowArgs {
-                picks: (&indexed.picks).into(),
-                complete: (&complete).into(),
-                bitmap_words: bitmap_words.port().tensor().into(),
-            },
-        )?;
+        let bitmap_words_port = bitmap_words.port().clone();
         constants.push(bitmap_words);
-        match segments {
-            false => Selected::Prefill { bitmap: reads.r0 },
-            true => {
-                let visible = &controls
-                    .read
-                    .as_ref()
-                    .ok_or("attention read controls are absent")?
-                    .visible;
-                let picked = top.clone() + 1;
-                let segments = graph
-                    .enqueue(
-                        entries.rows,
+        if chunk_m >= total_rows {
+            let indexed = selection::indexer(
+                graph,
+                &class,
+                entries.indexer,
+                indexer_inputs,
+                selection::Picks::Units(&units),
+                constants,
+            )?;
+            // Its reads: the bitmap and the units, then a decode row's segments.
+            let reads = graph.enqueue(
+                entries.reads,
+                &[("M", rows.clone()), ("K", top.clone()), ("B", words.clone())],
+                unit_reads::WorkflowArgs {
+                    picks: (&indexed.picks).into(),
+                    complete: (&complete).into(),
+                    bitmap_words: bitmap_words_port.tensor().into(),
+                },
+            )?;
+            match segments {
+                false => Selected::Prefill { bitmap: reads.r0 },
+                true => {
+                    let visible = &controls
+                        .read
+                        .as_ref()
+                        .ok_or("attention read controls are absent")?
+                        .visible;
+                    let picked = top.clone() + 1;
+                    let segments = graph
+                        .enqueue(
+                            entries.rows,
+                            &[
+                                ("M", rows.clone()),
+                                ("R", numbers.segments.clone()),
+                                ("B", picked),
+                                ("BU", read.block.clone()),
+                                ("K", Dim::from(0)),
+                            ],
+                            candidate_rows::WorkflowArgs {
+                                blocks: (&reads.r1).into(),
+                                spans: (&visible
+                                    .tensor()
+                                    .reshape(&[rows.clone(), numbers.segments.clone(), Dim::from(2)]))
+                                    .into(),
+                                form: (&table.reshape(&[Dim::from(0), read.block.clone(), Dim::from(0)])).into(),
+                            },
+                        )?
+                        .value;
+                    Selected::Decode { segments }
+                }
+            }
+        } else {
+            let prepared = selection::prepare_score(graph, &class, entries.indexer, indexer_inputs, constants)?;
+            let step = usize::try_from(chunk_m).expect("chunk_m fits usize");
+            match segments {
+                false => {
+                    let bitmap_port = graph.local(Element::u32(), &[rows.clone(), words.clone()])?;
+                    for start in (0..total_rows).step_by(step) {
+                        let end = (start + chunk_m).min(total_rows);
+                        let chunk_rows = Dim::from(end - start);
+                        let chunk_scores = prepared.score_chunk(graph, entries.indexer, start, end)?;
+                        let chunk_picks = prepared.topk_chunk(
+                            graph,
+                            entries.indexer,
+                            &chunk_scores,
+                            selection::Picks::Units(&units),
+                            start,
+                            end,
+                        )?;
+                        let chunk_reads = graph.enqueue(
+                            entries.reads,
+                            &[("M", chunk_rows), ("K", top.clone()), ("B", words.clone())],
+                            unit_reads::WorkflowArgs {
+                                picks: (&chunk_picks).into(),
+                                complete: (&complete.slice_leading(start, end)).into(),
+                                bitmap_words: bitmap_words_port.tensor().into(),
+                            },
+                        )?;
+                        graph.store_slice(&chunk_reads.r0, &bitmap_port, start)?;
+                    }
+                    Selected::Prefill {
+                        bitmap: bitmap_port.tensor().clone(),
+                    }
+                }
+                true => {
+                    let visible = &controls
+                        .read
+                        .as_ref()
+                        .ok_or("attention read controls are absent")?
+                        .visible;
+                    let visible_view = visible
+                        .tensor()
+                        .reshape(&[rows.clone(), numbers.segments.clone(), Dim::from(2)]);
+                    let picked = top.clone() + 1;
+                    let form = table.reshape(&[Dim::from(0), read.block.clone(), Dim::from(0)]);
+                    let segments_port = graph.local(
+                        Element::i32(),
                         &[
-                            ("M", rows.clone()),
-                            ("R", numbers.segments.clone()),
-                            ("B", picked),
-                            ("BU", read.block.clone()),
-                            ("K", Dim::from(0)),
+                            rows.clone(),
+                            selected_segments(top.clone(), numbers.segments.clone()),
+                            Dim::from(2),
                         ],
-                        candidate_rows::WorkflowArgs {
-                            blocks: (&reads.r1).into(),
-                            spans: (&visible
-                                .tensor()
-                                .reshape(&[rows.clone(), numbers.segments.clone(), Dim::from(2)]))
-                                .into(),
-                            form: (&table.reshape(&[Dim::from(0), read.block.clone(), Dim::from(0)])).into(),
-                        },
-                    )?
-                    .value;
-                Selected::Decode { segments }
+                    )?;
+                    for start in (0..total_rows).step_by(step) {
+                        let end = (start + chunk_m).min(total_rows);
+                        let chunk_rows = Dim::from(end - start);
+                        let chunk_scores = prepared.score_chunk(graph, entries.indexer, start, end)?;
+                        let chunk_picks = prepared.topk_chunk(
+                            graph,
+                            entries.indexer,
+                            &chunk_scores,
+                            selection::Picks::Units(&units),
+                            start,
+                            end,
+                        )?;
+                        let chunk_reads = graph.enqueue(
+                            entries.reads,
+                            &[("M", chunk_rows.clone()), ("K", top.clone()), ("B", words.clone())],
+                            unit_reads::WorkflowArgs {
+                                picks: (&chunk_picks).into(),
+                                complete: (&complete.slice_leading(start, end)).into(),
+                                bitmap_words: bitmap_words_port.tensor().into(),
+                            },
+                        )?;
+                        let chunk_segments = graph
+                            .enqueue(
+                                entries.rows,
+                                &[
+                                    ("M", chunk_rows),
+                                    ("R", numbers.segments.clone()),
+                                    ("B", picked.clone()),
+                                    ("BU", read.block.clone()),
+                                    ("K", Dim::from(0)),
+                                ],
+                                candidate_rows::WorkflowArgs {
+                                    blocks: (&chunk_reads.r1).into(),
+                                    spans: (&visible_view.slice_leading(start, end)).into(),
+                                    form: (&form).into(),
+                                },
+                            )?
+                            .value;
+                        graph.store_slice(&chunk_segments, &segments_port, start)?;
+                    }
+                    Selected::Decode {
+                        segments: segments_port.tensor().clone(),
+                    }
+                }
             }
         }
     };

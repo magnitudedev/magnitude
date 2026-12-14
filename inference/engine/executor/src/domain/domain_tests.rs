@@ -5416,22 +5416,24 @@ fn relocate_tails_handles_synchronous_prefix_eviction_during_growth() {
     use crate::memory::ledger::{CacheKind, Value};
 
     let mut definition = super::fixtures::tiny_definition();
-    definition.decoder.context_limit = 65536;
+    definition.decoder.context_limit = 512;
     let (mut domain, mut bindings) = super::fixtures::fixture_with_state_block_granules(
         definition,
-        super::fixtures::limits(512, 1, false),
+        super::fixtures::limits(128, 2, false),
         crate::platform::DeviceRequest::Backend(seismic::BackendName::Cpu),
         1,
     );
     let history = domain.target_store.sole_history_domain().unwrap();
     let slab_rows = domain.target_store.committed_rows(history).max(1);
     let slabs_per_block = (domain.state_pool().block_bytes() / domain.state_pool().granule().max(1)).max(1) as usize;
-    // Fill block 0 (except 1 row off a page boundary) for `mid`, then fill
-    // block 1 completely for `full` so `free_rows == 0` AND
-    // `state_pool().free_granules() == 0` (forcing `grant_state_growth` to
-    // request a new physical block from the ledger).
+    // Fill block 0 (except 1 row off a page boundary) for `mid`, open `turn2`
+    // at `mid` while block 1 still has room, then let `turn1` fill block 1 up
+    // to `context_limit == 2 * slabs_per_block * slab_rows` for `full` so
+    // `free_rows == 0`, `free_granules == 0`, and no surplus block exists
+    // beyond `full` (forcing `grant_state_growth` to reclaim `CacheKind::Prefix`).
     let mid_pos = slabs_per_block * slab_rows - 1;
     let full_pos = 2 * slabs_per_block * slab_rows;
+    assert_eq!(full_pos, 512);
 
     let advance_to = |domain: &mut ExecutorDomain<TestFamily>,
                       mut bindings: StateBindings,
@@ -5440,7 +5442,7 @@ fn relocate_tails_handles_synchronous_prefix_eviction_during_growth() {
                       target: usize|
      -> StateBindings {
         while pos < target {
-            let step_rows = (target - pos).min(512);
+            let step_rows = (target - pos).min(128);
             let step = Operation::Forward {
                 request: req,
                 kind: WorkKind::Prefill,
@@ -5475,17 +5477,13 @@ fn relocate_tails_handles_synchronous_prefix_eviction_during_growth() {
     open(&mut domain, &mut bindings, turn1);
     bindings = advance_to(&mut domain, bindings, turn1, 0, mid_pos);
     let mid = domain.resume_state(turn1).expect("mid checkpoint");
-    bindings = advance_to(&mut domain, bindings, turn1, mid_pos, full_pos);
-    let full = domain.resume_state(turn1).expect("full checkpoint");
-    domain.close(turn1).unwrap();
+    // Advance `turn1` by 1 row first so `turn1` takes the remainder of `mid`'s
+    // partial last page in place (blocking `turn2`'s tail once `turn2` opens).
+    bindings = advance_to(&mut domain, bindings, turn1, mid_pos, mid_pos + 1);
 
-    // Register `full` as the sole evictable retained prefix.
-    let cached = std::rc::Rc::new(std::cell::RefCell::new(Some(full)));
-    let evictor_slot = cached.clone();
-    domain.register_prefix_evictor(std::rc::Rc::new(move || evictor_slot.borrow_mut().take().is_some()));
-
-    // Turn 2 resumes at `mid`: `full` owns rows `mid_pos..full_pos` on the
-    // same partial last page, so Turn 2's tail is blocked.
+    // Turn 2 resumes at `mid` while block 1 still has room for its opening
+    // reservation, then `turn1` fills the rest of block 1 up to `context_limit`
+    // without allocating a third physical block.
     let turn2 = RequestId(951);
     domain
         .install_input(turn2, PreparedModelInput::continuation_only())
@@ -5500,6 +5498,15 @@ fn relocate_tails_handles_synchronous_prefix_eviction_during_growth() {
         );
     }
     drop(mid);
+
+    bindings = advance_to(&mut domain, bindings, turn1, mid_pos + 1, full_pos);
+    let full = domain.resume_state(turn1).expect("full checkpoint");
+    domain.close(turn1).unwrap();
+
+    // Register `full` as the sole evictable retained prefix.
+    let cached = std::rc::Rc::new(std::cell::RefCell::new(Some(full)));
+    let evictor_slot = cached.clone();
+    domain.register_prefix_evictor(std::rc::Rc::new(move || evictor_slot.borrow_mut().take().is_some()));
     domain.settle_state();
 
     assert!(
@@ -5580,10 +5587,10 @@ fn relocate_tails_succeeds_when_prefix_eviction_unblocks_inside_pinned_block() {
     use crate::memory::ledger::{CacheKind, Value};
 
     let mut definition = super::fixtures::tiny_definition();
-    definition.decoder.context_limit = 65536;
+    definition.decoder.context_limit = 1024;
     let (mut domain, mut bindings) = super::fixtures::fixture_with_state_block_granules(
         definition,
-        super::fixtures::limits(512, 1, false),
+        super::fixtures::limits(256, 2, false),
         crate::platform::DeviceRequest::Backend(seismic::BackendName::Cpu),
         4,
     );
@@ -5594,11 +5601,14 @@ fn relocate_tails_succeeds_when_prefix_eviction_unblocks_inside_pinned_block() {
         slabs_per_block >= 4,
         "precondition: multi-granule state pool block required"
     );
-    // `mid` pins slab 0 of block 0 at row 1 (off a page boundary); `full`
-    // fills every remaining slab of block 0 so `free_rows == 0` AND
-    // `free_granules == 0`, while evicting `full` cannot vacate block 0.
+    // `mid` pins slab 0 of block 0 at row 1 (off a page boundary); `turn2`
+    // opens at `mid` while block 0 still has room, then `turn1` fills every
+    // remaining slab of block 0 up to `context_limit == slabs_per_block * slab_rows`
+    // so `free_rows == 0`, `free_granules == 0`, and zero surplus block 1 exists,
+    // while evicting `full` cannot vacate block 0.
     let mid_pos = 1usize;
     let full_pos = slabs_per_block * slab_rows;
+    assert_eq!(full_pos, 1024);
 
     let advance_to = |domain: &mut ExecutorDomain<TestFamily>,
                       mut bindings: StateBindings,
@@ -5607,7 +5617,7 @@ fn relocate_tails_succeeds_when_prefix_eviction_unblocks_inside_pinned_block() {
                       target: usize|
      -> StateBindings {
         while pos < target {
-            let step_rows = (target - pos).min(512);
+            let step_rows = (target - pos).min(256);
             let step = Operation::Forward {
                 request: req,
                 kind: WorkKind::Prefill,
@@ -5642,13 +5652,9 @@ fn relocate_tails_succeeds_when_prefix_eviction_unblocks_inside_pinned_block() {
     open(&mut domain, &mut bindings, turn1);
     bindings = advance_to(&mut domain, bindings, turn1, 0, mid_pos);
     let mid = domain.resume_state(turn1).expect("mid checkpoint");
-    bindings = advance_to(&mut domain, bindings, turn1, mid_pos, full_pos);
-    let full = domain.resume_state(turn1).expect("full checkpoint");
-    domain.close(turn1).unwrap();
-
-    let cached = std::rc::Rc::new(std::cell::RefCell::new(Some(full)));
-    let evictor_slot = cached.clone();
-    domain.register_prefix_evictor(std::rc::Rc::new(move || evictor_slot.borrow_mut().take().is_some()));
+    // Advance `turn1` by 1 row first so `turn1` takes the remainder of `mid`'s
+    // partial last page in place (blocking `turn2`'s tail once `turn2` opens).
+    bindings = advance_to(&mut domain, bindings, turn1, mid_pos, mid_pos + 1);
 
     let turn2 = RequestId(953);
     let page_rows = domain.target_store.history_page_rows(history);
@@ -5665,6 +5671,14 @@ fn relocate_tails_succeeds_when_prefix_eviction_unblocks_inside_pinned_block() {
         );
     }
     drop(mid);
+
+    bindings = advance_to(&mut domain, bindings, turn1, mid_pos + 1, full_pos);
+    let full = domain.resume_state(turn1).expect("full checkpoint");
+    domain.close(turn1).unwrap();
+
+    let cached = std::rc::Rc::new(std::cell::RefCell::new(Some(full)));
+    let evictor_slot = cached.clone();
+    domain.register_prefix_evictor(std::rc::Rc::new(move || evictor_slot.borrow_mut().take().is_some()));
     domain.settle_state();
 
     assert!(!domain.target_state(turn2).unwrap().blocked_tails().is_empty());
@@ -5718,10 +5732,10 @@ fn grant_state_growth_reuses_slabs_freed_by_prefix_eviction_inside_pinned_block(
     use crate::memory::ledger::{CacheKind, Value};
 
     let mut definition = super::fixtures::tiny_definition();
-    definition.decoder.context_limit = 65536;
+    definition.decoder.context_limit = 1024;
     let (mut domain, mut bindings) = super::fixtures::fixture_with_state_block_granules(
         definition,
-        super::fixtures::limits(512, 1, false),
+        super::fixtures::limits(256, 2, false),
         crate::platform::DeviceRequest::Backend(seismic::BackendName::Cpu),
         4,
     );
@@ -5730,51 +5744,56 @@ fn grant_state_growth_reuses_slabs_freed_by_prefix_eviction_inside_pinned_block(
     let slabs_per_block = (domain.state_pool().block_bytes() / domain.state_pool().granule().max(1)).max(1) as usize;
     assert!(slabs_per_block >= 4);
 
-    // Fill all slabs of block 0 with `turn1` and retain it as `CacheKind::Prefix`.
+    // Advance `turn1` to an aligned page boundary inside slab 0, open `turn2`
+    // there while block 0 still has room, then let `turn1` fill every slab of
+    // block 0 up to `context_limit == slabs_per_block * slab_rows` so `turn2`
+    // pins slab 0 while `full` holds slabs `1..slabs_per_block` as
+    // `CacheKind::Prefix` with zero surplus block 1 allocated.
+    let page_rows = domain.target_store.history_page_rows(history);
+    let full_pos = slabs_per_block * slab_rows;
+    assert_eq!(full_pos, 1024);
+    let advance_to = |domain: &mut ExecutorDomain<TestFamily>,
+                      mut bindings: StateBindings,
+                      req: RequestId,
+                      mut pos: usize,
+                      target: usize|
+     -> StateBindings {
+        while pos < target {
+            let step_rows = (target - pos).min(256);
+            let step = Operation::Forward {
+                request: req,
+                kind: WorkKind::Prefill,
+                tokens: vec![crate::TokenId(1); step_rows],
+                position: pos,
+                conditioning: None,
+                demand: crate::batching::Demand::NONE,
+                select: Vec::new(),
+                committed: step_rows,
+                prime: None,
+                front: Vec::new(),
+                chain: None,
+            };
+            let flight = submit_reserved_target(domain, bindings, vec![step]);
+            let (pending, next) = finish_one(domain, flight);
+            bindings = next;
+            domain
+                .reconcile(
+                    pending,
+                    PhysicalDecision {
+                        accepted_rows: step_rows,
+                        ahead: crate::AheadVerdict::default(),
+                    },
+                )
+                .unwrap();
+            pos += step_rows;
+        }
+        bindings
+    };
+
     let turn1 = RequestId(954);
     open(&mut domain, &mut bindings, turn1);
-    let mut pos = 0usize;
-    let full_pos = slabs_per_block * slab_rows;
-    while pos < full_pos {
-        let step_rows = (full_pos - pos).min(512);
-        let step = Operation::Forward {
-            request: turn1,
-            kind: WorkKind::Prefill,
-            tokens: vec![crate::TokenId(1); step_rows],
-            position: pos,
-            conditioning: None,
-            demand: crate::batching::Demand::NONE,
-            select: Vec::new(),
-            committed: step_rows,
-            prime: None,
-            front: Vec::new(),
-            chain: None,
-        };
-        let flight = submit_reserved_target(&mut domain, bindings, vec![step]);
-        let (pending, next) = finish_one(&mut domain, flight);
-        bindings = next;
-        domain
-            .reconcile(
-                pending,
-                PhysicalDecision {
-                    accepted_rows: step_rows,
-                    ahead: crate::AheadVerdict::default(),
-                },
-            )
-            .unwrap();
-        pos += step_rows;
-    }
-    let full = domain.resume_state(turn1).expect("full checkpoint");
-    domain.close(turn1).unwrap();
-
-    // Open a pinned request on an aligned page boundary inside slab 0
-    // (`page_rows`, unblocked) so slab 0 pins block 0 while `full` holds the
-    // remaining pages of slab 0 plus slabs `1..slabs_per_block` as
-    // `CacheKind::Prefix`.
-    let page_rows = domain.target_store.history_page_rows(history);
-    let cached = std::rc::Rc::new(std::cell::RefCell::new(Some(full)));
-    let evictor_slot = cached.clone();
-    domain.register_prefix_evictor(std::rc::Rc::new(move || evictor_slot.borrow_mut().take().is_some()));
+    bindings = advance_to(&mut domain, bindings, turn1, 0, page_rows);
+    let at_page = domain.resume_state(turn1).expect("page-aligned checkpoint");
 
     let turn2 = RequestId(955);
     domain
@@ -5782,14 +5801,22 @@ fn grant_state_growth_reuses_slabs_freed_by_prefix_eviction_inside_pinned_block(
         .unwrap();
     {
         let unchained = domain.unchained(&mut bindings).expect("unchained");
-        let full_ref = cached.borrow();
         assert!(
             domain
-                .open_state_at(unchained, turn2, Some((full_ref.as_ref().unwrap(), page_rows)), page_rows as u64)
+                .open_state_at(unchained, turn2, Some((&at_page, page_rows)), page_rows as u64)
                 .unwrap()
                 .is_empty()
         );
     }
+    drop(at_page);
+
+    bindings = advance_to(&mut domain, bindings, turn1, page_rows, full_pos);
+    let full = domain.resume_state(turn1).expect("full checkpoint");
+    domain.close(turn1).unwrap();
+
+    let cached = std::rc::Rc::new(std::cell::RefCell::new(Some(full)));
+    let evictor_slot = cached.clone();
+    domain.register_prefix_evictor(std::rc::Rc::new(move || evictor_slot.borrow_mut().take().is_some()));
     domain.settle_state();
 
     assert!(
@@ -5828,4 +5855,347 @@ fn grant_state_growth_reuses_slabs_freed_by_prefix_eviction_inside_pinned_block(
         .expect("grant_state_growth must succeed using pages freed inside pinned block 0");
     assert!(cached.borrow().is_none());
     assert!(domain.target_store.free_rows(history) >= demand[0].rows);
+}
+
+/// Regression (#556): when a finished long-context turn retains prefix slabs
+/// beyond `RequestSlot` while `bank_free == 0` (tight VRAM), `StateSlabs::settle`
+/// must STILL register those already-allocated pool slabs as `CacheKind::Prefix`
+/// (with `make_prefix_reclaimer`) instead of stranding them in `Holding::Pool`
+/// as un-reclaimable `dev_spare_cache`, AND a mandatory 1-place `open_group`
+/// (`claim_group_class`, `places == min_places == 1`) must synchronously reclaim
+/// `CacheKind::Prefix` (and spend guarantee room if needed) instead of refusing
+/// with `claim_group_class ledger admission refused`.
+#[test]
+fn settle_under_zero_bank_free_registers_prefix_and_mandatory_open_group_reclaims_it() {
+    use crate::memory::ledger::{CacheKind, Value};
+
+    let mut definition = super::fixtures::tiny_definition();
+    definition.decoder.context_limit = 65536;
+    let (mut domain, mut bindings) = super::fixtures::fixture_with_state_block_granules(
+        definition,
+        super::fixtures::limits(512, 2, false),
+        crate::platform::DeviceRequest::Backend(seismic::BackendName::Cpu),
+        1,
+    );
+    let history = domain.target_store.sole_history_domain().unwrap();
+    let slab_rows = domain.target_store.committed_rows(history).max(1);
+    let target_rows = slab_rows * 6;
+
+    // 1. Run Turn 1 across multiple state slabs so `backed > RequestSlot`, then
+    //    retain a prefix checkpoint and close Turn 1 under `bank_free == 0`.
+    let turn1 = RequestId(960);
+    open(&mut domain, &mut bindings, turn1);
+    let mut pos = 0usize;
+    while pos < target_rows {
+        let step_rows = (target_rows - pos).min(512);
+        let step = Operation::Forward {
+            request: turn1,
+            kind: WorkKind::Prefill,
+            tokens: vec![crate::TokenId(1); step_rows],
+            position: pos,
+            conditioning: None,
+            demand: crate::batching::Demand::NONE,
+            select: Vec::new(),
+            committed: step_rows,
+            prime: None,
+            front: Vec::new(),
+            chain: None,
+        };
+        let flight = submit_reserved_target(&mut domain, bindings, vec![step]);
+        let (pending, next) = finish_one(&mut domain, flight);
+        bindings = next;
+        domain
+            .reconcile(
+                pending,
+                PhysicalDecision {
+                    accepted_rows: step_rows,
+                    ahead: crate::AheadVerdict::default(),
+                },
+            )
+            .unwrap();
+        pos += step_rows;
+    }
+    let retained = domain.resume_state(turn1).expect("retained checkpoint");
+    let cached = std::rc::Rc::new(std::cell::RefCell::new(Some(retained)));
+    let evictor_slot = cached.clone();
+    domain.register_prefix_evictor(std::rc::Rc::new(move || evictor_slot.borrow_mut().take().is_some()));
+
+    // Tighten budget BEFORE closing Turn 1 so `bank_free() == 0` when
+    // `domain.close(turn1)` runs `StateSlabs::settle` (matching a tight 24 GiB
+    // GPU with a discrete cache reserve band).
+    let ledger = domain.resources.ledgers().device().clone();
+    let reserve = 128 * 1024 * 1024;
+    let est_before = ledger.estimate();
+    let budget_tight = est_before.allocated().saturating_add(reserve / 2);
+    let at = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    ledger.read(
+        ledger.sampled(at),
+        crate::memory::supply::Reading::device(budget_tight, budget_tight.saturating_sub(est_before.allocated()), NO_LAG)
+            .with_cache_reserve(reserve)
+            .with_reserve_policy(crate::memory::supply::DiscreteCacheReservePolicy::Fixed),
+    );
+    assert_eq!(ledger.estimate().bank_free(), 0, "precondition: bank_free must be 0");
+
+    // Close Turn 1 and detach any warm IdleClass, then drain genuine unreferenced
+    // spare slabs so only retained prefix slabs remain in VRAM.
+    domain.close(turn1).unwrap();
+    domain.release_idle_class_now().unwrap();
+    domain.settle_state();
+    ledger.reclaim_kinds(
+        u64::MAX,
+        crate::memory::ledger::ReliefBoundary::Idle,
+        |kind| kind == CacheKind::Spare,
+    );
+    domain.settle_state();
+
+    let after_close = ledger.estimate();
+    assert!(
+        after_close.cache_of(CacheKind::Prefix) > 0,
+        "StateSlabs::settle under bank_free==0 must register retained prefix slabs as CacheKind::Prefix (got prefix={}, spare={})",
+        after_close.cache_of(CacheKind::Prefix),
+        after_close.cache_of(CacheKind::Spare),
+    );
+    assert_eq!(
+        after_close.cache_of(CacheKind::Spare),
+        0,
+        "retained prefix slabs must not strand in Holding::Pool as un-reclaimable dev_spare_cache"
+    );
+    domain.state_slabs.value_prefix(Value::NONE);
+
+    // Configure a mandatory 1-place elastic prefill arena matching a production
+    // model's prompt-group requirement (`on_device > 0` for `places = 1`).
+    let prefix_before = after_close.cache_of(CacheKind::Prefix);
+    domain.with_family_mut(|f| f.prefill_arena_bytes = prefix_before);
+
+    // 2. Open Turn 2 and require a mandatory 1-place prefill group (`512` rows >
+    //    `VERIFY_ROWS`) while uncached `free()` is strictly smaller than the
+    //    group's device demand (so ONLY reclaiming `CacheKind::Prefix` lets
+    //    `claim_group_class` succeed).
+    let turn2 = RequestId(961);
+    domain
+        .install_input(turn2, PreparedModelInput::continuation_only())
+        .unwrap();
+    {
+        let unchained = domain.unchained(&mut bindings).expect("unchained");
+        assert!(domain.open_state(unchained, turn2, None, 1).unwrap().is_empty());
+    }
+    let prefill_op = Operation::Forward {
+        request: turn2,
+        kind: WorkKind::Prefill,
+        tokens: vec![crate::TokenId(2); 512],
+        position: 0,
+        conditioning: None,
+        demand: crate::batching::Demand::NONE,
+        select: Vec::new(),
+        committed: 512,
+        prime: None,
+        front: Vec::new(),
+        chain: None,
+    };
+    let device = domain.domain.device().clone();
+    let demand = super::state::class_demand(
+        &domain.execution,
+        &domain.resources,
+        &*domain.family,
+        &device,
+        1,
+        Some(512),
+    )
+    .unwrap();
+    let (on_device, _) = domain.resources.ledgers().placed(&device, demand);
+    let est = ledger.estimate();
+    let prefix_before = est.cache_of(CacheKind::Prefix);
+    assert!(on_device > 0 && prefix_before > 0);
+
+    // Set budget so `free < on_device` while `free + prefix_before >= on_device`.
+    let held_now = est.budget().saturating_sub(est.free());
+    let base = held_now.max(est.allocated());
+    let target_budget = base
+        .saturating_sub(prefix_before)
+        .saturating_add(on_device)
+        .saturating_add(64 * 1024);
+    let supply_free = target_budget.saturating_sub(est.allocated());
+    let at2 = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    ledger.read(
+        ledger.sampled(at2),
+        crate::memory::supply::Reading::device(target_budget.max(est.allocated()), supply_free, NO_LAG),
+    );
+    assert!(
+        ledger.estimate().free() < on_device,
+        "precondition: uncached free ({}) must be below 1-place on_device ({on_device})",
+        ledger.estimate().free()
+    );
+
+    domain
+        .open_group(&mut bindings, &[prefill_op])
+        .expect("mandatory 1-place open_group must synchronously reclaim CacheKind::Prefix");
+    assert!(
+        cached.borrow().is_none(),
+        "mandatory 1-place open_group must invoke prefix_evictor to reclaim CacheKind::Prefix"
+    );
+    assert!(
+        domain.group_class.is_some(),
+        "open_group must succeed and hold active group_class after prefix reclaim"
+    );
+    domain.close(turn2).unwrap();
+}
+
+/// Issue #556 (Root Cause #6 + undersized `IdleClass` upgrade):
+/// 1. `fitting_prefill_rows(2048)` keeps full `2048` when device room suffices,
+///    steps down to the largest sealed row bucket (`1024`, `512`, ...) that
+///    fits when room is tight, and floors at `VERIFY_ROWS` (`16`, 0 arena)
+///    when room is smaller than the smallest prefill bucket.
+/// 2. `smaller_prefill_rows` returns a strictly smaller bucket on a mandatory
+///    1-place prefill capacity refusal and `None` at `<= VERIFY_ROWS`.
+/// 3. Upgrading a warm undersized `IdleClass` (e.g. `64`-row arena) to a
+///    larger bucket (`512`-row arena) releases the old `IdleClass` BEFORE
+///    claiming the new arena so `free + old_arena >= new_arena` succeeds even
+///    when `free < new_arena`.
+#[test]
+fn fitting_prefill_rows_steps_down_to_sealed_bucket_and_upgrades_idle_arena_without_doubling() {
+    let mut definition = super::fixtures::tiny_definition();
+    definition.decoder.context_limit = 2048;
+    let (mut domain, mut bindings) = super::fixtures::fixture_with_state_block_granules(
+        definition,
+        super::fixtures::limits(2048, 1, false),
+        crate::platform::DeviceRequest::Backend(seismic::BackendName::Cpu),
+        1,
+    );
+    let per_row: u64 = 256 * 1024; // 256 KiB/row -> 2048=512 MiB, 1024=256 MiB, 512=128 MiB, 64=16 MiB, 32=8 MiB
+    domain.with_family_mut(|f| f.prefill_arena_bytes_per_row = per_row);
+
+    let ledger = domain.resources.ledgers().device().clone();
+    let set_free = |target_free: u64, tick: u64| {
+        let est = ledger.estimate();
+        let held_now = est.budget().saturating_sub(est.free());
+        let base = held_now.max(est.allocated());
+        let budget = base.saturating_add(target_free);
+        let supply_free = budget.saturating_sub(est.allocated());
+        let at = std::time::Instant::now() + std::time::Duration::from_secs(tick);
+        ledger.read(
+            ledger.sampled(at),
+            crate::memory::supply::Reading::device(budget, supply_free, NO_LAG),
+        );
+    };
+
+    // 1. Plenty of room (> 512 MiB): preserves full 2048 rows (zero regression).
+    set_free(600 * 1024 * 1024, 10);
+    assert_eq!(domain.fitting_prefill_rows(2048), 2048);
+
+    // 2. Tight room (350 MiB < 512 MiB for 2048, >= 256 MiB for 1024): steps to 1024.
+    set_free(350 * 1024 * 1024, 20);
+    assert_eq!(domain.fitting_prefill_rows(2048), 1024);
+
+    // 3. Very tight room (140 MiB): steps to 512 (128 MiB).
+    set_free(140 * 1024 * 1024, 30);
+    assert_eq!(domain.fitting_prefill_rows(2048), 512);
+
+    // 4. Razor-tight room (4 MiB < 8 MiB for 32): steps to VERIFY_ROWS (16, 0 arena).
+    set_free(4 * 1024 * 1024, 40);
+    assert_eq!(
+        domain.fitting_prefill_rows(2048),
+        magnitude_kernels::constants::VERIFY_ROWS as usize
+    );
+
+    // 5. Reactive `smaller_prefill_rows` on a refused 1024-row prefill op.
+    let req = RequestId(970);
+    let make_op = |rows: usize| Operation::Forward {
+        request: req,
+        kind: WorkKind::Prefill,
+        tokens: vec![crate::TokenId(1); rows],
+        position: 0,
+        conditioning: None,
+        demand: crate::batching::Demand::NONE,
+        select: Vec::new(),
+        committed: rows,
+        prime: None,
+        front: Vec::new(),
+        chain: None,
+    };
+    set_free(140 * 1024 * 1024, 50);
+    assert_eq!(
+        domain.smaller_prefill_rows(&[make_op(1024)], 140 * 1024 * 1024),
+        Some(512)
+    );
+    assert_eq!(
+        domain.smaller_prefill_rows(
+            &[make_op(magnitude_kernels::constants::VERIFY_ROWS as usize)],
+            4 * 1024 * 1024,
+        ),
+        None
+    );
+
+    // 6. Undersized warm `IdleClass` upgrade without `old + new` VRAM doubling:
+    //    open 64-row arena (16 MiB), close into `IdleClass`, tighten budget so
+    //    `free < 128 MiB` while `free + 16 MiB >= 128 MiB`, then open 512-row
+    //    arena (128 MiB) -> must release warm 16 MiB `IdleClass` first and succeed.
+    domain
+        .install_input(req, PreparedModelInput::continuation_only())
+        .unwrap();
+    {
+        let unchained = domain.unchained(&mut bindings).expect("unchained");
+        assert!(domain.open_state(unchained, req, None, 64).unwrap().is_empty());
+    }
+    set_free(200 * 1024 * 1024, 60);
+    domain.open_group(&mut bindings, &[make_op(64)]).unwrap();
+    domain.close_group().unwrap();
+    assert_eq!(domain.idle_class.held_arena_bytes(), 64 * per_row);
+
+    // Hold a 16 MiB fake allocation on the ledger? No — `IdleClass` holds a
+    // `CacheKind::GraphSlots` claim for 16 MiB (its `fit_allocated` is 0 on
+    // `TestFamily` because `TestFamily::hold_group` allocates no real tensor,
+    // so verify `idle_class` is released when upgrading from 64 -> 512).
+    set_free(128 * 1024 * 1024 + 64 * 1024, 70);
+    domain.open_group(&mut bindings, &[make_op(512)]).unwrap();
+    assert_eq!(
+        domain.group_class.as_ref().expect("upgraded group_class").arena_bytes,
+        512 * per_row
+    );
+    assert_eq!(
+        domain.idle_class.held_places(),
+        None,
+        "undersized warm IdleClass must be released before upgrading arena"
+    );
+    domain.close(req).unwrap();
+}
+
+/// Issue #568 Pillar 3 (Runtime `max_allocation_bytes` governance):
+/// `ExecutorDomain::fitting_prefill_rows_for_room` must enforce
+/// `arena <= device.info().limits().max_allocation.bytes()` even when total
+/// `device_room` is unlimited, stepping down to the largest bucket whose arena
+/// fits a single allocation (and flooring at `VERIFY_ROWS` when even 32 rows
+/// would exceed `max_allocation_bytes`).
+#[test]
+fn fitting_prefill_rows_enforces_max_allocation_bytes_even_with_unlimited_room() {
+    let mut definition = super::fixtures::tiny_definition();
+    definition.decoder.context_limit = 2048;
+    let (mut domain, _bindings) = super::fixtures::fixture_with_state_block_granules(
+        definition,
+        super::fixtures::limits(2048, 1, false),
+        crate::platform::DeviceRequest::Backend(seismic::BackendName::Cpu),
+        1,
+    );
+    let max_alloc = domain.domain.device().info().limits().max_allocation.bytes();
+    assert!(max_alloc < u64::MAX, "CPU max_allocation must be finite ({max_alloc})");
+
+    // 512 * per_row <= max_alloc < 576 * per_row (next row_class above 512).
+    let per_row_512 = max_alloc / 550;
+    assert!(512u64.saturating_mul(per_row_512) <= max_alloc);
+    assert!(576u64.saturating_mul(per_row_512) > max_alloc);
+    domain.with_family_mut(|f| f.prefill_arena_bytes_per_row = per_row_512);
+    assert_eq!(
+        domain.fitting_prefill_rows_for_room(2048, u64::MAX, true),
+        512,
+        "unlimited device_room must still step down to 512 when larger buckets exceed max_allocation"
+    );
+
+    // Even 32 rows exceeds max_alloc -> floors at VERIFY_ROWS (16, 0 arena).
+    let per_row_huge = max_alloc / 10;
+    assert!(32u64.saturating_mul(per_row_huge) > max_alloc);
+    domain.with_family_mut(|f| f.prefill_arena_bytes_per_row = per_row_huge);
+    assert_eq!(
+        domain.fitting_prefill_rows_for_room(2048, u64::MAX, true),
+        magnitude_kernels::constants::VERIFY_ROWS as usize,
+        "when even 32 rows exceeds max_allocation, must floor cleanly at VERIFY_ROWS"
+    );
 }

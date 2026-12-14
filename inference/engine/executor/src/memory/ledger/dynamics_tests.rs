@@ -249,6 +249,8 @@ impl Os {
             harm: self.counts_own.then_some(seismic::Harm { machine: snapshot.machine, own: snapshot.own }),
             pressure: self.reports_pressure.then_some(self.pressure),
             lag: self.lag,
+            user_reserve: 0,
+            user_cap: None,
         }
     }
 }

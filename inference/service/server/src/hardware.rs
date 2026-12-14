@@ -15,9 +15,10 @@ use magnitude_executor::platform::Fit;
 use magnitude_service_contracts::{
     ExecutionBackend, HardwareAccessPath, HardwareBackendDiagnostic, HardwareDeviceId,
     HardwareDeviceKind, HardwareDeviceMemory, HardwareDiagnosticSource, HardwareExecutor,
-    HardwareExecutorAvailability, HardwareFormFactor, HardwareGrant, HardwareHostRam, HardwareMachineIdentity,
-    HardwarePhysicalDevice, HardwarePhysicalDeviceId, HardwareProvider, HardwareReportedBy,
-    HardwareSnapshot, HardwareStore, HardwareTransferPath, HardwareVolume, InventoryError,
+    HardwareExecutorAvailability, HardwareFormFactor, HardwareGrant, HardwareHostRam,
+    HardwareMachineIdentity, HardwarePhysicalDevice, HardwarePhysicalDeviceId, HardwareProvider,
+    HardwareReportedBy, HardwareSnapshot, HardwareStore, HardwareStoreMemoryLimit,
+    HardwareTransferPath, HardwareVolume, InventoryError,
 };
 use seismic::{
     Availability, BackendName, Contract, DeviceMemory, DeviceTopology, DiagnosticSource,
@@ -58,6 +59,7 @@ pub struct HardwareInventory {
     volumes: Arc<ServedVolumes>,
     serving: ServingDevice,
     resident: Arc<dyn ResidentMemory>,
+    extra_diagnostics: Vec<HardwareBackendDiagnostic>,
 }
 
 impl HardwareInventory {
@@ -75,7 +77,15 @@ impl HardwareInventory {
             volumes: Arc::new(volumes),
             serving,
             resident,
+            extra_diagnostics: Vec::new(),
         })
+    }
+
+    /// Attach startup host diagnostics (e.g. clamped or ignored memory limits after
+    /// hardware changes) surfaced alongside topology discovery diagnostics.
+    pub fn with_diagnostics(mut self, diagnostics: Vec<HardwareBackendDiagnostic>) -> Self {
+        self.extra_diagnostics = diagnostics;
+        self
     }
 
     /// The snapshot of `inventory`'s current topology from one sample, which
@@ -86,6 +96,7 @@ impl HardwareInventory {
         volumes: &ServedVolumes,
         serving: &ServingDevice,
         resident: Option<&MemoryObservation>,
+        extra_diagnostics: &[HardwareBackendDiagnostic],
     ) -> Result<HardwareSnapshot, InventoryError> {
         let topology = inventory.topology();
         let every = topology
@@ -97,7 +108,7 @@ impl HardwareInventory {
             sample: inventory.sample(&topology, &every),
             runtime: RuntimeStatus::default(),
         };
-        let mut snapshot = snapshot(&topology, &status, volumes, serving)?;
+        let mut snapshot = snapshot(&topology, &status, volumes, serving, extra_diagnostics)?;
         if let Some(resident) = resident {
             merge_resident(&mut snapshot.device_memory, resident);
         }
@@ -114,7 +125,9 @@ fn merge_resident(device_memory: &mut [HardwareDeviceMemory], resident: &MemoryO
             .iter_mut()
             .find(|memory| memory.store.id == id)
         {
-            memory.current_free_bytes = Some(reading.headroom_bytes);
+            memory.current_free_bytes = Some(
+                reading.physical_free_bytes.unwrap_or(reading.headroom_bytes),
+            );
         }
     }
 }
@@ -156,6 +169,7 @@ impl HardwareProvider for HardwareInventory {
         let inventory = Arc::clone(&self.inventory);
         let volumes = Arc::clone(&self.volumes);
         let serving = self.serving.clone();
+        let extra_diagnostics = self.extra_diagnostics.clone();
         Box::pin(async move {
             let resident = match self.resident.observe().await {
                 Ok(resident) => resident,
@@ -168,7 +182,13 @@ impl HardwareProvider for HardwareInventory {
                 }
             };
             magnitude_service_utils::blocking::run(move || {
-                Self::snapshot_with(&inventory, &volumes, &serving, resident.as_ref())
+                Self::snapshot_with(
+                    &inventory,
+                    &volumes,
+                    &serving,
+                    resident.as_ref(),
+                    &extra_diagnostics,
+                )
             })
             .await
         })
@@ -183,11 +203,19 @@ fn observation_error(error: impl std::fmt::Display) -> InventoryError {
     }
 }
 
+fn store_limit_to_contract(limit: seismic::StoreMemoryLimit) -> Option<HardwareStoreMemoryLimit> {
+    (!limit.is_empty()).then_some(HardwareStoreMemoryLimit {
+        max_bytes: limit.max_bytes,
+        reserve_bytes: limit.reserve_bytes,
+    })
+}
+
 fn snapshot(
     topology: &DeviceTopology,
     status: &Status,
     served: &ServedVolumes,
     serving: &ServingDevice,
+    extra_diagnostics: &[HardwareBackendDiagnostic],
 ) -> Result<HardwareSnapshot, InventoryError> {
     let fit = Fit::new(topology, status).with_volumes(&served.reserves);
     let path_index = |id| {
@@ -264,13 +292,45 @@ fn snapshot(
         .collect::<Result<Vec<_>, InventoryError>>()?;
     let store = |store: &seismic::Store| -> Result<(HardwareStore, u64), InventoryError> {
         let reading = fit.store(store.id()).map_err(observation_error)?;
+        let (os_limited, os_capacity_bytes, configured_limit) = match store.kind() {
+            StoreKind::HostRam => {
+                let host = &status.sample.host;
+                let os_total = host
+                    .total
+                    .saturating_add(host.user_reserve)
+                    .min(store.capacity().value);
+                let limited = os_total < store.capacity().value;
+                (
+                    limited,
+                    limited.then_some(os_total),
+                    store_limit_to_contract(status.sample.memory_limits.host),
+                )
+            }
+            StoreKind::DeviceMemory(phys_id) => {
+                let is_own = topology
+                    .physical_device(*phys_id)
+                    .is_some_and(|p| p.memory() == DeviceMemory::Own);
+                let configured = if is_own {
+                    store_limit_to_contract(
+                        status.sample.memory_limits.for_store(topology, store.id()),
+                    )
+                } else {
+                    None
+                };
+                (false, None, configured)
+            }
+            StoreKind::Volume(_) => (false, None, None),
+        };
         let hardware = HardwareStore {
             id: store_domain_id(topology, store.id()),
             total_capacity_bytes: store.capacity().value,
             capacity_basis: reported_by(store.capacity().by),
             allocation_capacity_bytes: reading.capacity_bytes,
+            os_limited,
+            os_capacity_bytes,
+            configured_limit,
         };
-        Ok((hardware, reading.headroom_bytes))
+        Ok((hardware, reading.physical_free_bytes))
     };
     let host_ram = {
         let (store, current_free_bytes) = store(topology.host_ram())?;
@@ -334,7 +394,7 @@ fn snapshot(
             interconnect: path.interconnect().map(hardware_interconnect),
         })
         .collect();
-    let backend_diagnostics = topology
+    let mut backend_diagnostics: Vec<HardwareBackendDiagnostic> = topology
         .diagnostics()
         .iter()
         .map(|diagnostic| HardwareBackendDiagnostic {
@@ -348,6 +408,7 @@ fn snapshot(
             message: diagnostic.message.clone(),
         })
         .collect();
+    backend_diagnostics.extend(extra_diagnostics.iter().cloned());
     let internal = |error: &dyn std::fmt::Display| InventoryError::Internal(error.to_string());
     let captured_at = status
         .sample
@@ -428,6 +489,9 @@ mod tests {
                 total_capacity_bytes: 1024,
                 capacity_basis: HardwareReportedBy::CudaTotalMemory,
                 allocation_capacity_bytes: 1024,
+                os_limited: false,
+                os_capacity_bytes: None,
+                configured_limit: None,
             },
             current_free_bytes: None,
         };
@@ -445,10 +509,12 @@ mod tests {
                 StoreHeadroom {
                     store: StoreIdentity::HostRam,
                     headroom_bytes: 3,
+                    physical_free_bytes: Some(3),
                 },
                 StoreHeadroom {
                     store: gpu,
                     headroom_bytes: 7,
+                    physical_free_bytes: Some(7),
                 },
             ],
         };
@@ -472,6 +538,7 @@ mod tests {
             &served,
             &ServingDevice::of(seismic::ExecutorSelector::HostCpu),
             None,
+            &[],
         )
         .unwrap();
         std::fs::remove_dir_all(&directory).unwrap();
@@ -492,6 +559,7 @@ mod tests {
             &ServedVolumes::new(Arc::new(VolumeReserves::new(None))),
             &serving,
             None,
+            &[],
         )
         .unwrap();
         assert_eq!(

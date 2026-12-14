@@ -21,7 +21,7 @@ export const MagnitudeRpcs = {
 export const AcnRpcGroup = rpcGroup(MagnitudeRpcs)
 
 /**
- * The strict allowlist of RPCs reachable by a signed-in container web UI session.
+ * The strict allowlist of RPCs reachable by a signed-in remote web UI session.
  * Every other RPC in `AcnRpcGroup` is loopback-only by construction.
  */
 export const RemoteMagnitudeRpcs = {
@@ -32,6 +32,8 @@ export const RemoteMagnitudeRpcs = {
   configuration: {
     getModelStorage: Configuration.getModelStorage,
     setModelStorage: Configuration.setModelStorage,
+    getModelIdleTimeout: Configuration.getModelIdleTimeout,
+    setModelIdleTimeout: Configuration.setModelIdleTimeout,
     browseDirectories: Configuration.browseDirectories,
     getNetworkAccess: Configuration.getNetworkAccess,
     getServerMachine: Configuration.getServerMachine,

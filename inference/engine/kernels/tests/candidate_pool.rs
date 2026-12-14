@@ -309,6 +309,234 @@ fn candidate_pool_matches_the_masked_top_k() {
     check(&Case::new(20_000, 2048, 8, 512, &[20_000, 16_390], 3, 6), "v4.1 three levels");
 }
 
+/// Issue #568 bit-exact numerical parity: row-tiling sparse-indexer selection
+/// with `NativeGraph::store_slice` (writing directly into both external output
+/// ports `picks`/`pool` AND a graph-local workspace port `picked_local`, even
+/// with odd span count `R` where one row's pool width is not 256-byte aligned)
+/// must shrink graph workspace via Seismic's liveness aliasing AND produce
+/// bit-exact identical tensors to the untiled 1-chunk graph on every backend
+/// (including Vulkan GPU).
+#[test]
+fn store_slice_row_tiled_candidate_pool_matches_untiled_bit_exact() {
+    const M: usize = 128;
+    const CHUNK_M: u64 = 32;
+    const N: usize = 4096;
+    const B: usize = 64;
+    const BU: usize = 8;
+    const K: usize = 32;
+
+    let pattern = [4096usize, 3001, 2048, 1025, 512, 129, 33, 17, 8, 1, 0, 777];
+    let units: Vec<usize> = (0..M).map(|row| pattern[row % pattern.len()]).collect();
+    let case = Case::new(N, B, BU, K, &units, 0, 568);
+    let (mut spans_vec, mut r) = span_table(&case.lists);
+    if r % 2 == 0 {
+        // Force odd R so `(B + R) * 8` is NOT a multiple of 256 B (`gcd(256, (B+R)*8) == 8`),
+        // exercising the exact `chunk_m = 32` odd-R alignment invariant from Issue #568.
+        let mut padded = Vec::with_capacity(M * (r + 1) * 2);
+        for row in 0..M {
+            padded.extend_from_slice(&spans_vec[row * r * 2..(row + 1) * r * 2]);
+            padded.extend_from_slice(&[-1, -1]);
+        }
+        spans_vec = padded;
+        r += 1;
+    }
+    assert_eq!(r % 2, 1);
+    let width = B + r;
+    let nb = case.nb();
+
+    // Host reference pool for sanity check against both GPU plans.
+    let mut expected_pool: Vec<i32> = Vec::with_capacity(M * width * 2);
+    for row in 0..M {
+        let spans = case.spans(row);
+        expected_pool.extend(spans.iter().chain(std::iter::repeat(&[-1, -1])).take(width).flatten());
+    }
+
+    for device in offering(&candidate_blocks::native_entry()) {
+        let backend = device.backend().as_str();
+        let charges = seismic::Charges::tally(&device);
+        let k_blocks = prepared!(&device, candidate_blocks::native_entry());
+        let k_topk = prepared!(&device, rows_topk::native_entry());
+        let k_rows = prepared!(&device, candidate_rows::native_entry());
+
+        let m = M as u64;
+        let scores_t = tensor(&device, Element::f32(), &[m, N as u64], &case.produce);
+        let complete_t = ints(&device, &[m], &case.complete());
+        let spans_t = ints(&device, &[m, r as u64, 2], &spans_vec);
+        let block_slots_t = ints(&device, &[0, nb as u64], &[]);
+        let top_b_slots_t = ints(&device, &[0, B as u64], &[]);
+        let top_k_slots_t = ints(&device, &[0, K as u64], &[]);
+        let blocks_form_t = Tensor::from_host(&charges, Element::i32(), &[0, BU as u64], &[]).unwrap();
+        let rows_form_t = Tensor::from_host(&charges, Element::i32(), &[0, BU as u64, K as u64], &[]).unwrap();
+
+        let run_graph = |chunk_rows: u64| -> (u64, Vec<i32>, Vec<i32>, Vec<i32>) {
+            let mut graph = device.native_graph();
+            let scores_p = graph.port(Element::f32(), &[m, N as u64]).unwrap();
+            let complete_p = graph.port(Element::i32(), &[m]).unwrap();
+            let spans_p = graph.port(Element::i32(), &[m, r as u64, 2]).unwrap();
+            let block_slots_p = graph.port(Element::i32(), &[0, nb as u64]).unwrap();
+            let top_b_slots_p = graph.port(Element::i32(), &[0, B as u64]).unwrap();
+            let top_k_slots_p = graph.port(Element::i32(), &[0, K as u64]).unwrap();
+            let blocks_form_p = graph.port(Element::i32(), &[0, BU as u64]).unwrap();
+            let rows_form_p = graph.port(Element::i32(), &[0, BU as u64, K as u64]).unwrap();
+
+            let pool_out_p = graph.port(Element::i32(), &[m, width as u64, 2]).unwrap();
+            let pool_local_out_p = graph.port(Element::i32(), &[m, width as u64, 2]).unwrap();
+            let picks_out_p = graph.port(Element::i32(), &[m, K as u64]).unwrap();
+
+            if chunk_rows >= m {
+                let blocks = graph
+                    .enqueue(&k_blocks, candidate_blocks::WorkflowArgs {
+                        scores: scores_p.tensor().into(),
+                        complete: complete_p.tensor().into(),
+                        block_slots: block_slots_p.tensor().into(),
+                        form: blocks_form_p.tensor().into(),
+                    })
+                    .unwrap();
+                let picked = graph
+                    .enqueue(&k_topk, rows_topk::WorkflowArgs {
+                        scores: (&blocks.r0).into(),
+                        complete: complete_p.tensor().into(),
+                        spans: (&blocks.r1).into(),
+                        top_slots: top_b_slots_p.tensor().into(),
+                    })
+                    .unwrap()
+                    .value;
+                let pool = graph
+                    .enqueue(&k_rows, candidate_rows::WorkflowArgs {
+                        blocks: (&picked).into(),
+                        spans: spans_p.tensor().into(),
+                        form: rows_form_p.tensor().into(),
+                    })
+                    .unwrap()
+                    .value;
+                graph.store(&pool, &pool_out_p).unwrap();
+                let pool_local = graph
+                    .enqueue(&k_rows, candidate_rows::WorkflowArgs {
+                        blocks: (&picked).into(),
+                        spans: spans_p.tensor().into(),
+                        form: rows_form_p.tensor().into(),
+                    })
+                    .unwrap()
+                    .value;
+                graph.store(&pool_local, &pool_local_out_p).unwrap();
+                let picks = graph
+                    .enqueue(&k_topk, rows_topk::WorkflowArgs {
+                        scores: scores_p.tensor().into(),
+                        complete: complete_p.tensor().into(),
+                        spans: spans_p.tensor().into(),
+                        top_slots: top_k_slots_p.tensor().into(),
+                    })
+                    .unwrap()
+                    .value;
+                graph.store(&picks, &picks_out_p).unwrap();
+            } else {
+                let picked_local = graph.local(Element::i32(), &[m, B as u64]).unwrap();
+                let mut start = 0u64;
+                while start < m {
+                    let end = (start + chunk_rows).min(m);
+                    let scores_c = scores_p.tensor().slice_leading(start, end);
+                    let complete_c = complete_p.tensor().slice_leading(start, end);
+                    let spans_c = spans_p.tensor().slice_leading(start, end);
+                    let blocks = graph
+                        .enqueue(&k_blocks, candidate_blocks::WorkflowArgs {
+                            scores: (&scores_c).into(),
+                            complete: (&complete_c).into(),
+                            block_slots: block_slots_p.tensor().into(),
+                            form: blocks_form_p.tensor().into(),
+                        })
+                        .unwrap();
+                    let picked = graph
+                        .enqueue(&k_topk, rows_topk::WorkflowArgs {
+                            scores: (&blocks.r0).into(),
+                            complete: (&complete_c).into(),
+                            spans: (&blocks.r1).into(),
+                            top_slots: top_b_slots_p.tensor().into(),
+                        })
+                        .unwrap()
+                        .value;
+                    graph.store_slice(&picked, &picked_local, start).unwrap();
+                    let pool = graph
+                        .enqueue(&k_rows, candidate_rows::WorkflowArgs {
+                            blocks: (&picked).into(),
+                            spans: (&spans_c).into(),
+                            form: rows_form_p.tensor().into(),
+                        })
+                        .unwrap()
+                        .value;
+                    graph.store_slice(&pool, &pool_out_p, start).unwrap();
+                    let picks = graph
+                        .enqueue(&k_topk, rows_topk::WorkflowArgs {
+                            scores: (&scores_c).into(),
+                            complete: (&complete_c).into(),
+                            spans: (&spans_c).into(),
+                            top_slots: top_k_slots_p.tensor().into(),
+                        })
+                        .unwrap()
+                        .value;
+                    graph.store_slice(&picks, &picks_out_p, start).unwrap();
+                    start = end;
+                }
+                let pool_local = graph
+                    .enqueue(&k_rows, candidate_rows::WorkflowArgs {
+                        blocks: picked_local.tensor().into(),
+                        spans: spans_p.tensor().into(),
+                        form: rows_form_p.tensor().into(),
+                    })
+                    .unwrap()
+                    .value;
+                graph.store(&pool_local, &pool_local_out_p).unwrap();
+            }
+
+            let plan = graph.seal().unwrap();
+            let workspace = plan.workspace_bytes();
+            let pool_out_t = Tensor::zeros(&charges, Element::i32(), &[m, width as u64, 2]).unwrap();
+            let pool_local_out_t = Tensor::zeros(&charges, Element::i32(), &[m, width as u64, 2]).unwrap();
+            let picks_out_t = Tensor::zeros(&charges, Element::i32(), &[m, K as u64]).unwrap();
+
+            let mut bindings = plan.bindings();
+            for (port, t) in [
+                (&scores_p, &scores_t),
+                (&complete_p, &complete_t),
+                (&spans_p, &spans_t),
+                (&block_slots_p, &block_slots_t),
+                (&top_b_slots_p, &top_b_slots_t),
+                (&top_k_slots_p, &top_k_slots_t),
+                (&blocks_form_p, &blocks_form_t),
+                (&rows_form_p, &rows_form_t),
+                (&pool_out_p, &pool_out_t),
+                (&pool_local_out_p, &pool_local_out_t),
+                (&picks_out_p, &picks_out_t),
+            ] {
+                bindings.set(&charges, port, t).unwrap();
+            }
+            let (_, completion) = plan
+                .new_slot(&charges)
+                .unwrap()
+                .attach(bindings, plan.new_outputs(&charges).unwrap())
+                .unwrap()
+                .submit()
+                .unwrap();
+            completion.wait().unwrap();
+            (workspace, words(&pool_out_t), words(&pool_local_out_t), words(&picks_out_t))
+        };
+
+        let (untiled_ws, untiled_pool, untiled_pool_local, untiled_picks) = run_graph(m);
+        let (tiled_ws, tiled_pool, tiled_pool_local, tiled_picks) = run_graph(CHUNK_M);
+
+        assert!(
+            tiled_ws < untiled_ws,
+            "{backend}: tiled workspace ({tiled_ws} B) must be strictly smaller than untiled ({untiled_ws} B)"
+        );
+        assert_eq!(tiled_pool, expected_pool, "{backend}: tiled pool vs host reference");
+        assert_eq!(tiled_pool, untiled_pool, "{backend}: tiled vs untiled external pool must be bit-exact");
+        assert_eq!(
+            tiled_pool_local, untiled_pool_local,
+            "{backend}: tiled local-port pool vs untiled must be bit-exact"
+        );
+        assert_eq!(tiled_picks, untiled_picks, "{backend}: tiled vs untiled picks must be bit-exact");
+    }
+}
+
 /// The time of `candidate_rows` on Metal at DeepSeek V4.1 Flash's decode
 /// shape as its producing layer serves it: one row (M = 1), its pool of
 /// B = 2048 blocks of BU = 8 units filled to K = 512, over a list of one

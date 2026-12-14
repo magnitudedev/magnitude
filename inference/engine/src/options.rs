@@ -599,6 +599,11 @@ pub struct ExecutionManifest {
     /// stamped onto the manifest before Prepare/Load so both tune and execute
     /// the exact same form. `None` when not yet decided.
     pub plan_form: Option<magnitude_executor::PlanForm>,
+    /// User-configured RAM/VRAM limits overlaid onto the worker's device catalog
+    /// so service assessment, preview, and worker runtime enforcement share the
+    /// exact same limits.
+    #[serde(default)]
+    pub memory_limits: seismic::MemoryLimits,
 }
 
 fn canonical_device_for_selection(selection: &DeviceSelection) -> Option<DeviceRequest> {
@@ -655,6 +660,7 @@ impl<'de> serde::Deserialize<'de> for ExecutionManifest {
             "tuning",
             "tuning_trace",
             "plan_form",
+            "memory_limits",
         ];
 
         enum Field {
@@ -671,6 +677,7 @@ impl<'de> serde::Deserialize<'de> for ExecutionManifest {
             Tuning,
             TuningTrace,
             PlanForm,
+            MemoryLimits,
             Ignore,
         }
 
@@ -699,6 +706,7 @@ impl<'de> serde::Deserialize<'de> for ExecutionManifest {
                             "tuning" => Field::Tuning,
                             "tuning_trace" => Field::TuningTrace,
                             "plan_form" => Field::PlanForm,
+                            "memory_limits" => Field::MemoryLimits,
                             _ => Field::Ignore,
                         })
                     }
@@ -756,6 +764,7 @@ impl<'de> serde::Deserialize<'de> for ExecutionManifest {
                 let plan_form = seq
                     .next_element()?
                     .ok_or_else(|| de::Error::invalid_length(12, &self))?;
+                let memory_limits = seq.next_element()?.unwrap_or_default();
                 let device_selection = reconcile_device_selection(device, device_selection)
                     .map_err(de::Error::custom)?;
                 Ok(ExecutionManifest {
@@ -772,6 +781,7 @@ impl<'de> serde::Deserialize<'de> for ExecutionManifest {
                     tuning,
                     tuning_trace,
                     plan_form,
+                    memory_limits,
                 })
             }
 
@@ -789,6 +799,7 @@ impl<'de> serde::Deserialize<'de> for ExecutionManifest {
                 let mut tuning = None;
                 let mut tuning_trace = None;
                 let mut plan_form = None;
+                let mut memory_limits = None;
 
                 while let Some(key) = map.next_key()? {
                     match key {
@@ -870,6 +881,12 @@ impl<'de> serde::Deserialize<'de> for ExecutionManifest {
                             }
                             plan_form = Some(map.next_value()?);
                         }
+                        Field::MemoryLimits => {
+                            if memory_limits.is_some() {
+                                return Err(de::Error::duplicate_field("memory_limits"));
+                            }
+                            memory_limits = Some(map.next_value()?);
+                        }
                         Field::Ignore => {
                             let _: IgnoredAny = map.next_value()?;
                         }
@@ -895,6 +912,7 @@ impl<'de> serde::Deserialize<'de> for ExecutionManifest {
                 let tuning = tuning.ok_or_else(|| de::Error::missing_field("tuning"))?;
                 let tuning_trace = tuning_trace.unwrap_or(None);
                 let plan_form = plan_form.unwrap_or(None);
+                let memory_limits = memory_limits.unwrap_or_default();
 
                 Ok(ExecutionManifest {
                     package,
@@ -910,6 +928,7 @@ impl<'de> serde::Deserialize<'de> for ExecutionManifest {
                     tuning,
                     tuning_trace,
                     plan_form,
+                    memory_limits,
                 })
             }
         }
@@ -1078,7 +1097,14 @@ impl ExecutionManifest {
             tuning: TuningSettings::STANDARD,
             tuning_trace: None,
             plan_form: None,
+            memory_limits: seismic::MemoryLimits::default(),
         })
+    }
+
+    /// Return a copy of this manifest stamped with configured [`seismic::MemoryLimits`].
+    pub fn with_memory_limits(mut self, memory_limits: seismic::MemoryLimits) -> Self {
+        self.memory_limits = memory_limits;
+        self
     }
 
     /// Return a copy of this manifest stamped with the decided [`PlanForm`].

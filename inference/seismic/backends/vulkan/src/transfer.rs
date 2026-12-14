@@ -370,7 +370,7 @@ impl Drop for TransferQueue {
             || self
                 .device
                 .inner
-                .wait_timeline_bounded(self.semaphore.raw(), last, false)
+                .wait_timeline_bounded(self.semaphore.raw(), last, false, || last)
                 .is_ok();
         if drained {
             unsafe {

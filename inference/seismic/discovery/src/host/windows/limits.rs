@@ -38,6 +38,7 @@ pub(super) fn job_limits(sys: &impl Sys, status: &MEMORYSTATUSEX) -> Vec<Limit> 
                 .ullTotalPageFile
                 .saturating_sub(status.ullAvailPageFile),
             reclaimable_bytes: 0,
+            floor_bytes: 0,
         });
     }
     if set(JOB_OBJECT_LIMIT_PROCESS_MEMORY) {
@@ -46,6 +47,7 @@ pub(super) fn job_limits(sys: &impl Sys, status: &MEMORYSTATUSEX) -> Vec<Limit> 
             limit_bytes: job.ProcessMemoryLimit as u64,
             used_bytes: process.PagefileUsage as u64,
             reclaimable_bytes: 0,
+            floor_bytes: 0,
         });
     }
     if set(JOB_OBJECT_LIMIT_WORKINGSET) {
@@ -54,6 +56,7 @@ pub(super) fn job_limits(sys: &impl Sys, status: &MEMORYSTATUSEX) -> Vec<Limit> 
             limit_bytes: job.BasicLimitInformation.MaximumWorkingSetSize as u64,
             used_bytes: process.WorkingSetSize as u64,
             reclaimable_bytes: 0,
+            floor_bytes: 0,
         });
     }
     limits

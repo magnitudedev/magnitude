@@ -1,6 +1,6 @@
 import { BunContext } from "@effect/platform-bun"
 import { Chunk, Effect, Layer, Option, Stream } from "effect"
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs"
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { describe, expect, it } from "vitest"
@@ -8,7 +8,7 @@ import { IcnClient, type IcnClientService } from "@magnitudedev/icn"
 import { LOOPBACK_ONLY, resolveNetworkAccess } from "@magnitudedev/storage"
 import { AcnChanges, AcnChangesLive } from "./changes"
 import { LocalInferenceHardware, type LocalInferenceHardwareApi } from "./local-inference-hardware"
-import { AcnHost, ServerSettings, ServerSettingsLive, servedAddresses } from "./server-settings"
+import { AcnHost, ServerSettings, ServerSettingsLive, networkAccessEquals, servedAddresses } from "./server-settings"
 import type { ContainerInstallation } from "./container"
 
 const layerFor = (dataDir: string, activeNetwork = LOOPBACK_ONLY, container: Option.Option<ContainerInstallation> = Option.none()) => ServerSettingsLive.pipe(
@@ -134,13 +134,34 @@ describe("network access", () => {
   it("generates a key when first enabled and reports that a restart is pending", async () => {
     const settings = await run(fresh(), Effect.gen(function* () {
       const service = yield* ServerSettings
-      yield* service.setNetworkAccess({ enabled: Option.some(true), bind: Option.none(), requireApiKey: Option.none() })
+      yield* service.setNetworkAccess({ enabled: Option.some(true), bind: Option.none(), requireApiKey: Option.none(), remoteApp: Option.none() })
       return yield* service.networkAccess
     }))
     expect(settings.enabled).toBe(true)
+    expect(settings.remoteApp).toBe(false)
     expect(Option.getOrThrow(settings.apiKey)).toMatch(/^mag-/)
     expect(settings.pending).toBe(true)
     expect(settings.reachableAddresses).toEqual([])
+  })
+
+  it("reports pending when remoteApp is toggled and compares remoteApp in networkAccessEquals", async () => {
+    const dataDir = fresh()
+    writeFileSync(join(dataDir, "config.json"), JSON.stringify({ network: { enabled: true, apiKey: "mag-fixed", requireApiKey: false, allowedHosts: [] } }))
+    const active = resolveNetworkAccess(Option.some({ enabled: true, apiKey: "mag-fixed", requireApiKey: false, allowedHosts: [] }))
+    const afterToggle = await run(dataDir, Effect.gen(function* () {
+      const service = yield* ServerSettings
+      const before = yield* service.networkAccess
+      yield* service.setNetworkAccess({ enabled: Option.none(), bind: Option.none(), requireApiKey: Option.none(), remoteApp: Option.some(true) })
+      const after = yield* service.networkAccess
+      return { before, after }
+    }), active)
+    expect(afterToggle.before).toMatchObject({ remoteApp: false, pending: false })
+    expect(afterToggle.after).toMatchObject({ remoteApp: true, pending: true })
+    expect(networkAccessEquals(active, { ...active, remoteApp: true })).toBe(false)
+    expect(networkAccessEquals({ ...active, remoteApp: true }, { ...active, remoteApp: true })).toBe(true)
+
+    const restarted = await run(dataDir, Effect.flatMap(ServerSettings, service => service.networkAccess), { ...active, remoteApp: true })
+    expect(restarted).toMatchObject({ remoteApp: true, pending: false })
   })
 
   it("reports only the addresses the running service listens on, not the saved ones", async () => {
@@ -159,6 +180,7 @@ describe("network access", () => {
       bind: "127.0.0.1",
       apiKey: Option.some("mag-fixed"),
       requireApiKey: true,
+      remoteApp: false,
       allowedHosts: [],
       warning: Option.some('Configured network.bind "192.0.2.1" is not available on this computer. Listening on 127.0.0.1 only until you choose an available address and restart.'),
     }
@@ -181,28 +203,28 @@ describe("network access", () => {
 
   it("rejects an address that is not an IP address", async () => {
     const result = await run(fresh(), Effect.flatMap(ServerSettings, service => service.setNetworkAccess({
-      enabled: Option.some(true), bind: Option.some({ _tag: "Address", address: "laptop.local" }), requireApiKey: Option.none(),
+      enabled: Option.some(true), bind: Option.some({ _tag: "Address", address: "laptop.local" }), requireApiKey: Option.none(), remoteApp: Option.none(),
     })).pipe(Effect.either))
     expect(result._tag).toBe("Left")
   })
 
   it("reports a container's network access as the container sets it, and refuses changes from Settings", async () => {
     const container = Option.some({ networkKey: Option.some("a-key-from-the-environment"), allowedHosts: [] })
-    const active = resolveNetworkAccess(Option.some({ enabled: true, apiKey: "a-key-from-the-environment", requireApiKey: true, allowedHosts: [] }))
+    const active = resolveNetworkAccess(Option.some({ enabled: true, apiKey: "a-key-from-the-environment", requireApiKey: true, remoteApp: true, allowedHosts: [] }))
     const [settings, change, regenerate] = await run(fresh(), Effect.gen(function* () {
       const service = yield* ServerSettings
       return [yield* service.networkAccess,
-        yield* service.setNetworkAccess({ enabled: Option.some(false), bind: Option.none(), requireApiKey: Option.none() }).pipe(Effect.either),
+        yield* service.setNetworkAccess({ enabled: Option.some(false), bind: Option.none(), requireApiKey: Option.none(), remoteApp: Option.none() }).pipe(Effect.either),
         yield* service.regenerateNetworkApiKey.pipe(Effect.either)] as const
     }), active, container)
-    expect(settings).toMatchObject({ enabled: true, requireApiKey: true, apiKey: Option.some("a-key-from-the-environment"), pending: false, container: true })
+    expect(settings).toMatchObject({ enabled: true, requireApiKey: true, remoteApp: true, apiKey: Option.some("a-key-from-the-environment"), pending: false, container: true })
     expect([change._tag, regenerate._tag]).toEqual(["Left", "Left"])
   })
 
   it("replaces the key when regenerated", async () => {
     const [before, after] = await run(fresh(), Effect.gen(function* () {
       const service = yield* ServerSettings
-      yield* service.setNetworkAccess({ enabled: Option.some(true), bind: Option.none(), requireApiKey: Option.none() })
+      yield* service.setNetworkAccess({ enabled: Option.some(true), bind: Option.none(), requireApiKey: Option.none(), remoteApp: Option.none() })
       const first = yield* service.networkAccess
       yield* service.regenerateNetworkApiKey
       const second = yield* service.networkAccess
@@ -319,5 +341,161 @@ describe("gpu devices", () => {
     expect(result).toEqual({ mode: "custom", deviceIds: ["cuda:0"] })
     expect(order).toEqual(["icn.setHardwareDevices", "localHardware.refresh"])
     expect(cachedMode).toBe("custom")
+  })
+})
+
+describe("model idle timeout", () => {
+  it("defaults to 60 minutes when unset and preserves custom or null values from config.json", async () => {
+    const dataDir = fresh()
+    expect(await run(dataDir, Effect.flatMap(ServerSettings, service => service.modelIdleTimeout)))
+      .toEqual({ minutes: 60 })
+
+    writeFileSync(join(dataDir, "config.json"), JSON.stringify({ modelIdleTimeoutMinutes: 90 }))
+    expect(await run(dataDir, Effect.flatMap(ServerSettings, service => service.modelIdleTimeout)))
+      .toEqual({ minutes: 90 })
+
+    writeFileSync(join(dataDir, "config.json"), JSON.stringify({ modelIdleTimeoutMinutes: null }))
+    expect(await run(dataDir, Effect.flatMap(ServerSettings, service => service.modelIdleTimeout)))
+      .toEqual({ minutes: null })
+
+    writeFileSync(join(dataDir, "config.json"), JSON.stringify({ modelIdleTimeoutMinutes: 0 }))
+    expect(await run(dataDir, Effect.flatMap(ServerSettings, service => service.modelIdleTimeout)))
+      .toEqual({ minutes: 60 })
+  })
+
+  it("persists changes without a running ICN and notifies clients", async () => {
+    const dataDir = fresh()
+    const [updated, readBack, pokes] = await run(dataDir, Effect.gen(function* () {
+      const changes = yield* AcnChanges
+      const service = yield* ServerSettings
+      const received = yield* changes.stream.pipe(Stream.take(1), Stream.runCollect, Effect.fork)
+      yield* Effect.sleep("10 millis")
+      const saved = yield* service.setModelIdleTimeout(null)
+      return [
+        saved,
+        yield* service.modelIdleTimeout,
+        Chunk.toReadonlyArray(yield* received.await.pipe(Effect.flatten)),
+      ] as const
+    }))
+    expect(updated).toEqual({ minutes: null })
+    expect(readBack).toEqual({ minutes: null })
+    expect(pokes).toEqual([{ operation: "GetModelIdleTimeout" }])
+  })
+
+  it("pushes live updates to running ICN and leaves config.json untouched if ICN fails", async () => {
+    const dataDir = fresh()
+    const calls: Array<number | null> = []
+    const stubIcn = {
+      system: {
+        setModelIdleTimeout: ({ payload }: { payload: { minutes: number | null } }) => {
+          calls.push(payload.minutes)
+          return Effect.succeed({ minutes: payload.minutes })
+        },
+      },
+    } as unknown as IcnClientService
+    const layer = ServerSettingsLive.pipe(
+      Layer.provideMerge(AcnChangesLive),
+      Layer.provide(Layer.succeed(IcnClient, stubIcn)),
+      Layer.provide(Layer.succeed(AcnHost, { dataDir, port: 10100, activeNetwork: LOOPBACK_ONLY, container: Option.none() })),
+      Layer.provide(BunContext.layer),
+    )
+    const [updated, readBack] = await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
+      const service = yield* ServerSettings
+      const saved = yield* service.setModelIdleTimeout(15)
+      return [saved, yield* service.modelIdleTimeout] as const
+    }).pipe(Effect.provide(layer))))
+    expect(calls).toEqual([15])
+    expect(updated).toEqual({ minutes: 15 })
+    expect(readBack).toEqual({ minutes: 15 })
+
+    const failingIcn = {
+      system: {
+        setModelIdleTimeout: () => Effect.fail({
+          _tag: "GeneratedClientRemoteError",
+          body: { error: { message: "Inference engine rejected timeout." } },
+        }),
+      },
+    } as unknown as IcnClientService
+    const failingLayer = ServerSettingsLive.pipe(
+      Layer.provideMerge(AcnChangesLive),
+      Layer.provide(Layer.succeed(IcnClient, failingIcn)),
+      Layer.provide(Layer.succeed(AcnHost, { dataDir, port: 10100, activeNetwork: LOOPBACK_ONLY, container: Option.none() })),
+      Layer.provide(BunContext.layer),
+    )
+    const [failed, stillSaved] = await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
+      const service = yield* ServerSettings
+      const res = yield* service.setModelIdleTimeout(240).pipe(Effect.either)
+      return [res, yield* service.modelIdleTimeout] as const
+    }).pipe(Effect.provide(failingLayer))))
+    expect(failed._tag).toBe("Left")
+    if (failed._tag === "Left") expect(failed.left.message).toBe("Inference engine rejected timeout.")
+    expect(stillSaved).toEqual({ minutes: 15 })
+  })
+})
+
+describe("memory limits", () => {
+  it("persists flat memoryLimits, omits on reset to automatic, and refreshes LocalInferenceHardware", async () => {
+    const dataDir = fresh()
+    const order: string[] = []
+    const GIB = 1024 ** 3
+    let activeLimits: {
+      host: Option.Option<{ maxBytes: Option.Option<number>; reserveBytes: Option.Option<number> }>
+      vram: Option.Option<{ maxBytes: Option.Option<number>; reserveBytes: Option.Option<number> }>
+      devices: Option.Option<Record<string, { maxBytes: Option.Option<number>; reserveBytes: Option.Option<number> }>>
+    } = { host: Option.none(), vram: Option.none(), devices: Option.none() }
+
+    const stubIcn = {
+      system: {
+        getHardwareMemoryLimits: () => Effect.succeed(activeLimits),
+        setHardwareMemoryLimits: ({ payload }: { payload: typeof activeLimits }) => {
+          order.push("icn.setHardwareMemoryLimits")
+          activeLimits = payload
+          return Effect.succeed(activeLimits)
+        },
+      },
+    } as unknown as IcnClientService
+
+    const stubHardware: LocalInferenceHardwareApi = {
+      state: Effect.die("unused"),
+      changes: Stream.empty,
+      refresh: Effect.sync(() => {
+        order.push("localHardware.refresh")
+      }),
+    }
+
+    const layer = ServerSettingsLive.pipe(
+      Layer.provideMerge(AcnChangesLive),
+      Layer.provide(Layer.succeed(IcnClient, stubIcn)),
+      Layer.provide(Layer.succeed(LocalInferenceHardware, stubHardware)),
+      Layer.provide(Layer.succeed(AcnHost, { dataDir, port: 10100, activeNetwork: LOOPBACK_ONLY, container: Option.none() })),
+      Layer.provide(BunContext.layer),
+    )
+
+    const applied = await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
+      const service = yield* ServerSettings
+      return yield* service.setMemoryLimits({
+        host: { maxBytes: 44 * GIB },
+        vram: { maxBytes: 16 * GIB },
+        devices: { "uuid:11111111111111111111111111111111": { maxBytes: 12 * GIB } },
+      })
+    }).pipe(Effect.provide(layer))))
+
+    expect(applied).toEqual({
+      host: { maxBytes: 44 * GIB },
+      vram: { maxBytes: 16 * GIB },
+      devices: { "uuid:11111111111111111111111111111111": { maxBytes: 12 * GIB } },
+    })
+    expect(order).toEqual(["icn.setHardwareMemoryLimits", "localHardware.refresh"])
+    const saved = JSON.parse(readFileSync(join(dataDir, "config.json"), "utf8"))
+    expect(saved.memoryLimits).toEqual(applied)
+
+    // Resetting to {} omits memoryLimits completely from config.json.
+    const reset = await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
+      const service = yield* ServerSettings
+      return yield* service.setMemoryLimits({})
+    }).pipe(Effect.provide(layer))))
+    expect(reset).toEqual({})
+    const afterReset = JSON.parse(readFileSync(join(dataDir, "config.json"), "utf8"))
+    expect("memoryLimits" in afterReset).toBe(false)
   })
 })

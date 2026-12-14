@@ -57,6 +57,7 @@ fn cgroup_v2(cgroup: &str, limit_bytes: u64, used_bytes: u64) -> Limit {
         limit_bytes,
         used_bytes,
         reclaimable_bytes: 0,
+        floor_bytes: super::limits::oom_floor(limit_bytes, false),
     }
 }
 
@@ -66,6 +67,7 @@ fn cgroup_v2_high(cgroup: &str, limit_bytes: u64, used_bytes: u64) -> Limit {
         limit_bytes,
         used_bytes,
         reclaimable_bytes: 0,
+        floor_bytes: 0,
     }
 }
 
@@ -417,6 +419,7 @@ fn v1_reads_the_hierarchical_limit_below_the_own_levels() {
             limit_bytes: 3000,
             used_bytes: 2500,
             reclaimable_bytes: 450,
+            floor_bytes: 0,
         }]
     );
     machine.file(
@@ -445,6 +448,7 @@ fn a_hybrid_container_reads_its_v1_cgroup() {
             limit_bytes: 4000,
             used_bytes: 1500,
             reclaimable_bytes: 0,
+            floor_bytes: 0,
         }]
     );
 }
@@ -508,6 +512,7 @@ fn rlimit_as_is_a_limit_against_vmsize() {
             limit_bytes: 8 * GB,
             used_bytes: GB,
             reclaimable_bytes: 0,
+            floor_bytes: 0,
         }]
     );
     machine.address_space_limit = None;
@@ -541,6 +546,7 @@ fn cpuset_mems_a_strict_subset_limits_to_those_nodes() {
             limit_bytes: 32 * GB,
             used_bytes: 16 * GB + 150 * 4096,
             reclaimable_bytes: 200 * 1024 * 1024,
+            floor_bytes: 150 * 4096,
         }]
     );
     machine.file("/proc/self/status", "Mems_allowed_list:\t0-2\n");
@@ -1286,4 +1292,54 @@ fn lxcfs_host_wide_kreclaimable_never_exceeds_container_memtotal_or_inflates_sup
     assert_eq!(skewed.total, TOTAL);
     assert_eq!(skewed.supply.clean_cache, 0);
     assert!(skewed.supply.total() <= skewed.total);
+}
+
+#[test]
+fn linux_user_reserve_composes_with_cgroup_without_double_reserving_or_drift() {
+    use super::memory::sample_with_limits;
+    use seismic_topology::StoreMemoryLimit;
+
+    let machine = Machine::new("user-limits-cgroup");
+    machine.file(
+        "/proc/meminfo",
+        "MemTotal:       67108864 kB\n\
+         MemFree:        41943040 kB\n\
+         Active(file):    4194304 kB\n\
+         Inactive(file):  4194304 kB\n\
+         Dirty:                 0 kB\n\
+         Writeback:             0 kB\n\
+         Mapped:                0 kB\n\
+         Shmem:                 0 kB\n\
+         SwapTotal:       8388608 kB\n\
+         SwapFree:        8388608 kB\n",
+    );
+    machine.file("/proc/self/cgroup", "0::/app\n");
+    machine.file("/proc/self/mountinfo", "28 1 0:25 / /sys/fs/cgroup rw - cgroup2 cgroup2 rw\n");
+    machine.file("/sys/fs/cgroup/app/memory.max", &format!("{}\n", 24 * GB));
+    machine.file("/sys/fs/cgroup/app/memory.current", &format!("{}\n", 4 * GB));
+    machine.file("/sys/fs/cgroup/app/memory.stat", "active_file 0\ninactive_file 0\nfile_dirty 0\nfile_writeback 0\n");
+
+    let base = sample_with_limits(&*machine, &StoreMemoryLimit::default());
+    // Cgroup 24 GiB has oom_floor = min(24 GiB / 12, 2 GiB) = 2 GiB, so supply = 24 - 4 - 2 = 18 GiB.
+    assert_eq!(base.total, 24 * GB);
+    assert_eq!(base.supply.total(), 18 * GB);
+    let base_used = i128::from(base.total) - i128::from(base.supply.balance());
+
+    // User sets reserve_bytes = 6 GiB (> 2 GiB cgroup oom_floor): extra = 4 GiB only (no double-reserve).
+    let limited = sample_with_limits(
+        &*machine,
+        &StoreMemoryLimit {
+            max_bytes: Some(30 * GB),
+            reserve_bytes: Some(6 * GB),
+        },
+    );
+    assert_eq!(limited.user_reserve, 4 * GB);
+    assert_eq!(limited.total, 20 * GB);
+    assert_eq!(limited.supply.total(), 14 * GB);
+    assert_eq!(limited.user_cap, Some(30 * GB));
+    assert_eq!(
+        i128::from(limited.total) - i128::from(limited.supply.balance()),
+        base_used,
+        "cgroup + reserve_bytes must keep used invariant"
+    );
 }

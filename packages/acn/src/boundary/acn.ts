@@ -115,8 +115,12 @@ export const AcnBoundaryLive = AcnRpcGroup.toLayer(Effect.gen(function* () {
       // Configuration
       GetModelStorage: () => observeRpcDefects("GetModelStorage", serverSettings.modelStorage),
       SetModelStorage: ({ path }) => observeRpcDefects("SetModelStorage", serverSettings.setModelStorage(path).pipe(Effect.as({}))),
+      GetModelIdleTimeout: () => observeRpcDefects("GetModelIdleTimeout", serverSettings.modelIdleTimeout),
+      SetModelIdleTimeout: ({ minutes }) => observeRpcDefects("SetModelIdleTimeout", serverSettings.setModelIdleTimeout(minutes)),
       GetGpuDevices: () => observeRpcDefects("GetGpuDevices", serverSettings.gpuDevices),
       SetGpuDevices: (change) => observeRpcDefects("SetGpuDevices", serverSettings.setGpuDevices(change)),
+      GetMemoryLimits: () => observeRpcDefects("GetMemoryLimits", serverSettings.memoryLimits),
+      SetMemoryLimits: (change) => observeRpcDefects("SetMemoryLimits", serverSettings.setMemoryLimits(change)),
       BrowseDirectories: ({ path }) => observeRpcDefects("BrowseDirectories", serverSettings.browseDirectories(path)),
       GetNetworkAccess: () => observeRpcDefects("GetNetworkAccess", serverSettings.networkAccess),
       SetNetworkAccess: change => observeRpcDefects("SetNetworkAccess", serverSettings.setNetworkAccess(change).pipe(Effect.as({}))),

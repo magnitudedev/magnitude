@@ -62,6 +62,13 @@ describe("sidebar update", () => {
     expect(render({ _tag: "ImageAvailable", version: "0.2.0" })).toContain("Update available")
   })
 
+  it("hides loopback-only native update actions in remote browser sessions while keeping container image notices", () => {
+    expect(sidebarUpdate({ _tag: "Available", version: "0.2.0", bytes: 100, failed: Option.none() }, false, true)).toEqual({ _tag: "None" })
+    expect(sidebarUpdate({ _tag: "Ready", version: "0.2.0" }, false, true)).toEqual({ _tag: "None" })
+    expect(sidebarUpdate({ _tag: "Downloading", version: "0.2.0", completed: 50, total: 100 }, false, true)).toEqual({ _tag: "None" })
+    expect(sidebarUpdate({ _tag: "ImageAvailable", version: "0.2.0", image: "magnitude:0.2.0" }, false, true)).toEqual({ _tag: "ImageAvailable", version: "0.2.0" })
+  })
+
   it("disables its action while a request is pending", () => {
     const html = renderToStaticMarkup(<UpdatePill update={{ _tag: "Ready", version: "0.2.0", retry: false }} busy onDownload={noop} onRestart={noop} onOpenSettings={noop} />)
     expect(html).toMatch(/<button[^>]*disabled=""/)

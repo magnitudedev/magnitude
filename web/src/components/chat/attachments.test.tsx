@@ -2,10 +2,86 @@ import { renderToStaticMarkup } from "react-dom/server"
 import { Option } from "effect"
 import { describe, expect, it } from "vitest"
 import { MAX_FILE_UPLOAD_BYTES, MAX_IMAGE_FILE_UPLOAD_BYTES, MAX_MESSAGE_UPLOAD_COUNT, MAX_TEXT_FILE_UPLOAD_BYTES } from "@magnitudedev/sdk"
-import { type PendingUpload, uploadProblem } from "@magnitudedev/client-common"
-import { classifyFile, ComposerUploadChips } from "./attachments"
+import { type PendingUpload, type PreparingUpload, uploadProblem } from "@magnitudedev/client-common"
+import { classifyFile, ComposerUploadChips, stageChatFiles } from "./attachments"
+
+const deferredFile = (name: string) => {
+  let resolve!: (bytes: ArrayBuffer) => void
+  let reject!: (error: Error) => void
+  const reading = new Promise<ArrayBuffer>((yes, no) => { resolve = yes; reject = no })
+  const file = new File(["a"], name, { type: "text/plain" })
+  Object.defineProperty(file, "arrayBuffer", { value: () => reading })
+  return { file, resolve: () => resolve(new Uint8Array([97]).buffer), reject: () => reject(new Error("read failed")) }
+}
 
 describe("Chat attachments UI helpers", () => {
+  it("skips preparation accounting when no files are provided", async () => {
+    let calls = 0
+    await stageChatFiles([], {
+      pasted: false,
+      preparingList: () => [],
+      startPreparing: () => { calls += 1 },
+      finishPreparing: () => { calls += 1 },
+      uploads: () => [],
+      add: () => {},
+      notice: () => {},
+    })
+    expect(calls).toBe(0)
+  })
+
+  it("shows preparing entries immediately and transitions each file from preparing to staged across concurrent batches", async () => {
+    const first = deferredFile("first.txt")
+    const second = deferredFile("second.txt")
+    const uploads: PendingUpload[] = []
+    let preparing: ReadonlyArray<PreparingUpload> = []
+    const callbacks = {
+      pasted: false,
+      preparingList: () => preparing,
+      startPreparing: (entry: PreparingUpload) => { preparing = [...preparing, entry] },
+      finishPreparing: (key: string) => { preparing = preparing.filter((item) => item.key !== key) },
+      uploads: () => uploads,
+      add: (added: ReadonlyArray<PendingUpload>) => { uploads.push(...added) },
+      notice: (_message: string) => {},
+    }
+    const readingFirst = stageChatFiles([first.file], callbacks)
+    const readingSecond = stageChatFiles([second.file], callbacks)
+    expect(preparing.map((item) => item.name)).toEqual(["first.txt", "second.txt"])
+    expect(uploads).toHaveLength(0)
+    first.resolve()
+    await readingFirst
+    expect(preparing.map((item) => item.name)).toEqual(["second.txt"])
+    expect(uploads.map((upload) => upload.name)).toEqual(["first.txt"])
+    second.resolve()
+    await readingSecond
+    expect(preparing).toEqual([])
+    expect(uploads.map((upload) => upload.name)).toEqual(["first.txt", "second.txt"])
+  })
+
+  it("finishes a multi-file batch after a failed read and removes the failed preparing chip", async () => {
+    const first = deferredFile("unreadable.txt")
+    const second = deferredFile("readable.txt")
+    const uploads: PendingUpload[] = []
+    const notices: string[] = []
+    let preparing: ReadonlyArray<PreparingUpload> = []
+    const staged = stageChatFiles([first.file, second.file], {
+      pasted: false,
+      preparingList: () => preparing,
+      startPreparing: (entry) => { preparing = [...preparing, entry] },
+      finishPreparing: (key) => { preparing = preparing.filter((item) => item.key !== key) },
+      uploads: () => uploads,
+      add: (added) => { uploads.push(...added) },
+      notice: (message) => { notices.push(message) },
+    })
+    expect(preparing.map((item) => item.name)).toEqual(["unreadable.txt", "readable.txt"])
+    first.reject()
+    await Promise.resolve()
+    second.resolve()
+    await staged
+    expect(preparing).toEqual([])
+    expect(uploads.map((upload) => upload.name)).toEqual(["readable.txt"])
+    expect(notices).toEqual(["unreadable.txt could not be read."])
+  })
+
   it("classifies supported images (PNG/JPEG/WebP), PDFs, text/code files, and rejects GIF and unsupported binaries", () => {
     expect(classifyFile({ name: "photo.png", type: "image/png" })).toBe("image")
     expect(classifyFile({ name: "photo.jpg", type: "image/jpeg" })).toBe("image")
@@ -57,5 +133,18 @@ describe("Chat attachments UI helpers", () => {
     expect(html).toContain("spec.pdf")
     expect(html).toContain('aria-label="Remove diagram.png"')
     expect(html).toContain('aria-label="Remove spec.pdf"')
+  })
+
+  it("renders preparing chips with filename and loading state without a remove control", () => {
+    const preparing: ReadonlyArray<PreparingUpload> = [
+      { key: "prep-1", name: "architecture-overview.pdf", size: 2048, kind: "pdf" },
+    ]
+    const html = renderToStaticMarkup(
+      <ComposerUploadChips uploads={[]} preparing={preparing} onRemove={() => {}} />
+    )
+    expect(html).toContain('aria-busy="true"')
+    expect(html).toContain("architecture-overview.pdf")
+    expect(html).toContain("animate-spin")
+    expect(html).not.toContain('aria-label="Remove architecture-overview.pdf"')
   })
 })

@@ -469,6 +469,9 @@ pub struct StoreHeadroomInput {
     pub guarantee: u64,
     /// Standing boundary cap (`None` for static / `live_status`).
     pub cap: Option<u64>,
+    /// User-configured hard ceiling (`MemoryLimits::max_bytes`), applied as a
+    /// final upper bound without double-penalizing OS scarcity reserves.
+    pub user_cap: Option<u64>,
     /// OS memory pressure level, if reported.
     pub pressure: Option<PressureLevel>,
     /// Whether OS pressure vetoes optional elastic growth (`true` for optional
@@ -531,6 +534,8 @@ pub struct LiveIncrementalInput {
     pub grant: Option<u64>,
     /// Standing boundary `cap`.
     pub cap: Option<u64>,
+    /// User-configured hard ceiling (`MemoryLimits::max_bytes`).
+    pub user_cap: Option<u64>,
     /// Live discrete `(live_budget, live_left)` query (for discrete stores).
     pub discrete_live: Option<(u64, u64)>,
     /// Physical store total (for discrete `TtmSpill`).
@@ -557,13 +562,40 @@ impl StoreReservePolicy {
         host: &HostSample,
         device_stable_bytes: u64,
     ) -> (Self, u64) {
+        Self::from_executor_with_limits(
+            topology,
+            executor,
+            host,
+            device_stable_bytes,
+            seismic::StoreMemoryLimit::default(),
+        )
+    }
+
+    /// Derive the device store's reserve policy and any OS-unmanaged dedicated
+    /// carve-out bytes, accounting for configured `device_limit` so discrete
+    /// CUDA's default fixed elastic headroom does not double-reserve on top of
+    /// an explicit user `reserve_bytes`.
+    pub fn from_executor_with_limits(
+        topology: &DeviceTopology,
+        executor: &Executor,
+        host: &HostSample,
+        device_stable_bytes: u64,
+        device_limit: seismic::StoreMemoryLimit,
+    ) -> (Self, u64) {
         let max_allocation_bytes = executor.limits().max_allocation.bytes();
         let unified_host = crate::platform::is_unified_host(topology, executor);
         if !unified_host {
             let policy = DiscreteCacheReservePolicy::for_discrete_executor(executor);
+            let physical_vram = executor
+                .paths(Contract::DeviceOnly)
+                .first()
+                .and_then(|id| topology.access_path(*id))
+                .and_then(|path| topology.store(path.store()))
+                .map_or(device_stable_bytes, |s| s.capacity().value);
             let fixed_reserve = match (policy, executor.backend()) {
                 (DiscreteCacheReservePolicy::Fixed, BackendName::Cuda) => {
-                    discrete_cuda_elastic_headroom(device_stable_bytes)
+                    discrete_cuda_elastic_headroom(physical_vram)
+                        .saturating_sub(device_limit.reserve_bytes.unwrap_or(0))
                 }
                 _ => 0,
             };
@@ -597,12 +629,22 @@ impl StoreReservePolicy {
 
         let kind = match first_grant.map(|g| g.kind) {
             Some(GrantKind::Wired) => {
+                let os_grant = path_ids
+                    .iter()
+                    .filter_map(|id| topology.access_path(*id))
+                    .filter_map(|path| path.grant().map(|g| g.bytes.value))
+                    .fold(0u64, u64::saturating_add);
+                let os_wired_base = if os_grant > 0 {
+                    os_grant.min(host.total)
+                } else {
+                    device_stable_bytes
+                };
                 let wired_limit = match host.wired {
                     Some(wired) => match wired.limit {
-                        seismic::WiredLimit::OsDefault => device_stable_bytes,
-                        seismic::WiredLimit::Set(bytes) => bytes.min(device_stable_bytes),
+                        seismic::WiredLimit::OsDefault => os_wired_base,
+                        seismic::WiredLimit::Set(bytes) => bytes.min(os_wired_base),
                     },
-                    None => device_stable_bytes,
+                    None => os_wired_base,
                 };
                 StoreReserveKind::WiredUnified {
                     reclaim_band: host.reclaim_band,
@@ -736,28 +778,77 @@ impl StoreReservePolicy {
     ///   `cache_reserve` once).
     /// - `Host` / `Discrete`: `stable_bytes`.
     pub fn static_pre_cache_capacity(&self, stable_bytes: u64, os_ram: u64, dedicated: u64) -> u64 {
-        match self.kind {
-            StoreReserveKind::WiredUnified { .. } => {
-                stable_bytes.saturating_sub(self.wired_execution_reserve())
+        self.static_pre_cache_capacity_with_limits(stable_bytes, os_ram, dedicated, 0, None)
+    }
+
+    /// Like [`Self::static_pre_cache_capacity`], avoiding double-reserving on
+    /// `UnwiredUnified` when `host_user_reserve > 0` and clamping by `user_cap`
+    /// after OS execution reserves on `WiredUnified`.
+    pub fn static_pre_cache_capacity_with_limits(
+        &self,
+        stable_bytes: u64,
+        os_ram: u64,
+        dedicated: u64,
+        host_user_reserve: u64,
+        user_cap: Option<u64>,
+    ) -> u64 {
+        let base = match self.kind {
+            StoreReserveKind::WiredUnified { wired_limit, .. } => {
+                let os_wired_usable = wired_limit.saturating_sub(self.wired_execution_reserve());
+                match user_cap {
+                    Some(cap) => os_wired_usable.min(cap),
+                    None => stable_bytes.saturating_sub(self.wired_execution_reserve()),
+                }
             }
             StoreReserveKind::UnwiredUnified { .. } => {
-                let os_usable = os_ram.saturating_sub(unwired_uma_os_reserve(os_ram));
+                let raw_os_ram = os_ram.saturating_add(host_user_reserve);
+                let remaining_os_reserve =
+                    unwired_uma_os_reserve(raw_os_ram).saturating_sub(host_user_reserve);
+                let os_usable = os_ram.saturating_sub(remaining_os_reserve);
                 let host_ceiling = dedicated.saturating_add(os_usable);
                 stable_bytes.min(host_ceiling)
             }
             StoreReserveKind::Host { .. } | StoreReserveKind::Discrete { .. } => stable_bytes,
-        }
+        };
+        user_cap.map_or(base, |cap| base.min(cap))
     }
 
     /// Final structural static capacity after all static reserves (`wired_reserve`
     /// on wired Metal, OS working-set headroom + `cache_reserve` on unwired UMA).
     pub fn static_capacity(&self, stable_bytes: u64, os_ram: u64, dedicated: u64) -> u64 {
-        let pre = self.static_pre_cache_capacity(stable_bytes, os_ram, dedicated);
+        self.static_capacity_with_limits(stable_bytes, os_ram, dedicated, 0, None)
+    }
+
+    /// Like [`Self::static_capacity`] with configured `host_user_reserve` and `user_cap`.
+    pub fn static_capacity_with_limits(
+        &self,
+        stable_bytes: u64,
+        os_ram: u64,
+        dedicated: u64,
+        host_user_reserve: u64,
+        user_cap: Option<u64>,
+    ) -> u64 {
         match self.kind {
             StoreReserveKind::UnwiredUnified { cache_reserve, .. } => {
-                pre.saturating_sub(cache_reserve)
+                // Compute OS/driver ceiling before user_cap so a tight user_cap
+                // does not double-subtract cache_reserve when physical RAM has room.
+                let os_pre = self.static_pre_cache_capacity_with_limits(
+                    stable_bytes,
+                    os_ram,
+                    dedicated,
+                    host_user_reserve,
+                    None,
+                );
+                let os_after_cache = os_pre.saturating_sub(cache_reserve);
+                user_cap.map_or(os_after_cache, |cap| os_after_cache.min(cap))
             }
-            _ => pre,
+            _ => self.static_pre_cache_capacity_with_limits(
+                stable_bytes,
+                os_ram,
+                dedicated,
+                host_user_reserve,
+                user_cap,
+            ),
         }
     }
 
@@ -765,14 +856,17 @@ impl StoreReservePolicy {
     /// for every store class across static, device-free live status, live
     /// ledger, and runtime `Estimate`.
     pub fn compute(&self, input: StoreHeadroomInput) -> StoreHeadroom {
-        let resident_budget = input.budget;
+        let clamp_cap = |bytes: u64| input.user_cap.map_or(bytes, |cap| bytes.min(cap));
+        let resident_budget = clamp_cap(input.budget);
         match self.kind {
             StoreReserveKind::Host { reclaim_band } => {
                 let pinned_reserve = scarcity_threshold(reclaim_band, input.unit, 0);
                 let pinned_supply = input.immediate_budget.saturating_sub(pinned_reserve);
-                let pinned_budget = input
-                    .grant
-                    .map_or(pinned_supply, |grant| pinned_supply.min(grant));
+                let pinned_budget = clamp_cap(
+                    input
+                        .grant
+                        .map_or(pinned_supply, |grant| pinned_supply.min(grant)),
+                );
                 StoreHeadroom {
                     resident_budget,
                     elastic_bank_budget: resident_budget,
@@ -790,7 +884,7 @@ impl StoreReservePolicy {
                 let wired_cap = input
                     .grant
                     .unwrap_or_else(|| wired_limit.saturating_sub(reclaim_band.min(wired_limit)));
-                let pinned_budget = pinned_supply.min(wired_cap);
+                let pinned_budget = clamp_cap(pinned_supply.min(wired_cap));
                 let vetoed = input.allow_critical_veto
                     && matches!(
                         input.pressure,
@@ -799,12 +893,17 @@ impl StoreReservePolicy {
                 let elastic_bank_budget = if vetoed {
                     0
                 } else {
-                    pinned_supply.min(wired_cap.saturating_sub(input.unit))
+                    clamp_cap(pinned_supply.min(wired_cap.saturating_sub(input.unit)))
                 };
                 let elastic_bank_hold_ceiling = if vetoed {
                     0
                 } else {
-                    input.immediate_budget.saturating_sub(reclaim_band).min(wired_cap)
+                    clamp_cap(
+                        input
+                            .immediate_budget
+                            .saturating_sub(reclaim_band)
+                            .min(wired_cap),
+                    )
                 };
                 StoreHeadroom {
                     resident_budget,
@@ -820,9 +919,11 @@ impl StoreReservePolicy {
             } => {
                 let pinned_reserve = scarcity_threshold(reclaim_band, input.unit, 0);
                 let pinned_supply = input.immediate_budget.saturating_sub(pinned_reserve);
-                let pinned_budget = input
-                    .grant
-                    .map_or(pinned_supply, |grant| pinned_supply.min(grant));
+                let pinned_budget = clamp_cap(
+                    input
+                        .grant
+                        .map_or(pinned_supply, |grant| pinned_supply.min(grant)),
+                );
                 let from_budget = input.budget.saturating_sub(cache_reserve);
                 let from_immediate = input
                     .immediate_budget
@@ -836,6 +937,7 @@ impl StoreReservePolicy {
                             .saturating_sub(input.unit),
                     );
                 }
+                let unwired_cap = clamp_cap(unwired_cap);
                 let elastic_bank_budget =
                     if input.allow_critical_veto && input.pressure == Some(PressureLevel::Critical)
                     {
@@ -855,8 +957,9 @@ impl StoreReservePolicy {
                 policy,
                 fixed_reserve,
             } => {
-                let elastic_bank_budget =
-                    policy.safe_occupancy(input.total, input.others, input.budget, fixed_reserve);
+                let elastic_bank_budget = clamp_cap(
+                    policy.safe_occupancy(input.total, input.others, input.budget, fixed_reserve),
+                );
                 StoreHeadroom {
                     resident_budget,
                     elastic_bank_budget,
@@ -876,7 +979,11 @@ impl StoreReservePolicy {
             .allocated
             .saturating_add(input.credited)
             .saturating_add(demand);
-        let apply_cap = |live: u64| match input.cap {
+        let effective_cap = match (input.cap, input.user_cap) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        let apply_cap = |live: u64| match effective_cap {
             Some(cap) => live.min(cap.saturating_sub(used_and_demand)),
             None => live,
         };
@@ -970,6 +1077,7 @@ mod tests {
             unit: 64 * MIB,
             guarantee: 0,
             cap: None,
+            user_cap: None,
             pressure: Some(PressureLevel::Normal),
             allow_critical_veto: true,
         }
@@ -1117,6 +1225,7 @@ mod tests {
             unit: 64 * MIB,
             guarantee: 0,
             cap: None,
+            user_cap: None,
             pressure: None,
             allow_critical_veto: true,
         };

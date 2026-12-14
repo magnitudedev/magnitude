@@ -45,6 +45,32 @@ struct Cli {
     command: Command,
 }
 
+/// Parsed `--model-idle-timeout-minutes` value: `1..=65535` minutes, or `0`/`never` to disable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ModelIdleTimeoutArg(Option<std::num::NonZeroU16>);
+
+impl ModelIdleTimeoutArg {
+    fn as_duration(self) -> Option<std::time::Duration> {
+        self.0
+            .map(|minutes| std::time::Duration::from_secs(u64::from(minutes.get()) * 60))
+    }
+}
+
+impl std::str::FromStr for ModelIdleTimeoutArg {
+    type Err = String;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        let trimmed = raw.trim();
+        if trimmed.eq_ignore_ascii_case("never") || trimmed == "0" {
+            return Ok(Self(None));
+        }
+        let parsed = trimmed
+            .parse::<std::num::NonZeroU16>()
+            .map_err(|_| format!("expected 1..=65535, 0, or \"never\", got \"{raw}\""))?;
+        Ok(Self(Some(parsed)))
+    }
+}
+
 #[derive(Debug, Subcommand)]
 enum Command {
     Serve {
@@ -73,9 +99,16 @@ enum Command {
         /// the owner replaces it at runtime via `PUT /api/v1/hardware/devices`.
         #[arg(long)]
         devices_config: Option<PathBuf>,
+        /// JSON RAM/VRAM memory limits configuration in effect at startup;
+        /// the owner replaces it at runtime via `PUT /api/v1/hardware/memory-limits`.
+        #[arg(long)]
+        memory_limits_config: Option<PathBuf>,
         /// Verified release or prepared development installation.
         #[arg(long)]
         installation: PathBuf,
+        /// Minutes a loaded model stays resident without requests before it is unloaded (`0` or `never` disables idle unloading).
+        #[arg(long, default_value = "60")]
+        model_idle_timeout_minutes: ModelIdleTimeoutArg,
         /// Evaluation: the ceiling on every load's weights.
         #[arg(long, hide = true)]
         weight_cap: Option<u64>,
@@ -91,7 +124,7 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// The contained engine worker: load one model and serve it over standard streams.
+    /// The contained engine worker: load one model and serve it over its dedicated IPC pipe.
     #[command(hide = true)]
     InferenceWorker {
         /// The threads the worker may run at once: its share of the machine.
@@ -127,9 +160,9 @@ fn uses_service_heap_policy(command: &Command) -> bool {
 
 fn serve(command: Command) -> anyhow::Result<()> {
     match command {
-        // The engine worker owns standard output for its protocol: it exports no telemetry and
-        // runs no async runtime of the service's. Its events go to standard error, which the
-        // service records in its log, at the level the launcher sets (`RUST_LOG`).
+        // The engine worker speaks framed IPC over stdin and its dedicated inherited write pipe
+        // (stdout is redirected to stderr at spawn time). It exports no telemetry and runs no
+        // async runtime of the service's; diagnostics go to stderr, which the service records.
         Command::InferenceWorker { threads } => {
             worker_process::install_parent_watchdog()?;
             telemetry::init_worker()?;
@@ -189,7 +222,9 @@ async fn run(command: Command) -> anyhow::Result<()> {
             cache_root,
             local_models_config,
             devices_config,
+            memory_limits_config,
             installation,
+            model_idle_timeout_minutes,
             weight_cap,
             context_tokens,
             plain,
@@ -227,17 +262,38 @@ async fn run(command: Command) -> anyhow::Result<()> {
                 }
                 None => None,
             };
-            let runtime = SwappableRuntime::start(
+            let initial_memory_limits = match memory_limits_config {
+                Some(path) => {
+                    let raw = std::fs::read_to_string(&path).with_context(|| {
+                        format!(
+                            "failed to read memory limits configuration at {}",
+                            path.display()
+                        )
+                    })?;
+                    let parsed: magnitude_service_contracts::HardwareMemoryLimits =
+                        serde_json::from_str(&raw).with_context(|| {
+                            format!(
+                                "failed to parse memory limits configuration at {}",
+                                path.display()
+                            )
+                        })?;
+                    Some(parsed)
+                }
+                None => None,
+            };
+            let runtime = SwappableRuntime::start_with_memory_limits(
                 StoreRuntimeConfig {
                     cache_root,
                     release_catalog,
                     worker_launcher,
                     bounds,
                     instance_id: instance_id.clone(),
+                    idle_timeout: model_idle_timeout_minutes.as_duration(),
                 },
                 inventory_root,
                 initial_local_models,
                 initial_devices,
+                initial_memory_limits,
             )
             .await?;
             let native_build = build_identity::native_build();
@@ -260,7 +316,9 @@ async fn run(command: Command) -> anyhow::Result<()> {
                 .with_model_assessments(Arc::new(runtime.clone()))
                 .with_hardware(Arc::new(runtime.clone()))
                 .with_hardware_devices(Arc::new(runtime.clone()))
+                .with_hardware_memory_limits(Arc::new(runtime.clone()))
                 .with_model_store(Arc::new(runtime.clone()))
+                .with_model_idle_timeout(Arc::new(runtime.clone()))
                 .with_model_controller(Arc::new(runtime.clone()));
             if let Some(auth_token) = auth_token {
                 state = state.with_authorization(auth_token);
@@ -388,6 +446,45 @@ mod tests {
             ])
             .is_err()
         );
+    }
+
+    #[test]
+    fn model_idle_timeout_defaults_to_an_hour_and_supports_never() {
+        let parse = |extra: &[&str]| {
+            let mut args = vec![
+                env!("CARGO_BIN_NAME"),
+                "serve",
+                "--installation",
+                "/tmp/installation.json",
+            ];
+            args.extend_from_slice(extra);
+            Cli::try_parse_from(args).map(|cli| {
+                let Command::Serve {
+                    model_idle_timeout_minutes,
+                    ..
+                } = cli.command
+                else {
+                    panic!("expected serve command")
+                };
+                model_idle_timeout_minutes.0.map(std::num::NonZeroU16::get)
+            })
+        };
+        assert_eq!(parse(&[]).expect("default"), Some(60));
+        assert_eq!(
+            parse(&["--model-idle-timeout-minutes", "15"]).expect("configured"),
+            Some(15)
+        );
+        assert_eq!(
+            parse(&["--model-idle-timeout-minutes", "0"]).expect("zero disables"),
+            None
+        );
+        assert_eq!(
+            parse(&["--model-idle-timeout-minutes", "never"]).expect("never disables"),
+            None
+        );
+        assert!(parse(&["--model-idle-timeout-minutes", "65536"]).is_err());
+        assert!(parse(&["--model-idle-timeout-minutes", "-1"]).is_err());
+        assert!(parse(&["--model-idle-timeout-minutes", "invalid"]).is_err());
     }
 
     #[test]

@@ -42,29 +42,18 @@ pub struct ContainedChild {
 }
 
 /// The process of a [`BlockingChild`]: killing it and waiting for it proves its retirement.
-#[cfg(unix)]
-pub type BlockingProcess = std::process::Child;
-#[cfg(windows)]
-pub type BlockingProcess = magnitude_service_utils::windows_process::OwnedWindowsChild;
+pub type BlockingProcess = magnitude_service_utils::worker_ipc::WorkerChildProcess;
 
-#[cfg(unix)]
-pub type BlockingStdin = std::process::ChildStdin;
-#[cfg(unix)]
-pub type BlockingStdout = std::process::ChildStdout;
-#[cfg(unix)]
-pub type BlockingStderr = std::process::ChildStderr;
-#[cfg(windows)]
 pub type BlockingStdin = std::fs::File;
-#[cfg(windows)]
-pub type BlockingStdout = std::fs::File;
-#[cfg(windows)]
+pub type BlockingIpcRead = std::fs::File;
 pub type BlockingStderr = std::fs::File;
 
-/// A contained child whose standard streams are blocking handles.
+/// A contained worker child whose binary IPC stream is a dedicated inherited pipe separate from
+/// stdout, and whose stdout is redirected into `stderr` diagnostics.
 pub struct BlockingChild {
     pub process: BlockingProcess,
     pub stdin: BlockingStdin,
-    pub stdout: BlockingStdout,
+    pub ipc_read: BlockingIpcRead,
     pub stderr: BlockingStderr,
 }
 
@@ -168,54 +157,26 @@ impl WorkerLauncher {
         }
     }
 
-    /// Spawn `command` (from [`Self::command`]) contained, with piped standard streams as
-    /// blocking handles, for a framed protocol driven from blocking threads.
+    /// Spawn `command` (from [`Self::command`]) contained, with a dedicated inherited IPC write
+    /// pipe (blocking handles) and stdout redirected to the diagnostic `stderr` pipe.
     pub fn spawn_blocking_io(&self, command: Command) -> anyhow::Result<BlockingChild> {
-        #[cfg(unix)]
-        {
-            use std::process::Stdio;
-            let mut command = command;
-            let mut process = command
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn()
-                .context("failed to spawn the contained child")?;
-            let stdin = process.stdin.take().context("contained child stdin missing")?;
-            let stdout = process
-                .stdout
-                .take()
-                .context("contained child stdout missing")?;
-            let stderr = process
-                .stderr
-                .take()
-                .context("contained child stderr missing")?;
-            Ok(BlockingChild {
-                process,
-                stdin,
-                stdout,
-                stderr,
-            })
-        }
-        #[cfg(windows)]
-        {
-            let mut process = self.spawn_owned(command)?;
-            let stdin = process.stdin.take().context("contained child stdin missing")?;
-            let stdout = process
-                .stdout
-                .take()
-                .context("contained child stdout missing")?;
-            let stderr = process
-                .stderr
-                .take()
-                .context("contained child stderr missing")?;
-            Ok(BlockingChild {
-                process,
-                stdin,
-                stdout,
-                stderr,
-            })
-        }
+        use magnitude_service_utils::worker_ipc::{
+            SpawnedWorkerChild, WorkerDiagnostics, spawn_worker_child,
+        };
+        let SpawnedWorkerChild {
+            process,
+            stdin,
+            ipc_read,
+            stderr,
+        } = spawn_worker_child(command, WorkerDiagnostics::Piped)
+            .context("failed to spawn the contained child")?;
+        let stderr = stderr.context("contained child stderr missing")?;
+        Ok(BlockingChild {
+            process,
+            stdin,
+            ipc_read,
+            stderr,
+        })
     }
 
     #[cfg(windows)]
@@ -543,6 +504,119 @@ mod tests {
         }
         assert!(!super::core_limit_refused(&std::io::Error::from_raw_os_error(libc::EFAULT)));
         assert!(!super::core_limit_refused(&std::io::Error::from_raw_os_error(libc::EIO)));
+    }
+
+    const SERVER_HOOK_FIXTURE_ENV: &str = "MAGNITUDE_TEST_SERVER_WORKER_HOOK_FIXTURE";
+
+    #[test]
+    fn server_worker_hook_fixture() {
+        use magnitude_engine::worker::protocol::{EngineBuild, HostMessage, WorkerMessage};
+        use magnitude_engine::worker::transport::{
+            MessageReceiver as _, MessageSender as _, Transport as _, inherited_worker_transport,
+        };
+        use std::io::Write as _;
+
+        if std::env::var(SERVER_HOOK_FIXTURE_ENV).as_deref() != Ok("1") {
+            return;
+        }
+        // Pollute stdout with exact issue #565 `b"Hook"` (0x6b6f6f48) bytes before opening IPC.
+        let _ = std::io::stdout().write_all(b"Hook DLL loaded into inference-worker\n");
+        println!("Hook println before IPC");
+        let _ = std::io::stdout().flush();
+
+        let (mut receiver, mut sender) = inherited_worker_transport()
+            .expect("contained server worker must receive dedicated IPC pipe")
+            .split();
+
+        let hello = receiver.receive().expect("receive host Hello");
+        assert!(matches!(hello, Some(HostMessage::Hello { .. })));
+
+        let _ = std::io::stdout().write_all(b"Hook mid-IPC stdout noise\n");
+        let _ = std::io::stdout().flush();
+        eprintln!("inference-worker stderr line");
+
+        sender
+            .send(WorkerMessage::Hello {
+                build: EngineBuild::current(),
+            })
+            .expect("send worker Hello");
+        sender
+            .send(WorkerMessage::Prepared)
+            .expect("send worker Prepared");
+        magnitude_service_utils::process::end(0);
+    }
+
+    #[test]
+    fn spawn_blocking_io_isolates_hook_stdout_into_stderr_diagnostics() {
+        use super::BlockingChild;
+        use magnitude_engine::worker::protocol::{EngineBuild, HostMessage, WorkerMessage};
+        use magnitude_engine::worker::transport::{
+            FramedTransport, MessageReceiver as _, MessageSender as _, Transport as _,
+        };
+        use std::io::{BufReader, Read as _};
+
+        let launcher = WorkerLauncher::current().expect("current test executable");
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        command
+            .args([
+                "--exact",
+                "worker_process::tests::server_worker_hook_fixture",
+                "--nocapture",
+            ])
+            .env(SERVER_HOOK_FIXTURE_ENV, "1");
+
+        #[cfg_attr(windows, allow(unused_mut))]
+        let BlockingChild {
+            mut process,
+            stdin,
+            ipc_read,
+            mut stderr,
+        } = launcher.spawn_blocking_io(command).expect("spawn worker");
+
+        let diag_reader = std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            stderr.read_to_end(&mut buf).unwrap();
+            String::from_utf8_lossy(&buf).into_owned()
+        });
+
+        let (mut receiver, mut sender) =
+            FramedTransport::<_, _, WorkerMessage, HostMessage>::new(BufReader::new(ipc_read), stdin)
+                .split();
+
+        sender
+            .send(HostMessage::Hello {
+                build: EngineBuild::current(),
+            })
+            .expect("send host Hello");
+        assert!(matches!(
+            receiver.receive().expect("decode worker Hello without FrameTooLarge"),
+            Some(WorkerMessage::Hello { build }) if build == EngineBuild::current()
+        ));
+        assert!(matches!(
+            receiver.receive().expect("decode worker Prepared without FrameTooLarge"),
+            Some(WorkerMessage::Prepared)
+        ));
+        assert!(
+            receiver.receive().expect("clean EOF after worker exit").is_none(),
+            "expected immediate clean EOF after worker exit"
+        );
+
+        let status = process.wait().expect("wait for worker");
+        assert!(status.success(), "worker exited with {status}");
+
+        let diagnostics = diag_reader.join().unwrap();
+        assert!(
+            diagnostics.contains("Hook DLL loaded into inference-worker"),
+            "stdout Hook bytes must land in worker diagnostics: {diagnostics:?}"
+        );
+        assert!(
+            diagnostics.contains("Hook mid-IPC stdout noise"),
+            "mid-IPC stdout Hook bytes must land in worker diagnostics: {diagnostics:?}"
+        );
+        assert!(
+            diagnostics.contains("inference-worker stderr line"),
+            "stderr must land in worker diagnostics: {diagnostics:?}"
+        );
     }
 }
 

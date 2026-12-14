@@ -58,6 +58,9 @@ import {
   hardwareJson,
   hideModel,
   inspectionJson,
+  resetMemoryLimits,
+  setMemoryLimits,
+  showMemoryLimits,
   listModels,
   loadInstance,
   modelDetailJson,
@@ -183,10 +186,12 @@ describe("inference argument validation", () => {
 describe("inference command surface", () => {
   it("puts finding, downloading, and running models under models", () => {
     const root = program()
-    expect(root.commands.map((command) => command.name())).toEqual(["hardware", "devices", "models"])
+    expect(root.commands.map((command) => command.name())).toEqual(["hardware", "devices", "memory", "models"])
     const devices = root.commands[1]!
     expect(devices.commands.map((command) => command.name())).toEqual(["list", "set"])
-    const models = root.commands[2]!
+    const memory = root.commands[2]!
+    expect(memory.commands.map((command) => command.name())).toEqual(["show", "set", "reset"])
+    const models = root.commands[3]!
     expect(models.commands.map((command) => command.name())).toEqual([
       "list", "recommend", "search", "show", "pull", "cancel", "load", "stop", "rm", "drafter", "context", "hide", "unhide", "folders", "families",
     ])
@@ -196,7 +201,7 @@ describe("inference command surface", () => {
 
   it("accepts --json on every inference command", () => {
     const leaves = leafCommands(program())
-    expect(leaves.length).toBe(22)
+    expect(leaves.length).toBe(25)
     for (const command of leaves) {
       expect(command.options.map(({ long }) => long), command.name()).toContain("--json")
     }
@@ -214,6 +219,9 @@ describe("inference command surface", () => {
       "magnitude hardware": { arguments: [], options: [] },
       "devices list": { arguments: [], options: [] },
       "devices set": { arguments: ["<selection>"], options: [] },
+      "memory show": { arguments: [], options: [] },
+      "memory set": { arguments: [], options: ["--ram-max", "--ram-reserve", "--vram-max", "--vram-reserve", "--device"] },
+      "memory reset": { arguments: [], options: [] },
       "models list": { arguments: [], options: ["--all"] },
       "models recommend": { arguments: [], options: ["--country", "--limit"] },
       "models search": { arguments: ["<query>"], options: ["--limit", "--more"] },
@@ -1415,6 +1423,34 @@ describe("hardware output", () => {
     expect(renderHardware({ hardware: cpuOnly, models: [] })).toContain("GPU unavailable: vulkan: Vulkan loader not found")
   })
 
+  it("surfaces why a preferred backend was rejected when falling back to Vulkan on a GPU (#549)", () => {
+    const fallback = makeHardware({
+      activeDeviceId: LocalInferenceDeviceIdSchema.make("vulkan:0"),
+      accelerators: [{
+        acceleratorId: LocalInferenceAcceleratorIdSchema.make("uuid:gb10"),
+        name: "NVIDIA GB10",
+        executors: [{
+          deviceId: LocalInferenceDeviceIdSchema.make("vulkan:0"),
+          backend: "vulkan",
+          memoryDomainIds: [LocalInferenceMemoryDomainIdSchema.make("system")],
+        }],
+      }],
+      memoryDomains: [{
+        memoryDomainId: LocalInferenceMemoryDomainIdSchema.make("system"),
+        kind: "UnifiedMemory",
+        totalBytes: 120 * GiB,
+        availableBytes: Option.some(110 * GiB),
+      }],
+      gpuUnusedReason: "cuda: NVIDIA GB10: NVRTC is unavailable",
+    })
+    expect(describeLocalHardware(fallback).system.details).toContain(
+      "Preferred backend unavailable: cuda: NVIDIA GB10: NVRTC is unavailable",
+    )
+    expect(renderHardware({ hardware: fallback, models: [] })).toContain(
+      "Preferred backend unavailable: cuda: NVIDIA GB10: NVRTC is unavailable",
+    )
+  })
+
   it("omits zero-byte model breakdown rows for non-participating domains and inconsistent domains", () => {
     const base = makeHardware()
     const systemId = LocalInferenceMemoryDomainIdSchema.make("system")
@@ -1617,5 +1653,124 @@ describe("hardware output", () => {
       "32 GB unified memory (16 GB GPU) · Vulkan GPU acceleration · in use",
     )
     expect(presentation.accelerators).toEqual([])
+  })
+
+  it("shows, sets (global + per-device), and resets memory limits via CLI", async () => {
+    const system = LocalInferenceMemoryDomainIdSchema.make("system")
+    const vram0 = LocalInferenceMemoryDomainIdSchema.make("vram0")
+    const vram1 = LocalInferenceMemoryDomainIdSchema.make("vram1")
+    const uuid0 = LocalInferenceAcceleratorIdSchema.make("uuid:11111111111111111111111111111111")
+    const uuid1 = LocalInferenceAcceleratorIdSchema.make("uuid:22222222222222222222222222222222")
+    let limitsState: Record<string, unknown> = {}
+    const makeMultiGpuHw = (): LocalInferenceHardware => ({
+      ...makeHardware({
+        totalSystemMemoryBytes: 64 * GiB,
+        activeDeviceId: LocalInferenceDeviceIdSchema.make("cuda:0"),
+        activeDeviceIds: [
+          LocalInferenceDeviceIdSchema.make("cuda:0"),
+          LocalInferenceDeviceIdSchema.make("cuda:1"),
+        ],
+        accelerators: [
+          {
+            acceleratorId: uuid0,
+            name: "NVIDIA GeForce RTX 4060 Ti",
+            executors: [{ deviceId: LocalInferenceDeviceIdSchema.make("cuda:0"), backend: "cuda", memoryDomainIds: [vram0] }],
+          },
+          {
+            acceleratorId: uuid1,
+            name: "NVIDIA GeForce RTX 4060 Ti",
+            executors: [{ deviceId: LocalInferenceDeviceIdSchema.make("cuda:1"), backend: "cuda", memoryDomainIds: [vram1] }],
+          },
+        ],
+        memoryDomains: [
+          {
+            memoryDomainId: system,
+            kind: "System",
+            totalBytes: 64 * GiB,
+            availableBytes: Option.some(50 * GiB),
+            allocationCapacityBytes: (limitsState.host as { maxBytes?: number } | undefined)?.maxBytes ?? 64 * GiB,
+            ...(limitsState.host ? { configuredLimit: limitsState.host as { maxBytes?: number; reserveBytes?: number } } : {}),
+          },
+          {
+            memoryDomainId: vram0,
+            kind: "PhysicalDevice",
+            totalBytes: 16 * GiB,
+            availableBytes: Option.some(15 * GiB),
+            allocationCapacityBytes: ((limitsState.devices as Record<string, { maxBytes?: number }> | undefined)?.[uuid0]?.maxBytes)
+              ?? (limitsState.vram as { maxBytes?: number } | undefined)?.maxBytes
+              ?? 16 * GiB,
+            ...(((limitsState.devices as Record<string, { maxBytes?: number }> | undefined)?.[uuid0] ?? limitsState.vram)
+              ? { configuredLimit: ((limitsState.devices as Record<string, { maxBytes?: number }> | undefined)?.[uuid0] ?? limitsState.vram) as { maxBytes?: number; reserveBytes?: number } }
+              : {}),
+            physicalDeviceId: uuid0,
+          },
+          {
+            memoryDomainId: vram1,
+            kind: "PhysicalDevice",
+            totalBytes: 16 * GiB,
+            availableBytes: Option.some(15 * GiB),
+            allocationCapacityBytes: (limitsState.vram as { maxBytes?: number } | undefined)?.maxBytes ?? 16 * GiB,
+            ...(limitsState.vram ? { configuredLimit: limitsState.vram as { maxBytes?: number; reserveBytes?: number } } : {}),
+            physicalDeviceId: uuid1,
+          },
+        ],
+      }),
+    })
+
+    const setLimitsMock = vi.fn((next: Record<string, unknown>) => {
+      limitsState = next
+      return Effect.succeed(limitsState)
+    })
+    const client = {
+      models: { getLocalEnvironment: vi.fn(() => Effect.sync(makeMultiGpuHw)) },
+      configuration: {
+        getMemoryLimits: vi.fn(() => Effect.sync(() => limitsState)),
+        setMemoryLimits: setLimitsMock,
+      },
+    } as unknown as CliModelsClient
+
+    const setRes = await capture(() =>
+      setMemoryLimits({ ramMax: "40G", vramMax: "12G", json: true }).pipe(
+        Effect.provideService(CliModelsConnection, { connect: Effect.succeed(client) }),
+      ),
+    )
+    expect(setRes.stderr).toBe("")
+    expect(setLimitsMock).toHaveBeenCalledWith({
+      host: { maxBytes: 40 * GiB },
+      vram: { maxBytes: 12 * GiB },
+    })
+
+    const perDeviceRes = await capture(() =>
+      setMemoryLimits({ device: "1", vramMax: "8G", json: true }).pipe(
+        Effect.provideService(CliModelsConnection, { connect: Effect.succeed(client) }),
+      ),
+    )
+    expect(perDeviceRes.stderr).toBe("")
+    expect(setLimitsMock).toHaveBeenLastCalledWith({
+      host: { maxBytes: 40 * GiB },
+      vram: { maxBytes: 12 * GiB },
+      devices: { [uuid0]: { maxBytes: 8 * GiB } },
+    })
+
+    const showRes = await capture(() =>
+      showMemoryLimits().pipe(
+        Effect.provideService(CliModelsConnection, { connect: Effect.succeed(client) }),
+      ),
+    )
+    expect(showRes.stdout).toContain("Memory limits: Custom")
+    expect(showRes.stdout).toContain("40 GB")
+    expect(showRes.stdout).toContain("8 GB")
+
+    const hwText = renderHardware({ hardware: makeMultiGpuHw(), models: [] })
+    expect(hwText).toContain("Limit         max 40 GB")
+    expect(hwText).toContain("Limit         max 8 GB")
+
+    const resetRes = await capture(() =>
+      resetMemoryLimits({ json: true }).pipe(
+        Effect.provideService(CliModelsConnection, { connect: Effect.succeed(client) }),
+      ),
+    )
+    expect(resetRes.stderr).toBe("")
+    expect(JSON.parse(resetRes.stdout).mode).toBe("automatic")
   })
 })

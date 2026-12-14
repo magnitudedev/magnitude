@@ -589,7 +589,19 @@ impl DeviceLedgers {
             (false, DeviceGrant::Own { capacity, free, cache_reserve, reserve_policy }) => {
                 let host = self.host.read_after(at, Reading::host(sample.host()), after_idle);
                 let lag = own_lag(&self.device.store.identity, sample.host());
-                let reading = Reading::device(capacity, free, lag)
+                let user_limit = match &self.device.store.identity {
+                    seismic::StoreIdentity::DeviceMemory(phys) => sample
+                        .status()
+                        .sample
+                        .memory_limits
+                        .devices
+                        .get(phys)
+                        .copied()
+                        .filter(|l| !l.is_empty())
+                        .unwrap_or(sample.status().sample.memory_limits.vram),
+                    _ => seismic::StoreMemoryLimit::default(),
+                };
+                let reading = Reading::device_with_limits(capacity, free, lag, user_limit)
                     .with_cache_reserve(cache_reserve)
                     .with_reserve_policy(reserve_policy);
                 let device = self.device.read_after(at, reading, after_idle);
@@ -1540,8 +1552,13 @@ pub(crate) fn device_grant(
                 let capacity = store_capacity(store_id);
                 let free = sample.grant.map_or_else(grant_from_status, |grant| grant.left).min(capacity);
                 let used = capacity.saturating_sub(free);
-                let (cache_reserve, reserve_policy) =
+                let user_limit = sample.status().sample.memory_limits.for_store(topology, store_id);
+                let (mut cache_reserve, reserve_policy) =
                     discrete_own_cache_reserve(executor, capacity, used);
+                if reserve_policy == crate::memory::supply::DiscreteCacheReservePolicy::Fixed {
+                    cache_reserve =
+                        cache_reserve.saturating_sub(user_limit.reserve_bytes.unwrap_or(0));
+                }
                 DeviceGrant::Own { capacity, free, cache_reserve, reserve_policy }
             }
             seismic::GrantKind::DeviceOpened => {
@@ -1549,8 +1566,13 @@ pub(crate) fn device_grant(
                 let capacity = store_capacity(store_id);
                 let free = grant_from_status().min(capacity);
                 let used = capacity.saturating_sub(free);
-                let (cache_reserve, reserve_policy) =
+                let user_limit = sample.status().sample.memory_limits.for_store(topology, store_id);
+                let (mut cache_reserve, reserve_policy) =
                     discrete_own_cache_reserve(executor, capacity, used);
+                if reserve_policy == crate::memory::supply::DiscreteCacheReservePolicy::Fixed {
+                    cache_reserve =
+                        cache_reserve.saturating_sub(user_limit.reserve_bytes.unwrap_or(0));
+                }
                 DeviceGrant::Own { capacity, free, cache_reserve, reserve_policy }
             }
             seismic::GrantKind::DiscreteHostAperture => {
@@ -1697,6 +1719,8 @@ mod tests {
             harm: None,
             pressure: None,
             lag: seismic::Lag { release: Duration::ZERO, growth: Duration::ZERO },
+            user_reserve: 0,
+            user_cap: None,
         }
     }
 

@@ -124,6 +124,7 @@ fn controls(sampling: SamplingControls) -> GenerationControls {
         stops: Vec::new(),
         end_of_generation: EndOfGeneration::Stop,
         reasoning_budget: None,
+        suppressed_tokens: BTreeSet::new(),
         prompt_cache: PromptCache::Allowed { partition: None },
     }
 }
@@ -241,6 +242,70 @@ fn generation_options_forward_all_sampling_shaping_options() {
             Err(ChatError::InvalidRequest(_))
         ));
     }
+}
+
+#[test]
+fn request_suppressed_tokens_join_the_tokenizers_and_stay_in_vocabulary() {
+    let tokenizer = ByteBpeTokenizer::new(BpeConfig {
+        suppressed_tokens: BTreeSet::from([TokenId(257)]),
+        ..config()
+    })
+    .unwrap();
+    let prepared = prepared(&tokenizer, "");
+    let generate = |suppressed: BTreeSet<TokenId>| {
+        generation_options(
+            &prepared,
+            prepared.prompt_tokens(),
+            &GenerationControls {
+                suppressed_tokens: suppressed,
+                ..controls(identity_sampling())
+            },
+            &tokenizer,
+            &limits(&tokenizer, 128),
+        )
+    };
+    assert_eq!(
+        generate(BTreeSet::from([TokenId(65)])).unwrap().suppressed_tokens,
+        BTreeSet::from([TokenId(65), TokenId(257)])
+    );
+    assert!(matches!(
+        generate(BTreeSet::from([TokenId(tokenizer.vocabulary() as u32)])),
+        Err(ChatError::InvalidRequest(_))
+    ));
+}
+
+#[test]
+fn a_request_cannot_suppress_the_reasoning_end_tag() {
+    const QWEN35: &str = include_str!("../../templates/tests/assets/Qwen3.5-4B.jinja");
+
+    let tokenizer = support::byte_tokenizer("<|im_end|>");
+    let bundle = support::bundle(QWEN35, "<|endoftext|>", "<|im_end|>");
+    let chat = PreparedChat::prepare(
+        &bundle,
+        &tokenizer,
+        &ChatRequest::new(vec![serde_json::json!({"role": "user", "content": "hi"})], 0),
+        &TemplateSelection::default(),
+    )
+    .unwrap();
+    let generate = |suppressed: BTreeSet<TokenId>| {
+        generation_options(
+            &chat,
+            chat.prompt_tokens(),
+            &GenerationControls {
+                reasoning_budget: std::num::NonZeroU32::new(8),
+                suppressed_tokens: suppressed,
+                ..controls(identity_sampling())
+            },
+            &tokenizer,
+            &limits(&tokenizer, 4096),
+        )
+    };
+    assert!(generate(BTreeSet::new()).is_ok());
+    // The byte tokenizer spells `</think>` with the byte `>`.
+    assert!(matches!(
+        generate(BTreeSet::from([TokenId(u32::from(b'>'))])),
+        Err(ChatError::InvalidRequest(_))
+    ));
 }
 
 #[test]

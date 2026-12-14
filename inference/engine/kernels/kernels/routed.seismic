@@ -2290,7 +2290,7 @@ native routed_experts_up for metal from "metal/routed_experts_up.metal":
     records (expert_up, expert_down, records_up, records_down)
     project routed grouped (expert_up) down (expert_down)
     launch routed_experts_up_rht before quantize when RHT == 1:
-        threadgroups (F / 256, B * T, 1)
+        threadgroups (F / 256, B, T)
         threads_per_threadgroup (32, 1, 1)
 
 native routed_experts_up for cuda from "cuda/routed_experts_up.cu":
@@ -2300,7 +2300,7 @@ native routed_experts_up for cuda from "cuda/routed_experts_up.cu":
     scratch rht_product bytes (ceil_div(B, CD) * T * F * 2) when RHT == 1 and INT8 == 1
     launch routed_experts_up_rht before quantize when RHT == 1:
         reads (INT8, OPERAND)
-        threadgroups (F / 256, ceil_div(B, CD) * T, 1)
+        threadgroups (F / 256, ceil_div(B, CD), T)
         threads_per_threadgroup (32, 1, 1)
     launch routed_experts_up_rht_quantize before down when RHT == 1 and INT8 == 1:
         reads (INT8, K64, OPERAND)
@@ -2310,7 +2310,7 @@ native routed_experts_up for cuda from "cuda/routed_experts_up.cu":
     launch routed_experts_up_rht1 before quantize1 when RHT == 1 and CD >= 2:
         reads (INT8, OPERAND)
         alike (routed_experts_up_rht)
-        threadgroups (F / 256, ceil_div(B, CD) * T, 1)
+        threadgroups (F / 256, ceil_div(B, CD), T)
         threads_per_threadgroup (32, 1, 1)
     launch routed_experts_up_rht_quantize1 before down1 when RHT == 1 and INT8 == 1 and CD >= 2:
         reads (INT8, K64, OPERAND)
@@ -2321,7 +2321,7 @@ native routed_experts_up for cuda from "cuda/routed_experts_up.cu":
     launch routed_experts_up_rht2 before quantize2 when RHT == 1 and CD >= 3:
         reads (INT8, OPERAND)
         alike (routed_experts_up_rht)
-        threadgroups (F / 256, ceil_div(B, CD) * T, 1)
+        threadgroups (F / 256, ceil_div(B, CD), T)
         threads_per_threadgroup (32, 1, 1)
     launch routed_experts_up_rht_quantize2 before down2 when RHT == 1 and INT8 == 1 and CD >= 3:
         reads (INT8, K64, OPERAND)
@@ -2332,7 +2332,7 @@ native routed_experts_up for cuda from "cuda/routed_experts_up.cu":
     launch routed_experts_up_rht3 before quantize3 when RHT == 1 and CD >= 4:
         reads (INT8, OPERAND)
         alike (routed_experts_up_rht)
-        threadgroups (F / 256, ceil_div(B, CD) * T, 1)
+        threadgroups (F / 256, ceil_div(B, CD), T)
         threads_per_threadgroup (32, 1, 1)
     launch routed_experts_up_rht_quantize3 before down3 when RHT == 1 and INT8 == 1 and CD >= 4:
         reads (INT8, K64, OPERAND)
@@ -2347,7 +2347,7 @@ native routed_experts_up for vulkan from "vulkan/routed_experts_up.comp":
     project routed grouped (expert_up) down (expert_down)
     restate TILE_M in [32, 64, 128] default 64
     launch routed_experts_up_rht before quantize when RHT == 1:
-        threadgroups (ceil_div(F / 256, 2), B * T, 1)
+        threadgroups (ceil_div(F / 256, 2), B, T)
         threads_per_threadgroup (64, 1, 1)
 
 native routed_experts_up for cpu from "cpu/routed_experts_up.rs":

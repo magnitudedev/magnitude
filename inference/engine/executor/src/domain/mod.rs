@@ -4540,6 +4540,78 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             make_vision_reclaimer(false),
         );
 
+        // Single owner for shrinking empty state slabs and synchronously
+        // returning freed physical blocks across BOTH `HistoryState` and
+        // `RecurrentState` pools. `shrink_by_pool` releases empty slabs from
+        // both pools at once on hybrid models, so returning only one pool would
+        // orphan the other pool's freed granules in `Holding::Pool`. Uses
+        // `StateSlabsInner::protected_steps` so live requests' reserved and
+        // provisioning slabs are never unbacked during synchronous reclaim.
+        let shrink_and_return_state_pools = |res: &AllocatedResources,
+                                             target: &magnitude_state::StateStore,
+                                             head: Option<&magnitude_state::StateStore>,
+                                             slabs: &RefCell<state::StateSlabsInner>,
+                                             kind: crate::memory::ledger::CacheKind,
+                                             primary_class: crate::memory::ledger::PoolClass,
+                                             need: u64|
+         -> Result<(u64, bool), crate::memory::ledger::ReclaimError> {
+            use crate::memory::ledger::PoolClass;
+            let history_pool = target.pool().clone();
+            let recurrent_pool = target.recurrent_pool().cloned();
+            let changes = res.ledgers().changes().clone();
+            let (target_next, head_next) = {
+                let s = slabs.borrow();
+                (s.protected_steps(false), s.protected_steps(true))
+            };
+            let returned = changes.change(|_| -> Result<u64, crate::memory::ledger::ReclaimError> {
+                let mut rel = target
+                    .shrink_by_pool(&target_next)
+                    .map_err(|error| crate::memory::ledger::ReclaimError::Invariant(error.to_string()))?;
+                if let Some(head) = head {
+                    let h = head
+                        .shrink_by_pool(&head_next)
+                        .map_err(|error| crate::memory::ledger::ReclaimError::Invariant(error.to_string()))?;
+                    rel.history += h.history;
+                    rel.recurrent += h.recurrent;
+                }
+                {
+                    let mut inner = slabs.borrow_mut();
+                    inner.shrink_cache(PoolClass::HistoryState, kind, rel.history);
+                    inner.shrink_cache(PoolClass::RecurrentState, kind, rel.recurrent);
+                }
+                let mut total = 0u64;
+                if primary_class == PoolClass::HistoryState || rel.history > 0 {
+                    let h_need = if primary_class == PoolClass::HistoryState {
+                        need.max(rel.history)
+                    } else {
+                        rel.history
+                    };
+                    total = total.saturating_add(
+                        history_pool
+                            .return_freed_sync(h_need)
+                            .map_err(|error| crate::memory::ledger::ReclaimError::Invariant(error.to_string()))?,
+                    );
+                }
+                if let Some(r_pool) = &recurrent_pool {
+                    if primary_class == PoolClass::RecurrentState || rel.recurrent > 0 {
+                        let r_need = if primary_class == PoolClass::RecurrentState {
+                            need.saturating_sub(total).max(rel.recurrent)
+                        } else {
+                            rel.recurrent
+                        };
+                        total = total.saturating_add(
+                            r_pool
+                                .return_freed_sync(r_need)
+                                .map_err(|error| crate::memory::ledger::ReclaimError::Invariant(error.to_string()))?,
+                        );
+                    }
+                }
+                Ok(total)
+            })?;
+            let releasing = history_pool.releasing() || recurrent_pool.as_ref().is_some_and(seismic::Pool::releasing);
+            Ok((returned, releasing))
+        };
+
         let make_spare_reclaimer = |class: crate::memory::ledger::PoolClass| {
             let fam = Rc::downgrade(&self.family);
             let res = Rc::downgrade(&self.resources);
@@ -4563,55 +4635,22 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                 if pinned.get() || !fam.expert_bank().is_none_or(|bank| bank.in_gap()) {
                     return Ok(crate::memory::ledger::ReclaimOutcome::Pending);
                 }
-                let pool = match class {
-                    crate::memory::ledger::PoolClass::HistoryState => Some(target.pool().clone()),
-                    crate::memory::ledger::PoolClass::RecurrentState => target.recurrent_pool().cloned(),
-                    _ => None,
-                };
-                let Some(pool) = pool else {
+                if class == crate::memory::ledger::PoolClass::RecurrentState && target.recurrent_pool().is_none() {
                     return Ok(crate::memory::ledger::ReclaimOutcome::AtFloor);
-                };
+                }
                 let head = head.as_ref().and_then(std::rc::Weak::upgrade);
-                let (target_next, head_next) = {
-                    let s = slabs.borrow();
-                    (s.protected_steps(false), s.protected_steps(true))
-                };
-                let changes = res.ledgers().changes().clone();
-                let returned = changes.change(|_| -> Result<u64, crate::memory::ledger::ReclaimError> {
-                    let slab_freed = match class {
-                        crate::memory::ledger::PoolClass::HistoryState => {
-                            let mut freed = target
-                                .shrink_history_by_pool(&target_next)
-                                .map_err(|error| crate::memory::ledger::ReclaimError::Invariant(error.to_string()))?;
-                            if let Some(head) = &head {
-                                freed += head
-                                    .shrink_history_by_pool(&head_next)
-                                    .map_err(|error| crate::memory::ledger::ReclaimError::Invariant(error.to_string()))?;
-                            }
-                            freed
-                        }
-                        crate::memory::ledger::PoolClass::RecurrentState => {
-                            let mut freed = target
-                                .shrink_recurrent_by_pool(&target_next)
-                                .map_err(|error| crate::memory::ledger::ReclaimError::Invariant(error.to_string()))?;
-                            if let Some(head) = &head {
-                                freed += head
-                                    .shrink_recurrent_by_pool(&head_next)
-                                    .map_err(|error| crate::memory::ledger::ReclaimError::Invariant(error.to_string()))?;
-                            }
-                            freed
-                        }
-                        _ => 0,
-                    };
-                    let returned = pool
-                        .return_freed_sync(need.max(slab_freed))
-                        .map_err(|error| crate::memory::ledger::ReclaimError::Invariant(error.to_string()))?;
-                    slabs.borrow_mut().shrink_cache(class, crate::memory::ledger::CacheKind::Spare, slab_freed);
-                    Ok(returned)
-                })?;
+                let (returned, releasing) = shrink_and_return_state_pools(
+                    &res,
+                    &target,
+                    head.as_deref(),
+                    &slabs,
+                    crate::memory::ledger::CacheKind::Spare,
+                    class,
+                    need,
+                )?;
                 if returned > 0 {
                     Ok(crate::memory::ledger::ReclaimOutcome::Reclaimed(returned))
-                } else if pool.releasing() {
+                } else if releasing {
                     Ok(crate::memory::ledger::ReclaimOutcome::Pending)
                 } else {
                     Ok(crate::memory::ledger::ReclaimOutcome::AtFloor)
@@ -4647,82 +4686,31 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                 let Some(evict_one) = evictor.borrow().clone() else {
                     return Ok(crate::memory::ledger::ReclaimOutcome::AtFloor);
                 };
-                let history_pool = target.pool().clone();
-                let recurrent_pool = target.recurrent_pool().cloned();
-                let primary_pool = match class {
-                    crate::memory::ledger::PoolClass::HistoryState => Some(history_pool.clone()),
-                    crate::memory::ledger::PoolClass::RecurrentState => recurrent_pool.clone(),
-                    _ => None,
-                };
-                let Some(primary_pool) = primary_pool else {
+                if class == crate::memory::ledger::PoolClass::RecurrentState && target.recurrent_pool().is_none() {
                     return Ok(crate::memory::ledger::ReclaimOutcome::AtFloor);
-                };
+                }
                 let head = head.as_ref().and_then(std::rc::Weak::upgrade);
-                let changes = res.ledgers().changes().clone();
                 let mut total_returned = 0u64;
+                let mut any_releasing = false;
                 while total_returned < need {
                     if !(evict_one)() {
                         break;
                     }
-                    let (target_next, head_next) = {
-                        let s = slabs.borrow();
-                        (s.protected_steps(false), s.protected_steps(true))
-                    };
-                    let remaining = need.saturating_sub(total_returned);
-                    let returned = changes.change(|_| -> Result<u64, crate::memory::ledger::ReclaimError> {
-                        let mut rel = target
-                            .shrink_by_pool(&target_next)
-                            .map_err(|error| crate::memory::ledger::ReclaimError::Invariant(error.to_string()))?;
-                        if let Some(head) = &head {
-                            let h = head
-                                .shrink_by_pool(&head_next)
-                                .map_err(|error| crate::memory::ledger::ReclaimError::Invariant(error.to_string()))?;
-                            rel.history += h.history;
-                            rel.recurrent += h.recurrent;
-                        }
-                        {
-                            let mut s = slabs.borrow_mut();
-                            s.shrink_cache(
-                                crate::memory::ledger::PoolClass::HistoryState,
-                                crate::memory::ledger::CacheKind::Prefix,
-                                rel.history,
-                            );
-                            s.shrink_cache(
-                                crate::memory::ledger::PoolClass::RecurrentState,
-                                crate::memory::ledger::CacheKind::Prefix,
-                                rel.recurrent,
-                            );
-                        }
-                        let mut step_returned = 0u64;
-                        let hist_ask = if class == crate::memory::ledger::PoolClass::HistoryState {
-                            remaining.max(rel.history)
-                        } else {
-                            rel.history
-                        };
-                        if hist_ask > 0 {
-                            step_returned += history_pool
-                                .return_freed_sync(hist_ask)
-                                .map_err(|error| crate::memory::ledger::ReclaimError::Invariant(error.to_string()))?;
-                        }
-                        if let Some(rpool) = &recurrent_pool {
-                            let rec_ask = if class == crate::memory::ledger::PoolClass::RecurrentState {
-                                remaining.saturating_sub(step_returned).max(rel.recurrent)
-                            } else {
-                                rel.recurrent
-                            };
-                            if rec_ask > 0 {
-                                step_returned += rpool
-                                    .return_freed_sync(rec_ask)
-                                    .map_err(|error| crate::memory::ledger::ReclaimError::Invariant(error.to_string()))?;
-                            }
-                        }
-                        Ok(step_returned)
-                    })?;
+                    let (returned, releasing) = shrink_and_return_state_pools(
+                        &res,
+                        &target,
+                        head.as_deref(),
+                        &slabs,
+                        crate::memory::ledger::CacheKind::Prefix,
+                        class,
+                        need.saturating_sub(total_returned),
+                    )?;
                     total_returned = total_returned.saturating_add(returned);
+                    any_releasing |= releasing;
                 }
                 if total_returned > 0 {
                     Ok(crate::memory::ledger::ReclaimOutcome::Reclaimed(total_returned))
-                } else if primary_pool.releasing() {
+                } else if any_releasing {
                     Ok(crate::memory::ledger::ReclaimOutcome::Pending)
                 } else {
                     Ok(crate::memory::ledger::ReclaimOutcome::AtFloor)
@@ -4767,7 +4755,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
     }
 
     #[cfg(any(test, feature = "fixtures"))]
-    pub(super) fn with_family_mut<R>(&mut self, f: impl FnOnce(&mut F) -> R) -> R {
+    pub fn with_family_mut<R>(&mut self, f: impl FnOnce(&mut F) -> R) -> R {
         self.detach_reclaimers();
         let out = f(Rc::get_mut(&mut self.family).expect("test domain holds unique family"));
         self.attach_reclaimers();

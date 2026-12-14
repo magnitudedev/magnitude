@@ -23,8 +23,8 @@ function AssertSignature([string]$Path, [switch]$AllowMicrosoftRuntime, [switch]
     throw "Invalid or untimestamped Authenticode signature: $Path (status=$($signature.Status))"
   }
   $signer = $signature.SignerCertificate.GetNameInfo([Security.Cryptography.X509Certificates.X509NameType]::SimpleName, $false)
-  if ($AllowMicrosoftRuntime -and [IO.Path]::GetFileName($Path) -match '^(msvcp140|vcruntime140(_1)?)\.dll$' -and
-      $signer -ceq 'Microsoft Windows Software Compatibility Publisher') {
+  if ($AllowMicrosoftRuntime -and [IO.Path]::GetFileName($Path) -match '^(msvcp140(_[12]|_atomic_wait|_codecvt_ids)?|vcruntime140(_1|_threads)?|concrt140)\.dll$' -and
+      $signer -cmatch '^(Microsoft Windows( Software Compatibility Publisher)?|Microsoft Corporation)$') {
     return
   }
   if ($AllowTrustedVendor -and $signer -cmatch '^Microsoft Windows') {

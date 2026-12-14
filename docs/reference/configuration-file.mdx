@@ -15,6 +15,7 @@ Magnitude reads `~/.magnitude/config.json`, or `%USERPROFILE%\.magnitude\config.
     "bind": "100.64.1.5",
     "apiKey": "mag-…",
     "requireApiKey": true,
+    "remoteApp": false,
     "allowedHosts": ["my-mac.local"]
   },
   "contextLimits": { "softCapRatio": 0.9, "softCapMaxTokens": 200000 },
@@ -30,8 +31,10 @@ Magnitude reads `~/.magnitude/config.json`, or `%USERPROFILE%\.magnitude\config.
 | `network.enabled` | `true` to accept connections from other devices. Absent or `false` means this computer only. | Next start |
 | `network.bind` | One IP address of this computer. Absent means all interfaces. | Next start |
 | `network.apiKey` | The key other devices must send. Generated when enabled through Settings. When editing this file, supply a long, randomly generated secret. | Next start |
-| `network.requireApiKey` | `false` lets other devices connect without a key. Default `true`. | Next start |
+| `network.requireApiKey` | `false` lets other devices connect for inference without a key. Default `true`. Remote web sign-in still requires `network.apiKey`. | Next start |
+| `network.remoteApp` | `true` serves the browser web interface remotely when `network.enabled` is `true`, signed in with `network.apiKey`. Default `false` on native installs (always `true` in Docker). | Next start |
 | `network.allowedHosts` | Hostnames accepted in requests from other devices, in addition to IP addresses, `localhost`, `host.docker.internal`, and `.ts.net` names. | Next start |
+| `modelIdleTimeoutMinutes` | Minutes a loaded model stays loaded without requests. A whole number from `1` to `65535`, or `null` to never unload automatically. Absent means `60`. Also configurable in **Settings → General → Unload idle models**. | Immediately from Settings (next start if edited by hand) |
 | `contextLimits.softCapRatio` | Fraction of a model's context window used before compaction. Default `0.9`. | Next model load |
 | `contextLimits.softCapMaxTokens` | Absolute cap on context tokens, or `null`. | Next model load |
 | `providers` | OpenAI-compatible endpoints to expose alongside local models. Run `magnitude docs custom-endpoints` for the schema. | Immediately |
