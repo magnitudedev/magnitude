@@ -1,5 +1,5 @@
 use crate::method::{
-    Method, MethodCheckpoint, MethodCheckpointError, MethodChoice, MethodEffects,
+    DevicePriming, Method, MethodCheckpoint, MethodCheckpointError, MethodChoice, MethodEffects,
     MethodRequirements, MethodState, Propose, Verification,
 };
 use magnitude_executor::{
@@ -56,7 +56,7 @@ impl MethodState for PlainState {
         Box::new(self.clone())
     }
 
-    fn priming_position(&self) -> Option<usize> {
+    fn device_priming(&self) -> Option<DevicePriming> {
         None
     }
 

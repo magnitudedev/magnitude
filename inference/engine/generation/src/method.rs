@@ -441,15 +441,43 @@ pub trait Method: Send + Sync {
     }
 }
 
+/// Where and how a prompt chunk's drafter entry primes on the device behind
+/// the chunk ([`MethodState::device_priming`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DevicePriming {
+    /// Drafter KV position of the first entry row this chunk will enter.
+    pub position: usize,
+    /// Target rows omitted from the drafter's history (`skipped`), so the
+    /// chunk's `draft_from` horizon maps to `horizon.saturating_sub(skipped)`.
+    pub skipped: usize,
+    /// Whether a successor-dependent (`boundary`) drafter pairs the chunk's
+    /// first token with a live on-device boundary feature from the previous
+    /// chunk. Always `false` for feature-only drafters, fresh prompts, or a
+    /// chunk whose first token was already entered (`DraftTail::Entered`).
+    pub pairs_previous: bool,
+}
+
 /// Per-request method state remains confined to its owner thread.
 pub trait MethodState {
     /// Clone request-local method state for a fallible transition.
     fn fork_transition(&self) -> Box<dyn MethodState>;
-    /// The drafter position a prompt chunk's entry takes when the drafter
-    /// enters prompt chunks on the device, behind the chunk (a
-    /// target-conditioned drafter with no rows pending); `None` when chunks
-    /// are entered by method work after they commit.
-    fn priming_position(&self) -> Option<usize>;
+    /// Where and how a prompt chunk enters the drafter on the device behind
+    /// the chunk (a target-conditioned drafter with no host rows pending);
+    /// `None` when chunks are entered by method work after they commit.
+    fn device_priming(&self) -> Option<DevicePriming>;
+    /// Flush any pending host drafter tail before a prompt prefill chunk starts
+    /// so subsequent chunks run with on-device priming ([`Self::device_priming`]).
+    /// `next_token` is the prompt token at the current resident position (the
+    /// successor of any open host feature). Returns empty effects when already
+    /// ready for on-device priming, deferring prefill priming, or non-priming.
+    fn prepare_prefill(
+        &mut self,
+        _request: RequestId,
+        _next_token: TokenId,
+        _draft_from: usize,
+    ) -> Result<MethodEffects, String> {
+        Ok(MethodEffects::default())
+    }
     /// Enter a committed target chunk. `next` is the token the chunk's last
     /// row selected, when it selected one; `draft_from` is the position the
     /// first draft after this history anchors at (the prefilled length).

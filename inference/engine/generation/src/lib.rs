@@ -39,8 +39,9 @@ pub use magnitude_executor::{
 };
 use magnitude_executor::{AheadVerdict, ChainEntry, Guess, GuessKind, PhysicalDecision, Rows, StreamedVerifyPrior, TwoRowDecode};
 pub use method::{
-    CheckpointCompatibility, DraftCheckpoint, FrontEntry, Method, MethodCheckpoint, MethodCheckpointError,
-    MethodChoice, MethodEffects, MethodRequirements, MethodState, Propose, Verification,
+    CheckpointCompatibility, DevicePriming, DraftCheckpoint, FrontEntry, Method, MethodCheckpoint,
+    MethodCheckpointError, MethodChoice, MethodEffects, MethodRequirements, MethodState, Propose,
+    Verification,
 };
 pub use mtp::{drafted_chain, Mtp};
 pub use plain::Plain;
@@ -797,7 +798,20 @@ impl Generation {
                 )?
             }
             RoundPlan::Prefill { end } => {
-                self.prefill_round(self.resident_position, end, self.method.priming_position())?
+                let position = self.resident_position;
+                if !self.suppresses_prefill_head() && (end < self.prompt.len() || end - position > 1)
+                {
+                    let effects = self.method.prepare_prefill(
+                        request,
+                        self.prompt[position],
+                        self.priming_horizon(end),
+                    )?;
+                    if !effects.operations.is_empty() {
+                        self.validate_method_operations(request, &effects.operations)?;
+                        return Ok(NextRound::Method(effects.operations));
+                    }
+                }
+                self.prefill_round(position, end, self.method.device_priming())?
             }
             RoundPlan::Forced(forced) => {
                 RoundState::forced(*self.generated.last().unwrap(), forced, requirements)?
@@ -1344,7 +1358,7 @@ impl Generation {
         &self,
         position: usize,
         end: usize,
-        drafter: Option<usize>,
+        drafter: Option<DevicePriming>,
     ) -> Result<RoundState, String> {
         let mut requirements = self.method_factory.requires();
         if self.suppresses_prefill_head() {
@@ -1354,20 +1368,25 @@ impl Generation {
         }
         let successor_dependent = self.method_factory.priming_requires_successor();
         let prime = drafter
-            .filter(|&drafter| {
+            .filter(|priming| {
                 requirements.head
                     && requirements.prefill_demand.contains(Demand::FEATURES)
-                    && (!successor_dependent || drafter + 1 >= position)
+                    && (!successor_dependent || priming.position <= position)
             })
-            .map(|drafter| Priming {
+            .map(|priming| Priming {
                 tokens: if successor_dependent {
-                    self.prompt[drafter + 1..end].to_vec()
+                    let start = if priming.pairs_previous {
+                        position
+                    } else {
+                        position + 1
+                    };
+                    self.prompt[start..end].to_vec()
                 } else {
                     self.prompt[position + 1..(end + 1).min(self.prompt.len())].to_vec()
                 },
                 boundary: successor_dependent,
-                position: drafter,
-                draft_from: self.priming_horizon(end),
+                position: priming.position,
+                draft_from: self.priming_horizon(end).saturating_sub(priming.skipped),
             })
             .filter(|prime| prime.boundary || !prime.tokens.is_empty());
         let finishing = end == self.prompt.len();
@@ -1421,18 +1440,21 @@ impl Generation {
         if position < self.reconciliation_target {
             return Ok(Vec::new());
         }
-        let mut drafter = forward
-            .prime
-            .as_ref()
-            .map(|prime| prime.position + prime.tokens.len());
+        let skipped = self.method.device_priming().map_or(0, |p| p.skipped);
+        let mut drafter = forward.prime.as_ref().map(|prime| DevicePriming {
+            position: prime.position + prime.tokens.len(),
+            skipped,
+            pairs_previous: prime.boundary,
+        });
         // The last chunk ends the prompt, the one that selects.
         let mut planned = Vec::new();
         for chunk in self.layout.group_chunks(position, chunk_rows, stop, chunks)? {
             let next = self.prefill_round(chunk.start, chunk.end, drafter)?.forward().clone();
-            drafter = next
-                .prime
-                .as_ref()
-                .map(|prime| prime.position + prime.tokens.len());
+            drafter = next.prime.as_ref().map(|prime| DevicePriming {
+                position: prime.position + prime.tokens.len(),
+                skipped,
+                pairs_previous: prime.boundary,
+            });
             planned.push(next.into_operation(request, chunk.start, None)?);
         }
         Ok(planned)

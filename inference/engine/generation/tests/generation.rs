@@ -3,11 +3,11 @@ use magnitude_executor::{
     ResourceDomainId, Selected,
 };
 use magnitude_generation::{
-    BoundaryRule, Constraint, DFlash, Demand, EndOfGeneration, FinishReason, Generation,
-    InputLayout, InputSpan, Method, MethodCheckpoint, MethodCheckpointError, MethodChoice,
-    MethodEffects, MethodRequirements, MethodState, Mtp, Options, PrefixReuse, Propose,
-    ReasoningBudget, RequestId, RoundForward, RoundStart, Sampling, SelectSpec, Shaping,
-    StartedRound, TokenId, Verification, WorkKind,
+    BoundaryRule, CheckpointCompatibility, Constraint, DFlash, Demand, DevicePriming,
+    EndOfGeneration, FinishReason, Generation, InputLayout, InputSpan, Method, MethodCheckpoint,
+    MethodCheckpointError, MethodChoice, MethodEffects, MethodRequirements, MethodState, Mtp,
+    Options, PrefixReuse, Propose, ReasoningBudget, RequestId, RoundForward, RoundStart, Sampling,
+    SelectSpec, Shaping, StartedRound, TokenId, Verification, WorkKind,
 };
 use std::{
     cell::RefCell,
@@ -954,7 +954,7 @@ impl MethodState for PrimeState {
     fn fork_transition(&self) -> Box<dyn MethodState> {
         Box::new(self.clone())
     }
-    fn priming_position(&self) -> Option<usize> {
+    fn device_priming(&self) -> Option<DevicePriming> {
         None
     }
     fn prime(
@@ -2590,11 +2590,11 @@ fn dflash_deferred_prefill_priming_accumulates_chunks_and_flushes_in_bounded_bat
     assert_eq!(flushed_batches, vec![4, 4], "8 priming pairs flushed in 4+4 batches before final 2-row draft");
 }
 
-/// Regression test for Issue #497: `DrafterState::prime` with
-/// `with_max_entry_rows(512)` (without deferring prefill priming) must cap
-/// every emitted `Operation::Head` at `<= 512` rows even when a resumed prefix
-/// carries an existing pending pair + open feature + 512-row chunk (`513` pairs
-/// to flush after keeping 1 anchor).
+/// Regression test for Issue #497 & #586: resuming from a prefix-cache
+/// checkpoint with `pending` + `open: Host` under `with_max_entry_rows(512)`
+/// (without deferring prefill priming) flushes its bounded trailing host rows
+/// before prefill so every prompt chunk primes on the device and every emitted
+/// `Operation::Head` stays `<= 512` rows.
 #[test]
 fn drafter_prime_splits_overflowing_prefix_resume_at_max_entry_rows_without_deferral() {
     let make_checkpoint = |method: Arc<dyn Method>, choice: MethodChoice| {
@@ -2645,47 +2645,347 @@ fn drafter_prime_splits_overflowing_prefix_resume_at_max_entry_rows_without_defe
         configured.context_limit = 1024;
         configured.method = choice;
         let mut generation = Generation::new_with_method(prompt, layout, configured, None, method).unwrap();
-        // Resume at position 2 (1 pending + 1 open), leaving 512 prompt tokens
-        // for the closing chunk -> 1 + 1 + 511 + 1 = 514 pairs (keep 1 anchor
-        // -> 513 pairs to flush > 512!).
+        // Resume at position 2 (1 pending + 1 open), leaving 512 prompt tokens.
         generation.resume_at(Some((2, &checkpoint))).unwrap();
+        // Pre-prefill flush enters the 2 checkpoint host pairs (<= 512) first.
+        let (mut generation, flush_ops) = draft(generation, 512);
+        assert_eq!(flush_ops.len(), 1);
+        let Operation::Head { tokens: entered, proposals, position, .. } = &flush_ops[0] else {
+            panic!("expected pre-prefill priming Head op");
+        };
+        assert_eq!((*position, entered.len()), (0, 2));
+        assert!(proposals.is_empty());
+        assert!(flush_ops[0].row_count() <= 512);
+        reconcile_head(&mut generation, &flush_ops[0], &[]);
+
+        // Now the 512-token closing chunk primes on-device (511 rows, zero host flush).
         let round = start(generation, 512);
+        let prime = round.round_forward().prime.as_ref().expect("chunk primes on-device");
+        assert_eq!((prime.position, prime.tokens.len()), (2, 511));
         let chunk_features = FeatureRef::logical(
             ResourceDomainId::new("generation-7").unwrap(),
             512,
             4,
         )
         .unwrap();
-        let (mut generation, effects) = resolve(round, &[10], Some(chunk_features));
-        assert_eq!(effects.len(), 1);
-        let Operation::Head { tokens: entered, proposals, .. } = &effects[0] else {
-            panic!("expected bounded priming Head op");
-        };
-        assert_eq!(entered.len(), 512, "priming flush must cap at max_entry_rows=512");
-        assert!(proposals.is_empty());
-        assert!(effects[0].row_count() <= 512);
+        let (generation, effects) = resolve(round, &[10], Some(chunk_features));
+        assert!(effects.is_empty(), "on-device primed chunk must emit no host Head op");
 
-        let tr = generation
-            .prepare_method_transition(
-                &effects[0],
-                &Outcome::Head {
-                    proposals: Vec::new(),
-                    confidence: None,
-                },
-            )
-            .unwrap();
-        generation.commit_method_transition(tr);
-
-        // Next round drafts with the remaining 2 pairs (1 overflow + 1 anchor <= entry_bound = 4).
+        // Next round drafts with the single anchor row at position 513.
         let (_generation, ops) = draft(generation, 4);
         assert_eq!(ops.len(), 1);
-        let Operation::Head { tokens, proposals, .. } = &ops[0] else {
+        let Operation::Head { tokens, proposals, position, .. } = &ops[0] else {
             panic!("expected drafting Head op");
         };
-        assert_eq!(tokens.len(), 2);
-        assert_eq!(proposals.len(), 3);
+        assert_eq!((*position, tokens.len(), proposals.len()), (513, 1, 3));
         assert!(ops[0].row_count() <= 512);
     }
+}
+
+struct NoRead;
+impl FeatureReader for NoRead {
+    fn read(&mut self, _: &FeatureSpan) -> Result<FeatureRows, String> {
+        Err("non-closing resumed prompt chunk read features on the host".into())
+    }
+}
+
+/// Regression test for Issue #586: after terminal reconciliation
+/// (`WorkKind::Replay`), resuming DFlash from its terminal checkpoint flushes
+/// the single open host feature once before prefill, then primes every
+/// subsequent prompt chunk on-device with full `planned_prefill` chaining and
+/// zero host feature reads on non-closing chunks.
+#[test]
+fn dflash_reconciled_terminal_checkpoint_primes_resumed_prefill_on_device() {
+    let source = dflash_generation(&[1, 2, 3], 2);
+    let (mut source, effects) = resolve(start(source, 3), &[10], Some(feature(40)));
+    assert!(effects.is_empty());
+    source.take(4).unwrap();
+    let recon = source
+        .start_reconciliation(1)
+        .ok()
+        .expect("reconciliation round");
+    let (mut source, recon_ops) = resolve(recon, &[], Some(feature(41)));
+    assert_eq!(recon_ops.len(), 1);
+    let Operation::Head {
+        tokens: entered,
+        position,
+        proposals,
+        ..
+    } = &recon_ops[0]
+    else {
+        panic!("expected priming Head op");
+    };
+    assert_eq!((*position, entered.len()), (2, 1));
+    assert!(proposals.is_empty());
+    reconcile_head(&mut source, &recon_ops[0], &[]);
+    let checkpoint = source.method_checkpoint().unwrap();
+
+    let mut resumed = dflash_fresh(&[1, 2, 3, 10, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30], 2);
+    resumed.resume_at(Some((4, &checkpoint))).unwrap();
+    // Pre-prefill flush enters the lone open host feature with `prompt[4] = 21`.
+    let (mut resumed, flush_ops) = draft(resumed, 4);
+    assert_eq!(flush_ops.len(), 1);
+    let (entered, _, pos, proposals) = head_parts(&flush_ops[0]);
+    assert_eq!((pos, entered, proposals.len()), (3, vec![TokenId(21)], 0));
+    reconcile_head(&mut resumed, &flush_ops[0], &[]);
+
+    let chunk1 = start(resumed, 4);
+    assert_eq!(primed(&chunk1), Some((tokens(&[22, 23, 24, 25]), 4, 8)));
+    let planned = chunk1.planned_prefill(RequestId(1), 4, None, 2).unwrap();
+    assert_eq!(planned.len(), 2);
+    for (i, op) in planned.iter().enumerate() {
+        let Operation::Forward {
+            prime: Some(prime), ..
+        } = op
+        else {
+            panic!("planned chunk {i} must prime on-device");
+        };
+        assert!(!prime.boundary);
+    }
+    let tr = chunk1
+        .prepare_round_transition(
+            RequestId(1),
+            &[],
+            Vec::new(),
+            Some(feature(42)),
+            &mut NoRead,
+        )
+        .unwrap();
+    let (resumed, effects) = chunk1.commit(tr);
+    assert!(effects.operations.is_empty());
+
+    let chunk2 = start(resumed, 4);
+    assert_eq!(primed(&chunk2), Some((tokens(&[26, 27, 28, 29]), 8, 12)));
+    let tr = chunk2
+        .prepare_round_transition(
+            RequestId(1),
+            &[],
+            Vec::new(),
+            Some(feature(43)),
+            &mut NoRead,
+        )
+        .unwrap();
+    let (resumed, effects) = chunk2.commit(tr);
+    assert!(effects.operations.is_empty());
+
+    let closing = start(resumed, 4);
+    assert_eq!(primed(&closing), Some((tokens(&[30]), 12, 14)));
+    let (mut resumed, effects) = resolve(closing, &[88], Some(feature(44)));
+    assert!(effects.is_empty());
+    resumed.take(4).unwrap();
+    let (_, draft_ops) = draft(resumed, 4);
+    let (draft_tokens, _, draft_pos, _) = head_parts(&draft_ops[0]);
+    assert_eq!((draft_pos, draft_tokens), (13, vec![TokenId(88)]));
+}
+
+/// Regression test for Issue #586: resuming DFlash directly from an anchored
+/// checkpoint (e.g. cancelled generation holding `open: Host`) flushes 1 row
+/// before chunk 1, then primes every subsequent chunk on-device.
+#[test]
+fn dflash_anchored_checkpoint_flushes_once_then_primes_on_device() {
+    let (source, _) = resolve(
+        start(dflash_generation(&[1, 2, 3], 2), 3),
+        &[10],
+        Some(feature(45)),
+    );
+    let checkpoint = source.method_checkpoint().unwrap();
+    assert!(checkpoint.retained_bytes() > 0);
+    let mut resumed = dflash_fresh(&[1, 2, 3, 21, 22, 23, 24, 25, 26], 2);
+    resumed.resume_at(Some((3, &checkpoint))).unwrap();
+    let (mut resumed, flush_ops) = draft(resumed, 4);
+    assert_eq!(flush_ops.len(), 1);
+    let (entered, _, pos, proposals) = head_parts(&flush_ops[0]);
+    assert_eq!((pos, entered, proposals.len()), (2, vec![TokenId(21)], 0));
+    reconcile_head(&mut resumed, &flush_ops[0], &[]);
+
+    let chunk1 = start(resumed, 4);
+    assert_eq!(primed(&chunk1), Some((tokens(&[22, 23, 24, 25]), 3, 7)));
+    let tr = chunk1
+        .prepare_round_transition(
+            RequestId(1),
+            &[],
+            Vec::new(),
+            Some(feature(46)),
+            &mut NoRead,
+        )
+        .unwrap();
+    let (resumed, effects) = chunk1.commit(tr);
+    assert!(effects.operations.is_empty());
+
+    let closing = start(resumed, 4);
+    assert_eq!(primed(&closing), Some((tokens(&[26]), 7, 9)));
+}
+
+/// Regression test for Issue #586: after a decode round that published no
+/// features (`skipped > 0`), resuming DFlash from its checkpoint must still
+/// prime subsequent prompt chunks on-device with `draft_from` adjusted by
+/// `skipped`.
+#[test]
+fn dflash_skipped_checkpoint_primes_resumed_prefill_on_device() {
+    let mut configured = options();
+    configured.method = MethodChoice::DFlash { proposals: 2 };
+    let method: Arc<dyn Method> = Arc::new(DFlash::new("fixture", 2).unwrap().adaptive());
+    let prompt = tokens(&[1, 2, 3]);
+    let layout = InputLayout::new(prompt.len(), Vec::new()).unwrap();
+    let source = resident(
+        Generation::new_with_method(prompt, layout, configured.clone(), None, method.clone())
+            .unwrap(),
+    );
+    let (mut source, _) = resolve(start(source, 3), &[10], Some(feature(47)));
+    source.take(4).unwrap();
+    let (mut source, draft_ops) = draft(source, 4);
+    reconcile_head(&mut source, &draft_ops[0], &[(11, 0), (12, 0)]);
+    let verify_round = start(source, 4);
+    let sample_count = verify_round.round_forward().selects.len();
+    let verify_samples: Vec<u32> = (0..sample_count).map(|i| 20 + i as u32).collect();
+    let (source, _) = resolve(verify_round, &verify_samples, None);
+    let checkpoint = source.method_checkpoint().unwrap();
+    let MethodCheckpoint::DFlash(state) = &checkpoint else {
+        panic!("expected DFlash checkpoint");
+    };
+    assert_eq!((state.position(), state.target_rows()), (3, 4));
+
+    let prompt2 = tokens(&[1, 2, 3, 10, 21, 22, 23, 24, 25, 26]);
+    let layout2 = InputLayout::new(prompt2.len(), Vec::new()).unwrap();
+    let mut resumed =
+        Generation::new_with_method(prompt2, layout2, configured, None, method).unwrap();
+    resumed.resume_at(Some((4, &checkpoint))).unwrap();
+    let chunk1 = start(resumed, 4);
+    assert_eq!(primed(&chunk1), Some((tokens(&[22, 23, 24, 25]), 3, 7)));
+    let planned = chunk1.planned_prefill(RequestId(1), 4, None, 1).unwrap();
+    let [Operation::Forward {
+        prime: Some(prime), ..
+    }] = planned.as_slice()
+    else {
+        panic!("planned chunk with skipped > 0 must prime on-device");
+    };
+    assert_eq!((prime.position, prime.draft_from), (7, 9));
+}
+
+/// Regression test for Issue #586: resuming non-fronting MTP from a
+/// post-generation checkpoint (`open: Host`) flushes 1 row, records
+/// `DraftTail::Entered(next_token)` for checkpoint compatibility, and primes
+/// every subsequent prompt chunk on-device.
+#[test]
+fn mtp_terminal_checkpoint_flushes_once_then_primes_on_device() {
+    let (source, _) = resolve(
+        start(mtp_generation(&[1, 2, 3], 2), 3),
+        &[10],
+        Some(feature(48)),
+    );
+    let checkpoint = source.method_checkpoint().unwrap();
+    let mut resumed = mtp_fresh(&[1, 2, 3, 21, 22, 23, 24, 25, 26], 2);
+    resumed.resume_at(Some((3, &checkpoint))).unwrap();
+
+    let (mut resumed, flush_ops) = draft(resumed, 4);
+    assert_eq!(flush_ops.len(), 1);
+    let (entered, _, pos, proposals) = head_parts(&flush_ops[0]);
+    assert_eq!((pos, entered, proposals.len()), (2, vec![TokenId(21)], 0));
+    reconcile_head(&mut resumed, &flush_ops[0], &[]);
+
+    let mid_cp = resumed.method_checkpoint().unwrap();
+    assert_eq!(
+        mid_cp.compatibility(),
+        CheckpointCompatibility::Mtp {
+            entered: Some(TokenId(21)),
+        }
+    );
+
+    let chunk1 = start(resumed, 4);
+    assert_eq!(primed(&chunk1), Some((tokens(&[22, 23, 24]), 3, 7)));
+    let planned = chunk1.planned_prefill(RequestId(1), 4, None, 1).unwrap();
+    let [Operation::Forward {
+        prime: Some(prime), ..
+    }] = planned.as_slice()
+    else {
+        panic!("planned MTP chunk must prime on-device");
+    };
+    assert_eq!(
+        (prime.tokens.clone(), prime.position, prime.boundary),
+        (tokens(&[25, 26]), 6, true)
+    );
+
+    let features = feature(49);
+    let boundary = FeatureRef::logical(features.domain().clone(), 1, 4).unwrap();
+    let tr = chunk1
+        .prepare_round_transition(
+            RequestId(1),
+            &[],
+            Vec::new(),
+            Some(features.with_boundary(boundary.clone()).unwrap()),
+            &mut NoRead,
+        )
+        .unwrap();
+    let (resumed, effects) = chunk1.commit(tr);
+    assert!(effects.operations.is_empty());
+
+    let closing = start(resumed, 4);
+    assert_eq!(primed(&closing), Some((tokens(&[25, 26]), 6, 9)));
+    let (mut resumed, effects) = resolve(closing, &[88], Some(feature(50)));
+    assert!(effects.is_empty());
+    resumed.take(4).unwrap();
+    let (_, draft_ops) = draft(resumed, 4);
+    let (draft_tokens, _, draft_pos, _) = head_parts(&draft_ops[0]);
+    assert_eq!((draft_pos, draft_tokens), (8, vec![TokenId(88)]));
+    drop(boundary);
+}
+
+/// Regression test for Issue #586: resuming fronting MTP (`FrontState`) from a
+/// trailing host checkpoint flushes its pending/open rows once, then primes
+/// every subsequent prompt chunk on-device.
+#[test]
+fn front_mtp_trailing_checkpoint_flushes_once_then_primes_on_device() {
+    let method: Arc<dyn Method> =
+        Arc::new(Mtp::new("fixture-front", 3).unwrap().fronting().unwrap());
+    let mut configured = options();
+    configured.method = MethodChoice::Mtp { proposals: 3 };
+    let prompt = tokens(&[1, 2, 3, 4]);
+    let layout = InputLayout::new(prompt.len(), Vec::new()).unwrap();
+    let source = resident(
+        Generation::new_with_method(prompt, layout, configured.clone(), None, method.clone())
+            .unwrap(),
+    );
+    let (mut source, _) = resolve(start(source, 4), &[10], Some(feature(51)));
+    source.take(4).unwrap();
+    let verify_round = match source.start_round(RequestId(1), 4, FrontGrant::Verify(2)) {
+        Ok(RoundStart::Target(round)) => round,
+        _ => panic!("expected verify round"),
+    };
+    let (source, _) = resolve(verify_round, &[20], Some(feature(52)));
+    let checkpoint = source.method_checkpoint().unwrap();
+    assert!(checkpoint.retained_bytes() > 0);
+
+    let prompt2 = tokens(&[1, 2, 3, 4, 10, 31, 32, 33, 34, 35, 36]);
+    let layout2 = InputLayout::new(prompt2.len(), Vec::new()).unwrap();
+    let mut resumed =
+        Generation::new_with_method(prompt2, layout2, configured, None, method).unwrap();
+    resumed.resume_at(Some((5, &checkpoint))).unwrap();
+
+    let (mut resumed, flush_ops) = draft(resumed, 4);
+    assert_eq!(flush_ops.len(), 1);
+    let (entered, _, pos, proposals) = head_parts(&flush_ops[0]);
+    assert_eq!((pos, entered, proposals.len()), (4, vec![TokenId(31)], 0));
+    reconcile_head(&mut resumed, &flush_ops[0], &[]);
+
+    let chunk1 = start(resumed, 4);
+    assert_eq!(primed(&chunk1), Some((tokens(&[32, 33, 34]), 5, 9)));
+    let features = feature(53);
+    let boundary = FeatureRef::logical(features.domain().clone(), 1, 4).unwrap();
+    let tr = chunk1
+        .prepare_round_transition(
+            RequestId(1),
+            &[],
+            Vec::new(),
+            Some(features.with_boundary(boundary.clone()).unwrap()),
+            &mut NoRead,
+        )
+        .unwrap();
+    let (resumed, effects) = chunk1.commit(tr);
+    assert!(effects.operations.is_empty());
+
+    let closing = start(resumed, 4);
+    assert_eq!(primed(&closing), Some((tokens(&[35, 36]), 8, 11)));
+    drop(boundary);
 }
 
 fn tokens(tokens: &[u32]) -> Vec<TokenId> {

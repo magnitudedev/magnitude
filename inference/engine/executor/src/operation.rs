@@ -1012,8 +1012,8 @@ impl Operation {
                     // in one of [`Priming`]'s two forms.
                     let closed_prefix = !prime.boundary
                         || match prime.pairs_previous(tokens.len()) {
-                            true => prime.tokens == *tokens && prime.position + 1 == *position,
-                            false => prime.tokens == tokens[1..] && prime.position == *position,
+                            true => prime.tokens == *tokens && prime.position + 1 <= *position,
+                            false => prime.tokens == tokens[1..] && prime.position <= *position,
                         };
                     if !closed_prefix
                         || *kind != WorkKind::Prefill
