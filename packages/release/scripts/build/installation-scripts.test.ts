@@ -93,6 +93,14 @@ describe("installation script generation", () => {
     expect(script).not.toContain("arch=x64")
     expect(script).not.toContain("magnitude-cli-windows-x64-msvc.tar.gz")
   })
+  it("retries transient Windows file locks on staging, target, and current swaps in install.ps1", async () => {
+    const script = await Effect.runPromise(renderWindowsInstallationScript({ origin: "https://magnitude.dev", publisher: "Magnitude" }).pipe(Effect.provide(NodeContext.layer)))
+    expect(script).toContain("function Invoke-WithFileLockRetry")
+    expect(script).toContain("function Test-FileLockException")
+    expect(script).toContain("Invoke-WithFileLockRetry { Move-Item -LiteralPath $script:Staging -Destination $target -ErrorAction Stop }")
+    expect(script).toContain("Invoke-WithFileLockRetry { Remove-Item -LiteralPath $target -Recurse -Force -ErrorAction Stop }")
+    expect(script).toContain("Stop any running Magnitude processes and run the installer again.")
+  })
   it("pins publisher configuration and emits valid shell syntax", async () => {
     const script = await Effect.runPromise(render())
     expect(script).not.toContain("@MAGNITUDE_")
