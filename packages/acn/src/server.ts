@@ -843,7 +843,7 @@ const diagnoseBindError = (hostname: string, port: number): Effect.Effect<Option
           )),
   )
 
-const formatBindError = (hostname: string, port: number, code: Option.Option<string>, cause: unknown): string => {
+export const formatBindError = (hostname: string, port: number, code: Option.Option<string>, cause: unknown, platform: NodeJS.Platform = process.platform): string => {
   const endpoint = `${hostname.includes(":") ? `[${hostname}]` : hostname}:${port}`
   if (Option.contains(code, "EADDRNOTAVAIL")) {
     return `Cannot bind to ${endpoint}: address is not available on any local network interface.`
@@ -852,7 +852,10 @@ const formatBindError = (hostname: string, port: number, code: Option.Option<str
     return `Cannot bind to ${endpoint}: port ${port} is already in use.`
   }
   if (Option.contains(code, "EACCES")) {
-    return `Cannot bind to ${endpoint}: permission denied.`
+    // Windows reports WSAEACCES when Hyper-V/WinNAT (WSL, Docker) has reserved a range containing the port.
+    return platform === "win32"
+      ? `Cannot bind to ${endpoint}: permission denied. Windows may have reserved port ${port} for Hyper-V, WSL or Docker; check with \`netsh int ipv4 show excludedportrange protocol=tcp\`. If it is in a listed range, run \`net stop winnat\` then \`net start winnat\` as an administrator, then retry.`
+      : `Cannot bind to ${endpoint}: permission denied.`
   }
   const detail = Option.getOrElse(code, () => cause instanceof Error ? cause.message : String(cause))
   return `Cannot bind to ${endpoint}: ${detail}`

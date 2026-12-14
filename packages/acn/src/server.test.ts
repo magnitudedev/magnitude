@@ -14,7 +14,7 @@ import { describe, expect, it, vi } from "vitest"
 import { ACN_INSTANCE_ID } from "./identity"
 import { makeAcnServiceLifecycle } from "./service-lifecycle"
 import { makeRemoteAccess } from "./remote-access"
-import { ACN_PUBLIC_PORT, AcnServerBindError, acnRpcServerOptions, acnStartupFailureDetail, bindHttpServer, installAcnHealthRoutes, installAcnPublicRoutes, launchAcnServer, readNetworkAccess } from "./server"
+import { ACN_PUBLIC_PORT, AcnServerBindError, acnRpcServerOptions, acnStartupFailureDetail, bindHttpServer, formatBindError, installAcnHealthRoutes, installAcnPublicRoutes, launchAcnServer, readNetworkAccess } from "./server"
 
 describe("ACN startup failure presentation", () => {
   it("finishes a delayed stopping report after application acquisition fails", async () => {
@@ -591,6 +591,15 @@ describe("HTTP bind error classification and stale bind fallback", () => {
     } finally {
       holder.stop(true)
     }
+  })
+
+  it("points Windows EACCES at reserved port ranges and keeps other platforms unchanged", () => {
+    const windows = formatBindError("127.0.0.1", 10100, Option.some("EACCES"), undefined, "win32")
+    expect(windows).toContain("Cannot bind to 127.0.0.1:10100: permission denied.")
+    expect(windows).toContain("netsh int ipv4 show excludedportrange protocol=tcp")
+    expect(windows).toContain("net stop winnat")
+    expect(formatBindError("127.0.0.1", 80, Option.some("EACCES"), undefined, "darwin"))
+      .toBe("Cannot bind to 127.0.0.1:80: permission denied.")
   })
 
   it("falls back to loopback when configured network.bind is unavailable instead of crash-looping", async () => {
