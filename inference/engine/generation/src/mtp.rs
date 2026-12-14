@@ -1080,6 +1080,7 @@ impl MethodState for DrafterState {
                 let Some((&first, rest)) = tokens.split_first() else {
                     return Err(format!("{name} cannot prime an empty target chunk"));
                 };
+                let boundary = features.boundary().cloned();
                 let rows = Self::read(reader, features, 0, tokens.len())?;
                 // The open feature selected this chunk's first token; each chunk
                 // row's feature selected the token after it.
@@ -1124,10 +1125,19 @@ impl MethodState for DrafterState {
                         (1, draft_from)
                     }
                     None => {
-                        *tail = OwnHistoryTail::Open {
-                            pending,
-                            open: OpenFeature::Host(last),
+                        // The last row awaits its successor. An MTP head's
+                        // boundary row is independently owned by executor
+                        // state, so holding it on the device (as the device
+                        // path does) lets the next chunk prime on the device
+                        // again; a host copy would keep every later chunk of
+                        // the prompt on the host.
+                        let open = match (self.drafter, boundary) {
+                            (Drafter::Mtp, Some(boundary)) => {
+                                OpenFeature::Device(boundary.downgrade())
+                            }
+                            _ => OpenFeature::Host(last),
                         };
+                        *tail = OwnHistoryTail::Open { pending, open };
                         if self.defer_prefill_priming {
                             return Ok(MethodEffects::default());
                         }
@@ -1140,6 +1150,21 @@ impl MethodState for DrafterState {
             self.priming_draft_from = Some(draft_from);
         }
         let effects = self.flush(request, keep, HeadPhase::Priming { draft_from }, None)?;
+        // A block drafter's device entry keeps no open feature past the
+        // chunk, so a host entry hands the next chunk back the same way.
+        if self.drafter == Drafter::DFlash {
+            if let HistoryState::OwnHistory { tail, .. } = &mut self.history {
+                if matches!(
+                    tail,
+                    OwnHistoryTail::Open {
+                        pending: None,
+                        open: OpenFeature::Host(_)
+                    }
+                ) {
+                    *tail = OwnHistoryTail::Empty;
+                }
+            }
+        }
         if let HistoryState::OwnHistory { tail, .. } = &self.history {
             if tail.pending_len() > keep {
                 self.priming_draft_from = Some(draft_from);
@@ -1797,5 +1822,100 @@ impl MethodState for DrafterState {
             }
             HistoryState::OwnHistory { tail, .. } => tail.host_bytes() as u64,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use magnitude_executor::{Outcome, ResourceDomainId};
+
+    struct FourByteRows;
+
+    impl FeatureReader for FourByteRows {
+        fn read(&mut self, span: &FeatureSpan) -> Result<FeatureRows, String> {
+            FeatureRows::new(Arc::from(vec![0u8; span.count * 4]), span.count)
+                .map_err(|error| error.to_string())
+        }
+    }
+
+    /// A drafter restored from a terminal checkpoint holds its open feature on
+    /// the host. The chunk that enters it must leave the next one primable on
+    /// the device, as the device path does, instead of keeping every later
+    /// chunk of the prompt on the host (#586).
+    fn resumed_after_host_entry(drafter: Drafter) -> usize {
+        let domain = ResourceDomainId::new("mtp-hand-back-test").unwrap();
+        let checkpoint = DraftCheckpoint {
+            position: 5,
+            tail: DraftTail::Trailing {
+                pending: None,
+                open: Some(OpenFeature::Host(
+                    FeatureRows::new(Arc::from(vec![0u8; 4]), 1).unwrap(),
+                )),
+            },
+            skipped: 0,
+        };
+        let checkpoint = match drafter {
+            Drafter::DFlash => MethodCheckpoint::DFlash(checkpoint),
+            Drafter::Mtp | Drafter::TargetReadingMtp => MethodCheckpoint::Mtp(checkpoint),
+        };
+        let mut state = DrafterState::restore(
+            drafter,
+            1,
+            1,
+            DraftBudget {
+                generated: 1,
+                verified: 1,
+            },
+            None,
+            None,
+            false,
+            Some(&checkpoint),
+        )
+        .unwrap();
+        let features = FeatureRef::logical(domain.clone(), 1, 4)
+            .unwrap()
+            .with_boundary(FeatureRef::logical(domain, 1, 4).unwrap())
+            .unwrap();
+        let mut reader = FourByteRows;
+        let effects = state
+            .prime(
+                RequestId(1),
+                &[TokenId(7)],
+                None,
+                Some(features),
+                0,
+                None,
+                &mut reader,
+            )
+            .unwrap();
+        let [operation] = effects.operations.as_slice() else {
+            panic!(
+                "a host entry flushes one head transaction: {:?}",
+                effects.operations
+            );
+        };
+        state
+            .reconcile(
+                operation,
+                Outcome::Head {
+                    proposals: Vec::new(),
+                    confidence: None,
+                },
+            )
+            .unwrap();
+        state
+            .priming_position()
+            .expect("the next prompt chunk primes on the device")
+    }
+
+    #[test]
+    fn an_mtp_host_entry_hands_the_next_chunk_back_to_device_priming() {
+        assert_eq!(resumed_after_host_entry(Drafter::Mtp), 6);
+    }
+
+    #[test]
+    fn a_dflash_host_entry_hands_the_next_chunk_back_to_device_priming() {
+        assert_eq!(resumed_after_host_entry(Drafter::DFlash), 6);
     }
 }
