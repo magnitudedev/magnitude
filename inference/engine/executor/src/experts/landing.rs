@@ -365,6 +365,15 @@ impl Conversion {
 /// bytes one worker writes, relative to the start of each record.
 type ConversionPiece = (std::ops::Range<usize>, std::ops::Range<usize>);
 
+/// A decode miss can be the only job ready. Split it across workers.
+/// The prompt conveyor submits whole experts in bulk. Give each piece
+/// a full L2 working set there so the workers spend less time taking
+/// pieces under the shared compute queue lock.
+struct ConversionPieces {
+    pipelined: Box<[ConversionPiece]>,
+    conveyor: Box<[ConversionPiece]>,
+}
+
 /// One routed tensor of a group's host tier: its records, and how a stored
 /// record of it converts into one.
 #[derive(Clone)]
@@ -374,7 +383,7 @@ pub(in crate::experts) struct TierTensor {
     // Every expert in this group has the same layout. Share just the
     // ranges so a read completion can post work without querying CPU
     // availability or allocating a piece list on the way to FILE_ANSWER.
-    pieces: std::sync::Arc<[ConversionPiece]>,
+    pieces: std::sync::Arc<ConversionPieces>,
 }
 
 impl TierTensor {
@@ -388,7 +397,9 @@ impl TierTensor {
             return match stored <= records.bytes() {
                 true => {
                     let bytes = usize::try_from(stored).expect("a stored record the host addresses");
-                    Ok(Self { records, conversion: Conversion::Stored, pieces: [(0..bytes, 0..bytes)].into() })
+                    let copy = || Box::new([(0..bytes, 0..bytes)]);
+                    let pieces = ConversionPieces { pipelined: copy(), conveyor: copy() };
+                    Ok(Self { records, conversion: Conversion::Stored, pieces: pieces.into() })
                 }
                 false => Err(format!("{form}: a stored record exceeds its tier record")),
             };
@@ -405,10 +416,13 @@ impl TierTensor {
         }
         let row = conversion.source_bytes(conversion.tile(), k);
         let workers = std::thread::available_parallelism().map_or(1, |n| n.get());
-        let piece_bytes = conversion_piece_bytes(stored as usize, workers, row);
-        let tiles = std::num::NonZeroUsize::new((piece_bytes / row).max(1)).expect("at least one tile a piece");
-        let pieces = conversion.pieces(k, rows, tiles).expect("a tier tensor's rows convert").collect();
-        Ok(Self { records, conversion: Conversion::Rows { conversion, rows, k }, pieces })
+        let split = |parallelism| {
+            let piece_bytes = conversion_piece_bytes(stored as usize, parallelism, row);
+            let tiles = std::num::NonZeroUsize::new((piece_bytes / row).max(1)).expect("at least one tile a piece");
+            conversion.pieces(k, rows, tiles).expect("a tier tensor's rows convert").collect()
+        };
+        let pieces = ConversionPieces { pipelined: split(workers), conveyor: split(1) };
+        Ok(Self { records, conversion: Conversion::Rows { conversion, rows, k }, pieces: pieces.into() })
     }
 
     /// Its record `record` alone, which a landing into it writes: held
@@ -424,7 +438,7 @@ impl TierTensor {
 pub(in crate::experts) struct LandedRecord(TierTensor);
 
 impl LandedRecord {
-    fn pieces(&self) -> &[ConversionPiece] {
+    fn pieces(&self) -> &ConversionPieces {
         &self.0.pieces
     }
 
@@ -653,7 +667,7 @@ impl Converting {
             .tensors
             .iter()
             .enumerate()
-            .flat_map(|(index, tensor)| tensor.tier.pieces().iter().cloned().map(move |piece| (index, piece)))
+            .flat_map(|(index, tensor)| tensor.tier.pieces().conveyor.iter().cloned().map(move |piece| (index, piece)))
             .collect();
         Self {
             landing,
@@ -1175,7 +1189,7 @@ impl Drop for TensorConverting {
 
 impl super::compute::Job for TensorConverting {
     fn pieces(&self) -> usize {
-        self.tensor.tier.pieces().len()
+        self.tensor.tier.pieces().pipelined.len()
     }
 
     fn piece(&self, index: usize) {
@@ -1186,7 +1200,7 @@ impl super::compute::Job for TensorConverting {
         self.state.began.get_or_init(|| started);
         let held = self.tensor.staging.hold(self.tensor.staged);
         // SAFETY: `PipelinedLanding::submit_tensor`'s contract.
-        unsafe { self.tensor.tier.convert(held.as_slice_at(self.tensor.lead, self.tensor.bytes), self.tensor.tier.pieces()[index].clone()) };
+        unsafe { self.tensor.tier.convert(held.as_slice_at(self.tensor.lead, self.tensor.bytes), self.tensor.tier.pieces().pipelined[index].clone()) };
         LandingAccount::add(&self.state.worked, started.elapsed());
     }
 
@@ -1324,14 +1338,17 @@ mod tests {
         let first = tier.landed(0);
         let second = tier.landed(1);
         assert!(std::ptr::eq(first.pieces(), second.pieces()));
-        assert!(first.pieces().len() > 1);
+        assert!(first.pieces().conveyor.len() > 1);
+        assert!(first.pieces().pipelined.len() >= first.pieces().conveyor.len());
 
         let mut expected = vec![0; 2 * bytes];
         for (i, record) in [first, second].iter().enumerate() {
             let input = (0..stored).map(|j| ((j + i) % 251) as u8).collect::<Vec<_>>();
             conversion.piece(k, rows, 0..rows, &input, &mut expected[i * bytes..][..bytes]).unwrap();
             // SAFETY: the input is complete and only this thread touches the records.
-            for piece in record.pieces().iter().rev() {
+            let pieces = record.pieces();
+            let ranges = if i == 0 { &pieces.pipelined } else { &pieces.conveyor };
+            for piece in ranges.iter().rev() {
                 unsafe { record.convert(&input, piece.clone()) };
             }
         }
