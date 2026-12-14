@@ -3,7 +3,7 @@ import { Option } from "effect"
 import { describe, expect, it } from "vitest"
 import { MAX_FILE_UPLOAD_BYTES, MAX_IMAGE_FILE_UPLOAD_BYTES, MAX_MESSAGE_UPLOAD_COUNT, MAX_TEXT_FILE_UPLOAD_BYTES } from "@magnitudedev/sdk"
 import { type PendingUpload, type PreparingUpload, uploadProblem } from "@magnitudedev/client-common"
-import { classifyFile, ComposerUploadChips, stageChatFiles } from "./attachments"
+import { classifyFile, ComposerUploadChips, revokeUploadPreviews, stageChatFiles } from "./attachments"
 
 const deferredFile = (name: string) => {
   let resolve!: (bytes: ArrayBuffer) => void
@@ -146,5 +146,40 @@ describe("Chat attachments UI helpers", () => {
     expect(html).toContain("architecture-overview.pdf")
     expect(html).toContain("animate-spin")
     expect(html).not.toContain('aria-label="Remove architecture-overview.pdf"')
+  })
+
+  it("renders carried-over data-URL image thumbnails and only revokes blob URLs", () => {
+    const revoked: string[] = []
+    const originalRevoke = URL.revokeObjectURL
+    URL.revokeObjectURL = (url: string) => { revoked.push(url) }
+    try {
+      const uploads: ReadonlyArray<PendingUpload> = [
+        {
+          key: "img-carry",
+          name: "chart.png",
+          upload: { type: "raw_image_file", filename: "chart.png", mediaType: "image/png", width: 100, height: 100, data: "YQ==" },
+          previewUrl: Option.some("data:image/png;base64,YQ=="),
+        },
+        {
+          key: "img-blob",
+          name: "local.png",
+          upload: { type: "raw_image_file", filename: "local.png", mediaType: "image/png", width: 100, height: 100, data: "YQ==" },
+          previewUrl: Option.some("blob:http://localhost/local"),
+        },
+        {
+          key: "pdf-carry",
+          name: "report.pdf",
+          upload: { type: "raw_text_file", filename: "report.pdf", data: "YQ==" },
+          previewUrl: Option.none(),
+        },
+      ]
+      const html = renderToStaticMarkup(<ComposerUploadChips uploads={uploads} onRemove={() => {}} />)
+      expect(html).toContain('src="data:image/png;base64,YQ=="')
+      expect(html).toContain("report.pdf")
+      revokeUploadPreviews(uploads)
+      expect(revoked).toEqual(["blob:http://localhost/local"])
+    } finally {
+      URL.revokeObjectURL = originalRevoke
+    }
   })
 })

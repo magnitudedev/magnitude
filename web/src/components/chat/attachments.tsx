@@ -170,7 +170,9 @@ export const stageChatFiles = async (
 
 export const revokeUploadPreviews = (uploads: ReadonlyArray<PendingUpload>) => {
   for (const upload of uploads) {
-    if (Option.isSome(upload.previewUrl)) URL.revokeObjectURL(upload.previewUrl.value)
+    if (Option.isSome(upload.previewUrl) && upload.previewUrl.value.startsWith("blob:")) {
+      URL.revokeObjectURL(upload.previewUrl.value)
+    }
   }
 }
 
@@ -264,7 +266,7 @@ export function ComposerUploadChips({
   return (
     <div className="mb-2 flex flex-wrap gap-1.5" aria-label="Attached files">
       {uploads.map((upload) => {
-        const isPdf = upload.upload.type === "raw_file"
+        const isPdf = upload.upload.type === "raw_file" || upload.name.toLowerCase().endsWith(".pdf")
         return (
           <span key={upload.key} className="chat-chip">
             <span className="chat-chip-open">

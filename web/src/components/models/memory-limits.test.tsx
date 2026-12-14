@@ -1,12 +1,12 @@
+import { renderToStaticMarkup } from "react-dom/server"
 import { Option } from "effect"
+import { describe, expect, it } from "vitest"
 import {
   LocalInferenceAcceleratorIdSchema,
   LocalInferenceDeviceIdSchema,
   LocalInferenceMemoryDomainIdSchema,
   type LocalInferenceHardware,
 } from "@magnitudedev/sdk"
-import { renderToStaticMarkup } from "react-dom/server"
-import { describe, expect, it } from "vitest"
 import { MachineCard, type MachineMemoryLimitsProps } from "./parts"
 import { buildMemoryLimitDomains, buildMemoryLimitsPayload, computeSliderBounds } from "./memory-limits"
 import { machineView } from "./machine"
@@ -304,5 +304,154 @@ describe("MachineCard memory limits progressive disclosure", () => {
         appliedMaxBytes: null,
       },
     ])
+  })
+
+  it("clears shared vram cap when setting one GPU to Auto on multi-GPU while keeping the other GPU capped", () => {
+    const gpu0Uuid = LocalInferenceAcceleratorIdSchema.make("uuid:11111111111111111111111111111111")
+    const gpu1Uuid = LocalInferenceAcceleratorIdSchema.make("uuid:22222222222222222222222222222222")
+    const dualGpuHardware: LocalInferenceHardware = {
+      platform: "Linux",
+      architecture: "X64",
+      productName: Option.none(),
+      identity: { _tag: "Unavailable", formFactor: "Desktop" },
+      processor: Option.some("AMD Threadripper PRO 7965WX"),
+      chipCores: 24,
+      logicalCpus: 48,
+      cpuPoolCores: 24,
+      totalSystemMemoryBytes: 128 * GiB,
+      activeDeviceId: LocalInferenceDeviceIdSchema.make("cuda:0"),
+      activeDeviceIds: [
+        LocalInferenceDeviceIdSchema.make("cuda:0"),
+        LocalInferenceDeviceIdSchema.make("cuda:1"),
+      ],
+      deviceSelectionMode: "automatic",
+      interconnect: "nvlink",
+      modelStorage: Option.none(),
+      accelerators: [
+        {
+          acceleratorId: gpu0Uuid,
+          name: "NVIDIA GeForce RTX 4090",
+          executors: [
+            {
+              deviceId: LocalInferenceDeviceIdSchema.make("cuda:0"),
+              backend: "cuda",
+              memoryDomainIds: [LocalInferenceMemoryDomainIdSchema.make("gpu-0")],
+            },
+          ],
+        },
+        {
+          acceleratorId: gpu1Uuid,
+          name: "NVIDIA GeForce RTX 4090",
+          executors: [
+            {
+              deviceId: LocalInferenceDeviceIdSchema.make("cuda:1"),
+              backend: "cuda",
+              memoryDomainIds: [LocalInferenceMemoryDomainIdSchema.make("gpu-1")],
+            },
+          ],
+        },
+      ],
+      memoryDomains: [
+        {
+          memoryDomainId: LocalInferenceMemoryDomainIdSchema.make("gpu-0"),
+          kind: "PhysicalDevice",
+          totalBytes: 24 * GiB,
+          availableBytes: Option.none(),
+          physicalDeviceId: gpu0Uuid,
+          configuredLimit: { maxBytes: 12 * GiB },
+        },
+        {
+          memoryDomainId: LocalInferenceMemoryDomainIdSchema.make("gpu-1"),
+          kind: "PhysicalDevice",
+          totalBytes: 24 * GiB,
+          availableBytes: Option.none(),
+          physicalDeviceId: gpu1Uuid,
+          configuredLimit: { maxBytes: 12 * GiB },
+        },
+        {
+          memoryDomainId: LocalInferenceMemoryDomainIdSchema.make("host"),
+          kind: "System",
+          totalBytes: 128 * GiB,
+          availableBytes: Option.none(),
+        },
+      ],
+    }
+
+    const sharedVramLimits = { vram: { maxBytes: 12 * GiB } }
+    const metas = buildMemoryLimitDomains(dualGpuHardware, sharedVramLimits)
+    expect(metas.map(m => [m.domainId, m.appliedMaxBytes])).toEqual([
+      ["gpu-0", 12 * GiB],
+      ["gpu-1", 12 * GiB],
+      ["host", null],
+    ])
+
+    // Full draft: GPU 1 switched to Auto (null), GPU 2 kept at 12 GiB.
+    const payload = buildMemoryLimitsPayload(metas, sharedVramLimits, {
+      "gpu-0": null,
+      "gpu-1": 12 * GiB,
+      host: null,
+    })
+    expect(payload).toEqual({
+      devices: {
+        [gpu1Uuid]: { maxBytes: 12 * GiB },
+      },
+    })
+
+    // Rebuilding domains with the saved payload (even before hardware.configuredLimit refreshes)
+    // must keep GPU 1 Auto and GPU 2 capped at 12 GiB.
+    const reloaded = buildMemoryLimitDomains(dualGpuHardware, payload)
+    expect(reloaded.map(m => [m.domainId, m.appliedMaxBytes])).toEqual([
+      ["gpu-0", null],
+      ["gpu-1", 12 * GiB],
+      ["host", null],
+    ])
+
+    // Partial draft (only GPU 1 specified as Auto): GPU 2 still keeps its 12 GiB cap.
+    const partialPayload = buildMemoryLimitsPayload(metas, sharedVramLimits, { "gpu-0": null })
+    expect(partialPayload).toEqual({
+      devices: {
+        [gpu1Uuid]: { maxBytes: 12 * GiB },
+      },
+    })
+
+    // Setting both GPUs to Auto while keeping System RAM capped clears vram cleanly.
+    const hostPlusVram = { host: { maxBytes: 64 * GiB }, vram: { maxBytes: 12 * GiB } }
+    const hostPlusVramMetas = buildMemoryLimitDomains(dualGpuHardware, hostPlusVram)
+    expect(
+      buildMemoryLimitsPayload(hostPlusVramMetas, hostPlusVram, {
+        "gpu-0": null,
+        "gpu-1": null,
+        host: 64 * GiB,
+      }),
+    ).toEqual({
+      host: { maxBytes: 64 * GiB },
+    })
+
+    // Shared vram with both maxBytes and reserveBytes preserves reserveBytes on both GPUs.
+    const sharedWithReserve = { vram: { maxBytes: 12 * GiB, reserveBytes: 2 * GiB } }
+    const reserveMetas = buildMemoryLimitDomains(dualGpuHardware, sharedWithReserve)
+    const reservePayload = buildMemoryLimitsPayload(reserveMetas, sharedWithReserve, {
+      "gpu-0": null,
+      "gpu-1": 12 * GiB,
+      host: null,
+    })
+    expect(reservePayload).toEqual({
+      vram: { reserveBytes: 2 * GiB },
+      devices: {
+        [gpu1Uuid]: { maxBytes: 12 * GiB, reserveBytes: 2 * GiB },
+      },
+    })
+
+    // Editing only System RAM leaves shared vram intact without needlessly expanding into devices.
+    expect(
+      buildMemoryLimitsPayload(metas, sharedVramLimits, {
+        "gpu-0": 12 * GiB,
+        "gpu-1": 12 * GiB,
+        host: 64 * GiB,
+      }),
+    ).toEqual({
+      host: { maxBytes: 64 * GiB },
+      vram: { maxBytes: 12 * GiB },
+    })
   })
 })

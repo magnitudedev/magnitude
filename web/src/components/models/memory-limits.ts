@@ -111,7 +111,7 @@ interface ResolvedDomainMeta {
 
 export function buildMemoryLimitDomains(
   hardware: LocalInferenceHardware,
-  limits: MemoryLimitsSettings,
+  limits: MemoryLimitsSettings | undefined,
 ): readonly ResolvedDomainMeta[] {
   const osLabel = platformOsLabel(hardware.platform)
   const orderedPhysical = orderedPhysicalMemoryDomains(hardware)
@@ -122,8 +122,9 @@ export function buildMemoryLimitDomains(
     const shortName = shortGpuLabel(rawName)
     const shortLabel = severalGpus ? `GPU ${index} · ${shortName}` : shortName
     const label = severalGpus ? `GPU ${index} · ${rawName}` : rawName
-    const perDevice = physicalDeviceId ? limits.devices?.[physicalDeviceId] : undefined
-    const effectiveConfig: StoreMemoryLimit | undefined = perDevice ?? limits.vram ?? domain.configuredLimit
+    const perDevice = physicalDeviceId ? limits?.devices?.[physicalDeviceId] : undefined
+    const effectiveConfig: StoreMemoryLimit | undefined =
+      limits !== undefined ? (perDevice ?? limits.vram) : domain.configuredLimit
     const appliedMaxBytes = effectiveConfig?.maxBytes ?? null
     const appliedReserveBytes = effectiveConfig?.reserveBytes ?? null
     const bounds = computeSliderBounds(domain.totalBytes, "PhysicalDevice")
@@ -148,7 +149,8 @@ export function buildMemoryLimitDomains(
     .filter(d => d.kind !== "PhysicalDevice")
     .map((domain): ResolvedDomainMeta => {
       const isUnified = domain.kind === "UnifiedMemory"
-      const effectiveConfig: StoreMemoryLimit | undefined = limits.host ?? domain.configuredLimit
+      const effectiveConfig: StoreMemoryLimit | undefined =
+        limits !== undefined ? limits.host : domain.configuredLimit
       const appliedMaxBytes = effectiveConfig?.maxBytes ?? null
       const appliedReserveBytes = effectiveConfig?.reserveBytes ?? null
       const autoHint = isUnified ? hardware.unifiedGpuCapacityBytes : undefined
@@ -170,6 +172,17 @@ export function buildMemoryLimitDomains(
   return [...gpuMetas, ...hostMetas]
 }
 
+const clampLimitBytes = (bytes: number | null, totalBytes: number): number | null =>
+  bytes === null ? null : Math.max(MIN_LIMIT_BYTES, Math.min(totalBytes, Math.trunc(bytes)))
+
+const resolveDraftMaxBytes = (
+  meta: ResolvedDomainMeta,
+  draftMaxBytes: Readonly<Record<string, number | null>>,
+): number | null => {
+  const draftVal = draftMaxBytes[meta.domainId]
+  return draftVal !== undefined ? draftVal : meta.appliedMaxBytes
+}
+
 export function buildMemoryLimitsPayload(
   metas: readonly ResolvedDomainMeta[],
   currentLimits: MemoryLimitsSettings,
@@ -184,11 +197,10 @@ export function buildMemoryLimitsPayload(
   const nextDevices: Record<string, StoreMemoryLimit> = { ...(currentLimits.devices ?? {}) }
 
   for (const meta of metas) {
+    if (meta.kind === "PhysicalDevice" && !singleGpu) continue
     const draftVal = draftMaxBytes[meta.domainId]
     if (draftVal === undefined) continue
-    const clamped = draftVal === null
-      ? null
-      : Math.max(MIN_LIMIT_BYTES, Math.min(meta.totalBytes, Math.trunc(draftVal)))
+    const clamped = clampLimitBytes(draftVal, meta.totalBytes)
 
     if (meta.kind !== "PhysicalDevice") {
       const updated: { maxBytes?: number; reserveBytes?: number } = { ...(nextHost ?? {}) }
@@ -198,7 +210,7 @@ export function buildMemoryLimitsPayload(
         updated.maxBytes = clamped
       }
       nextHost = updated.maxBytes === undefined && updated.reserveBytes === undefined ? undefined : updated
-    } else if (singleGpu) {
+    } else {
       const updated: { maxBytes?: number; reserveBytes?: number } = { ...(nextVram ?? {}) }
       if (clamped === null) {
         delete updated.maxBytes
@@ -216,32 +228,46 @@ export function buildMemoryLimitsPayload(
           nextDevices[meta.physicalDeviceId] = devCopy
         }
       }
-    } else if (meta.physicalDeviceId) {
-      // Multi-GPU: store per-GPU overrides under `devices[physicalId]` so turning a GPU off
-      // preserves its custom limit cleanly and asymmetric splits work out of the box.
-      const existing = nextDevices[meta.physicalDeviceId]
-      const updated: { maxBytes?: number; reserveBytes?: number } = { ...(existing ?? {}) }
-      if (clamped === null) {
-        delete updated.maxBytes
-      } else {
-        updated.maxBytes = clamped
-      }
-      if (updated.maxBytes === undefined && updated.reserveBytes === undefined) {
-        delete nextDevices[meta.physicalDeviceId]
-      } else {
-        nextDevices[meta.physicalDeviceId] = updated
-      }
     }
   }
 
-  // On multi-GPU, if the user edited any GPU slider while a global `vram.maxBytes` existed,
-  // clear global `vram.maxBytes` if any GPU was explicitly set to Auto so it doesn't silently fall back.
-  if (gpuMetas.length > 1 && nextVram?.maxBytes !== undefined) {
-    const anyAuto = gpuMetas.some(m => (draftMaxBytes[m.domainId] ?? m.appliedMaxBytes) === null)
-    if (anyAuto) {
-      const copy: { maxBytes?: number; reserveBytes?: number } = { ...nextVram }
-      delete copy.maxBytes
-      nextVram = copy.reserveBytes === undefined ? undefined : copy
+  // Multi-GPU: store per-GPU caps under `devices[physicalId]` so turning a GPU off preserves its
+  // custom limit cleanly and asymmetric splits work out of the box. When any GPU changes while a
+  // shared `vram.maxBytes` cap exists, materialize every other GPU's effective cap into `devices`
+  // and clear `vram.maxBytes` so an Auto (`null`) GPU never silently inherits the old shared cap.
+  if (gpuMetas.length > 1) {
+    const anyGpuEdited = gpuMetas.some(m => resolveDraftMaxBytes(m, draftMaxBytes) !== m.appliedMaxBytes)
+    if (anyGpuEdited) {
+      const anyAuto = gpuMetas.some(m => resolveDraftMaxBytes(m, draftMaxBytes) === null)
+      const allHavePhysicalId = gpuMetas.every(m => Boolean(m.physicalDeviceId))
+      const inheritedVramReserve = currentLimits.vram?.reserveBytes
+
+      for (const meta of gpuMetas) {
+        if (!meta.physicalDeviceId) continue
+        const clamped = clampLimitBytes(resolveDraftMaxBytes(meta, draftMaxBytes), meta.totalBytes)
+        const existing = nextDevices[meta.physicalDeviceId]
+        const updated: { maxBytes?: number; reserveBytes?: number } = existing
+          ? { ...existing }
+          : clamped !== null && inheritedVramReserve !== undefined
+            ? { reserveBytes: inheritedVramReserve }
+            : {}
+        if (clamped === null) {
+          delete updated.maxBytes
+        } else {
+          updated.maxBytes = clamped
+        }
+        if (updated.maxBytes === undefined && updated.reserveBytes === undefined) {
+          delete nextDevices[meta.physicalDeviceId]
+        } else {
+          nextDevices[meta.physicalDeviceId] = updated
+        }
+      }
+
+      if (nextVram?.maxBytes !== undefined && (anyAuto || allHavePhysicalId)) {
+        const copy: { maxBytes?: number; reserveBytes?: number } = { ...nextVram }
+        delete copy.maxBytes
+        nextVram = copy.reserveBytes === undefined ? undefined : copy
+      }
     }
   }
 
@@ -263,11 +289,14 @@ export function useMachineMemoryLimits(
   const setGpuDevices = useAtomSet(client.Configuration.SetGpuDevices)
   const gpuMutation = useAtomValue(client.Configuration.SetGpuDevices)
 
-  const currentLimits: MemoryLimitsSettings = Result.isSuccess(limitsQuery) ? limitsQuery.value : {}
+  const loadedLimits: MemoryLimitsSettings | undefined = Result.isSuccess(limitsQuery)
+    ? limitsQuery.value
+    : undefined
+  const currentLimits: MemoryLimitsSettings = loadedLimits ?? {}
 
   const metas = useMemo(
-    () => (hardware ? buildMemoryLimitDomains(hardware, currentLimits) : []),
-    [hardware, currentLimits],
+    () => (hardware ? buildMemoryLimitDomains(hardware, loadedLimits) : []),
+    [hardware, loadedLimits],
   )
 
   const appliedDraft: DraftState = useMemo(() => {
