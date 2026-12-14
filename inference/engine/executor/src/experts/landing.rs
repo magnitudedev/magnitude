@@ -242,13 +242,24 @@ pub(in crate::experts) struct DeviceLanding {
     state: std::sync::Mutex<Device>,
     ended: Ended,
     account: std::sync::Arc<LandingAccount>,
+    /// True on boundary-parked backends (Vulkan, `!parks_in_kernels`), where
+    /// `routed_land` stamps `LANDING_DONE` from workgroup 0 without cross-WG
+    /// arrival synchronization and relies on the host reading `LANDING_DONE`
+    /// only once the submission has completed (`self.at < past`).
+    boundary_parked: bool,
 }
 
 impl DeviceLanding {
     /// The device converts a landing of the request at `at` listed in
     /// `list`, its layer's.
-    pub fn new(list: std::sync::Arc<LandingList>, at: super::directory::Point, ended: Ended, account: std::sync::Arc<LandingAccount>) -> Self {
-        Self { list, at, state: std::sync::Mutex::new(Device::Reading), ended, account }
+    pub fn new(
+        list: std::sync::Arc<LandingList>,
+        at: super::directory::Point,
+        ended: Ended,
+        account: std::sync::Arc<LandingAccount>,
+        boundary_parked: bool,
+    ) -> Self {
+        Self { list, at, state: std::sync::Mutex::new(Device::Reading), ended, account, boundary_parked }
     }
 
     fn state(&self) -> std::sync::MutexGuard<'_, Device> {
@@ -288,8 +299,13 @@ impl DeviceLanding {
     }
 
     /// Whether the device stored its entry's DONE: its staging record is
-    /// read, and frees.
-    pub fn converted(&self) -> bool {
+    /// read, and frees. On boundary-parked backends (`boundary_parked == true`,
+    /// Vulkan), `LANDING_DONE` is stamped without cross-workgroup arrival
+    /// synchronization and is valid only once `past` advances past `self.at`.
+    pub fn converted(&self, past: super::directory::Point) -> bool {
+        if self.boundary_parked && self.at >= past {
+            return false;
+        }
         match &mut *self.state() {
             Device::Appended { entry, done, .. } => {
                 *done = *done || self.list.done(self.at.sequence, *entry);
@@ -1677,6 +1693,62 @@ mod tests {
                 ended.get(),
                 Some(false),
                 "rejected RawH2dHold must drop immediately (reject_first={reject_first})"
+            );
+        }
+    }
+
+    /// Boundary-parked backends (Vulkan, `boundary_parked = true`) stamp
+    /// `LANDING_DONE` from workgroup 0 without cross-WG arrival barriers;
+    /// `DeviceLanding::converted(past)` must therefore refuse to observe
+    /// `LANDING_DONE` (and release staging) while `self.at >= past`, whereas
+    /// in-kernel-parked backends (`boundary_parked = false`) observe it mid-flight.
+    #[test]
+    fn boundary_parked_device_landing_defers_converted_until_submission_completes() {
+        let device = crate::test_support::open_backend(&seismic::Devices::discover(&[]).unwrap(), BackendName::Cpu).unwrap();
+        let events = Arc::new(Events::default());
+        let at = crate::experts::directory::Point::whole(7, 1, 7);
+        let before = crate::experts::directory::Point::whole(7, 1, 7);
+        let after = crate::experts::directory::Point::whole(7, 2, 7);
+
+        for boundary_parked in [true, false] {
+            let words = Words::on_cpu(&device, constants::LANDING_ENTRY(1), 0);
+            let list = Arc::new(LandingList::new(
+                words,
+                super::super::ListBounds { from: 4, to: 4, lent: 0 },
+            ));
+            let map = Words::on_cpu(&device, 2, -1);
+            let mut host = HostRecords::new(
+                1,
+                1,
+                vec![(0, 2, Some(LandingMap::Tier(map)))],
+                Resolution::BeforeStamp,
+                (0, 0),
+                Arc::new(InboundTable::new(&[2])),
+            );
+            let crate::experts::host_records::Claim::Taken(grant) =
+                host.claim((0, 0), 0, Taking::Out, (|_, _| (), |_, _| true))
+            else {
+                panic!("claim landing record");
+            };
+            let ended = Ended::new(&events);
+            let landing = DeviceLanding::new(
+                list.clone(),
+                at,
+                ended,
+                Arc::new(LandingAccount::default()),
+                boundary_parked,
+            );
+            assert!(landing.append(grant, 0, &[0, 0, 0]));
+            list.place(at.sequence, 0);
+
+            assert_eq!(
+                landing.converted(before),
+                !boundary_parked,
+                "mid-flight converted() must be gated by past on boundary-parked backends (boundary_parked={boundary_parked})"
+            );
+            assert!(
+                landing.converted(after),
+                "converted() must observe LANDING_DONE once past advances beyond self.at (boundary_parked={boundary_parked})"
             );
         }
     }

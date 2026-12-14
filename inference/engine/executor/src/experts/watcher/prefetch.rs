@@ -1263,7 +1263,15 @@ impl Prefetch {
         let device = core.layers[naming.layer]
             .landing
             .as_ref()
-            .map(|list| Arc::new(DeviceLanding::new(list.clone(), at, ended.clone(), shared.landings.clone())));
+            .map(|list| {
+                Arc::new(DeviceLanding::new(
+                    list.clone(),
+                    at,
+                    ended.clone(),
+                    shared.landings.clone(),
+                    shared.parks.kept(),
+                ))
+            });
         let (serving, end, done, rem, finished) = (
             shared.clone(),
             ended.clone(),
@@ -1728,7 +1736,7 @@ impl Prefetch {
                     return false;
                 };
                 if let Need::Due { device: Some(device), .. } = &inbound.need {
-                    if inbound.record.is_some() && device.converted() {
+                    if inbound.record.is_some() && device.converted(past) {
                         staging.release(inbound.record.take().expect("checked above"));
                         freed = true;
                     }

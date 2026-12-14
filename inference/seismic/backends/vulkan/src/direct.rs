@@ -1322,10 +1322,13 @@ impl<T: Timing> DirectBatch<T> {
                     vk::AccessFlags2::TRANSFER_READ | vk::AccessFlags2::TRANSFER_WRITE,
                 );
             }
+            let mut tracker = crate::transfer::TransferBarrierTracker::new();
             for (source, destination, region) in &copies {
+                tracker.before_copy(raw, self.command, *source, *destination, *region);
                 raw.cmd_copy_buffer(self.command, *source, *destination, std::slice::from_ref(region));
             }
             for (buffer, offset, bytes) in &words {
+                tracker.before_signal(raw, self.command, *buffer, *offset, bytes.len() as u64);
                 cmd_update_buffer(raw, self.command, *buffer, *offset, bytes);
             }
             // The copies' and words' writes to what follows: this batch's
