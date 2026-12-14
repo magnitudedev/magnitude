@@ -512,6 +512,156 @@ fn routed_experts_up_rht256_parity_cpu_and_gpu() {
 }
 
 #[test]
+fn routed_experts_up_rht256_large_grid_exceeds_65535_blocks_x_tile() {
+    // Regression test for issue #574: when `B * T > 65535` (e.g. `B = 2050, T = 32`
+    // -> `B * T = 65600 > 65535`), launching `routed_experts_up_rht` with `B * T` on
+    // grid axis Y exceeds `maxComputeWorkGroupCount.y` / `maxGridSize.y == 65535` on
+    // Vulkan and CUDA. Splitting `(B, T)` across axes Y and Z keeps all axes within
+    // limits and preserves exact `block * T + tile_row` indexing past 65535.
+    let m = 6usize;
+    let h = 256usize;
+    let f = 256usize;
+    let e = 4usize;
+    let tile = 32usize;
+    let blocks = 2050usize;
+    assert!(blocks * tile > 65_535);
+    let layer = 3u32;
+
+    let x = pattern(m * h, 7101);
+    let w_up: Vec<f32> = pattern(e * f * h, 7102).into_iter().map(|v| v * 0.08).collect();
+    let w_down: Vec<f32> = pattern(e * h * f, 7103).into_iter().map(|v| v * 0.08).collect();
+    let w_up_rot = cpu_ref_fwht(DType::BF16, e * f, h, &w_up, GOLDEN_SEED, layer, rht::ROLE_UP, 0);
+    let w_down_rot = cpu_ref_fwht(DType::BF16, e * h, f, &w_down, GOLDEN_SEED, layer, rht::ROLE_DOWN, 0);
+
+    for device in seismic_native_tests::every_device() {
+        let charges = seismic::Charges::tally(&device);
+        let bf16 = seismic::Element::bf16();
+        let is_cpu = device.backend() == seismic::BackendName::Cpu;
+        let used_blocks = if is_cpu { 4usize } else { blocks };
+
+        let mut order_host = vec![-1i32; blocks * tile];
+        let mut block_experts_host = vec![0i32; blocks];
+        let blocks_per_expert = blocks.div_ceil(e);
+        for b in 0..used_blocks {
+            block_experts_host[b] = (b / blocks_per_expert) as i32;
+            for t in 0..tile {
+                order_host[b * tile + t] = ((b + t) % m) as i32;
+            }
+        }
+
+        let first = i32_tensor(&device, &[1], &[0]);
+        let rows_t = i32_tensor(&device, &[1], &[m as i32]);
+        let order = i32_tensor(&device, &[blocks as u64, tile as u64], &order_host);
+        let block_experts = i32_tensor(&device, &[blocks as u64], &block_experts_host);
+        let used = i32_tensor(&device, &[1], &[used_blocks as i32]);
+        let map = i32_tensor(&device, &[0, constants::MAP_WORDS], &[]);
+        let step = i32_tensor(&device, &[0], &[]);
+        let no_scale = tensor(&device, DType::F32, &[0], &[]);
+
+        let cds: &[u64] = if device.backend() == seismic::BackendName::Cuda {
+            &[1, 2]
+        } else {
+            &[1]
+        };
+
+        let x_rot = run_fwht(&device, DType::BF16, m, h, &x, GOLDEN_SEED, layer, rht::ROLE_UP, 0);
+
+        for &cd in cds {
+            let chunk_div = i32_tensor(&device, &[0, cd], &[]);
+            let run_case = |norm_vals: &[f32], up_vals: &[f32], down_vals: &[f32], rht_on: bool| {
+                let entry = routed_experts_up::native_entry_with(routed_experts_up::Elements {
+                    A: bf16,
+                    EUW: bf16,
+                    EDW: bf16,
+                });
+                let spec = if is_cpu {
+                    seismic::NativeSpecialization::new()
+                } else {
+                    let mut s = seismic::NativeSpecialization::new()
+                        .with_static("H", h as u64)
+                        .with_static("F", f as u64)
+                        .with_static("US", 0)
+                        .with_static("RHT", u64::from(rht_on));
+                    if device.backend() == seismic::BackendName::Metal {
+                        s = s.with_static("T", tile as u64);
+                    }
+                    if device.backend() == seismic::BackendName::Cuda {
+                        s = s.with_static("CD", cd);
+                    }
+                    s
+                };
+                let kernel = declared::prepared(&device, &entry, &spec).unwrap();
+                let norm_t = tensor(&device, DType::BF16, &[m as u64, h as u64], norm_vals);
+                let up_t = tensor(&device, DType::BF16, &[e as u64, f as u64, h as u64], up_vals);
+                let down_t = tensor(&device, DType::BF16, &[e as u64, h as u64, f as u64], down_vals);
+                let rht_t = i32_tensor(&device, &[0, u64::from(rht_on)], &[]);
+                let out = kernel
+                    .call(
+                        &charges,
+                        routed_experts_up::Args {
+                            first: &first,
+                            rows: &rows_t,
+                            normalized: &norm_t,
+                            order: &order,
+                            blocks: &block_experts,
+                            used: &used,
+                            expert_up: &up_t,
+                            expert_down: &down_t,
+                            map: &map,
+                            step: &step,
+                            records_up: &up_t,
+                            records_down: &down_t,
+                            up_scale: &no_scale,
+                            activation: 2, // ReLU^2
+                            chunk_div: &chunk_div,
+                            rht: &rht_t,
+                            rht_seed: if rht_on { GOLDEN_SEED } else { 0 },
+                            rht_layer: if rht_on { layer } else { 0 },
+                        },
+                    )
+                    .unwrap()
+                    .value;
+                read_floats(DType::BF16, &out)
+            };
+
+            let canon = run_case(&x, &w_up, &w_down, false);
+            let rotated = run_case(&x_rot, &w_up_rot, &w_down_rot, true);
+
+            let check_blocks: &[usize] = if is_cpu {
+                &[0, 1, 2, 3]
+            } else {
+                // Covers start, CD=2 chunk boundary (1024/1025), and tail past 65535 (`2049 * 32 + 31 = 65599`).
+                &[0, 1, 1024, 1025, 2048, 2049]
+            };
+            let mut sq_err = 0.0f64;
+            let mut sq_ref = 0.0f64;
+            for &b in check_blocks {
+                for t in 0..tile {
+                    let base = (b * tile + t) * h;
+                    for c in 0..h {
+                        let a = f64::from(rotated[base + c]);
+                        let r = f64::from(canon[base + c]);
+                        assert!(
+                            a.is_finite(),
+                            "non-finite output at block={b} tile_row={t} col={c} cd={cd} on {:?}",
+                            device.backend()
+                        );
+                        sq_err += (a - r).powi(2);
+                        sq_ref += r.powi(2);
+                    }
+                }
+            }
+            let rel_l2 = (sq_err / sq_ref.max(1e-12)).sqrt();
+            assert!(
+                rel_l2 < 2.5e-2,
+                "routed_experts_up RHT=1 large grid (B={blocks}, T={tile}, CD={cd}) parity failed on {:?}: rel_l2={rel_l2}",
+                device.backend()
+            );
+        }
+    }
+}
+
+#[test]
 fn streamed_split_hit_miss_poisoned_hits_zero_double_transform() {
     // Models the exact `up_and_down_project` split early-hit / late-miss invariant:
     // - `product` holds immutable canonical activations;
