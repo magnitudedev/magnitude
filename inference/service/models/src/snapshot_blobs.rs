@@ -10,17 +10,25 @@
 //! A volume without links (exFAT, FAT32) cannot let an entry share its blob's bytes, and copying
 //! them into every entry would store every download twice. There the verified blob is moved into
 //! the entry instead, and its relocation record, `blobs/<name>.relocated`, names the entries that
-//! hold its bytes, one per line, relative to the repository root ([`relocate`]). The record is
-//! written before the blob moves, so a crash between the two leaves the blob where it was. An
-//! entry a relocation record names publishes that blob as a link to it would
-//! ([`RepositoryBlobs::resolve`], [`publishes`]).
+//! hold its bytes, one per line, relative to the repository root ([`relocate`]). The record is a
+//! file of the model store, published and read through it, and written before the blob moves, so
+//! a crash between the two leaves the blob where it was. An entry a relocation record names
+//! publishes that blob as a link to it would ([`RepositoryBlobs::resolve`], [`publishes`]).
+//!
+//! A snapshot is published whole: the blob moves into the snapshot's stage, which the record
+//! names beside the entry it is published as, and the stage is renamed into place. A publisher
+//! that fails takes the blob back out of its stage; one that dies leaves it there, and the next
+//! takes it back ([`restore_staged`]) until the store's sweep removes the abandoned stage.
 //!
 //! Without links two entries cannot share bytes either: a download is stored once, but a second
 //! snapshot that keeps the same content beside the first (another revision of the repository)
-//! holds a copy of its own, taken locally from the first instead of downloaded again.
+//! holds a copy of its own, copied from the first as a download copies a file of this computer:
+//! admitted against the volume's space, cancellable and verified before it becomes the blob
+//! again (`download::relocated_source`). Every entry so holds bytes of its own, which deleting it
+//! frees, the record then naming it no more.
 
 use std::cell::OnceCell;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsStr;
 use std::fs;
 use std::io;
@@ -78,18 +86,42 @@ fn relocation_record(blob: &Path) -> PathBuf {
     PathBuf::from(record)
 }
 
-/// The entries, under `repository_root`, a relocation record of the blob at `blob` names: none
+/// The most a relocation record holds: a line for each entry naming the blob.
+const LARGEST_RECORD: u64 = 1 << 20;
+
+/// The lines of the relocation record of the blob at `blob`, read as the store reads a file
+/// without a lock (`store_fs::read_file`): none when it has none.
+fn record_lines(blob: &Path) -> Vec<String> {
+    crate::store_fs::read_file(&relocation_record(blob), LARGEST_RECORD)
+        .ok()
+        .flatten()
+        .and_then(|bytes| String::from_utf8(bytes).ok())
+        .map(|lines| lines.lines().filter(|line| !line.is_empty()).map(str::to_owned).collect())
+        .unwrap_or_default()
+}
+
+/// The entries, under `repository_root`, the relocation record of the blob at `blob` names: none
 /// when it has none.
 pub(crate) fn relocated_entries(repository_root: &Path, blob: &Path) -> Vec<PathBuf> {
-    fs::read_to_string(relocation_record(blob))
-        .map(|lines| {
-            lines
-                .lines()
-                .filter(|line| !line.is_empty())
-                .map(|line| repository_root.join(line))
-                .collect()
+    record_lines(blob).iter().map(|line| repository_root.join(line)).collect()
+}
+
+/// Every relocation record of the repository at `repository_root`, by the blob it is of, with the
+/// entries it names. A record found only as the version a replacement set aside of it counts.
+pub(crate) fn relocation_records(repository_root: &Path) -> BTreeMap<PathBuf, Vec<PathBuf>> {
+    let blobs = repository_root.join("blobs");
+    let Ok(names) = fs::read_dir(&blobs) else {
+        return BTreeMap::new();
+    };
+    names
+        .filter_map(Result::ok)
+        .filter_map(|name| {
+            let name = seismic_io::published_name(&name.file_name())?;
+            let blob = blobs.join(name.strip_suffix(RELOCATED)?);
+            let entries = relocated_entries(repository_root, &blob);
+            Some((blob, entries))
         })
-        .unwrap_or_default()
+        .collect()
 }
 
 /// Whether the entry at `entry` holds the bytes of the blob at `blob`, which were moved into it
@@ -151,70 +183,90 @@ pub(crate) mod without_links {
 
 /// Move the verified blob at `blob` into the entry at `staged`, the entry its snapshot publishes
 /// at `published` (the same path, or the one a staged snapshot is renamed onto), on a volume
-/// without hard links: `published` is first recorded among the entries that hold the blob's
-/// bytes. Its caller holds the repository's record.
+/// without hard links: both are first named among the entries that hold the blob's bytes. Its
+/// caller holds the repository's record.
 pub(crate) fn relocate(repository_root: &Path, blob: &Path, staged: &Path, published: &Path) -> io::Result<()> {
-    record_entry(repository_root, blob, published)?;
+    edit_record(repository_root, blob, &[published, staged], &[])?;
     crash_point("relocate:after_record");
     fs::rename(blob, staged)?;
     crash_point("relocate:after_move");
     Ok(())
 }
 
-/// The entry, of `size` bytes, that holds the bytes of the blob at `blob` on a volume without
-/// links, should one do.
+/// The entry of a published snapshot, of `size` bytes, that holds the bytes of the blob at `blob`
+/// on a volume without links, should one do.
 pub(crate) fn relocated_holder(repository_root: &Path, blob: &Path, size: u64) -> Option<PathBuf> {
-    relocated_entries(repository_root, blob)
+    record_lines(blob)
         .into_iter()
+        .filter(|line| !staged_line(line))
+        .map(|line| repository_root.join(line))
         .find(|entry| fs::metadata(entry).is_ok_and(|metadata| metadata.is_file() && metadata.len() == size))
 }
 
-/// Copy the bytes of the blob at `blob`, which a volume without links moved into another entry
-/// ([`relocate`]), into the entry at `staged`, the entry a snapshot publishes at `published`:
-/// without links a second snapshot holding the same content needs bytes of its own. `published`
-/// is first recorded among the entries holding the blob's bytes. Whether an entry held them.
-pub(crate) fn copy_relocated(repository_root: &Path, blob: &Path, staged: &Path, published: &Path, size: u64) -> io::Result<bool> {
-    let Some(source) = relocated_holder(repository_root, blob, size) else {
+/// Move the bytes of the blob at `blob`, `size` of them, back out of the stage of a snapshot whose
+/// publisher died before renaming it into place ([`relocate`]): whether they were there. Its
+/// caller holds the repository's record.
+pub(crate) fn restore_staged(repository_root: &Path, blob: &Path, size: u64) -> io::Result<bool> {
+    let Some(staged) = record_lines(blob).into_iter().filter(|line| staged_line(line)).map(|line| repository_root.join(line)).find(
+        |entry| fs::metadata(entry).is_ok_and(|metadata| metadata.is_file() && metadata.len() == size),
+    ) else {
         return Ok(false);
     };
-    let mut copying = staged.as_os_str().to_owned();
-    copying.push(".incomplete");
-    let copying = PathBuf::from(copying);
-    fs::copy(&source, &copying)?;
-    fs::File::options().write(true).open(&copying)?.sync_all()?;
-    record_entry(repository_root, blob, published)?;
-    fs::rename(&copying, staged)?;
+    fs::rename(&staged, blob)?;
+    edit_record(repository_root, blob, &[], &[&staged])?;
     Ok(true)
 }
 
-/// Record the entry at `published` among those holding the bytes of the blob at `blob`, once.
-fn record_entry(repository_root: &Path, blob: &Path, published: &Path) -> io::Result<()> {
-    let relative = published.strip_prefix(repository_root).map_err(|_| {
-        io::Error::other(format!(
-            "a snapshot entry lies outside its repository: {}",
-            published.display()
-        ))
+/// Whether a record's line names an entry of a stage: a folder under a temporary name of the
+/// store's, never a snapshot's.
+fn staged_line(line: &str) -> bool {
+    line.split('/').any(|name| seismic_io::published_name(OsStr::new(name)).is_none())
+}
+
+/// Name the entries `adding` among those holding the bytes of the blob at `blob`, and neither
+/// `removing` nor any other entry that is gone: the record published through the store
+/// (`store_fs::publish_file`), or removed through it once it names none. Its caller holds the
+/// repository's record.
+pub(crate) fn edit_record(repository_root: &Path, blob: &Path, adding: &[&Path], removing: &[&Path]) -> io::Result<()> {
+    let line = |entry: &&Path| record_line(repository_root, entry);
+    let adding = adding.iter().map(line).collect::<io::Result<Vec<_>>>()?;
+    let removing = removing.iter().map(line).collect::<io::Result<Vec<_>>>()?;
+    let before = record_lines(blob);
+    let mut lines = before
+        .iter()
+        .filter(|kept| {
+            !removing.contains(kept)
+                && (adding.contains(kept) || repository_root.join(kept.as_str()).symlink_metadata().is_ok())
+        })
+        .cloned()
+        .collect::<Vec<_>>();
+    for added in adding {
+        if !lines.contains(&added) {
+            lines.push(added);
+        }
+    }
+    if lines == before {
+        return Ok(());
+    }
+    let record = relocation_record(blob);
+    if lines.is_empty() {
+        return seismic_io::remove_published(&record);
+    }
+    let mut bytes = lines.join("\n");
+    bytes.push('\n');
+    crate::store_fs::publish_file(&record, bytes.as_bytes())
+}
+
+/// The line naming the entry at `entry`, under `repository_root`, in a relocation record.
+fn record_line(repository_root: &Path, entry: &Path) -> io::Result<String> {
+    let relative = entry.strip_prefix(repository_root).map_err(|_| {
+        io::Error::other(format!("a snapshot entry lies outside its repository: {}", entry.display()))
     })?;
-    let line = relative
+    Ok(relative
         .components()
         .map(|component| component.as_os_str().to_string_lossy())
         .collect::<Vec<_>>()
-        .join("/");
-    let record = relocation_record(blob);
-    let mut lines = fs::read_to_string(&record).unwrap_or_default();
-    if !lines.lines().any(|existing| existing == line) {
-        lines.push_str(&line);
-        lines.push('\n');
-        let mut staging = record.as_os_str().to_owned();
-        staging.push(".incomplete");
-        let staging = PathBuf::from(staging);
-        let mut file = fs::File::create(&staging)?;
-        io::Write::write_all(&mut file, lines.as_bytes())?;
-        file.sync_all()?;
-        drop(file);
-        fs::rename(&staging, &record)?;
-    }
-    Ok(())
+        .join("/"))
 }
 
 struct Roots {
@@ -276,17 +328,9 @@ impl RepositoryBlobs {
             let Some(repository_root) = roots.blobs.parent() else {
                 return HashMap::new();
             };
-            let Ok(entries) = fs::read_dir(&roots.blobs) else {
-                return HashMap::new();
-            };
             let mut relocated = HashMap::new();
-            for record in entries.filter_map(Result::ok) {
-                let name = record.file_name();
-                let Some(blob) = name.to_str().and_then(|name| name.strip_suffix(RELOCATED)) else {
-                    continue;
-                };
-                let blob = roots.blobs.join(blob);
-                for entry in relocated_entries(repository_root, &blob) {
+            for (blob, entries) in relocation_records(repository_root) {
+                for entry in entries {
                     if let Ok(entry) = entry.canonicalize()
                         && entry.starts_with(&roots.hub)
                         && entry.is_file()

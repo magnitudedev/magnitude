@@ -1734,7 +1734,7 @@ impl Held {
 /// it, or briefly absent while one replaces another, never part written. Its
 /// writer fills it at [`Staged::path`], over as many steps as it needs.
 /// Dropped unpublished, it is removed. Nothing of it is synced: a crash may
-/// lose it.
+/// lose it, so its writer syncs what must survive before publishing it.
 #[derive(Debug)]
 pub struct Staged {
     root: PathBuf,
@@ -1755,8 +1755,10 @@ impl Staged {
     /// A directory renames over no non-empty one, so what holds the target is
     /// first renamed aside under a temporary name and removed once this stage
     /// is in place. If renaming the stage fails and restoring the previous
-    /// target also fails, [`StoreError::RestoreFailed`] is returned.
-    pub fn publish(mut self) -> Result<(), StoreError> {
+    /// target also fails, [`StoreError::RestoreFailed`] is returned. A stage
+    /// that is not published stays whole until it is dropped, so its writer
+    /// may first take back what it moved into it.
+    pub fn publish(&mut self) -> Result<(), StoreError> {
         let _held = lock_record(&self.root, self.privacy, &self.relative, Holding::Exclusive)?;
         let directory = parent(&self.target);
         let name = self.target.file_name().expect("a staged path has a name");
@@ -2250,7 +2252,7 @@ mod tests {
                 let store = &store;
                 seismic_threads::spawn_scoped(scope, format!("staging-{writer}"), move || {
                     for _ in 0..25 {
-                        let staged = store.stage(target).unwrap();
+                        let mut staged = store.stage(target).unwrap();
                         for file in ["a", "b", "c"] {
                             fs::write(staged.path().join(file), [writer]).unwrap();
                         }
@@ -2399,7 +2401,7 @@ mod tests {
                 let store = &store;
                 seismic_threads::spawn_scoped(scope, format!("q-stage-{writer}"), move || {
                     for _ in 0..20 {
-                        let staged = store.stage(target).unwrap();
+                        let mut staged = store.stage(target).unwrap();
                         fs::write(staged.path().join("v"), [writer]).unwrap();
                         staged.publish().unwrap();
                     }
