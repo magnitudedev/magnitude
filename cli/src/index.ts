@@ -1,6 +1,7 @@
 import { Command } from "@commander-js/extra-typings"
 import { registerApplicationCommand } from "./commands/application"
 import { registerDocsCommand } from "./commands/docs"
+import { registerCompletionCommand } from "./commands/completion"
 import { registerUpdateCommand } from "./commands/update"
 import { registerStatusCommand } from "./commands/status"
 import { registerServeCommand } from "./commands/serve"
@@ -36,6 +37,7 @@ registerHuggingFaceCommand(program)
 registerConnectionsCommand(program)
 registerUpdateCommand(program)
 registerDocsCommand(program)
+registerCompletionCommand(program)
 program.command("_verify-windows-installation", { hidden: true })
   .argument("<offer>")
   .argument("<artifact>")
