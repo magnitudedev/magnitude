@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest"
 import { drafterReferenceMatches } from "./hugging-face-runtime"
 import {
   absolutePath,
+  contextArgument,
   decodeModelId,
   drafterReferenceArgument,
   huggingFaceFileOfModelId,
@@ -147,6 +148,13 @@ describe("model references", () => {
     expect(Either.isLeft(parse("2k"))).toBe(true)
     expect(Either.isLeft(parse("0"))).toBe(true)
     expect(Either.isLeft(parse("abc"))).toBe(true)
+  })
+
+  it("spells a context length as an argument that parses back to it", () => {
+    const parse = (input: string) => Effect.runSync(Effect.either(parseContextArgument(input)))
+    for (const tokens of [4_096, 32_768, 49_152, 131_000, 131_072, 262_144, 1_048_576]) {
+      expect(parse(contextArgument(tokens))).toEqual(Either.right({ _tag: "Fixed", tokens }))
+    }
   })
 
   it("decodes canonical model IDs and rejects legacy or malformed IDs", () => {

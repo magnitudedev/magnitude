@@ -207,3 +207,10 @@ export const parseContextArgument = (input: string): Effect.Effect<ContextChoice
   if (!Number.isSafeInteger(tokens) || tokens < MINIMUM_CONTEXT_TOKENS) return fail(invalid)
   return Effect.succeed({ _tag: "Fixed", tokens })
 }
+
+/** The argument that selects this context length again with `--context` or `models context`. */
+export const contextArgument = (tokens: number): string => tokens % 1_048_576 === 0
+  ? `${tokens / 1_048_576}m`
+  : tokens % 1_024 === 0
+    ? `${tokens / 1_024}k`
+    : String(tokens)

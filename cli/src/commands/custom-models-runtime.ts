@@ -27,6 +27,7 @@ import { addressableModels, readCatalog, withClient, withResolvedModelId, type C
 import { formatContext } from "./inference-format"
 import {
   absolutePath,
+  contextArgument,
   ModelCommandError,
   parseContextArgument,
   parseDrafterArgument,
@@ -134,7 +135,7 @@ export const renderContextRungs = (view: ContextRungsView): string => {
     ? Option.some(view.current.tokens)
     : view.autoRung
   const footer = firstFit !== undefined
-    ? ["", `Change: magnitude models context ${view.modelId} <auto | ${formatContext(firstFit).toLowerCase()} | ...>`]
+    ? ["", `Change: magnitude models context ${view.modelId} <auto | ${contextArgument(firstFit)} | ...>`]
     : []
   return ensureTrailingNewline([
     `Context options for ${view.modelId}`,

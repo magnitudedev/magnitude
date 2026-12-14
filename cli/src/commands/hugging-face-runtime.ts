@@ -51,6 +51,7 @@ import { CandidateInspectionJsonSchema, HuggingFaceSearchResponseJsonSchema } fr
 import { formatContext } from "./inference-format"
 import {
   absolutePath,
+  contextArgument,
   huggingFaceFileOfModelId,
   ModelCommandError,
   parseContextArgument,
@@ -339,7 +340,7 @@ const selectedVersionVerdict = (inspection: CandidateInspection, version: Candid
           })
           return Option.match(assessment.tightFitContext, {
             onNone: () => `${refusal} Download it anyway with: ${acquireCommand(inspectedRepository(inspection), version, true)}`,
-            onSome: ({ tokens }) => `${refusal} Fits at ${formatContext(tokens)} context: magnitude models pull ${inspectedRepository(inspection)}:${version.label} --context ${formatContext(tokens).toLowerCase()}`,
+            onSome: ({ tokens }) => `${refusal} Fits at ${formatContext(tokens)} context: magnitude models pull ${inspectedRepository(inspection)}:${version.label} --context ${contextArgument(tokens)}`,
           })
         }
         case "Unsupported":
@@ -611,7 +612,7 @@ const versionRefusal = (error: ModelVersionNotRunnable): ModelCommandError => ne
   message: error.verdict._tag === "DoesNotFit"
     ? Option.match(error.verdict.tightFitContextTokens, {
         onNone: () => `${modelVersionNotRunnableMessage(error)} Download it anyway with: magnitude models pull ${error.reference} --force`,
-        onSome: (tokens) => `${modelVersionNotRunnableMessage(error)} Fits at ${formatContext(tokens)} context: magnitude models pull ${error.reference} --context ${formatContext(tokens).toLowerCase()}`,
+        onSome: (tokens) => `${modelVersionNotRunnableMessage(error)} Fits at ${formatContext(tokens)} context: magnitude models pull ${error.reference} --context ${contextArgument(tokens)}`,
       })
     : modelVersionNotRunnableMessage(error),
 })
