@@ -296,9 +296,11 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                 self.restore_advances(requests, advances);
                 abort(self, priming, front);
                 return Err(match error {
-                    crate::SubmitError::Capacity(capacity) => {
-                        Unsubmitted::Refused(DomainError::Capacity(capacity))
-                    }
+                    crate::SubmitError::Capacity(capacity) => Unsubmitted::Refused(
+                        DomainError::Capacity(
+                            capacity.normalize_resource(self.resources.ledgers().has_separate_host()),
+                        ),
+                    ),
                     other => Unsubmitted::Failed(other.into()),
                 });
             }

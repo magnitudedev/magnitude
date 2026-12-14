@@ -188,10 +188,17 @@ impl DomainError {
     /// Classify a [`seismic::TensorError`] into a typed [`DomainError`],
     /// preserving capacity refusals as [`Self::Capacity`] and device loss as
     /// [`Self::Device`] instead of erasing them to [`Self::Invariant`].
-    pub(crate) fn from_tensor(context: &str, error: seismic::TensorError) -> Self {
+    /// `split_host` distinguishes discrete GPUs with a separate host-staging
+    /// store (`true`) from unified-memory devices (`false`) where every
+    /// refusal belongs to [`ResourceKind::DeviceMemory`].
+    pub(crate) fn from_tensor_for(
+        context: &str,
+        error: seismic::TensorError,
+        split_host: bool,
+    ) -> Self {
         match error {
             seismic::TensorError::Execution(execution) => {
-                if let Some(capacity) = Self::execution_capacity_refusal(&execution, true, 0, 0) {
+                if let Some(capacity) = Self::execution_capacity_refusal(&execution, split_host, 0, 0) {
                     return Self::Capacity(capacity);
                 }
                 match execution {
@@ -203,6 +210,11 @@ impl DomainError {
             }
             other => Self::invariant(format!("{context}: {other}")),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_tensor(context: &str, error: seismic::TensorError) -> Self {
+        Self::from_tensor_for(context, error, true)
     }
 }
 
@@ -4032,7 +4044,9 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                 other => DomainError::Device(DeviceError::Execution(format!("component import: {other}"))),
             },
             ResidencyError::Import(WeightImportError::Submit(SubmitError::Capacity(capacity))) => {
-                DomainError::Capacity(capacity.clone())
+                DomainError::Capacity(
+                    capacity.clone().normalize_resource(ledgers.has_separate_host()),
+                )
             }
             ResidencyError::Import(WeightImportError::Submit(SubmitError::Device(error)))
             | ResidencyError::Import(WeightImportError::Completion(error)) => {
@@ -5035,5 +5049,36 @@ mod domain_error_tests {
             invariant.to_string().contains("a list grid's blocks"),
             "non-capacity error should preserve context: {invariant}"
         );
+    }
+
+    #[test]
+    fn unified_memory_normalizes_heap_reserve_submit_refusals_to_device_memory() {
+        let heap_reserve = seismic::ExecutionError::DeviceRefused {
+            required: 256 << 20,
+            reading: seismic::RefusalReading::HeapReserve {
+                heap: 0,
+                budget: 35 << 30,
+                usage: (35 << 30) - (512 << 20),
+                reserve: 512 << 20,
+            },
+        };
+        let crate::SubmitError::Capacity(cap) = crate::SubmitError::from_execution(heap_reserve.clone()) else {
+            panic!("expected capacity error");
+        };
+        assert_eq!(cap.resource, ResourceKind::HostStaging);
+        // Discrete GPU (`split_host = true`) preserves `HostStaging`.
+        assert_eq!(cap.clone().normalize_resource(true).resource, ResourceKind::HostStaging);
+        // Unified memory (`split_host = false`) normalizes to `DeviceMemory`
+        // so scheduler relief & prefill downscaling engage instead of reporting
+        // a phantom separate host-staging deficit.
+        let unified = cap.normalize_resource(false);
+        assert_eq!(unified.resource, ResourceKind::DeviceMemory);
+        assert_eq!(unified.lacks(), 256 << 20);
+
+        let tensor_err = seismic::TensorError::Execution(heap_reserve);
+        assert!(matches!(
+            DomainError::from_tensor_for("a list grid's blocks", tensor_err, false),
+            DomainError::Capacity(c) if c.resource == ResourceKind::DeviceMemory && c.lacks() == (256 << 20)
+        ));
     }
 }

@@ -96,6 +96,9 @@ impl CacheReclaimer for TableReclaimer {
 pub(crate) struct ServedBank {
     bank: Arc<ExpertBank>,
     tables: Vec<HeldTable>,
+    /// Whether the domain's ledgers have a separate host-staging store
+    /// (discrete GPUs) rather than unified device+host memory.
+    split_host: bool,
     /// The resizes of tables done when asked, each until an advance
     /// reports it, in the order they were done.
     finished: Mutex<std::collections::VecDeque<BankResized>>,
@@ -136,6 +139,7 @@ impl ServedBank {
         let served = Self {
             bank,
             tables,
+            split_host: ledgers.has_separate_host(),
             finished: Mutex::default(),
             _floors: Vec::new(),
         };
@@ -451,7 +455,7 @@ impl ElasticBank for ServedBank {
     fn tier_copy(&self, costs: &crate::assessment::TierCopyCosts) -> Result<(), DomainError> {
         self.bank
             .apply_tier_copy(costs)
-            .map_err(|error| DomainError::from_tensor("a list grid's blocks", error))
+            .map_err(|error| DomainError::from_tensor_for("a list grid's blocks", error, self.split_host))
     }
 
     fn device_convert(&self, lines: &[magnitude_cost_model::RecordLine]) {

@@ -1010,6 +1010,31 @@ pub mod device {
             }
             Some(crate::DeviceLocalHeadroom { budget, left })
         }
+        /// Live read-only Vulkan heap headroom (`left`, `device_local_left`,
+        /// `max_block_left`) on a unified Vulkan device (`DeviceMemory::Host`)
+        /// without mutating driver-memory charges, for per-block elastic bank
+        /// growth guards; `None` on discrete or non-Vulkan devices.
+        pub fn unified_heap_headroom(&self) -> Option<crate::memory::Grant> {
+            let unified_host = self
+                .topology
+                .physical_device(self.info.physical())
+                .is_some_and(|physical| physical.memory() == seismic_topology::DeviceMemory::Host);
+            if !unified_host {
+                return None;
+            }
+            match &self.kind {
+                #[cfg(not(target_os = "macos"))]
+                OpenedKind::Vulkan(opened) => {
+                    let h = opened.service().heap_headroom();
+                    Some(crate::memory::Grant {
+                        left: h.left,
+                        device_local_left: Some(h.device_local_left),
+                        max_block_left: Some(h.max_block_left),
+                    })
+                }
+                _ => None,
+            }
+        }
         /// The device's properties (`seismic_lang::device`).
         pub fn properties(&self) -> &seismic_lang::device::DeviceProperties {
             &self.properties
@@ -1238,7 +1263,14 @@ pub mod device {
         pub fn reconcile_driver_memory(&self) -> Option<crate::memory::Grant> {
             match &self.kind {
                 #[cfg(not(target_os = "macos"))]
-                OpenedKind::Vulkan(opened) => Some(crate::memory::Grant { left: opened.service().reconcile_driver_memory() }),
+                OpenedKind::Vulkan(opened) => {
+                    let h = opened.service().reconcile_driver_headroom();
+                    Some(crate::memory::Grant {
+                        left: h.left,
+                        device_local_left: Some(h.device_local_left),
+                        max_block_left: Some(h.max_block_left),
+                    })
+                }
                 #[cfg(target_os = "macos")]
                 OpenedKind::Metal(opened) => {
                     opened.service().request_residency();

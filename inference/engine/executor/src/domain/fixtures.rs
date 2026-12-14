@@ -235,8 +235,11 @@ impl StatusReading for StillHost {
 
     fn reconcile(&self, device: &seismic::Device) -> Option<seismic::memory::Grant> {
         let _ = device.reconcile_driver_memory();
+        let taken = self.taken(device.device_store());
         self.first_grant.map(|grant| seismic::memory::Grant {
-            left: grant.left.saturating_sub(self.taken(device.device_store())),
+            left: grant.left.saturating_sub(taken),
+            device_local_left: grant.device_local_left.map(|v| v.saturating_sub(taken)),
+            max_block_left: grant.max_block_left.map(|v| v.saturating_sub(taken)),
         })
     }
 

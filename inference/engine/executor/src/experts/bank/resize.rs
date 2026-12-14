@@ -1689,9 +1689,11 @@ impl ExpertBank {
                     return fits;
                 }
                 let sample = device.host_sample();
+                let live_grant = unwired_uma.then(|| device.unified_heap_headroom()).flatten();
                 let headroom = if unwired_uma {
-                    estimate.live_uma_bank_headroom(
+                    estimate.live_uma_bank_headroom_with_grant(
                         &sample,
+                        live_grant,
                         prefill_idle_class_bytes,
                         0,
                         self_reserved_unbacked,
@@ -1705,7 +1707,8 @@ impl ExpertBank {
                         "{} UMA bank growth stopped before slot {at} of {to}: live UMA headroom \
                          ({headroom} bytes; free_beyond_target={} bytes, clean_cache={} bytes, \
                          evicted_anon={} bytes, pressure={:?}, cache_reserve={} bytes, \
-                         planned_prefill={prefill_idle_class_bytes} bytes, guarantee={} bytes) \
+                         planned_prefill={prefill_idle_class_bytes} bytes, guarantee={} bytes, \
+                         live_grant={live_grant:?}) \
                          cannot back {delta} more bytes",
                         if unwired_uma { "unwired" } else { "wired" },
                         sample.supply.free_beyond_target,

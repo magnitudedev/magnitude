@@ -942,6 +942,12 @@ impl Device {
     pub fn device_local_headroom(&self) -> Option<DeviceLocalHeadroom> {
         self.inner.device_local_headroom()
     }
+    /// Live read-only Vulkan heap headroom (`left`, `device_local_left`,
+    /// `max_block_left`) on a unified Vulkan device, for per-block elastic
+    /// bank growth guards; `None` on discrete or non-Vulkan devices.
+    pub fn unified_heap_headroom(&self) -> Option<memory::Grant> {
+        self.inner.unified_heap_headroom()
+    }
     /// Configured RAM/VRAM limits active on the inventory this device was opened from.
     pub fn memory_limits(&self) -> &Arc<MemoryLimits> {
         self.inner.memory_limits()

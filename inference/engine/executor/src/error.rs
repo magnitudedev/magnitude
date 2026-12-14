@@ -279,6 +279,18 @@ impl CapacityError {
     pub fn lacks(&self) -> u64 {
         self.shortfall.max(self.required.saturating_sub(self.available)).max(1)
     }
+
+    /// Re-attribute a host-staging refusal to [`ResourceKind::DeviceMemory`]
+    /// on unified-memory devices (`!split_host`) where there is no separate
+    /// host-staging store: both Vulkan heaps share the single device ledger,
+    /// so every capacity refusal must target `DeviceMemory` so scheduler
+    /// relief (`smaller_prefill_rows`, unified cache reclaim) engages on it.
+    pub fn normalize_resource(mut self, split_host: bool) -> Self {
+        if !split_host && self.resource == ResourceKind::HostStaging {
+            self.resource = ResourceKind::DeviceMemory;
+        }
+        self
+    }
 }
 
 impl fmt::Display for CapacityError {

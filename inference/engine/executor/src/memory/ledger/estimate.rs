@@ -225,10 +225,13 @@ pub(super) struct Read {
     /// The store's total physical bytes (`Reading::total`), without a wired
     /// GPU ceiling subtracted.
     total: u64,
-    /// OS-unmanaged device-dedicated bytes folded into `total` and
-    /// `immediate_supply` via `Reading::with_dedicated` (Windows APUs with
-    /// BIOS carve-outs); `0` everywhere else.
+    /// OS-unmanaged device-dedicated bytes folded into `total` via
+    /// `Reading::with_dedicated` / `Reading::with_dedicated_free` (Windows APUs
+    /// with BIOS/VGM carve-outs); `0` everywhere else.
     dedicated: u64,
+    /// Live unused portion of [`Self::dedicated`] folded into `immediate_supply`
+    /// at the reading (`<= dedicated`).
+    dedicated_free: u64,
     /// The store's supply, others' cold pages in it only once harm is
     /// judged ([`Boundary::judges`]).
     supply: i64,
@@ -1062,6 +1065,30 @@ impl Estimate {
         remaining_non_bank_load: u64,
         self_reserved_unbacked: u64,
     ) -> u64 {
+        self.unwired_uma_incremental_headroom_with_grant(
+            immediate_supply,
+            pressure,
+            allow_pressure_veto,
+            rise,
+            planned_prefill_reserve,
+            remaining_non_bank_load,
+            self_reserved_unbacked,
+            self.read.grant,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn unwired_uma_incremental_headroom_with_grant(
+        &self,
+        immediate_supply: i64,
+        pressure: Option<seismic::PressureLevel>,
+        allow_pressure_veto: bool,
+        rise: u64,
+        planned_prefill_reserve: u64,
+        remaining_non_bank_load: u64,
+        self_reserved_unbacked: u64,
+        grant: Option<u64>,
+    ) -> u64 {
         let competing_unbacked = self
             .held_now()
             .saturating_sub(self.allocated)
@@ -1088,7 +1115,7 @@ impl Estimate {
             extra_demand,
             newly_evicted: 0,
             wired_room: None,
-            grant: self.read.grant,
+            grant,
             cap: self.read.cap,
             user_cap: self.read.user_cap,
             discrete_live: None,
@@ -1181,15 +1208,62 @@ impl Estimate {
         remaining_non_bank_load: u64,
         self_reserved_unbacked: u64,
     ) -> u64 {
-        self.unwired_uma_incremental_headroom(
-            Reading::host(sample).with_dedicated(self.read.dedicated).immediate_supply(),
+        self.live_uma_bank_headroom_with_grant(
+            sample,
+            None,
+            planned_prefill_reserve,
+            remaining_non_bank_load,
+            self_reserved_unbacked,
+        )
+    }
+
+    /// Like [`Self::live_uma_bank_headroom`], incorporating a fresh live
+    /// Vulkan unified heap grant (`device.unified_heap_headroom()`) sampled
+    /// before each OS block on the resize thread:
+    /// - bounds `dedicated_free` by live `device_local_left` (never adding
+    ///   already-allocated dedicated VRAM into `immediate_supply`);
+    /// - updates the grant ceiling to live `allocated + credited + grant.left`
+    ///   (so mid-growth WDDM budget drops such as `dwm.exe` stop growth with
+    ///   0 overshoot);
+    /// - bounds single-block incremental headroom by `grant.max_block_left` so
+    ///   cross-heap fragmentation stops cleanly before `block_kinds` refuses.
+    pub fn live_uma_bank_headroom_with_grant(
+        &self,
+        sample: &seismic::HostSample,
+        live_grant: Option<seismic::memory::Grant>,
+        planned_prefill_reserve: u64,
+        remaining_non_bank_load: u64,
+        self_reserved_unbacked: u64,
+    ) -> u64 {
+        let (dedicated_free, effective_grant, max_block_left) = match live_grant {
+            Some(grant) => {
+                let ded_free = self
+                    .read
+                    .dedicated
+                    .min(grant.device_local_left.unwrap_or(grant.left));
+                let live_ceiling = self
+                    .allocated
+                    .saturating_add(self.read.credited)
+                    .saturating_add(grant.left)
+                    .min(self.read.capacity);
+                (ded_free, Some(live_ceiling), grant.max_block_left)
+            }
+            None => (self.read.dedicated_free, self.read.grant, None),
+        };
+        let immediate_supply = Reading::host(sample)
+            .with_dedicated_free(self.read.dedicated, dedicated_free)
+            .immediate_supply();
+        let headroom = self.unwired_uma_incremental_headroom_with_grant(
+            immediate_supply,
             sample.pressure,
             true,
             self.guarantee(),
             planned_prefill_reserve,
             remaining_non_bank_load,
             self_reserved_unbacked,
-        )
+            effective_grant,
+        );
+        max_block_left.map_or(headroom, |max_block| headroom.min(max_block))
     }
 
     /// Live incremental headroom for `BankTier::Bank` growth on a wired unified
@@ -1747,6 +1821,7 @@ impl State {
             capacity: reading.capacity(),
             total: reading.total(),
             dedicated: reading.dedicated(),
+            dedicated_free: reading.dedicated_free(),
             supply,
             immediate_supply,
             pinned_reserve,

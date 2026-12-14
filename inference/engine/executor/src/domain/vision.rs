@@ -31,7 +31,12 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         let submission = match self.family.submit_vision(launch) {
             Ok(submission) => submission,
             Err((crate::SubmitError::Capacity(capacity), _)) => {
-                return Err(SubmitFailure::Refused(DomainError::Capacity(capacity), bindings));
+                return Err(SubmitFailure::Refused(
+                    DomainError::Capacity(
+                        capacity.normalize_resource(self.resources.ledgers().has_separate_host()),
+                    ),
+                    bindings,
+                ));
             }
             Err((error, _)) => return Err(SubmitFailure::Failed(error.into())),
         };

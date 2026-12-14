@@ -490,13 +490,6 @@ impl MemoryBudget {
         } else {
             None
         };
-        let host_immediate_supply = u64::try_from(
-            crate::memory::supply::Reading::host(&status.sample.host)
-                .with_dedicated(dedicated)
-                .immediate_supply()
-                .max(0),
-        )
-        .expect("a store's bytes fit u64");
         let device_headroom = match mode {
             FitMode::Stable => {
                 let immediate_budget = if device_policy.is_wired_unified() {
@@ -560,6 +553,17 @@ impl MemoryBudget {
                 } else {
                     None
                 };
+                let dedicated_free = match live_grant {
+                    Some(grant) if device_policy.is_unwired_unified() => dedicated.min(grant),
+                    _ => dedicated,
+                };
+                let host_immediate_supply = u64::try_from(
+                    crate::memory::supply::Reading::host(&status.sample.host)
+                        .with_dedicated_free(dedicated, dedicated_free)
+                        .immediate_supply()
+                        .max(0),
+                )
+                .expect("a store's bytes fit u64");
                 let live_ceiling_cap = if device_policy.is_unwired_unified() {
                     os_device_stable_bytes
                 } else {

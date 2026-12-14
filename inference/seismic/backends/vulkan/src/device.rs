@@ -2377,7 +2377,23 @@ impl Device {
     /// shows a free late shows it late in both, and the freed bytes stay
     /// counted as the driver's until it does.
     pub fn reconcile_driver_memory(&self) -> u64 {
-        self.inner.memory.reconcile(&self.own(), &self.opened.driver_charge)
+        self.reconcile_driver_headroom().left
+    }
+
+    /// Like [`Self::reconcile_driver_memory`], returning the full per-epoch
+    /// [`crate::ReconcileHeadroom`] (`left`, `device_local_left`, `max_block_left`)
+    /// from the same `VK_EXT_memory_budget` query.
+    pub fn reconcile_driver_headroom(&self) -> crate::ReconcileHeadroom {
+        self.inner
+            .memory
+            .reconcile_headroom(&self.own(), &self.opened.driver_charge)
+    }
+
+    /// Read-only live [`crate::ReconcileHeadroom`] across `device_heaps`
+    /// without mutating the driver-memory charge (safe for per-block growth
+    /// guards on background resize threads).
+    pub fn heap_headroom(&self) -> crate::ReconcileHeadroom {
+        self.inner.memory.heap_headroom()
     }
 
     /// The driver memory charged, as last reconciled (`DriverMemory`).

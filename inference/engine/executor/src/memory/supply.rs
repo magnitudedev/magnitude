@@ -200,10 +200,15 @@ pub(crate) use super::headroom::{
 #[derive(Clone, Copy, Debug)]
 pub struct Reading {
     total: u64,
-    /// OS-unmanaged device-dedicated bytes folded into `total` and
-    /// `supply.free_beyond_target` via [`Self::with_dedicated`] (e.g. Windows
-    /// DXGI BIOS carve-out on AMD/Intel APUs); `0` everywhere else.
+    /// OS-unmanaged device-dedicated bytes folded into `total` via
+    /// [`Self::with_dedicated`] / [`Self::with_dedicated_free`] (e.g. Windows
+    /// DXGI BIOS/VGM carve-out on AMD/Intel APUs); `0` everywhere else.
     dedicated: u64,
+    /// Unallocated portion of [`Self::dedicated`] folded into
+    /// `supply.free_beyond_target` (bounded by live device-local Vulkan heap
+    /// headroom so already-allocated or `dwm.exe`-occupied dedicated VRAM is
+    /// never double-counted as free supply).
+    dedicated_free: u64,
     supply: seismic::Supply,
     /// The OS's active reclaim band above the floor already subtracted from
     /// `supply.free_beyond_target` (`0` on non-host device stores).
@@ -308,6 +313,7 @@ impl Reading {
         Self {
             total: sample.total,
             dedicated: 0,
+            dedicated_free: 0,
             supply: sample.supply,
             reclaim_band: sample.reclaim_band,
             cache_reserve: 0,
@@ -396,17 +402,31 @@ impl Reading {
     /// Add `dedicated` bytes of OS-unmanaged device-dedicated memory (e.g.
     /// Windows DXGI `DedicatedVideoMemory` on an integrated GPU whose placement
     /// spans `[DeviceMemory(dedicated), HostRam(beyond)]`) to this unified
-    /// host reading's total and immediate free supply.
-    ///
-    /// Windows `GlobalMemoryStatusEx::ullTotalPhys` excludes BIOS-carved-out
-    /// dedicated memory (e.g. 96 GB on Strix Halo, 128 MiB on Intel Arc 140V),
-    /// while the unified Vulkan/CUDA grant spans both the dedicated carve-out
-    /// and shared system RAM.
-    pub fn with_dedicated(mut self, dedicated: u64) -> Self {
+    /// host reading's total, and fold only the unused portion into immediate
+    /// free supply (`dedicated.min(left)` when bounded by a live
+    /// [`HostGrant::Budget`], or `dedicated` when no live budget exists).
+    pub fn with_dedicated(self, dedicated: u64) -> Self {
+        let dedicated_free = match self.grant {
+            Some(HostGrant::Budget { left, .. }) => dedicated.min(left),
+            _ => dedicated,
+        };
+        self.with_dedicated_free(dedicated, dedicated_free)
+    }
+
+    /// Like [`Self::with_dedicated`], specifying the exact live unused portion
+    /// `dedicated_free` (clamped to `dedicated`) of the OS-unmanaged dedicated
+    /// carve-out (e.g. `dedicated.min(device_local_left)` on 2-heap Windows
+    /// Vulkan APUs). Keeps `total = os_ram + dedicated` constant while adding
+    /// only genuinely free dedicated VRAM to `supply.free_beyond_target`, so
+    /// already-allocated dedicated VRAM and competing `dwm.exe` occupancy are
+    /// never erased into `others == 0` or phantom `immediate_supply`.
+    pub fn with_dedicated_free(mut self, dedicated: u64, dedicated_free: u64) -> Self {
         if dedicated > 0 {
+            let free = dedicated_free.min(dedicated);
             self.dedicated = self.dedicated.saturating_add(dedicated);
+            self.dedicated_free = self.dedicated_free.saturating_add(free);
             self.total = self.total.saturating_add(dedicated);
-            let add = i64::try_from(dedicated).expect("dedicated memory fits i64");
+            let add = i64::try_from(free).expect("dedicated memory fits i64");
             self.supply.free_beyond_target = self.supply.free_beyond_target.saturating_add(add);
             if matches!(self.grant, Some(HostGrant::Limit(_) | HostGrant::Budget { .. })) {
                 self.cache_reserve = self
@@ -419,6 +439,10 @@ impl Reading {
 
     pub(crate) fn dedicated(&self) -> u64 {
         self.dedicated
+    }
+
+    pub(crate) fn dedicated_free(&self) -> u64 {
+        self.dedicated_free
     }
 
     /// A device store's reading: `free` of `capacity` its grant leaves
@@ -460,6 +484,7 @@ impl Reading {
         Self {
             total,
             dedicated: 0,
+            dedicated_free: 0,
             supply,
             reclaim_band: 0,
             cache_reserve: 0,
