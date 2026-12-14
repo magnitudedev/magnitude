@@ -13,6 +13,9 @@
 //!                    a write under way beside its target ([`Temporary`]), or a
 //!                    directory being staged ([`Store::stage`]) or set aside
 //!                    ([`Store::quarantine`])
+//! .<name>.aside.tmp  the last version of the record `<name>`, set aside by a
+//!                    replacement on a volume without POSIX semantics
+//!                    ([`Replacement::SetAside`])
 //! ```
 //!
 //! **Publication.** A file is written to a temporary file of its own beside
@@ -36,11 +39,15 @@
 //! - [`Replacement::SetAside`]: Windows volumes without POSIX semantics
 //!   (exFAT, FAT32, SMB shares), which rename an open file but neither
 //!   rename over nor unlink one in place. The target is first renamed aside
-//!   under a temporary name, the new file renamed into place, and the aside
-//!   unlinked once its last reader closes it. Between the two renames the
-//!   target is briefly absent, under the writer's exclusive record lock, so
-//!   a reader that finds it absent waits for the record's lock shared and
-//!   reads again: it still finds the record as it was or as it now is.
+//!   to `.<name>.aside.tmp`, then the new file renamed into place; the
+//!   version set aside stays until the record's next replacement or removal
+//!   discards it. A lockless reader that finds the target absent reads that
+//!   version instead ([`Store::settled`]), so it still finds the record as it
+//!   was or as it now is, and so does a listing ([`Store::list`]). Every
+//!   exclusive holder of a record's lock first puts back a version a crash
+//!   between the two renames cut off ([`Store::restored`]), and nothing a
+//!   reader may hold open is unlinked under its own name: it is renamed to a
+//!   name of its own first, so no name is left pending deletion.
 //!
 //! A volume that supports neither fails [`Store::open`] with
 //! [`StoreError::UnsupportedVolume`]. Writers and removals stay serialized
@@ -360,10 +367,12 @@ fn dispose_posix(path: &Path) -> Result<(), PathError> {
 /// `SetFileInformationByHandle` and handle close (`STATUS_DELETE_PENDING`),
 /// and lets a volume without POSIX delete semantics unlink a file a reader
 /// holds open: its name is gone at once, its bytes once the reader closes it.
+/// Only a temporary name is private already; a set-aside version
+/// ([`aside_path`]) is not, as lockless readers open it by its name.
 #[cfg(windows)]
 fn unlink_file(path: &Path) -> Result<(), PathError> {
     let name = path.file_name().unwrap_or_else(|| OsStr::new("unlink"));
-    if unpublished(name) {
+    if unpublished(name) && !name.to_string_lossy().ends_with(ASIDE) {
         return dispose(path);
     }
     let aside = temporary_name(parent(path), name);
@@ -430,10 +439,24 @@ fn aside_of(name: &OsStr) -> Option<&str> {
         .filter(|record| !record.is_empty() && !unpublished(OsStr::new(record)))
 }
 
+/// The record the file named `name` in a store's directory stands for, as
+/// [`Store::list`] lists it: its own name, or, for the version a replacement
+/// set aside of a record, that record's. None for a temporary file or one of
+/// the store's own. For an embedder that walks a store's directory itself.
+pub fn published_name(name: &OsStr) -> Option<String> {
+    match aside_of(name) {
+        Some(record) => Some(record.to_owned()),
+        None => (!unpublished(name) && !owned(name)).then(|| name.to_string_lossy().into_owned()),
+    }
+}
+
 /// Put back the version a replacement set aside of the record at `target`,
 /// when a crash between the replacement's two renames left the record
 /// absent: whether one was put back. Its caller holds the record's lock
-/// exclusively, or the store's, so no replacement is under way.
+/// exclusively, or the store's while no holder holds the record's, so no
+/// replacement is under way. Every exclusive holder of a record's lock puts
+/// it back first, before it may write, append to, remove or discard anything
+/// of the record ([`Store::restored`]).
 fn restore_aside(target: &Path) -> bool {
     fs::symlink_metadata(target).is_err() && fs::rename(aside_path(target), target).is_ok()
 }
@@ -455,7 +478,9 @@ fn discard_aside(aside: &Path) -> Result<(), PathError> {
 /// only while the record has its name, so a lockless reader always finds one
 /// of the two ([`Store::settled`]). What was set aside is put back should
 /// `source` not move into place, and by the record's next exclusive holder or
-/// sweep should the process die between the two renames ([`restore_aside`]).
+/// sweep should the process die between the two renames ([`restore_aside`]):
+/// the caller took the lock through [`Store::restored`], so a version a crash
+/// cut off is back in place before this discards the one set aside.
 fn set_aside(source: &Path, target: &Path) -> Result<(), StoreError> {
     let aside = aside_path(target);
     // The version the last replacement set aside.
@@ -1128,13 +1153,31 @@ impl Store {
     /// another holder holds it.
     fn locked(&self, record: &Path, holding: Holding) -> Result<Option<Locked>, StoreError> {
         let locked = lock_record(&self.root, self.privacy, record, holding)?;
-        // Its exclusive holder finds the record as its last replacement left
-        // it, should that replacement's writer have died between its renames.
-        let exclusive = matches!(holding, Holding::Exclusive | Holding::Try);
-        if let (Some(locked), Replacement::SetAside, true) = (&locked, self.replacement, exclusive) {
-            restore_aside(&locked.record);
+        if let (Some(locked), Holding::Exclusive | Holding::Try) = (&locked, holding) {
+            self.restored(locked);
         }
         Ok(locked)
+    }
+
+    /// The record's lock taken exclusively under the store's lock, which its
+    /// caller holds ([`Shared`], [`Exclusive`]), the record put back as its
+    /// last replacement left it ([`Store::restored`]).
+    fn locked_under_store_lock(&self, record: &Path) -> Result<Locked, StoreError> {
+        let locked = lock_record_under_store_lock(&self.root, self.privacy, record, Holding::Exclusive)?
+            .expect("a waiting lock is taken once its holders are gone");
+        self.restored(&locked);
+        Ok(locked)
+    }
+
+    /// Put the record `locked` holds exclusively back as its last
+    /// replacement left it, should that replacement's writer have died
+    /// between its renames ([`restore_aside`]): what every exclusive holder
+    /// does first, before it writes, appends to or removes the record, so no
+    /// version a crash cut off is discarded, appended past or left behind.
+    fn restored(&self, locked: &Locked) {
+        if self.replacement == Replacement::SetAside {
+            restore_aside(&locked.record);
+        }
     }
 
     /// The bytes of the record at `path` under the root, none if none is
@@ -1151,8 +1194,12 @@ impl Store {
         self.settled(&self.root.join(path), |file| read_used(file, u64::MAX))
     }
 
-    /// The names of the files in `directory` under the root, none if it is
-    /// absent; temporary files and the store's own are none of them.
+    /// The names of the files in `directory` under the root, sorted, none if
+    /// it is absent; temporary files and the store's own are none of them. A
+    /// record found only as the version a replacement set aside of it, which
+    /// a writer between its renames or a crash there leaves, is one of them:
+    /// it is read as that version ([`Store::settled`]), and its next exclusive
+    /// holder puts it back ([`Store::restored`]).
     pub fn list(&self, directory: &Path) -> Result<Vec<String>, StoreError> {
         let full = self.root.join(directory);
         let listing = match fs::read_dir(&full).map_err(PathError::classify) {
@@ -1160,21 +1207,31 @@ impl Store {
             Err(PathError::Absent(_)) => return Ok(Vec::new()),
             Err(error) => return Err(StoreError::io("read_dir", &full, error.into_io())),
         };
-        let mut names = Vec::new();
+        let mut names = BTreeSet::new();
         for item in listing {
             let name = item.map_err(|source| StoreError::io("read_dir", &full, source))?.file_name();
-            if !unpublished(&name) && !owned(&name) {
-                names.push(name.to_string_lossy().into_owned());
-            }
+            names.extend(published_name(&name));
         }
-        Ok(names)
+        Ok(names.into_iter().collect())
     }
 
     /// The file at `path` under the root, a content address, opened and
     /// marked used, held under its own lock shared: eviction keeps it at its
     /// path while the hold lives. None if no file is there.
     pub fn hold(&self, path: &Path) -> Result<Option<Held>, StoreError> {
-        let locked = self.waited(path, Holding::Shared)?;
+        let mut locked = self.waited(path, Holding::Shared)?;
+        // No writer replaces the record while its lock is held shared: found
+        // absent with a version set aside, it was cut off by a writer that
+        // died between its renames. Its exclusive holder puts it back, once,
+        // so the hold names the file it holds ([`Store::restored`]).
+        if self.replacement == Replacement::SetAside
+            && fs::symlink_metadata(&locked.record).is_err()
+            && fs::symlink_metadata(aside_path(&locked.record)).is_ok()
+        {
+            drop(locked);
+            drop(self.waited(path, Holding::Exclusive)?);
+            locked = self.waited(path, Holding::Shared)?;
+        }
         match File::open(&locked.record).map_err(PathError::classify) {
             Ok(file) => {
                 used(&locked.record);
@@ -1221,6 +1278,14 @@ impl Store {
     pub fn quarantine(&self, path: &Path) -> Result<(), StoreError> {
         let _held = self.waited(path, Holding::Exclusive)?;
         let full = self.root.join(path);
+        // What a replacement set aside of it goes first, while it has its
+        // name, as with an unlink ([`unlink_record`]): no holder or sweep puts
+        // that version back in its place once it is quarantined.
+        let set_aside = aside_path(&full);
+        match discard_aside(&set_aside) {
+            Ok(()) | Err(PathError::Absent(_)) => {}
+            Err(error) => return Err(StoreError::io("rename", &set_aside, error.into_io())),
+        }
         let aside = temporary_name(parent(&full), full.file_name().expect("a quarantined path has a name"));
         fs::rename(&full, &aside).map_err(|source| StoreError::io("rename", &full, source))?;
         // Its age is its quarantine's, so eviction keeps it its full span; a
@@ -1262,7 +1327,7 @@ impl Store {
             Ok(age) => age < grace,
             Err(_) => !grace.is_zero(),
         };
-        let examining = Examining { root: &self.root };
+        let examining = Examining { store: self };
         let relative = |path: &Path| path.strip_prefix(&self.root).expect("eviction walks under its root").to_owned();
         let mut entries = HashMap::<Entry, Listed>::new();
         let mut shared = BTreeMap::<PathBuf, (u64, SystemTime, bool)>::new();
@@ -1292,11 +1357,18 @@ impl Store {
                 if unpublished(&name) {
                     // A replacement whose writer died between its two renames
                     // left the record absent and its last version set aside:
-                    // no writer holds the record now, so it goes back.
-                    let record = aside_of(&name).map(|record| directory.join(record));
-                    if record.is_some_and(|record| !in_use(&record) && restore_aside(&record)) {
-                        continue;
+                    // no writer holds the record now, so it goes back. One a
+                    // holder holds is left alone: its writer may be between
+                    // the renames, and a version keeps the age it had.
+                    if let Some(record) = aside_of(&name).map(|record| directory.join(record)) {
+                        if in_use(&record) || restore_aside(&record) {
+                            continue;
+                        }
                     }
+                    // Even aged, nothing is unlinked in place: an unlink
+                    // renames it to a name of its own first ([`unlink_file`]),
+                    // so a reader holding it open leaves no name pending
+                    // deletion that the next replacement cannot set aside to.
                     if !dir_in_use && now.duration_since(modified).unwrap_or_default() > ABANDONED {
                         let _ = remove(&path, metadata.is_dir());
                     }
@@ -1439,7 +1511,7 @@ impl Shared<'_> {
     /// serialized under `path`'s exclusive record lock. A failure leaves no
     /// partial file.
     pub fn publish(&self, path: &Path, durability: Durability, write: impl FnOnce(&mut File) -> std::io::Result<()>) -> Result<(), StoreError> {
-        let _record = lock_record_under_store_lock(&self.store.root, self.store.privacy, path, Holding::Exclusive)?;
+        let _record = self.store.locked_under_store_lock(path)?;
         self.store.published(&self.store.root.join(path), durability, write)
     }
 
@@ -1452,7 +1524,7 @@ impl Shared<'_> {
             used(&full);
             return Ok(false);
         }
-        let _record = lock_record_under_store_lock(&self.store.root, self.store.privacy, path, Holding::Exclusive)?;
+        let _record = self.store.locked_under_store_lock(path)?;
         if fs::symlink_metadata(&full).is_ok_and(|metadata| metadata.is_file() && metadata.len() == bytes.len() as u64) {
             used(&full);
             return Ok(false);
@@ -1476,13 +1548,13 @@ impl Exclusive<'_> {
     /// time as it was: what maintains the files reads them without using
     /// them. Larger than `largest`, or no regular file, is an error.
     pub fn examine(&self, path: &Path, largest: u64) -> Result<Option<Vec<u8>>, StoreError> {
-        read_bounded(&self.store.root.join(path), largest)
+        self.store.settled(&self.store.root.join(path), |file| read_bounded(file, largest))
     }
 
     /// Publish `bytes` at `path` under the root, to `durability`, serialized
     /// under `path`'s exclusive record lock. A failure leaves no partial file.
     pub fn write(&self, path: &Path, bytes: &[u8], durability: Durability) -> Result<(), StoreError> {
-        let _record = lock_record_under_store_lock(&self.store.root, self.store.privacy, path, Holding::Exclusive)?;
+        let _record = self.store.locked_under_store_lock(path)?;
         self.store.published(&self.store.root.join(path), durability, |file| file.write_all(bytes))
     }
 
@@ -1490,7 +1562,7 @@ impl Exclusive<'_> {
     /// absent, serialized under `path`'s exclusive record lock: every append
     /// of every holder lands whole, in turn.
     pub fn append(&self, path: &Path, bytes: &[u8]) -> Result<(), StoreError> {
-        let _record = lock_record_under_store_lock(&self.store.root, self.store.privacy, path, Holding::Exclusive)?;
+        let _record = self.store.locked_under_store_lock(path)?;
         let full = self.store.root.join(path);
         self.store.privacy.directory(parent(&full))?;
         let mut options = self.store.privacy.options();
@@ -1506,7 +1578,7 @@ impl Exclusive<'_> {
     /// Remove the file at `path` under the root, if one is there, serialized
     /// under `path`'s exclusive record lock.
     pub fn remove(&self, path: &Path) -> Result<(), StoreError> {
-        let _record = lock_record_under_store_lock(&self.store.root, self.store.privacy, path, Holding::Exclusive)?;
+        let _record = self.store.locked_under_store_lock(path)?;
         removed(&self.store.root.join(path))
     }
 
@@ -1782,14 +1854,16 @@ impl<F: Fn(&Path, &Examining<'_>) -> Eviction> Layout for F {
 /// time as it was, under the store's lock the walk holds exclusively, so no
 /// writer is between files that name one another.
 pub struct Examining<'a> {
-    root: &'a Path,
+    store: &'a Store,
 }
 
 impl Examining<'_> {
-    /// The file at `path` under the root, none if no file is there. Larger
-    /// than `largest`, or no regular file, is an error.
+    /// The file at `path` under the root, none if no file is there, read as
+    /// a lockless reader reads it ([`Store::settled`]): a record's holder may
+    /// be replacing it meanwhile. Larger than `largest`, or no regular file,
+    /// is an error.
     pub fn examine(&self, path: &Path, largest: u64) -> Result<Option<Vec<u8>>, StoreError> {
-        read_bounded(&self.root.join(path), largest)
+        self.store.settled(&self.store.root.join(path), |file| read_bounded(file, largest))
     }
 }
 
@@ -2524,8 +2598,9 @@ mod tests {
     /// record absent and its last version set aside: lockless readers read
     /// that version, and the record's next exclusive holder, or the next
     /// sweep, puts it back. A file an unlink set aside is never brought back,
-    /// nor is a version set aside of a record removed or published again
-    /// since: the removal or the publication discards it.
+    /// nor is a version set aside of a record removed since: the removal
+    /// discards it. A publication puts it back first, and sets it aside as
+    /// the record's last version, never over the newer one.
     #[test]
     fn a_replacement_cut_between_its_renames_is_put_back() {
         let (root, store) = setting_aside("cut");
@@ -2557,7 +2632,7 @@ mod tests {
         fs::write(&unlinked, b"removed").unwrap();
         assert!(store.evict(u64::MAX, Duration::ZERO, &alone).unwrap());
         assert_eq!(fs::read(root.join(record)).unwrap(), b"newer", "a newer version is never overwritten");
-        assert!(!stale.exists(), "the newer publication discards the stale version");
+        assert_eq!(fs::read(&stale).unwrap(), b"whole", "the newer publication put the cut-off version back, then set it aside");
         assert!(!root.join("gone").exists(), "an unlinked record stays unlinked");
         fs::remove_dir_all(root).unwrap();
     }
@@ -2689,6 +2764,192 @@ mod tests {
         assert!(!root.join(record).exists(), "the record is evicted");
         assert!(!aside_path(&root.join(record)).exists(), "its set-aside version went with it");
         store.evict(u64::MAX, Duration::ZERO, &alone).unwrap();
+        assert!(!root.join(record).exists(), "no sweep brings it back");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A writer that takes a record's lock puts back the version a crash
+    /// between a replacement's renames cut off before it discards anything
+    /// set aside: through the store's lock held shared ([`Shared::publish`])
+    /// or exclusively ([`Exclusive::write`]). Each round is a real abort in a
+    /// child process between the renames of its own replacement, and the
+    /// version the first crash cut off survives every crash after it.
+    #[test]
+    fn a_version_a_crash_cut_off_survives_the_next_writers_crash() {
+        let record = Path::new("records/value");
+        if let Some(root) = crash_child() {
+            let store = set_aside_at(root.clone());
+            match fs::read_to_string(root.join("writer")).unwrap().as_str() {
+                "publish" => store.shared().unwrap().publish(record, Durability::Durable, |file| file.write_all(b"lost")).unwrap(),
+                _ => store.exclusive().unwrap().write(record, b"lost", Durability::Durable).unwrap(),
+            }
+            unreachable!("the crash point ends the process");
+        }
+        let (root, store) = setting_aside("crash-twice");
+        store.shared().unwrap().publish(record, Durability::Durable, |file| file.write_all(b"first")).unwrap();
+        for writer in ["publish", "publish", "write"] {
+            fs::write(root.join("writer"), writer).unwrap();
+            crashed("a_version_a_crash_cut_off_survives_the_next_writers_crash", "set_aside:between_renames", &root);
+            assert!(!root.join(record).exists(), "the crash left the record absent");
+            assert_eq!(store.read(record, 64).unwrap().as_deref(), Some(&b"first"[..]), "the {writer} after a crash lost the version it cut off");
+        }
+        assert_eq!(store.lock(record).unwrap().read(64).unwrap().as_deref(), Some(&b"first"[..]));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A record found only as the version a replacement set aside of it is
+    /// listed: here a lease of a holder that died rewriting it, a real abort
+    /// in a child process. The next look at the leases finds it, as a gone
+    /// holder's, and removes it whole. A record and its set-aside version are
+    /// listed once.
+    #[test]
+    fn a_record_a_crash_cut_off_is_listed_and_a_gone_lease_removed() {
+        let (readers, lease) = (Path::new("readers"), Path::new("readers/gone"));
+        if let Some(root) = crash_child() {
+            set_aside_at(root).lock(lease).unwrap().write(b"reading", Durability::Volatile).unwrap();
+            unreachable!("the crash point ends the process");
+        }
+        let (root, store) = setting_aside("crash-lease");
+        for bytes in [&b""[..], b""] {
+            store.shared().unwrap().publish(lease, Durability::Volatile, |file| file.write_all(bytes)).unwrap();
+        }
+        assert_eq!(store.list(readers).unwrap(), ["gone"], "listed once beside its set-aside version");
+
+        crashed("a_record_a_crash_cut_off_is_listed_and_a_gone_lease_removed", "set_aside:between_renames", &root);
+        assert!(!root.join(lease).exists(), "the crash left the lease only set aside");
+        assert_eq!(store.list(readers).unwrap(), ["gone"], "the listing finds it");
+        assert!(store.leases(readers).unwrap().is_empty(), "its holder is gone");
+        assert!(!root.join(lease).exists() && !aside_path(&root.join(lease)).exists(), "nothing of the gone lease is left");
+        assert!(store.list(readers).unwrap().is_empty());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// What reads or appends under a lock finds the version a crash between
+    /// a replacement's renames cut off, each after a real abort in a child
+    /// process: examined under the store's lock, as a lockless reader reads
+    /// it; held, put back first so the hold names the file it holds; and
+    /// appended to, put back first so the append lands after it.
+    #[test]
+    fn a_version_a_crash_cut_off_is_examined_held_and_appended_to() {
+        let record = Path::new("records/value");
+        if let Some(root) = crash_child() {
+            set_aside_at(root).shared().unwrap().publish(record, Durability::Durable, |file| file.write_all(b"lost")).unwrap();
+            unreachable!("the crash point ends the process");
+        }
+        let test = "a_version_a_crash_cut_off_is_examined_held_and_appended_to";
+        let (root, store) = setting_aside("crash-ways-in");
+        store.shared().unwrap().publish(record, Durability::Durable, |file| file.write_all(b"first")).unwrap();
+
+        crashed(test, "set_aside:between_renames", &root);
+        assert_eq!(store.exclusive().unwrap().examine(record, 64).unwrap().as_deref(), Some(&b"first"[..]), "examined");
+        let held = store.hold(record).unwrap().expect("a record a crash cut off is held");
+        assert_eq!(held.bytes().unwrap(), b"first");
+        assert_eq!(fs::read(held.path()).unwrap(), b"first", "the hold names the file it holds");
+        drop(held);
+
+        crashed(test, "set_aside:between_renames", &root);
+        store.exclusive().unwrap().append(record, b"+more").unwrap();
+        assert_eq!(store.read(record, 64).unwrap().as_deref(), Some(&b"first+more"[..]), "the append lands after the version");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Eviction's layout examines a record as a lockless reader reads it: a
+    /// version a crash cut off (a real abort in a child process) still counts
+    /// before the walk reaches the file set aside and puts it back. The
+    /// root's files are placed before the walk enters `z`.
+    #[test]
+    fn eviction_examines_a_version_a_crash_cut_off() {
+        const POINTER: &str = "z/pointer";
+        fn pointed(path: &Path, examining: &Examining<'_>) -> Eviction {
+            match path == Path::new("entry") {
+                true if examining.examine(Path::new(POINTER), 64).unwrap().is_some() => Eviction::Kept,
+                true => Eviction::Unreachable,
+                false => Eviction::Alone,
+            }
+        }
+        if let Some(root) = crash_child() {
+            set_aside_at(root).shared().unwrap().publish(Path::new(POINTER), Durability::Durable, |file| file.write_all(b"lost")).unwrap();
+            unreachable!("the crash point ends the process");
+        }
+        let (root, store) = setting_aside("crash-examined");
+        store.shared().unwrap().publish(Path::new(POINTER), Durability::Durable, |file| file.write_all(b"entry")).unwrap();
+        store.shared().unwrap().publish(Path::new("entry"), Durability::Durable, |file| file.write_all(b"payload")).unwrap();
+
+        crashed("eviction_examines_a_version_a_crash_cut_off", "set_aside:between_renames", &root);
+        assert!(store.evict(u64::MAX, Duration::ZERO, &pointed).unwrap());
+        assert_eq!(fs::read(root.join("entry")).unwrap(), b"payload", "the entry the cut-off pointer names is kept");
+        assert_eq!(fs::read(root.join(POINTER)).unwrap(), b"entry", "the walk put the pointer back");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A sweep leaves the set-aside version of a record a holder holds, aged
+    /// or not: its writer may be between a replacement's renames, and a
+    /// version keeps the age it had when it was set aside.
+    #[test]
+    fn a_sweep_leaves_the_set_aside_version_of_a_held_record() {
+        let (root, store) = setting_aside("sweep-held");
+        let record = Path::new("value");
+        store.shared().unwrap().publish(record, Durability::Volatile, |file| file.write_all(b"whole")).unwrap();
+        // A writer between its renames: the record's lock held, the record set aside.
+        let writer = lock_record(&root, Privacy::Shared, record, Holding::Exclusive).unwrap();
+        let aside = aside_path(&root.join(record));
+        fs::rename(root.join(record), &aside).unwrap();
+        aged(&aside, ABANDONED.as_secs() + 60);
+
+        assert!(store.evict(u64::MAX, Duration::ZERO, &alone).unwrap());
+        assert_eq!(store.read(record, 64).unwrap().as_deref(), Some(&b"whole"[..]), "the sweep left the held record's version");
+        drop(writer);
+        assert_eq!(store.lock(record).unwrap().read(64).unwrap().as_deref(), Some(&b"whole"[..]));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// An aged set-aside version a reader holds open is swept without leaving
+    /// its name pending deletion: renamed to a name of its own first, so the
+    /// record's next replacement sets the last version aside under that name
+    /// again while the reader still holds the old one. On a volume without
+    /// POSIX delete semantics (exFAT, FAT32, SMB) an unlink in place left the
+    /// name pending deletion (`DELETE_PENDING`), which refused that rename.
+    #[cfg(windows)]
+    #[test]
+    fn an_aged_set_aside_version_held_open_is_swept_without_poisoning_its_name() {
+        use std::io::Read as _;
+        let (root, store) = setting_aside("pending-deletion");
+        let record = Path::new("value");
+        for bytes in [&b"first"[..], b"second"] {
+            store.shared().unwrap().publish(record, Durability::Volatile, |file| file.write_all(bytes)).unwrap();
+        }
+        let aside = aside_path(&root.join(record));
+        aged(&aside, ABANDONED.as_secs() + 60);
+        let mut reader = File::open(&aside).unwrap();
+
+        assert!(store.evict(u64::MAX, Duration::ZERO, &alone).unwrap());
+        store.shared().unwrap().publish(record, Durability::Volatile, |file| file.write_all(b"third")).unwrap();
+        assert_eq!(fs::read(&aside).unwrap(), b"second", "the name is free again for the next replacement");
+        assert_eq!(store.read(record, 64).unwrap().as_deref(), Some(&b"third"[..]));
+        let mut opened = String::new();
+        reader.read_to_string(&mut opened).unwrap();
+        assert_eq!(opened, "first", "the reader keeps the version it opened");
+        drop(reader);
+        assert_eq!(names(&root), [".lock", ".locks", ".value.aside.tmp", "value"], "nothing else is left once the reader closes it");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A quarantined record takes the version a replacement set aside of it
+    /// along: no holder or sweep puts that version back in its place.
+    #[test]
+    fn a_quarantined_record_takes_its_set_aside_version_along() {
+        let (root, store) = setting_aside("quarantine-aside");
+        let record = Path::new("records/value");
+        for bytes in [&b"first"[..], b"second"] {
+            store.shared().unwrap().publish(record, Durability::Volatile, |file| file.write_all(bytes)).unwrap();
+        }
+        let aside = aside_path(&root.join(record));
+        assert!(aside.exists(), "the replacement kept the last version aside");
+
+        store.quarantine(record).unwrap();
+        assert!(!aside.exists(), "its set-aside version went with it");
+        assert_eq!(store.lock(record).unwrap().read(64).unwrap(), None, "no holder brings it back");
+        assert!(store.evict(u64::MAX, Duration::ZERO, &alone).unwrap());
         assert!(!root.join(record).exists(), "no sweep brings it back");
         fs::remove_dir_all(root).unwrap();
     }
