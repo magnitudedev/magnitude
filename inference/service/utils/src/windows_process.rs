@@ -78,50 +78,76 @@ fn environment_name(name: &OsStr) -> io::Result<Vec<u16>> {
     Ok(encoded)
 }
 
+fn find_environment_name<T>(
+    entries: &[(Vec<u16>, T)],
+    name: &[u16],
+) -> io::Result<Result<usize, usize>> {
+    let mut low = 0;
+    let mut high = entries.len();
+    while low < high {
+        let mid = low + (high - low) / 2;
+        match compare_names(&entries[mid].0, name)? {
+            std::cmp::Ordering::Less => low = mid + 1,
+            std::cmp::Ordering::Greater => high = mid,
+            std::cmp::Ordering::Equal => return Ok(Ok(mid)),
+        }
+    }
+    Ok(Err(low))
+}
+
+fn upsert_environment_entry<T>(
+    entries: &mut Vec<(Vec<u16>, T)>,
+    name: Vec<u16>,
+    value: T,
+) -> io::Result<()> {
+    // Keep native comparison failures in the error channel instead of inventing an ordering;
+    // collapse case-variant duplicate names stably (last entry wins under CompareStringOrdinal),
+    // matching std::process::Command and native Windows job spawning.
+    match find_environment_name(entries, &name)? {
+        Ok(index) => entries[index] = (name, value),
+        Err(index) => entries.insert(index, (name, value)),
+    }
+    Ok(())
+}
+
 /// Apply explicit edits to a complete environment using the same native name identity as spawning.
+///
+/// Inherited Windows environments (e.g. from Bun, Node, OpenSSH, or Git Bash) may contain
+/// case-variant duplicate names such as `Path` and `PATH`; these are collapsed with
+/// last-entry-wins semantics under `CompareStringOrdinal` before applying `edits`.
 pub fn merge_environment(
-    mut environment: Vec<(OsString, OsString)>,
+    environment: Vec<(OsString, OsString)>,
     edits: impl IntoIterator<Item = (OsString, Option<OsString>)>,
 ) -> io::Result<Vec<(OsString, OsString)>> {
-    environment_block(&environment)?;
+    let mut entries = Vec::with_capacity(environment.len());
+    for (key, value) in environment {
+        let encoded_key = environment_name(&key)?;
+        wide(&value)?;
+        upsert_environment_entry(&mut entries, encoded_key, (key, value))?;
+    }
     for (key, value) in edits {
-        let encoded = environment_name(&key)?;
-        let mut retained = Vec::with_capacity(environment.len() + 1);
-        for entry in environment {
-            if compare_names(&wide(&entry.0)?, &encoded)? != std::cmp::Ordering::Equal {
-                retained.push(entry);
+        let encoded_key = environment_name(&key)?;
+        match value {
+            Some(value) => {
+                wide(&value)?;
+                upsert_environment_entry(&mut entries, encoded_key, (key, value))?;
+            }
+            None => {
+                if let Ok(index) = find_environment_name(&entries, &encoded_key)? {
+                    entries.remove(index);
+                }
             }
         }
-        if let Some(value) = value {
-            wide(&value)?;
-            retained.push((key, value));
-        }
-        environment = retained;
     }
-    Ok(environment)
+    Ok(entries.into_iter().map(|(_, entry)| entry).collect())
 }
 
 fn environment_block(environment: &[(OsString, OsString)]) -> io::Result<Vec<u16>> {
-    let mut entries = environment
-        .iter()
-        .map(|(key, value)| {
-            let key = environment_name(key)?;
-            Ok((key, wide(value)?))
-        })
-        .collect::<io::Result<Vec<_>>>()?;
-    // Keep native comparison failures in the error channel instead of inventing an ordering.
-    for index in 1..entries.len() {
-        let mut position = index;
-        while position > 0 {
-            match compare_names(&entries[position - 1].0, &entries[position].0)? {
-                std::cmp::Ordering::Equal => {
-                    return Err(invalid("Duplicate Windows environment name"));
-                }
-                std::cmp::Ordering::Less => break,
-                std::cmp::Ordering::Greater => entries.swap(position - 1, position),
-            }
-            position -= 1;
-        }
+    let mut entries = Vec::with_capacity(environment.len());
+    for (key, value) in environment {
+        let encoded_key = environment_name(key)?;
+        let encoded_value = wide(value)?;
+        upsert_environment_entry(&mut entries, encoded_key, encoded_value)?;
     }
     let mut block = Vec::new();
     for (key, value) in entries {
@@ -634,7 +660,7 @@ mod tests {
     }
 
     #[test]
-    fn environment_uses_native_order_and_rejects_ambiguous_names() {
+    fn environment_uses_native_order_and_rejects_malformed_entries() {
         assert_eq!(environment_block(&[]).unwrap(), vec![0, 0]);
         let environment = [("z".into(), "模型".into()), ("A".into(), "".into())];
         assert_eq!(
@@ -642,15 +668,70 @@ mod tests {
             "A=\0z=模型\0\0"
         );
         for environment in [
-            vec![("Path".into(), "a".into()), ("PATH".into(), "b".into())],
-            vec![("=C:".into(), "a".into()), ("=c:".into(), "b".into())],
+            vec![("".into(), "x".into())],
             vec![("=".into(), "x".into())],
             vec![("=1:".into(), "x".into())],
             vec![("bad=name".into(), "x".into())],
             vec![("A".into(), "bad\0value".into())],
+            vec![
+                ("Path".into(), "bad\0value".into()),
+                ("PATH".into(), "ok".into()),
+            ],
         ] {
             assert!(environment_block(&environment).is_err());
         }
+    }
+
+    #[test]
+    fn environment_collapses_case_duplicate_names_with_last_entry_wins() {
+        let duplicates = [
+            ("Path".into(), "C:\\Windows".into()),
+            ("HTTP_PROXY".into(), "http://127.0.0.1:7890".into()),
+            ("PATH".into(), "C:\\runtime;C:\\Windows".into()),
+            ("http_proxy".into(), "http://127.0.0.1:7891".into()),
+            ("=C:".into(), "C:\\old".into()),
+            ("=c:".into(), "C:\\new".into()),
+            ("Keep".into(), "value".into()),
+        ];
+        assert_eq!(
+            String::from_utf16(&environment_block(&duplicates).unwrap()).unwrap(),
+            "=c:=C:\\new\0http_proxy=http://127.0.0.1:7891\0Keep=value\0PATH=C:\\runtime;C:\\Windows\0\0"
+        );
+    }
+
+    #[test]
+    fn merge_environment_collapses_inherited_duplicates_and_applies_edits() {
+        let merged = merge_environment(
+            vec![
+                ("Path".into(), "C:\\Windows".into()),
+                ("PATH".into(), "C:\\runtime;C:\\Windows".into()),
+                ("REMOVE".into(), "first".into()),
+                ("remove".into(), "second".into()),
+                ("Keep".into(), "old".into()),
+            ],
+            [
+                ("remove".into(), None),
+                ("KEEP".into(), Some("new".into())),
+                ("ADDED".into(), Some("1".into())),
+                ("added".into(), Some("2".into())),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            merged,
+            vec![
+                (OsString::from("added"), OsString::from("2")),
+                (OsString::from("KEEP"), OsString::from("new")),
+                (
+                    OsString::from("PATH"),
+                    OsString::from("C:\\runtime;C:\\Windows"),
+                ),
+            ]
+        );
+        assert_eq!(
+            String::from_utf16(&environment_block(&merged).unwrap()).unwrap(),
+            "added=2\0KEEP=new\0PATH=C:\\runtime;C:\\Windows\0\0"
+        );
     }
 
     #[test]
