@@ -1,5 +1,17 @@
 # @magnitudedev/cli
 
+## 0.3.32
+
+### Patch Changes
+
+- [#595](https://github.com/magnitudedev/magnitude/pull/595) [`1d03f4e`](https://github.com/magnitudedev/magnitude/commit/1d03f4e365d6778beeba8be99eacea9ee42300c3) Thanks [@PohpeDJH](https://github.com/PohpeDJH)! - Document `magnitude memory`, `magnitude models context`, and configurable service/engine ports in `magnitude docs`.
+
+- [`6b19314`](https://github.com/magnitudedev/magnitude/commit/6b193145bbade5cc153b0827a0c29135e634639b) Thanks [@anerli](https://github.com/anerli)! - Add native vision projector (`deepseek41v`) support for DeepSeek V4.1 Flash across Metal, CUDA, Vulkan, and CPU, including `FramedTokenBudget` image preprocessing (`ImageOps.pad` centered on gray 127 with patch-raster BF16 normalization), zero-padded 3×3 `F.unfold` cell interleave in `vision_norm`, on-device learned feature framing (`vision_frame` for `img_start`, per-row `image_newline`, and `img_end`), and single-placeholder `<｜deepseek_image｜>` multimodal input preparation.
+
+- [`6de68b3`](https://github.com/magnitudedev/magnitude/commit/6de68b3825aa880bd3a6b002c224b5f7d8f19670) Thanks [@anerli](https://github.com/anerli)! - Fix Linux unwired-UMA (e.g. NVIDIA DGX Spark / GB10) streamed expert-bank growth prematurely stopping or losing clean file-cache headroom by:
+  - separating sustained zero-allocation-in-flight quiet-interval PSI stall confirmation (`HostSample::psi_stall_us`, `GrowthMode::{Startup, Serving}`) from admissible capacity (with live `evicted_anon` swap deduction) and fixing `PsiTracker` so sub-10ms polls preserve the prior valid window instead of falling back to 10-second `avg10`;
+  - removing the broken `Mapped - Shmem` / `file_mapped - shmem` subtraction from Linux `clean_cache` (since `NR_FILE_MAPPED` includes non-LRU driver mappings like `cuMemAllocManaged` that wiped clean file LRU cache to 0) while excluding `active_file` on swapless hard cgroups alongside `oom_floor`.
+
 ## 0.3.31
 
 ### Patch Changes
