@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest"
 import { Registry } from "@effect-atom/atom-react"
 import { Effect, Option, Schema } from "effect"
-import { ChatAssistantMessage, ChatMessage, MAX_MESSAGE_UPLOAD_BYTES, MessageId, ServingModelId, SessionId } from "@magnitudedev/sdk"
+import { ChatAssistantMessage, ChatMessage, ChatMessagePayload, ChatUserMessage, MAX_MESSAGE_UPLOAD_BYTES, MessageId, ServingModelId, SessionId } from "@magnitudedev/sdk"
 import {
   type ChatDraft,
   chatComposerText,
@@ -13,6 +13,8 @@ import {
   chatSend,
   completeChatSubmission,
   defaultResponseSettings,
+  hasPendingImageUpload,
+  newChatDraft,
   type PendingUpload,
   type PreparingUpload,
   uploadProblem,
@@ -87,6 +89,27 @@ describe("Chat draft lifecycle", () => {
     })
     const next = completeChatSubmission(draft, draft.text, id, false)
     expect(chatComposerText(next, overflowed)).toBe("")
+  })
+  it("restores an attachment-only message from the transcript as a sendable draft", () => {
+    const message = Schema.decodeUnknownSync(ChatUserMessage)({
+      type: "user", id: "message-1", text: "", time: 0,
+      attachments: [
+        { type: "image", image: { id: "photo", name: "photo.png", mediaType: "image/png", bytes: 100, width: 1, height: 1 } },
+        { type: "file", id: "report", name: "report.pdf", mediaType: "application/pdf", bytes: MAX_MESSAGE_UPLOAD_BYTES - 100, truncated: false },
+      ],
+    })
+    const recovered = newChatDraft({}, { chatId, message })
+    expect(recovered.uploads.map(({ name }) => name)).toEqual(["photo.png", "report.pdf"])
+    expect(hasPendingImageUpload(recovered.uploads)).toBe(true)
+    expect(Option.isSome(uploadProblem(recovered.uploads, { name: "extra.txt", size: 1, kind: "text" }))).toBe(true)
+
+    const target = SessionId.make("new-chat")
+    const sent = Effect.runSync(chatSend(target, recovered.text, request, recovered.uploads.map(({ upload }) => upload)))
+    expect(Schema.encodeSync(ChatMessagePayload)(sent)).toMatchObject({
+      chatId: target,
+      text: "",
+      uploads: ["photo", "report"].map((attachmentId) => ({ type: "saved_attachment", chatId, messageId: message.id, attachmentId })),
+    })
   })
   it("does not restore an unrelated failed response", () => {
     expect(

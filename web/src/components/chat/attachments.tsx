@@ -12,6 +12,7 @@ import {
 } from "@magnitudedev/sdk"
 import {
   formatStorageSize,
+  pendingUploadKind,
   type PendingUpload,
   type PreparingUpload,
   type UploadKind,
@@ -158,9 +159,13 @@ export const stageChatFiles = async (
     queued.push({ file, entry })
   }
   for (const { file, entry } of queued) {
+    const isPreparing = () => callbacks.preparingList().some((item) => item.key === entry.key)
+    if (!isPreparing()) continue
     try {
       const upload = await fileToUpload(file, callbacks.pasted, entry.key).catch(() => undefined)
-      if (upload === undefined) callbacks.notice(`${file.name} could not be read.`)
+      if (!isPreparing()) {
+        if (upload !== undefined) revokeUploadPreviews([upload])
+      } else if (upload === undefined) callbacks.notice(`${file.name} could not be read.`)
       else callbacks.add([upload])
     } finally {
       callbacks.finishPreparing(entry.key)
@@ -264,14 +269,16 @@ export function ComposerUploadChips({
   return (
     <div className="mb-2 flex flex-wrap gap-1.5" aria-label="Attached files">
       {uploads.map((upload) => {
-        const isPdf = upload.upload.type === "raw_file"
+        const kind = pendingUploadKind(upload)
         return (
           <span key={upload.key} className="chat-chip">
             <span className="chat-chip-open">
               {Option.match(upload.previewUrl, {
                 onNone: () =>
-                  isPdf ? (
+                  kind === "pdf" ? (
                     <FilePdfIcon aria-hidden="true" className="size-3.5 shrink-0" />
+                  ) : kind === "image" ? (
+                    <ImageIcon aria-hidden="true" className="size-3.5 shrink-0" />
                   ) : (
                     <FileIcon aria-hidden="true" className="size-3.5 shrink-0" />
                   ),

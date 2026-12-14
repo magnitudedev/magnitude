@@ -1,12 +1,13 @@
 import { type Effect, Option, type ParseResult, Schema } from "effect"
 import * as Native from "@magnitudedev/icn-protocol/schemas"
-import type {
-  AttachmentId,
-  ChatAssistantMessage,
-  ChatAttachment,
-  ChatMessage,
-  ResponseStarted,
-  SavedImage,
+import {
+  type AttachmentId,
+  type ChatAssistantMessage,
+  type ChatAttachment,
+  chatAttachmentFile,
+  type ChatMessage,
+  type ResponseStarted,
+  type SavedImage,
 } from "@magnitudedev/acn-protocol"
 import type { StoredChatAttachment } from "@magnitudedev/storage"
 
@@ -69,14 +70,11 @@ export interface BuildRequestContext {
   readonly attachments?: ReadonlyMap<AttachmentId, StoredChatAttachment>
 }
 
-export const attachmentIdOf = (attachment: ChatAttachment): AttachmentId =>
-  attachment._tag === "image" ? attachment.image.id : attachment.id
-
 export const historyAttachmentIds = (history: readonly ChatMessage[]): ReadonlyArray<AttachmentId> => {
   const ids = new Set<AttachmentId>()
   for (const message of history) {
     if (message._tag !== "user") continue
-    for (const attachment of message.attachments) ids.add(attachmentIdOf(attachment))
+    for (const attachment of message.attachments) ids.add(chatAttachmentFile(attachment).id)
   }
   return [...ids]
 }

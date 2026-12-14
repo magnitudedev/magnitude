@@ -5,7 +5,8 @@ import {
   Chat,
   type ChatAttachment,
   type ChatAttachmentContent,
-  type ChatAttachmentRejected,
+  chatAttachmentFile,
+  ChatAttachmentRejected,
   type ChatBusy,
   type ChatMessage,
   type ChatMessagePayload,
@@ -26,7 +27,7 @@ import {
 } from "@magnitudedev/acn-protocol"
 import { ChatStore, type ChatSessionRecord, type ChatStoreError, committedRecord, isChatStoreError, renamedRecord } from "@magnitudedev/storage"
 import { AcnChanges } from "../changes"
-import { hasImageUpload, materializeUploads } from "./attachments"
+import { hasImageUpload, materializeUploads, type ResolvedChatUpload } from "./attachments"
 import * as Commands from "./commands"
 import { ChatAttachmentReader, ChatEngine, settled, storageFailed } from "./engine"
 import { lastObserved, Live, Seen, Transcript } from "./folds"
@@ -246,7 +247,7 @@ export const ChatServiceLive = Layer.scoped(
     const notFound = (chatId: SessionId) => () => new ChatNotFound({ chatId })
 
     /** The model must be served for text, with the reasoning effort (and vision, when images are attached) it supports. */
-    const validate = (input: ChatMessagePayload | ChatRetryPayload) => Effect.gen(function* () {
+    const validate = (input: ChatMessagePayload | ChatRetryPayload, hasImages = false) => Effect.gen(function* () {
       const { model, reasoningEffort } = input
       const served = yield* inference.models
       const found = served.data.find((candidate) => candidate.id === model)
@@ -257,7 +258,7 @@ export const ChatServiceLive = Layer.scoped(
       ) {
         return yield* new InvalidChatRequest({ reason: "model_unavailable" })
       }
-      if ("uploads" in input && hasImageUpload(input.uploads) && !found.architecture.input_modalities.includes("image")) {
+      if (hasImages && !found.architecture.input_modalities.includes("image")) {
         return yield* new InvalidChatRequest({ reason: "vision_unsupported" })
       }
       if (Option.isSome(reasoningEffort)) {
@@ -270,6 +271,30 @@ export const ChatServiceLive = Layer.scoped(
           return yield* new InvalidChatRequest({ reason: "reasoning_unsupported" })
         }
       }
+    })
+
+    // Resolve references against the source message before validating the model or reading file contents.
+    const prepareUploads = (input: ChatMessagePayload) => Effect.gen(function* () {
+      const uploads = yield* Effect.forEach(input.uploads, (upload): Effect.Effect<ResolvedChatUpload, ChatStorageFailed | ChatAttachmentRejected> => {
+        if (upload.type !== "saved_attachment") return Effect.succeed(upload)
+        return withChat(upload.chatId, (source) => Effect.gen(function* () {
+          const transcript = yield* source.facade.queries.transcript.get()
+          const message = transcript.find((item) => item.id === upload.messageId)
+          const attachment = message?._tag === "user"
+            ? message.attachments.find((item) => chatAttachmentFile(item).id === upload.attachmentId)
+            : undefined
+          if (attachment === undefined) {
+            return yield* new ChatAttachmentRejected({ detail: "An attachment is no longer available in its original chat." })
+          }
+          return {
+            type: "saved_attachment" as const,
+            attachment,
+            load: store.readAttachment(upload.chatId, upload.attachmentId).pipe(Effect.mapError(storageFailed)),
+          }
+        }))
+      })
+      yield* validate(input, hasImageUpload(uploads))
+      return yield* materializeUploads(uploads)
     })
 
     /**
@@ -319,8 +344,7 @@ export const ChatServiceLive = Layer.scoped(
           yield* decide(instance, instance.facade.mutations.start(input), () => new InvalidChatRequest({ reason: "ids_in_use" }))
           return
         }
-        yield* validate(input)
-        const { attachments, stored } = yield* materializeUploads(input.uploads)
+        const { attachments, stored } = yield* prepareUploads(input)
         if (stored.length > 0) {
           yield* store.saveAttachments(input.chatId, stored).pipe(Effect.mapError(storageFailed))
         }
@@ -343,8 +367,7 @@ export const ChatServiceLive = Layer.scoped(
           yield* decide(instance, instance.facade.mutations.send(input), notFound(input.chatId))
           return
         }
-        yield* validate(input)
-        const { attachments, stored } = yield* materializeUploads(input.uploads)
+        const { attachments, stored } = yield* prepareUploads(input)
         if (stored.length > 0) {
           yield* store.saveAttachments(input.chatId, stored).pipe(Effect.mapError(storageFailed))
         }

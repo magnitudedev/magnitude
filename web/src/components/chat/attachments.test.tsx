@@ -82,6 +82,26 @@ describe("Chat attachments UI helpers", () => {
     expect(notices).toEqual(["unreadable.txt could not be read."])
   })
 
+  it("does not stage an old file read after the draft's preparation list is reset", async () => {
+    const pending = deferredFile("old-draft.txt")
+    const uploads: PendingUpload[] = []
+    let preparing: ReadonlyArray<PreparingUpload> = []
+    const reading = stageChatFiles([pending.file], {
+      pasted: false,
+      preparingList: () => preparing,
+      startPreparing: (entry) => { preparing = [...preparing, entry] },
+      finishPreparing: (key) => { preparing = preparing.filter((item) => item.key !== key) },
+      uploads: () => uploads,
+      add: (added) => { uploads.push(...added) },
+      notice: () => {},
+    })
+    expect(preparing).toHaveLength(1)
+    preparing = []
+    pending.resolve()
+    await reading
+    expect(uploads).toEqual([])
+  })
+
   it("classifies supported images (PNG/JPEG/WebP), PDFs, text/code files, and rejects GIF and unsupported binaries", () => {
     expect(classifyFile({ name: "photo.png", type: "image/png" })).toBe("image")
     expect(classifyFile({ name: "photo.jpg", type: "image/jpeg" })).toBe("image")

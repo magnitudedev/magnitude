@@ -4,14 +4,20 @@ import { join } from "node:path"
 import { Effect, Option, Stream } from "effect"
 import { afterEach, beforeEach, describe, expect, it } from "vitest"
 import {
+  applyChatUpdate,
+  chatAttachmentFile,
   type ChatMessage,
   generateAttachmentId,
+  responseExceedsContext,
   type RawMessageUpload,
+  type SessionId,
+  type WatchedChat,
 } from "@magnitudedev/acn-protocol"
 import type { StoredChatAttachment } from "@magnitudedev/storage"
 import { extractPdfText, imageInfo, materializeUploads, MAX_EXTRACTED_TEXT_CHARS } from "./attachments"
 import { done, model, newChat, newId, payload, sqliteServiceFixture, started, text, visionModel } from "./chat.test-support"
 import { buildRequest, droppedImageIds, droppedImages, MAX_REQUEST_IMAGE_BYTES } from "./request"
+import { InferenceFailed } from "./inference"
 import { ChatService } from "./service"
 
 // PDF.js's polyfills read the stack of errors from code they evaluate, whose positions vitest's source maps
@@ -334,6 +340,70 @@ describe("ChatService end-to-end attachments (SQLite)", () => {
   })
   afterEach(async () => {
     await rm(root, { recursive: true, force: true })
+  })
+
+  it("reuses the failed turn's image, PDF, and text file in a new chat", async () => {
+    let requests = 0
+    const f = await Effect.runPromise(sqliteServiceFixture(() => requests++ === 0
+      ? Stream.fail(new InferenceFailed({ error: { _tag: "inference", code: "context_length_exceeded", message: "Context exceeded", param: Option.none() } }))
+      : Stream.make(text("Recovered"), done()), root))
+    const sourceId = newChat()
+    const targetId = newChat()
+    const imageData = PNG_1X1.toString("base64")
+
+    await f.run(Effect.gen(function* () {
+      const chats = yield* ChatService
+      const completed = (chatId: SessionId) => chats.watch(chatId).pipe(
+        Stream.scan(Option.none<WatchedChat>(), (previous, update) => Option.some(applyChatUpdate(previous, update))),
+        Stream.filterMap((state) => Option.flatMap(state, (chat) => {
+          if (chat._tag !== "open") return Option.none()
+          const response = chat.messages.at(-1)
+          return response?._tag === "assistant" && Option.isSome(response.end)
+            ? Option.some({ messages: chat.messages, response }) : Option.none()
+        })),
+        Stream.runHead,
+        Effect.map(Option.getOrThrow),
+        Effect.timeout("3 seconds"),
+      )
+
+      yield* chats.start({
+        ...payload(sourceId, "", [
+          { type: "raw_image_file", filename: "photo.png", mediaType: "image/png", width: 1, height: 1, data: imageData },
+          { type: "raw_file", filename: "report.pdf", mediaType: "application/pdf", data: Buffer.from(makeMinimalPdf(["PDF content 582"])).toString("base64") },
+          { type: "raw_text_file", filename: "notes.txt", data: Buffer.from("Text content 582").toString("base64") },
+        ]),
+        model: visionModel.id,
+      })
+      const source = yield* completed(sourceId)
+      expect(responseExceedsContext(source.response)).toBe(true)
+      const message = source.messages[0]
+      if (message?._tag !== "user") throw new Error("Expected the failed turn's user message")
+      const originals = message.attachments.map(chatAttachmentFile)
+      const uploads = originals.map((file) => ({ type: "saved_attachment" as const, chatId: sourceId, messageId: message.id, attachmentId: file.id }))
+      const recovered = { ...payload(targetId, ""), model: visionModel.id, uploads }
+
+      expect(yield* Effect.flip(chats.start({ ...recovered, model }))).toMatchObject({ _tag: "InvalidChatRequest", reason: "vision_unsupported" })
+      expect(yield* Effect.flip(chats.start({ ...recovered, uploads: [{ ...uploads[0]!, messageId: newId() }] }))).toMatchObject({ _tag: "ChatAttachmentRejected" })
+      yield* chats.start(recovered)
+      const target = yield* completed(targetId)
+      const newMessage = target.messages[0]
+      if (newMessage?._tag !== "user") throw new Error("Expected the recovered user message")
+      const copies = newMessage.attachments.map(chatAttachmentFile)
+      expect(copies.map(({ name }) => name)).toEqual(["photo.png", "report.pdf", "notes.txt"])
+      expect(copies.every((copy) => originals.every((original) => original.id !== copy.id))).toBe(true)
+      const parts = f.requests[1]?.messages[1]?.content
+      expect(parts).toEqual(expect.arrayContaining([
+        { type: "image_url", image_url: { url: `data:image/png;base64,${imageData}` } },
+        expect.objectContaining({ type: "text", text: expect.stringContaining("PDF content 582") }),
+        expect.objectContaining({ type: "text", text: expect.stringContaining("Text content 582") }),
+      ]))
+
+      yield* chats.remove(sourceId)
+      const [photo, pdf, notes] = yield* Effect.forEach(copies, ({ id }) => chats.readAttachment(targetId, id))
+      expect(photo?.data).toEqual(Option.some(imageData))
+      expect(Option.getOrUndefined(pdf!.text)).toContain("PDF content 582")
+      expect(notes?.text).toEqual(Option.some("Text content 582"))
+    }))
   })
 
   it("stores images and PDFs, hides extracted text from transcript, serves ReadChatAttachment, and cleans up on RemoveChat", async () => {

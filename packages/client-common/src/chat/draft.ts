@@ -2,9 +2,13 @@ import { Atom } from "@effect-atom/atom-react"
 import { Effect, Option, Schema } from "effect"
 import {
   type ChatAssistantMessage,
+  type ChatAttachment,
+  chatAttachmentFile,
   type ChatMessagePayload,
+  type ChatMessageUpload,
   type ChatMessage,
   type ChatRetryPayload,
+  type ChatUserMessage,
   generateMessageId,
   latestResponse,
   MAX_FILE_UPLOAD_BYTES,
@@ -18,6 +22,7 @@ import {
   type ResponseReasoningEffort,
   responseExceedsContext,
   responseStatus,
+  type SavedChatAttachmentReference,
   type ServingModelId,
   type SessionId,
 } from "@magnitudedev/sdk"
@@ -36,12 +41,14 @@ export interface ChatRequest {
 }
 
 /** A file chosen in the composer, waiting to be sent. */
-export interface PendingUpload {
+export type PendingUpload = {
   readonly key: string
   readonly name: string
-  readonly upload: RawMessageUpload
   readonly previewUrl: Option.Option<string>
-}
+} & (
+  | { readonly upload: RawMessageUpload }
+  | { readonly upload: SavedChatAttachmentReference; readonly attachment: ChatAttachment }
+)
 
 export type UploadKind = "image" | "text" | "pdf" | "unsupported"
 
@@ -60,7 +67,8 @@ const base64DecodedBytes = (data: string) => {
   return Math.max(0, Math.floor((data.length * 3) / 4) - padding)
 }
 const uploadBytes = (item: PendingUpload | PreparingUpload) =>
-  "upload" in item ? base64DecodedBytes(item.upload.data) : item.size
+  "attachment" in item ? chatAttachmentFile(item.attachment).bytes
+    : "upload" in item ? base64DecodedBytes(item.upload.data) : item.size
 
 /** Why a file cannot join a message's attachments, if it cannot: unsupported type, too many files, too large a file, or too much together. */
 export const uploadProblem = (
@@ -88,8 +96,24 @@ export const uploadProblem = (
   return Option.none()
 }
 
+export const pendingUploadKind = (pending: PendingUpload): Exclude<UploadKind, "unsupported"> => {
+  if ("attachment" in pending) {
+    switch (pending.attachment._tag) {
+      case "image": return "image"
+      case "text_file": return "text"
+      case "file": return "pdf"
+    }
+  }
+  switch (pending.upload.type) {
+    case "raw_image_clipboard":
+    case "raw_image_file": return "image"
+    case "raw_text_file": return "text"
+    case "raw_file": return "pdf"
+  }
+}
+
 export const hasPendingImageUpload = (uploads: ReadonlyArray<PendingUpload>): boolean =>
-  uploads.some((pending) => pending.upload.type === "raw_image_clipboard" || pending.upload.type === "raw_image_file")
+  uploads.some((pending) => pendingUploadKind(pending) === "image")
 
 export interface ChatDraft {
   readonly text: string
@@ -103,6 +127,26 @@ export interface ChatDraft {
     readonly uploads: ReadonlyArray<PendingUpload>
   } | null
 }
+
+/** Start with the failed message when opening a new chat after a context limit error. */
+export const newChatDraft = (
+  settings: ChatDraft["settings"],
+  source?: { readonly chatId: SessionId; readonly message: ChatUserMessage },
+): ChatDraft => ({
+  text: source?.message.text ?? "",
+  uploads: source?.message.attachments.map((attachment): PendingUpload => {
+    const file = chatAttachmentFile(attachment)
+    return {
+      key: file.id,
+      name: file.name,
+      previewUrl: Option.none(),
+      attachment,
+      upload: { type: "saved_attachment", chatId: source.chatId, messageId: source.message.id, attachmentId: file.id },
+    }
+  }) ?? [],
+  settings,
+  submitted: null,
+})
 
 export const defaultResponseSettings = Schema.decodeUnknownSync(RequestedResponseSettings)({
   systemPrompt: "You are a helpful assistant chatting inside Magnitude, an app that runs AI models on the user's hardware.",
@@ -135,7 +179,7 @@ export const chatSend = (
   chatId: SessionId,
   text: string,
   request: ChatRequest,
-  uploads: ReadonlyArray<RawMessageUpload> = [],
+  uploads: ReadonlyArray<ChatMessageUpload> = [],
 ): Effect.Effect<ChatMessagePayload> =>
   Effect.map(Effect.all([generateMessageId, generateMessageId]), ([messageId, responseId]) => ({
     chatId,

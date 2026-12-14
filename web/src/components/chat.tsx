@@ -10,6 +10,7 @@ import {
 import { Cause, DateTime, Effect, Option, Schema } from "effect"
 import {
   chatMessages,
+  type ChatMessage,
   generateSessionId,
   type InferenceModel,
   liveResponse,
@@ -33,6 +34,7 @@ import {
   completeChatSubmission,
   hasPendingImageUpload,
   localModelResidency,
+  newChatDraft,
   type PendingUpload,
   reasoningEffortFor,
   selectedChat,
@@ -175,18 +177,13 @@ function ChatView({
   const active = Option.getOrUndefined(runningResponse(messages))
   const input = useRef<HTMLTextAreaElement>(null)
   const scroller = useRef<HTMLDivElement>(null)
-  /** A new chat with this model, its draft `text`: empty, or the message a chat that outgrew its context couldn't answer. */
-  const startNewChat = (text = "") => {
+  const startNewChat = (asked?: ChatMessage) => {
     clearError()
-    select(null)
     revokeUploadPreviews(registry.get(chatDraft(null)).uploads)
-    // The new chat keeps this model and starts from its settings.
-    setNewDraft({
-      text,
-      uploads: [],
-      settings: { model: effectiveSettings.model },
-      submitted: null,
-    })
+    registry.set(chatUploadPreparations(null), [])
+    const source = id && asked?._tag === "user" ? { chatId: id, message: asked } : undefined
+    setNewDraft(newChatDraft({ model: effectiveSettings.model }, source))
+    select(null)
     input.current?.focus()
   }
   const follow = useRef(true)
@@ -289,14 +286,14 @@ function ChatView({
         : ""
       : composerText
     const uploads = replaces ? [] : composerUploads
-    const rawUploads = uploads.map((pendingUpload) => pendingUpload.upload)
+    const messageUploads = uploads.map((pendingUpload) => pendingUpload.upload)
     follow.current = true
     try {
       // A new chat starts with its first message; an existing one is sent the next.
       let submitted: { readonly chatId: SessionId; readonly responseId: MessageId; readonly text: string }
       if (!id) {
         const payload = Effect.runSync(
-          chatSend(Effect.runSync(generateSessionId), text, ready.value, rawUploads)
+          chatSend(Effect.runSync(generateSessionId), text, ready.value, messageUploads)
         )
         await start(payload)
         submitted = payload
@@ -305,7 +302,7 @@ function ChatView({
         await retry(payload)
         submitted = { chatId: id, responseId: payload.responseId, text }
       } else {
-        const payload = Effect.runSync(chatSend(id, text, ready.value, rawUploads))
+        const payload = Effect.runSync(chatSend(id, text, ready.value, messageUploads))
         await send(payload)
         submitted = { chatId: id, responseId: payload.responseId, text }
       }
@@ -419,7 +416,7 @@ function ChatView({
                           ? () => void submit(message.id)
                           : undefined
                       }
-                      newChat={pending ? undefined : () => { const asked = messages[index - 1]; startNewChat(asked?._tag === "user" ? asked.text : "") }}
+                      newChat={pending ? undefined : () => startNewChat(messages[index - 1])}
                       notify={setNotice}
                     />
                   )

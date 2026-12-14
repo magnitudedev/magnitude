@@ -3,7 +3,9 @@ import { isUtf8 } from "node:buffer"
 import { Effect, Option } from "effect"
 import {
   type ChatAttachment,
+  chatAttachmentFile,
   ChatAttachmentRejected,
+  type ChatStorageFailed,
   generateAttachmentId,
   imageMediaTypeFromFilename,
   type ImageMediaType,
@@ -226,22 +228,32 @@ export interface MaterializedUploads {
   readonly stored: ReadonlyArray<StoredChatAttachment>
 }
 
-export const hasImageUpload = (uploads: ReadonlyArray<RawMessageUpload>): boolean =>
-  uploads.some((upload) => upload.type === "raw_image_clipboard" || upload.type === "raw_image_file")
+export type ResolvedChatUpload = RawMessageUpload | {
+  readonly type: "saved_attachment"
+  readonly attachment: ChatAttachment
+  readonly load: Effect.Effect<Option.Option<StoredChatAttachment>, ChatStorageFailed>
+}
+
+export const hasImageUpload = (uploads: ReadonlyArray<ResolvedChatUpload>): boolean =>
+  uploads.some((upload) => upload.type === "saved_attachment"
+    ? upload.attachment._tag === "image"
+    : upload.type === "raw_image_clipboard" || upload.type === "raw_image_file")
 
 /**
  * Validates and materializes uploaded images, text/code files, and PDFs into lightweight event metadata
  * plus out-of-band storage payloads (`bytes` for images, `extracted_text` for text/PDFs).
  */
 export const materializeUploads = (
-  uploads: ReadonlyArray<RawMessageUpload>,
-): Effect.Effect<MaterializedUploads, ChatAttachmentRejected> =>
+  uploads: ReadonlyArray<ResolvedChatUpload>,
+) =>
   Effect.gen(function* () {
     if (uploads.length === 0) return { attachments: [], stored: [] }
     if (uploads.length > MAX_MESSAGE_UPLOAD_COUNT) {
       return yield* reject(`A message can carry up to ${MAX_MESSAGE_UPLOAD_COUNT} files.`)
     }
-    const estimatedTotal = uploads.reduce((sum, upload) => sum + base64DecodedBytes(upload.data), 0)
+    const estimatedTotal = uploads.reduce((sum, upload) => sum + (upload.type === "saved_attachment"
+      ? chatAttachmentFile(upload.attachment).bytes
+      : base64DecodedBytes(upload.data)), 0)
     if (estimatedTotal > MAX_MESSAGE_UPLOAD_BYTES) {
       return yield* reject("The attachments are larger than 25 MB together.")
     }
@@ -251,6 +263,20 @@ export const materializeUploads = (
     let actualTotal = 0
 
     for (const upload of uploads) {
+      if (upload.type === "saved_attachment") {
+        const attachment = upload.attachment
+        const file = chatAttachmentFile(attachment)
+        actualTotal += file.bytes
+        if (actualTotal > MAX_MESSAGE_UPLOAD_BYTES) return yield* reject("The attachments are larger than 25 MB together.")
+        const source = yield* upload.load
+        if (Option.isNone(source)) return yield* reject(`${file.name} is no longer available in its original chat.`)
+        const id = yield* generateAttachmentId
+        attachments.push(attachment._tag === "image"
+          ? { ...attachment, image: { ...attachment.image, id } }
+          : { ...attachment, id })
+        stored.push({ ...source.value, id })
+        continue
+      }
       const name = uploadName(upload)
       const bytes = yield* decodeBase64(upload.data, name)
       actualTotal += bytes.byteLength

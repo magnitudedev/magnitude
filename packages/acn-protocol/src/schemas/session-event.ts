@@ -114,6 +114,9 @@ export const ChatAttachment = Schema.Union(
 )
 export type ChatAttachment = typeof ChatAttachment.Type
 
+export const chatAttachmentFile = (attachment: ChatAttachment) =>
+  attachment._tag === "image" ? attachment.image : attachment
+
 // Every event is observed at one time. Its session is the log that holds it.
 const envelope = { time: Millis }
 

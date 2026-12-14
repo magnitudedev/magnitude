@@ -2,7 +2,7 @@ import { Rpc } from "@effect/rpc"
 import { Schema } from "effect"
 import { replaySafe } from "../transport/recovery"
 import { ServableModelsUnavailable } from "../errors"
-import { RawMessageUploads } from "../schemas/attachments"
+import { MAX_MESSAGE_UPLOAD_COUNT, RawMessageUpload } from "../schemas/attachments"
 import { optional } from "../schemas/codec"
 import { AttachmentId, MessageId, SessionId } from "../schemas/identifier"
 import {
@@ -49,6 +49,18 @@ const chatId = SessionId.pipe(Schema.maxLength(128))
 const messageId = MessageId.pipe(Schema.maxLength(128))
 const attachmentId = AttachmentId.pipe(Schema.maxLength(128))
 
+/** Reuse an attachment from a sent message in the same local service. */
+export const SavedChatAttachmentReference = Schema.Struct({
+  type: Schema.Literal("saved_attachment"),
+  chatId,
+  messageId,
+  attachmentId,
+})
+export type SavedChatAttachmentReference = typeof SavedChatAttachmentReference.Type
+
+const ChatMessageUpload = Schema.Union(RawMessageUpload, SavedChatAttachmentReference)
+export type ChatMessageUpload = typeof ChatMessageUpload.Type
+
 const model = ServingModelId.pipe(Schema.maxLength(1024))
 const reasoningEffort = optional(ResponseReasoningEffort.pipe(Schema.maxLength(32)))
 
@@ -82,7 +94,7 @@ export const ChatMessagePayload = Schema.Struct({
   chatId,
   messageId,
   text: Schema.String.pipe(Schema.maxLength(1_048_576)),
-  uploads: Schema.optionalWith(RawMessageUploads, { default: () => [] }),
+  uploads: Schema.optionalWith(Schema.Array(ChatMessageUpload).pipe(Schema.maxItems(MAX_MESSAGE_UPLOAD_COUNT)), { default: () => [] }),
   ...response,
 }).pipe(
   Schema.filter((payload) => payload.text.trim().length > 0 || payload.uploads.length > 0 || "Enter a message first."),
