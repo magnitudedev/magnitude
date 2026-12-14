@@ -1703,6 +1703,13 @@ impl Timeline<timeline::Parks> {
         self.host.reached(value)
     }
 
+    /// Wait at most `timeout` for the device to reach the park or publication
+    /// that took `value`, after which every device write before it is visible
+    /// to the host; whether it did, or the device's loss where it cannot say.
+    pub fn wait(&self, value: u64, timeout: std::time::Duration) -> Result<bool, ExecutionError> {
+        self.host.wait(value, timeout)
+    }
+
     /// The value the device has raised the timeline to; the device's loss
     /// where it cannot say.
     pub fn current(&self) -> Result<u64, ExecutionError> {

@@ -286,6 +286,16 @@ impl TimelineHost<Parks> {
         self.inner.reached(value)
     }
 
+    /// Wait at most `timeout` for the device to reach the park or publication
+    /// that took `value`, after which every device write before it is visible
+    /// to the host (on Vulkan, blocking on `vkWaitSemaphores` so arrival wakes
+    /// directly on the GPU signal without OS timer-tick quantization). Returns
+    /// whether the device reached `value`, or the device's loss where it cannot
+    /// say.
+    pub fn wait(&self, value: u64, timeout: Duration) -> Result<bool, ExecutionError> {
+        self.inner.wait(value, timeout)
+    }
+
     /// The value the device has raised the timeline to; the device's loss
     /// where it cannot say.
     pub fn current(&self) -> Result<u64, ExecutionError> {
