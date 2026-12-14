@@ -5870,6 +5870,29 @@ impl NativeGraphPlan {
         Ok(self.outputs_from_arena(self.output_arena(charges)?, None))
     }
 
+    /// Exported outputs backed by a shared [`NativeExecutionArena`] (exact
+    /// output-slot counterpart of [`Self::new_slot_in`]), allowing sequential
+    /// non-overlapping sublayers to share one bounded pool of output arenas
+    /// instead of allocating an independent output buffer per layer.
+    pub fn new_outputs_in(
+        self: &Arc<Self>,
+        arena: &NativeExecutionArena,
+    ) -> Result<NativeGraphOutputs, WorkflowError> {
+        if !Arc::ptr_eq(&arena.device, &self.device) {
+            return Err(WorkflowError::NativeGraphSlotMismatch);
+        }
+        if self.output_bytes > arena.bytes {
+            return Err(WorkflowError::NativeArenaTooSmall {
+                required: self.output_bytes,
+                capacity: arena.bytes,
+            });
+        }
+        let export_arena = (self.output_bytes != 0)
+            .then(|| arena.allocation.clone())
+            .flatten();
+        Ok(self.outputs_from_arena(export_arena, None))
+    }
+
     /// A run's output arena, through `charges`; none for a plan that
     /// exports nothing.
     pub(super) fn output_arena(&self, charges: &Charges) -> Result<Option<Arc<Allocation>>, TensorError> {
@@ -7488,6 +7511,24 @@ impl NativeGraphOutputs {
             .and_then(Option::as_ref)
             .cloned()
             .ok_or(WorkflowError::MissingProducerResult)
+    }
+
+    /// Reset a completed run's outputs in place for reuse by the same plan
+    /// after all exported tensor handles have been released. A live export
+    /// prevents reuse of the same physical bytes.
+    pub fn reuse(mut self) -> Result<Self, WorkflowError> {
+        let retained = self
+            .locals
+            .iter()
+            .chain(self.outputs.iter().flatten())
+            .filter_map(Option::as_ref)
+            .any(|tensor| Arc::strong_count(tensor) != 1);
+        if retained {
+            return Err(WorkflowError::NativeExportStillLive);
+        }
+        self.submitted = false;
+        self.parks.clear();
+        Ok(self)
     }
 
     /// Return a family output slot after all exported tensor handles have

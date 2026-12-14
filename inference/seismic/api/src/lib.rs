@@ -4915,6 +4915,16 @@ impl NativeGraphPlan {
             .new_outputs(charges.inner())
             .map(|inner| NativeGraphOutputs { inner })
     }
+    /// A run's outputs backed by the shared `arena` (exact counterpart of
+    /// [`Self::new_slot_in`]).
+    pub fn new_outputs_in(
+        &self,
+        arena: &NativeExecutionArena,
+    ) -> Result<NativeGraphOutputs, WorkflowError> {
+        self.inner
+            .new_outputs_in(&arena.inner)
+            .map(|inner| NativeGraphOutputs { inner })
+    }
     pub fn bindings(&self) -> NativeGraphBindings {
         NativeGraphBindings {
             inner: self.inner.bindings(),
@@ -5375,6 +5385,13 @@ pub struct NativeGraphOutputs {
 }
 
 impl NativeGraphOutputs {
+    /// Reset a completed run's outputs in place for reuse by the same plan
+    /// after all exported tensor handles have been released.
+    pub fn reuse(self) -> Result<Self, WorkflowError> {
+        self.inner
+            .reuse()
+            .map(|inner| NativeGraphOutputs { inner })
+    }
     pub fn recycle(self) -> Result<NativeGraphFamilyOutputSlot, WorkflowError> {
         self.inner
             .recycle()
