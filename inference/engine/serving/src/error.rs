@@ -388,6 +388,14 @@ fn model_class(error: &ModelUnavailable) -> Class {
         ModelUnavailable::InstanceStopped => {
             (StatusCode::CONFLICT, MODEL, "model_instance_stopped", false)
         }
+        ModelUnavailable::Operation {
+            code, retryable, ..
+        } if code == "device_lost" => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            SERVER,
+            "device_lost",
+            *retryable,
+        ),
         ModelUnavailable::Operation { retryable, .. } => (
             StatusCode::CONFLICT,
             MODEL,
@@ -485,5 +493,29 @@ mod tests {
             "overloaded error must never mention bytes: {}",
             api.body.message
         );
+    }
+
+    #[test]
+    fn operation_device_lost_maps_to_500_and_preserves_retryable() {
+        let tripped = ApiError::from(ServingError::Model(ModelUnavailable::Operation {
+            code: "device_lost".into(),
+            message: "circuit breaker tripped".into(),
+            retryable: false,
+        }));
+        assert_eq!(tripped.status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(tripped.body.r#type, SERVER);
+        assert_eq!(tripped.body.code, "device_lost");
+        assert!(!tripped.body.retryable);
+        assert!(tripped.response().headers().get(axum::http::header::RETRY_AFTER).is_none());
+
+        let transient = ApiError::from(ServingError::Model(ModelUnavailable::Operation {
+            code: "device_lost".into(),
+            message: "transient GPU reset".into(),
+            retryable: true,
+        }));
+        assert_eq!(transient.status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(transient.body.r#type, SERVER);
+        assert_eq!(transient.body.code, "device_lost");
+        assert!(transient.body.retryable);
     }
 }

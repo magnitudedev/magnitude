@@ -211,7 +211,7 @@ fn request_failure_code(error: &RequestError) -> &'static str {
         RequestError::ModelUnloaded {
             cause: UnloadCause::DeviceLost { .. },
         }
-        | RequestError::DeviceLost { .. } => "device_lost",
+        | RequestError::DeviceLost { .. } => super::DEVICE_LOST_FAILURE_CODE,
         RequestError::ModelUnloaded { .. } => "model_unloaded",
         RequestError::WorkerLost { .. } => "worker_exited",
         _ => "worker_failed",
