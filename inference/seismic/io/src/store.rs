@@ -1915,6 +1915,21 @@ mod tests {
         Eviction::Alone
     }
 
+    /// [`Store::evict`], once it finds the store's lock free. While a crash
+    /// test's child process is being spawned it holds a copy of every
+    /// descriptor this process has open, until its `exec` closes them: on
+    /// Linux a `.lock` another test just closed stays locked that long, as
+    /// `flock` belongs to the descriptor both share, and an eviction that
+    /// finds the lock held passes, as it should. Tried for at most a second.
+    fn swept(store: &Store, capacity: u64, grace: Duration, layout: &dyn Layout) -> bool {
+        (0..100).any(|_| {
+            store.evict(capacity, grace, layout).unwrap() || {
+                std::thread::sleep(Duration::from_millis(10));
+                false
+            }
+        })
+    }
+
     /// A publication replaces what was there, leaves no temporary file, and
     /// a failed one leaves the target as it was.
     #[test]
@@ -2017,7 +2032,7 @@ mod tests {
         assert_eq!(left, since_removal.load(Ordering::SeqCst), "every addition since the last removal is kept");
         store.lock(record).unwrap().remove().unwrap();
         assert!(store.read(record, 32).unwrap().is_none());
-        assert!(store.evict(u64::MAX, Duration::ZERO, &alone).unwrap());
+        assert!(swept(&store, u64::MAX, Duration::ZERO, &alone));
         assert!(!record_lock_path(&root.join(LOCKS), record).exists(), "eviction reclaims the removed record's lock");
         fs::remove_dir_all(root).unwrap();
     }
@@ -2166,7 +2181,7 @@ mod tests {
         aged(&abandoned_stage, 2 * ABANDONED.as_secs());
         aged(&theirs, 2 * ABANDONED.as_secs());
         aged(&root.join("foreign/old"), 9000);
-        assert!(store.evict(700, Duration::from_secs(600), &Recipes).unwrap());
+        assert!(swept(&store, 700, Duration::from_secs(600), &Recipes));
         assert!(root.join("foreign/fresh").exists() && !root.join("foreign/old").exists(), "an unreachable file goes once past the grace");
         assert!(theirs.exists(), "a directory placed apart is never walked");
         assert!(root.join("recipes/new").exists() && root.join("chunks/a").exists(), "the newest entry that fits stays, with what it references");
@@ -2178,9 +2193,9 @@ mod tests {
         assert!(!record_lock_path(&root.join(LOCKS), Path::new("recipes/gone")).exists(), "the lock of a removed record goes on eviction");
         assert!(!legacy_lock.exists(), "a pre-upgrade lock file goes on eviction");
         assert!(root.join(LOCK).exists(), "eviction never removes the lock it holds");
-        assert!(store.evict(0, Duration::from_secs(600), &Recipes).unwrap());
+        assert!(swept(&store, 0, Duration::from_secs(600), &Recipes));
         assert!(root.join("recipes/new").exists() && root.join("chunks/a").exists());
-        assert!(store.evict(0, Duration::ZERO, &alone).unwrap());
+        assert!(swept(&store, 0, Duration::ZERO, &alone));
         assert_eq!(store.list(Path::new("recipes")).unwrap(), Vec::<String>::new());
         fs::remove_dir_all(root).unwrap();
     }
@@ -2204,13 +2219,13 @@ mod tests {
         let held = store.hold(Path::new("artifact")).unwrap().unwrap();
         assert_eq!(held.bytes().unwrap(), b"compiled");
         let lease = other.try_share_owned(Path::new("readers/model")).unwrap().unwrap();
-        assert!(store.evict(0, Duration::ZERO, &alone).unwrap());
+        assert!(swept(&store, 0, Duration::ZERO, &alone));
         assert!(held.path().exists(), "a held file stays while its hold lives");
         assert!(!root.join("unused").exists(), "what no holder holds goes");
         assert!(record_lock_path(&root.join(LOCKS), Path::new("readers/model")).exists(), "a lease's lock stays while it is held");
         assert!(store.try_lock(Path::new("readers/model")).unwrap().is_none());
         drop((held, lease));
-        assert!(store.evict(0, Duration::ZERO, &alone).unwrap());
+        assert!(swept(&store, 0, Duration::ZERO, &alone));
         assert!(!root.join("artifact").exists());
         assert!(
             !record_lock_path(&root.join(LOCKS), Path::new("readers/model")).exists()
@@ -2493,13 +2508,13 @@ mod tests {
                 Eviction::Alone
             }
         };
-        assert!(store.evict(0, Duration::ZERO, &layout).unwrap());
+        assert!(swept(&store, 0, Duration::ZERO, &layout));
         assert_eq!(store.read(nested_alone, 64).unwrap().as_deref(), Some(&b"weights"[..]));
         assert_eq!(store.read(nested_unreachable, 64).unwrap().as_deref(), Some(&b"orphan"[..]));
         assert!(store.read(sibling, 64).unwrap().is_none(), "unlocked sibling should be evicted");
 
         drop(dir_lock);
-        assert!(store.evict(0, Duration::ZERO, &layout).unwrap());
+        assert!(swept(&store, 0, Duration::ZERO, &layout));
         assert!(store.read(nested_alone, 64).unwrap().is_none());
         assert!(store.read(nested_unreachable, 64).unwrap().is_none());
         fs::remove_dir_all(root).unwrap();
@@ -2534,7 +2549,7 @@ mod tests {
 
             // Neither `evict` nor `exclusive` may block or deadlock while the
             // waiter is parked on the record lock.
-            assert!(store.evict(0, Duration::ZERO, &alone).unwrap());
+            assert!(swept(&store, 0, Duration::ZERO, &alone));
             let excl = store.exclusive().unwrap();
             drop(excl);
 
@@ -2617,12 +2632,12 @@ mod tests {
         assert_eq!(store.read(record, 64).unwrap().as_deref(), Some(&b"whole"[..]), "a reader reads the set-aside version");
         assert_eq!(store.lock(record).unwrap().read(64).unwrap().as_deref(), Some(&b"whole"[..]), "its holder puts it back");
         cut(&root);
-        assert!(store.evict(u64::MAX, Duration::ZERO, &alone).unwrap());
+        assert!(swept(&store, u64::MAX, Duration::ZERO, &alone));
         assert_eq!(fs::read(root.join(record)).unwrap(), b"whole", "the sweep puts it back");
 
         cut(&root);
         store.exclusive().unwrap().remove(record).unwrap();
-        assert!(store.evict(u64::MAX, Duration::ZERO, &alone).unwrap());
+        assert!(swept(&store, u64::MAX, Duration::ZERO, &alone));
         assert_eq!(store.read(record, 64).unwrap(), None, "a removed record stays removed");
         store.shared().unwrap().publish(record, Durability::Volatile, |file| file.write_all(b"whole")).unwrap();
 
@@ -2630,7 +2645,7 @@ mod tests {
         store.shared().unwrap().publish(record, Durability::Volatile, |file| file.write_all(b"newer")).unwrap();
         let unlinked = temporary_name(&root, OsStr::new("gone"));
         fs::write(&unlinked, b"removed").unwrap();
-        assert!(store.evict(u64::MAX, Duration::ZERO, &alone).unwrap());
+        assert!(swept(&store, u64::MAX, Duration::ZERO, &alone));
         assert_eq!(fs::read(root.join(record)).unwrap(), b"newer", "a newer version is never overwritten");
         assert_eq!(fs::read(&stale).unwrap(), b"whole", "the newer publication put the cut-off version back, then set it aside");
         assert!(!root.join("gone").exists(), "an unlinked record stays unlinked");
@@ -2652,7 +2667,7 @@ mod tests {
 
         remove_published(&root.join(record)).unwrap();
         assert!(names(&root.join("records")).is_empty(), "nothing of the record is left");
-        assert!(store.evict(u64::MAX, Duration::ZERO, &alone).unwrap());
+        assert!(swept(&store, u64::MAX, Duration::ZERO, &alone));
         assert_eq!(store.lock(record).unwrap().read(64).unwrap(), None, "no holder brings it back");
         remove_published(&root.join(record)).unwrap();
         fs::remove_dir_all(root).unwrap();
@@ -2705,7 +2720,7 @@ mod tests {
         for left in fs::read_dir(root.join("records")).unwrap() {
             aged(&left.unwrap().path(), ABANDONED.as_secs() + 60);
         }
-        assert!(store.evict(u64::MAX, Duration::ZERO, &alone).unwrap());
+        assert!(swept(&store, u64::MAX, Duration::ZERO, &alone));
         assert_eq!(names(&root.join("records")), ["value"], "the dead writer's file is swept");
         assert_eq!(fs::read(root.join(record)).unwrap(), b"first");
         fs::remove_dir_all(root).unwrap();
@@ -2730,7 +2745,7 @@ mod tests {
         let left = names(&root).into_iter().filter(|name| unpublished(OsStr::new(name))).collect::<Vec<_>>();
         assert_eq!(left.len(), 1, "the dead writer's new version is left: {left:?}");
         aged(&root.join(&left[0]), ABANDONED.as_secs() + 60);
-        assert!(store.evict(u64::MAX, Duration::ZERO, &alone).unwrap());
+        assert!(swept(&store, u64::MAX, Duration::ZERO, &alone));
         assert!(names(&root).iter().all(|name| !unpublished(OsStr::new(name))), "the sweep removes it");
         assert_eq!(fs::read(root.join(record)).unwrap(), b"whole");
         fs::remove_dir_all(root).unwrap();
@@ -2760,10 +2775,10 @@ mod tests {
         }
         assert!(aside_path(&root.join(record)).exists(), "the replacement kept the last version aside");
 
-        store.evict(0, Duration::ZERO, &alone).unwrap();
+        assert!(swept(&store, 0, Duration::ZERO, &alone));
         assert!(!root.join(record).exists(), "the record is evicted");
         assert!(!aside_path(&root.join(record)).exists(), "its set-aside version went with it");
-        store.evict(u64::MAX, Duration::ZERO, &alone).unwrap();
+        assert!(swept(&store, u64::MAX, Duration::ZERO, &alone));
         assert!(!root.join(record).exists(), "no sweep brings it back");
         fs::remove_dir_all(root).unwrap();
     }
@@ -2876,7 +2891,7 @@ mod tests {
         store.shared().unwrap().publish(Path::new("entry"), Durability::Durable, |file| file.write_all(b"payload")).unwrap();
 
         crashed("eviction_examines_a_version_a_crash_cut_off", "set_aside:between_renames", &root);
-        assert!(store.evict(u64::MAX, Duration::ZERO, &pointed).unwrap());
+        assert!(swept(&store, u64::MAX, Duration::ZERO, &pointed));
         assert_eq!(fs::read(root.join("entry")).unwrap(), b"payload", "the entry the cut-off pointer names is kept");
         assert_eq!(fs::read(root.join(POINTER)).unwrap(), b"entry", "the walk put the pointer back");
         fs::remove_dir_all(root).unwrap();
@@ -2896,7 +2911,7 @@ mod tests {
         fs::rename(root.join(record), &aside).unwrap();
         aged(&aside, ABANDONED.as_secs() + 60);
 
-        assert!(store.evict(u64::MAX, Duration::ZERO, &alone).unwrap());
+        assert!(swept(&store, u64::MAX, Duration::ZERO, &alone));
         assert_eq!(store.read(record, 64).unwrap().as_deref(), Some(&b"whole"[..]), "the sweep left the held record's version");
         drop(writer);
         assert_eq!(store.lock(record).unwrap().read(64).unwrap().as_deref(), Some(&b"whole"[..]));
@@ -2922,7 +2937,7 @@ mod tests {
         aged(&aside, ABANDONED.as_secs() + 60);
         let mut reader = File::open(&aside).unwrap();
 
-        assert!(store.evict(u64::MAX, Duration::ZERO, &alone).unwrap());
+        assert!(swept(&store, u64::MAX, Duration::ZERO, &alone));
         store.shared().unwrap().publish(record, Durability::Volatile, |file| file.write_all(b"third")).unwrap();
         assert_eq!(fs::read(&aside).unwrap(), b"second", "the name is free again for the next replacement");
         assert_eq!(store.read(record, 64).unwrap().as_deref(), Some(&b"third"[..]));
@@ -2949,7 +2964,7 @@ mod tests {
         store.quarantine(record).unwrap();
         assert!(!aside.exists(), "its set-aside version went with it");
         assert_eq!(store.lock(record).unwrap().read(64).unwrap(), None, "no holder brings it back");
-        assert!(store.evict(u64::MAX, Duration::ZERO, &alone).unwrap());
+        assert!(swept(&store, u64::MAX, Duration::ZERO, &alone));
         assert!(!root.join(record).exists(), "no sweep brings it back");
         fs::remove_dir_all(root).unwrap();
     }
