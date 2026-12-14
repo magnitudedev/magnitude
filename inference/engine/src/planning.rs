@@ -2352,6 +2352,7 @@ fn device_overhead_for_resident(
         .and_then(|structure| {
             structure
                 .charge_at_context_with_pricing(
+                    definition,
                     definition.decoder.context_limit,
                     resident,
                     dev.graph_cost,

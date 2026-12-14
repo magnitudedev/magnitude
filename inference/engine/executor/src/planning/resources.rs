@@ -1486,6 +1486,11 @@ pub struct ResourcePlan {
     request_slot_bytes: u64,
     bytes: ResourceBytes,
     target_graph: NativeGraphCharge,
+    /// Target elastic prefill workspace arena required at this plan's pass
+    /// (`0` when covered by the shared startup workspace arena). Included in
+    /// [`Self::largest_single_allocation`] so `ExecutionPlanDraft::admit`
+    /// enforces the exact same single-allocation invariant as `MemoryBudget::fit`.
+    target_prefill_arena_bytes: u64,
     target_readout_graph: NativeGraphCharge,
     target_readout_chunk_graph: NativeGraphCharge,
     head_graph: Option<NativeGraphCharge>,
@@ -1540,10 +1545,10 @@ impl ResourcePlan {
     }
 
     /// Largest single device/upload allocation required by this resource plan's
-    /// workspace arenas (shared startup arena and standalone vision arena),
-    /// graph slots/regions, and state stores.
+    /// workspace arenas (shared startup arena, elastic target prefill arena,
+    /// and standalone vision arena), graph slots/regions, and state stores.
     pub fn largest_single_allocation(&self) -> Result<u64, String> {
-        let mut largest = self.arena_bytes();
+        let mut largest = self.arena_bytes().max(self.target_prefill_arena_bytes);
         if let Some(vision) = &self.vision_graph {
             largest = largest.max(vision.workspace_bytes);
         }
@@ -1751,6 +1756,7 @@ impl ResourcePlan {
                 scratch: 0,
             },
             target_graph: empty_graph.clone(),
+            target_prefill_arena_bytes: 0,
             target_readout_graph: empty_graph.clone(),
             target_readout_chunk_graph: empty_graph.clone(),
             head_graph: None,
@@ -2456,6 +2462,45 @@ impl ResourcePlanner {
         ))
     }
 
+    /// `((workload_state_bytes, startup_state_bytes), largest_single_allocation)`
+    /// for pre-derived state layouts at `context_limit`, avoiding
+    /// `ModelDefinition` cloning and `ModelStateLayout::derive`.
+    pub(crate) fn state_bytes_and_largest_allocation_from_layout(
+        target_history: &[HistoryDomainLayout],
+        target_recurrent: &[ComponentSpec],
+        head_history: &[HistoryDomainLayout],
+        context_limit: u64,
+        method: PlannedMethod,
+        limits: ResourceLimits,
+        capacity_bytes: ResourceCapacity,
+        seeded_banks: Option<(u64, u32)>,
+    ) -> Result<((u64, u64), u64), String> {
+        let planned = Self::plan_state_from_layout(
+            target_history.to_vec(),
+            target_recurrent.to_vec(),
+            head_history.to_vec(),
+            context_limit,
+            method,
+            limits,
+            capacity_bytes,
+            seeded_banks,
+        )?;
+        let target_largest = planned.target_state.largest_single_allocation()?;
+        let head_largest = planned
+            .head_state
+            .as_ref()
+            .map(StateStorePlan::largest_single_allocation)
+            .transpose()?
+            .unwrap_or(0);
+        Ok((
+            (
+                planned.capacity.workload_state_bytes,
+                startup_state_bytes(planned.history_bytes, planned.recurrent_banks_bytes)?,
+            ),
+            target_largest.max(head_largest),
+        ))
+    }
+
     /// `(workload_state_bytes, startup_state_bytes)` for pre-derived state
     /// layouts at `context_limit`, avoiding `ModelDefinition` cloning and
     /// `ModelStateLayout::derive`.
@@ -2469,20 +2514,17 @@ impl ResourcePlanner {
         capacity_bytes: ResourceCapacity,
         seeded_banks: Option<(u64, u32)>,
     ) -> Result<(u64, u64), String> {
-        let planned = Self::plan_state_from_layout(
-            target_history.to_vec(),
-            target_recurrent.to_vec(),
-            head_history.to_vec(),
+        let (bytes, _) = Self::state_bytes_and_largest_allocation_from_layout(
+            target_history,
+            target_recurrent,
+            head_history,
             context_limit,
             method,
             limits,
             capacity_bytes,
             seeded_banks,
         )?;
-        Ok((
-            planned.capacity.workload_state_bytes,
-            startup_state_bytes(planned.history_bytes, planned.recurrent_banks_bytes)?,
-        ))
+        Ok(bytes)
     }
 
     /// Incremental device pool-block bytes demanded by a single sequence
@@ -2655,6 +2697,14 @@ impl ResourcePlanner {
                 workspace(state_graphs.family()),
             );
         }
+        let covered_workspace = if target_graph.workspace_bytes > 0 {
+            arena_bytes(&charges).max(target_graph.workspace_bytes)
+        } else {
+            0
+        };
+        let target_places = load.expert_bank().map_or(1, |bank| bank.pass.get());
+        let target_prefill_arena_bytes =
+            target_graphs.prefill_arena_bytes_beyond(target_places, covered_workspace);
         ResourcePlan {
             domain_capacity_bytes: state.capacity_bytes.domain_bytes,
             capacity: state.capacity,
@@ -2664,6 +2714,7 @@ impl ResourcePlanner {
             request_slot_bytes: state.request_slot_bytes,
             bytes,
             target_graph,
+            target_prefill_arena_bytes,
             target_readout_graph,
             target_readout_chunk_graph,
             head_graph,
@@ -2707,6 +2758,7 @@ impl ResourcePlanner {
             request_slot_bytes: state.request_slot_bytes,
             bytes,
             target_graph: empty.clone(),
+            target_prefill_arena_bytes: 0,
             target_readout_graph: empty.clone(),
             target_readout_chunk_graph: empty.clone(),
             head_graph: None,
@@ -3507,6 +3559,7 @@ mod slab_plan_tests {
                 scratch: 0,
             },
             target_graph,
+            target_prefill_arena_bytes: 0,
             target_readout_graph: empty_graph.clone(),
             target_readout_chunk_graph: empty_graph.clone(),
             head_graph: None,
@@ -3921,6 +3974,7 @@ mod slab_plan_tests {
                     scratch: workspace_bytes + charge.committed_bytes,
                 },
                 target_graph: charge.clone(),
+                target_prefill_arena_bytes: 0,
                 target_readout_graph: empty.clone(),
                 target_readout_chunk_graph: empty.clone(),
                 head_graph: None,

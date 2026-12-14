@@ -3842,6 +3842,29 @@ impl NativeGraphMetadata {
         })
     }
 
+    /// `NativeGraph::local`.
+    pub fn local<D: Clone>(
+        &mut self,
+        element: Element,
+        extents: &[D],
+    ) -> Result<NativePort, NativeGraphMetadataError>
+    where
+        Dim: From<D>,
+    {
+        let extents = extents.iter().cloned().map(Dim::from).collect::<Vec<_>>();
+        let values = extents.iter().map(Dim::recorded).collect::<Vec<_>>();
+        let inner = self
+            .inner
+            .port(element.id(), &values, true, false)
+            .map_err(NativeGraphMetadataError::Tensor)?;
+        Ok(NativePort {
+            tensor: WorkflowTensor {
+                inner: inner.reference(),
+            },
+            inner,
+        })
+    }
+
     fn entry_key<E: Entry>(
         &self,
         elements: &[(&str, Element)],
@@ -4050,6 +4073,18 @@ impl NativeGraphMetadata {
     ) -> Result<(), NativeGraphMetadataError> {
         self.inner
             .store(result.inner, port.inner)
+            .map_err(NativeGraphMetadataError::Workflow)
+    }
+
+    /// `NativeGraph::store_slice`.
+    pub fn store_slice(
+        &mut self,
+        result: &WorkflowTensor,
+        port: &NativePort,
+        leading_offset: u64,
+    ) -> Result<(), NativeGraphMetadataError> {
+        self.inner
+            .store_slice(result.inner, port.inner, leading_offset)
             .map_err(NativeGraphMetadataError::Workflow)
     }
 
@@ -4566,6 +4601,18 @@ impl NativeGraph {
         })
     }
 
+    /// Declare a graph-local workspace tensor descriptor writable by
+    /// [`Self::store_slice`].
+    pub fn local(&mut self, element: Element, extents: &[u64]) -> Result<NativePort, TensorError> {
+        let inner = self.inner.local(element.id(), extents)?;
+        Ok(NativePort {
+            tensor: WorkflowTensor {
+                inner: inner.reference(),
+            },
+            inner,
+        })
+    }
+
     /// Declare graph-owned mutable storage using a checked tensor parameter.
     /// The entry contract derives its representation and extents from the
     /// supplied dimension values; callers provide no independent shape.
@@ -4687,6 +4734,19 @@ impl NativeGraph {
         port: &NativePort,
     ) -> Result<(), WorkflowError> {
         self.inner.store(result.inner, port.inner)
+    }
+
+    /// Write the node result `result` directly into a leading-axis slice of
+    /// `port` (external or graph-local workspace port) starting at
+    /// `leading_offset` rows, zero-copy.
+    pub fn store_slice(
+        &mut self,
+        result: &WorkflowTensor,
+        port: &NativePort,
+        leading_offset: u64,
+    ) -> Result<(), WorkflowError> {
+        self.inner
+            .store_slice(result.inner, port.inner, leading_offset)
     }
 
     /// Declare an operand carry of `rows` rows of `width` values, rounded

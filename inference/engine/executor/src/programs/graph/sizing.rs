@@ -1546,7 +1546,7 @@ pub(crate) struct SizingDraft {
     ports: Vec<SizingPort>,
     nodes: Vec<SizingNode>,
     exports: Vec<WorkflowResultRef>,
-    stores: Vec<(WorkflowResultRef, u32)>,
+    stores: Vec<(WorkflowResultRef, u32, u64)>,
     carries: Vec<OperandCarrySpec>,
     timelines: Vec<(usize, TimelineNode)>,
     timeline_conditions: Vec<(usize, (u32, u64, LaunchEncoding))>,
@@ -2014,12 +2014,14 @@ impl SizingDraft {
                         share: node.share,
                     })
                     .collect();
+                let storage_stores: Vec<(WorkflowResultRef, u32)> =
+                    self.stores.iter().map(|&(r, p, _)| (r, p)).collect();
                 CompiledStoragePlan::of(
                     &template_ports,
                     &template_nodes,
                     &links,
                     &self.exports,
-                    &self.stores,
+                    &storage_stores,
                 )
             },
         );
@@ -2165,10 +2167,10 @@ impl SizingDraft {
 
         let expected_exports: Vec<(u32, u32)> =
             self.exports.iter().map(|r| (r.node, r.result)).collect();
-        let expected_stores: Vec<(u32, u32, u32)> = self
+        let expected_stores: Vec<(u32, u32, u32, u64)> = self
             .stores
             .iter()
-            .map(|(r, p)| (r.node, r.result, *p))
+            .map(|&(r, p, offset)| (r.node, r.result, p, offset))
             .collect();
 
         Ok(SizingGroup {
@@ -2432,7 +2434,7 @@ pub(crate) struct SizingGroup {
     expected_ports: Vec<(bool, bool)>,
     expected_nodes: Vec<ExpectedNode>,
     expected_exports: Vec<(u32, u32)>,
-    expected_stores: Vec<(u32, u32, u32)>,
+    expected_stores: Vec<(u32, u32, u32, u64)>,
     launch_configs_cache: HashMap<
         (usize, Vec<(String, Element)>, Vec<u64>),
         Vec<Vec<u64>>,
@@ -2726,6 +2728,20 @@ impl GraphDraft for SizingBoundsDraft {
         self.record_port(byte_len, false, false)
     }
 
+    fn local<D: Clone>(&mut self, element: Element, extents: &[D]) -> Result<NativePort, GraphError>
+    where
+        Dim: From<D>,
+    {
+        let values: Vec<u64> = extents
+            .iter()
+            .map(|extent| Dim::from(extent.clone()).fixed())
+            .collect();
+        let byte_len = element
+            .canonical_byte_len(&values)
+            .map_err(|error| GraphError::Invalid(error.to_string()))?;
+        self.record_port(byte_len, true, false)
+    }
+
     fn local_for<'a, E: EntryContract + 'a>(
         &mut self,
         entry: Self::Binding<'a, E>,
@@ -2807,10 +2823,19 @@ impl GraphDraft for SizingBoundsDraft {
     }
 
     fn store(&mut self, result: &WorkflowTensor, port: &NativePort) -> Result<(), GraphError> {
+        self.store_slice(result, port, 0)
+    }
+
+    fn store_slice(
+        &mut self,
+        result: &WorkflowTensor,
+        port: &NativePort,
+        leading_offset: u64,
+    ) -> Result<(), GraphError> {
         let r = result.raw_ref();
-        let triple = (r.node, r.result, port.ordinal());
+        let tuple = (r.node, r.result, port.ordinal(), leading_offset);
         let expected = self.group.expected_stores.get(self.next_store).copied();
-        if expected != Some(triple) {
+        if expected != Some(tuple) {
             return Err(GraphError::Invalid(
                 "concrete class store diverged within certified group".to_owned(),
             ));
@@ -2954,6 +2979,16 @@ impl GraphDraft for SizingGroupDraft {
         }
     }
 
+    fn local<D: Clone>(&mut self, element: Element, extents: &[D]) -> Result<NativePort, GraphError>
+    where
+        Dim: From<D>,
+    {
+        match self {
+            Self::Full(d) => d.local(element, extents),
+            Self::Bounds(d) => d.local(element, extents),
+        }
+    }
+
     fn weight_port<D: Clone>(&mut self, element: Element, extents: &[D]) -> Result<NativePort, GraphError>
     where
         Dim: From<D>,
@@ -3045,6 +3080,18 @@ impl GraphDraft for SizingGroupDraft {
         match self {
             Self::Full(d) => d.store(result, port),
             Self::Bounds(d) => d.store(result, port),
+        }
+    }
+
+    fn store_slice(
+        &mut self,
+        result: &WorkflowTensor,
+        port: &NativePort,
+        leading_offset: u64,
+    ) -> Result<(), GraphError> {
+        match self {
+            Self::Full(d) => d.store_slice(result, port, leading_offset),
+            Self::Bounds(d) => d.store_slice(result, port, leading_offset),
         }
     }
 
@@ -3181,6 +3228,21 @@ impl GraphDraft for AxisProbeDraft {
         Ok(NativePort::from_raw(self.identity, ord))
     }
 
+    fn local<D: Clone>(&mut self, element: Element, extents: &[D]) -> Result<NativePort, GraphError>
+    where
+        Dim: From<D>,
+    {
+        self.hasher.write_u8(b'l');
+        element.hash(&mut self.hasher);
+        self.hasher.write_usize(extents.len());
+        for ext in extents {
+            self.hasher.write_u64(Dim::from(ext.clone()).fixed());
+        }
+        let ord = self.ports;
+        self.ports += 1;
+        Ok(NativePort::from_raw(self.identity, ord))
+    }
+
     fn local_for<'a, E: EntryContract + 'a>(
         &mut self,
         _entry: Self::Binding<'a, E>,
@@ -3282,6 +3344,17 @@ impl GraphDraft for AxisProbeDraft {
     }
 
     fn store(&mut self, _result: &WorkflowTensor, _port: &NativePort) -> Result<(), GraphError> {
+        Ok(())
+    }
+
+    fn store_slice(
+        &mut self,
+        _result: &WorkflowTensor,
+        _port: &NativePort,
+        leading_offset: u64,
+    ) -> Result<(), GraphError> {
+        self.hasher.write_u8(b'S');
+        self.hasher.write_u64(leading_offset);
         Ok(())
     }
 
@@ -3396,6 +3469,27 @@ impl GraphDraft for SizingDraft {
         }))
     }
 
+    fn local<D: Clone>(&mut self, element: Element, extents: &[D]) -> Result<NativePort, GraphError>
+    where
+        Dim: From<D>,
+    {
+        let values: Vec<u64> = extents
+            .iter()
+            .map(|extent| Dim::from(extent.clone()).fixed())
+            .collect();
+        let byte_len = element
+            .canonical_byte_len(&values)
+            .map_err(|error| GraphError::Invalid(error.to_string()))?;
+        Ok(self.push_port(SizingPort {
+            element,
+            extents: values,
+            byte_len,
+            local: true,
+            owned_input: false,
+            is_weight: false,
+        }))
+    }
+
     fn weight_port<D: Clone>(&mut self, element: Element, extents: &[D]) -> Result<NativePort, GraphError>
     where
         Dim: From<D>,
@@ -3485,7 +3579,18 @@ impl GraphDraft for SizingDraft {
     }
 
     fn store(&mut self, result: &WorkflowTensor, port: &NativePort) -> Result<(), GraphError> {
-        self.stores.push((result.raw_ref(), port.ordinal()));
+        self.stores.push((result.raw_ref(), port.ordinal(), 0));
+        Ok(())
+    }
+
+    fn store_slice(
+        &mut self,
+        result: &WorkflowTensor,
+        port: &NativePort,
+        leading_offset: u64,
+    ) -> Result<(), GraphError> {
+        self.stores
+            .push((result.raw_ref(), port.ordinal(), leading_offset));
         Ok(())
     }
 

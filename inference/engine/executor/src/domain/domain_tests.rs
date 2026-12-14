@@ -6158,3 +6158,44 @@ fn fitting_prefill_rows_steps_down_to_sealed_bucket_and_upgrades_idle_arena_with
     );
     domain.close(req).unwrap();
 }
+
+/// Issue #568 Pillar 3 (Runtime `max_allocation_bytes` governance):
+/// `ExecutorDomain::fitting_prefill_rows_for_room` must enforce
+/// `arena <= device.info().limits().max_allocation.bytes()` even when total
+/// `device_room` is unlimited, stepping down to the largest bucket whose arena
+/// fits a single allocation (and flooring at `VERIFY_ROWS` when even 32 rows
+/// would exceed `max_allocation_bytes`).
+#[test]
+fn fitting_prefill_rows_enforces_max_allocation_bytes_even_with_unlimited_room() {
+    let mut definition = super::fixtures::tiny_definition();
+    definition.decoder.context_limit = 2048;
+    let (mut domain, _bindings) = super::fixtures::fixture_with_state_block_granules(
+        definition,
+        super::fixtures::limits(2048, 1, false),
+        crate::platform::DeviceRequest::Backend(seismic::BackendName::Cpu),
+        1,
+    );
+    let max_alloc = domain.domain.device().info().limits().max_allocation.bytes();
+    assert!(max_alloc < u64::MAX, "CPU max_allocation must be finite ({max_alloc})");
+
+    // 512 * per_row <= max_alloc < 576 * per_row (next row_class above 512).
+    let per_row_512 = max_alloc / 550;
+    assert!(512u64.saturating_mul(per_row_512) <= max_alloc);
+    assert!(576u64.saturating_mul(per_row_512) > max_alloc);
+    domain.with_family_mut(|f| f.prefill_arena_bytes_per_row = per_row_512);
+    assert_eq!(
+        domain.fitting_prefill_rows_for_room(2048, u64::MAX, true),
+        512,
+        "unlimited device_room must still step down to 512 when larger buckets exceed max_allocation"
+    );
+
+    // Even 32 rows exceeds max_alloc -> floors at VERIFY_ROWS (16, 0 arena).
+    let per_row_huge = max_alloc / 10;
+    assert!(32u64.saturating_mul(per_row_huge) > max_alloc);
+    domain.with_family_mut(|f| f.prefill_arena_bytes_per_row = per_row_huge);
+    assert_eq!(
+        domain.fitting_prefill_rows_for_room(2048, u64::MAX, true),
+        magnitude_kernels::constants::VERIFY_ROWS as usize,
+        "when even 32 rows exceeds max_allocation, must floor cleanly at VERIFY_ROWS"
+    );
+}

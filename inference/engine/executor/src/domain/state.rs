@@ -1380,7 +1380,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
     /// prefill bucket above `VERIFY_ROWS` exceeds `device_room`, because
     /// batches of `<= VERIFY_ROWS` rows execute inside the startup decode floor
     /// workspace with zero elastic `prefill_arena`.
-    fn fitting_prefill_rows_for_room(
+    pub(super) fn fitting_prefill_rows_for_room(
         &self,
         max_rows: usize,
         device_room: u64,
@@ -1391,6 +1391,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             return max_rows;
         }
         let device = self.domain.device();
+        let max_allocation = device.info().limits().max_allocation.bytes();
         let ledgers = self.resources.ledgers();
         let held_arena = if allow_held_reuse {
             self.group_class
@@ -1410,6 +1411,9 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             }
             let r = rows as u64;
             let arena = self.family.prefill_arena_bytes_for(1, Some(r));
+            if arena > max_allocation {
+                return false;
+            }
             if let Some(held) = held_arena {
                 if held >= arena {
                     return true;

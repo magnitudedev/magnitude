@@ -246,12 +246,16 @@ pub struct NodeCondition {
     pub encoded: seismic_lang::checked::Encoded,
 }
 
-/// A node result a run writes into the tensor bound to an external port
-/// (`NativeGraphDraft::store`) rather than into graph storage.
+/// A node result a run writes into the tensor bound to a port
+/// (`NativeGraphDraft::store` for a full external port, or
+/// `NativeGraphDraft::store_slice` for a leading-axis slice of an external or
+/// graph-local port) rather than into its own temporary graph storage.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Store {
     result: WorkflowResultRef,
     port: u32,
+    leading_offset: u64,
+    sliced: bool,
 }
 
 /// Declare the external or local tensor `spec`, the graph's next port.
@@ -341,8 +345,10 @@ fn add_export(
 }
 
 /// Record that `result`, a result of one of the `nodes` enqueued so far, is
-/// written into the tensor bound to the external port `port`: each such port
-/// takes one result, and each result goes to one port.
+/// written into `port` (either the whole external port when `!sliced`, or a
+/// leading-axis slice starting at `leading_offset` of an external or local
+/// workspace port when `sliced`). Each result goes to at most one port.
+#[allow(clippy::too_many_arguments)]
 fn add_store(
     identity: u64,
     ports: &[PortSpec],
@@ -350,6 +356,8 @@ fn add_store(
     stores: &mut Vec<Store>,
     result: WorkflowResultRef,
     port: NativePort,
+    leading_offset: u64,
+    sliced: bool,
 ) -> Result<(), WorkflowError> {
     let ordinal = port.reference.result;
     if result.workflow != identity
@@ -360,11 +368,16 @@ fn add_store(
     {
         return Err(WorkflowError::CrossWorkflowResult);
     }
-    if ports.get(ordinal as usize).is_none_or(|spec| spec.local)
-        || stores
-            .iter()
-            .any(|store| store.port == ordinal || store.result == result)
-    {
+    let port_invalid = match ports.get(ordinal as usize) {
+        None => true,
+        Some(spec) if sliced => spec.owned_input,
+        Some(spec) => spec.local,
+    };
+    let conflict = stores.iter().any(|store| {
+        store.result == result
+            || (store.port == ordinal && (!sliced || !store.sliced))
+    });
+    if port_invalid || conflict {
         return Err(WorkflowError::NativePortMismatch {
             port: ordinal as usize,
         });
@@ -372,30 +385,105 @@ fn add_store(
     stores.push(Store {
         result,
         port: ordinal,
+        leading_offset,
+        sliced,
     });
     Ok(())
 }
 
-/// Every stored result is the exact tensor its port describes, and none is
-/// exported: the run's binding of the port is where it lives.
+/// Byte offset of `result` stored as a leading-axis slice of `port` starting
+/// at `leading_offset`, returning `None` if shape, strides, bounds, or
+/// [`BUFFER_ALIGNMENT`] fail validation.
+fn store_slice_offset(
+    port: &PortSpec,
+    result: &NativeTensorSpec,
+    leading_offset: u64,
+) -> Option<u64> {
+    if result.representation != port.representation || port.extents.is_empty() {
+        return None;
+    }
+    let chunk_rows = *result.extents.first()?;
+    let end = leading_offset.checked_add(chunk_rows)?;
+    let slice = layout::apply_view(
+        port.representation,
+        layout::ViewGeometry {
+            extents: port.extents.clone(),
+            strides: port.strides.clone(),
+            byte_offset: 0,
+            byte_len: port.byte_len,
+        },
+        &ViewOperation::LeadingSlice {
+            start: leading_offset,
+            end,
+        },
+    )
+    .ok()?;
+    if result.extents != slice.extents
+        || result.strides != slice.strides
+        || result.byte_len != slice.byte_len
+    {
+        return None;
+    }
+    if slice.byte_len > 0 && slice.byte_offset % BUFFER_ALIGNMENT != 0 {
+        return None;
+    }
+    Some(slice.byte_offset)
+}
+
+/// Every stored result matches its port (exact tensor for `store`, aligned
+/// non-overlapping leading slice for `store_slice`), and none is exported:
+/// the port's storage is where it lives.
 fn validate_stores<R: AsRef<[Option<NativeTensorSpec>]>>(
     stores: &[Store],
     ports: &[PortSpec],
     results: &[R],
     exports: &[WorkflowResultRef],
 ) -> Result<(), WorkflowError> {
+    let mut slice_ranges: Vec<(u32, u64, u64)> = Vec::new();
     for store in stores {
         let port = &ports[store.port as usize];
-        let exact = result_spec(results, store.result).is_some_and(|result| {
-            result.representation == port.representation
-                && result.extents == port.extents
-                && result.strides == port.strides
-                && result.byte_len == port.byte_len
-        });
-        if !exact || exports.contains(&store.result) {
+        let Some(result) = result_spec(results, store.result) else {
             return Err(WorkflowError::NativePortMismatch {
                 port: store.port as usize,
             });
+        };
+        if exports.contains(&store.result) {
+            return Err(WorkflowError::NativePortMismatch {
+                port: store.port as usize,
+            });
+        }
+        if store.sliced {
+            if store_slice_offset(port, result, store.leading_offset).is_none() {
+                return Err(WorkflowError::NativePortMismatch {
+                    port: store.port as usize,
+                });
+            }
+            let chunk_rows = result.extents[0];
+            if chunk_rows > 0 {
+                let start = store.leading_offset;
+                let end = start + chunk_rows;
+                if slice_ranges
+                    .iter()
+                    .any(|&(other_port, other_start, other_end)| {
+                        other_port == store.port && start < other_end && other_start < end
+                    })
+                {
+                    return Err(WorkflowError::NativePortMismatch {
+                        port: store.port as usize,
+                    });
+                }
+                slice_ranges.push((store.port, start, end));
+            }
+        } else {
+            let exact = result.representation == port.representation
+                && result.extents == port.extents
+                && result.strides == port.strides
+                && result.byte_len == port.byte_len;
+            if !exact {
+                return Err(WorkflowError::NativePortMismatch {
+                    port: store.port as usize,
+                });
+            }
         }
     }
     Ok(())
@@ -770,6 +858,25 @@ impl NativeGraphDraft {
         }))
     }
 
+    /// Declare one graph-local workspace tensor from representation and extents,
+    /// placed in the graph's workspace arena and writable by `store_slice`.
+    pub fn local(
+        &mut self,
+        representation: RepresentationId,
+        extents: &[u64],
+    ) -> Result<NativePort, TensorError> {
+        let layout = layout::canonical(representation, extents)?;
+        Ok(add_port(self.identity, &mut self.ports, PortSpec {
+            representation,
+            extents: extents.to_vec(),
+            strides: layout.strides,
+            byte_len: layout.byte_len,
+            local: true,
+            owned_input: false,
+            prewritten: false,
+        }))
+    }
+
     /// Allocate a graph-local mutable tensor from a checked parameter. The
     /// caller supplies only dimension values; Seismic derives representation,
     /// extents, strides, and bytes from the entry contract.
@@ -903,6 +1010,30 @@ impl NativeGraphDraft {
             &mut self.stores,
             result,
             port,
+            0,
+            false,
+        )
+    }
+
+    /// Write the node result `result` directly into a leading-axis slice of
+    /// `port` (external or graph-local workspace port) starting at
+    /// `leading_offset` rows, zero-copy. Sealing verifies shape, bounds,
+    /// disjointness across chunks, and [`BUFFER_ALIGNMENT`] of the byte offset.
+    pub fn store_slice(
+        &mut self,
+        result: WorkflowResultRef,
+        port: NativePort,
+        leading_offset: u64,
+    ) -> Result<(), WorkflowError> {
+        add_store(
+            self.identity,
+            &self.ports,
+            self.nodes.len(),
+            &mut self.stores,
+            result,
+            port,
+            leading_offset,
+            true,
         )
     }
 
@@ -1134,11 +1265,24 @@ impl NativeGraphDraft {
             marks: exact(self.marks),
             workspace_records: 0,
         };
+        let store_offsets: Vec<(WorkflowResultRef, u64)> = self
+            .stores
+            .iter()
+            .filter(|store| store.sliced)
+            .map(|store| {
+                let port = &self.ports[store.port as usize];
+                let spec = result_spec(&results, store.result)
+                    .expect("validated store_slice result exists");
+                let offset = store_slice_offset(port, spec, store.leading_offset)
+                    .expect("validated store_slice offset");
+                (store.result, offset)
+            })
+            .collect();
         for (node, ((kernel, arguments, shape), planned)) in
             shaped.into_iter().zip(&planned).enumerate()
         {
             executable
-                .seal_node(kernel, &arguments, shape, planned, &storage, &self.ports, node)
+                .seal_node(kernel, &arguments, shape, planned, &storage, &store_offsets, &self.ports, node)
                 .map_err(CallError::Workflow)?;
             executable.exclude(node, planned)?;
         }
@@ -1462,8 +1606,8 @@ struct StorageSignature {
     results: Vec<Vec<Option<RepresentationId>>>,
     edges: Vec<Vec<Option<(u32, u32)>>>,
     exports: Vec<(u32, u32)>,
-    /// Each stored result's (node, result, port).
-    stores: Vec<(u32, u32, u32)>,
+    /// Each stored result's (node, result, port, leading_offset, sliced).
+    stores: Vec<(u32, u32, u32, u64, bool)>,
     /// Per node, its condition and its shared result (ordinal, the result it
     /// shares).
     conditions: Vec<(Option<Condition>, Option<(u32, u32, u32)>)>,
@@ -1520,7 +1664,15 @@ fn storage_signature<N: AsRef<PlannedNode>, R: AsRef<[Option<NativeTensorSpec>]>
             .collect(),
         stores: stores
             .iter()
-            .map(|store| (store.result.node, store.result.result, store.port))
+            .map(|store| {
+                (
+                    store.result.node,
+                    store.result.result,
+                    store.port,
+                    store.leading_offset,
+                    store.sliced,
+                )
+            })
             .collect(),
         conditions: nodes
             .iter()
@@ -2094,6 +2246,27 @@ impl NativeGraphMetadataDraft {
             &mut self.stores,
             result,
             port,
+            0,
+            false,
+        )
+    }
+
+    /// `NativeGraphDraft::store_slice`.
+    pub fn store_slice(
+        &mut self,
+        result: WorkflowResultRef,
+        port: NativePort,
+        leading_offset: u64,
+    ) -> Result<(), WorkflowError> {
+        add_store(
+            self.identity,
+            &self.ports,
+            self.nodes.len(),
+            &mut self.stores,
+            result,
+            port,
+            leading_offset,
+            true,
         )
     }
 
@@ -3616,6 +3789,7 @@ struct Executable {
 }
 
 impl Executable {
+    #[allow(clippy::too_many_arguments)]
     fn seal_node(
         &mut self,
         kernel: Arc<NativePrepared>,
@@ -3623,9 +3797,16 @@ impl Executable {
         shape: super::CallShape,
         planned: &PlannedNode,
         storage: &StoragePlan,
+        store_offsets: &[(WorkflowResultRef, u64)],
         ports: &[PortSpec],
         node: usize,
     ) -> Result<(), WorkflowError> {
+        let store_offset = |producer: usize, ordinal: usize| -> u64 {
+            store_offsets
+                .iter()
+                .find(|&&(r, _)| r.node as usize == producer && r.result as usize == ordinal)
+                .map_or(0, |&(_, offset)| offset)
+        };
         let args = &planned.args;
         let schema = kernel.schema();
         let buffers = sealed_buffers(schema, kernel.implementation());
@@ -3654,7 +3835,12 @@ impl Executable {
                     None => (Region::External(reference.result), 0),
                 }
             } else {
-                storage.placements[reference.node as usize][reference.result as usize].site()
+                let (region, base) =
+                    storage.placements[reference.node as usize][reference.result as usize].site();
+                (
+                    region,
+                    base + store_offset(reference.node as usize, reference.result as usize),
+                )
             };
             let write = access.writer().is_some();
             match region {
@@ -3709,7 +3895,8 @@ impl Executable {
         }
         for (ordinal, result) in shape.results.iter().enumerate() {
             let Some(spec) = result else { continue };
-            let (region, offset) = storage.placements[node][ordinal].site();
+            let (region, base) = storage.placements[node][ordinal].site();
+            let offset = base + store_offset(node, ordinal);
             if let Region::External(port) = region {
                 self.external_writes[port as usize] = true;
             }
@@ -4221,6 +4408,21 @@ impl StorageTopology {
                 }
             }
         }
+        // Extend liveness of graph-local workspace ports targeted by `store_slice`
+        // across every writer chunk and every consumer of a stored chunk result.
+        for &(result, port) in stores {
+            let ordinal = port as usize;
+            if ports[ordinal].local {
+                let written = result.node as usize * 2 + 1;
+                port_first[ordinal] = Some(match port_first[ordinal] {
+                    Some(first) => first.min(written),
+                    None => written,
+                });
+                port_last[ordinal] = port_last[ordinal]
+                    .max(written)
+                    .max(last_use[result.node as usize][result.result as usize]);
+            }
+        }
         let mut upload_ports = Vec::new();
         let mut intervals = Vec::new();
         for (ordinal, port) in ports.iter().enumerate() {
@@ -4645,7 +4847,11 @@ pub fn plan_storage_with_links(
         })
         .collect();
     for &(result, port) in stores {
-        placements[result.node as usize][result.result as usize] = StoragePlacement::Port(port);
+        placements[result.node as usize][result.result as usize] = if ports[port as usize].local {
+            port_placements[port as usize].expect("local stored port is placed")
+        } else {
+            StoragePlacement::Port(port)
+        };
     }
     for (node, planned) in nodes.iter().enumerate() {
         if let Some((ordinal, primary)) = planned.share {

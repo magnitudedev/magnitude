@@ -68,6 +68,9 @@ pub struct WholeFit {
     pub limiting_required: u64,
     /// Available bytes in the limiting store (or device store when fitting).
     pub limiting_available: u64,
+    /// Whether `short` was caused by a single allocation exceeding
+    /// `max_allocation_bytes` rather than total store capacity/room.
+    pub single_allocation_short: bool,
 }
 
 /// The single memory budget owner shared by static assessment, device-free
@@ -927,6 +930,7 @@ impl MemoryBudget {
             fit.limiting = Some(DomainRole::Allocation);
             fit.limiting_required = charge.largest_single_allocation_bytes;
             fit.limiting_available = self.max_allocation_bytes;
+            fit.single_allocation_short = true;
         }
         fit
     }
@@ -1043,6 +1047,7 @@ impl MemoryBudget {
                                 limiting: short.map(|_| DomainRole::Allocation),
                                 limiting_required: device,
                                 limiting_available: device_avail,
+                                single_allocation_short: false,
                             }
                         } else {
                             let short = NonZeroU64::new(ram_short);
@@ -1053,6 +1058,7 @@ impl MemoryBudget {
                                 limiting: short.map(|_| DomainRole::Allocation),
                                 limiting_required: total,
                                 limiting_available: ram.available,
+                                single_allocation_short: false,
                             }
                         }
                     }
@@ -1065,6 +1071,7 @@ impl MemoryBudget {
                             limiting: short.map(|_| DomainRole::Allocation),
                             limiting_required: total,
                             limiting_available: device_avail,
+                            single_allocation_short: false,
                         }
                     }
                 }
@@ -1084,6 +1091,7 @@ impl MemoryBudget {
                         limiting: short.map(|_| DomainRole::Allocation),
                         limiting_required: device,
                         limiting_available: device_avail,
+                        single_allocation_short: false,
                     }
                 } else {
                     let short = NonZeroU64::new(host_short);
@@ -1094,6 +1102,7 @@ impl MemoryBudget {
                         limiting: short.map(|_| DomainRole::Staging),
                         limiting_required: host,
                         limiting_available: host_avail,
+                        single_allocation_short: false,
                     }
                 }
             }

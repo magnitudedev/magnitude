@@ -1462,6 +1462,12 @@ impl GraphDraft for PortAuditDraft {
         self.declared.insert(port.ordinal());
         Ok(port)
     }
+    fn local<D: Clone>(&mut self, element: Element, extents: &[D]) -> Result<NativePort, GraphError>
+    where
+        Dim: From<D>,
+    {
+        GraphDraft::local(&mut self.inner, element, extents)
+    }
     fn local_for<'a, E: seismic::EntryContract + 'a>(
         &mut self,
         entry: Self::Binding<'a, E>,
@@ -1517,6 +1523,14 @@ impl GraphDraft for PortAuditDraft {
     }
     fn store(&mut self, result: &WorkflowTensor, port: &NativePort) -> Result<(), GraphError> {
         GraphDraft::store(&mut self.inner, result, port)
+    }
+    fn store_slice(
+        &mut self,
+        result: &WorkflowTensor,
+        port: &NativePort,
+        leading_offset: u64,
+    ) -> Result<(), GraphError> {
+        GraphDraft::store_slice(&mut self.inner, result, port, leading_offset)
     }
     fn operand_carry(&mut self, rows: u64, width: &Dim, activation: Element) -> Result<OperandCarry, GraphError> {
         let carry = GraphDraft::operand_carry(&mut self.inner, rows, width, activation)?;
