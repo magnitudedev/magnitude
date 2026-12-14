@@ -1,7 +1,15 @@
+import { Option } from "effect"
+import {
+  LocalInferenceAcceleratorIdSchema,
+  LocalInferenceDeviceIdSchema,
+  LocalInferenceMemoryDomainIdSchema,
+  type LocalInferenceHardware,
+} from "@magnitudedev/sdk"
 import { renderToStaticMarkup } from "react-dom/server"
 import { describe, expect, it } from "vitest"
 import { MachineCard, type MachineMemoryLimitsProps } from "./parts"
-import { buildMemoryLimitsPayload, computeSliderBounds } from "./memory-limits"
+import { buildMemoryLimitDomains, buildMemoryLimitsPayload, computeSliderBounds } from "./memory-limits"
+import { machineView } from "./machine"
 import type { MachineView } from "./view"
 
 const GiB = 1024 ** 3
@@ -232,5 +240,69 @@ describe("MachineCard memory limits progressive disclosure", () => {
         "uuid:22222222222222222222222222222222": { maxBytes: 12 * GiB },
       },
     })
+  })
+
+  it("orders multi-GPU memory-limit domains and machineView GPUs consistently with active GPU first (#588)", () => {
+    const uuidA = LocalInferenceAcceleratorIdSchema.make("uuid:aaaa")
+    const uuidB = LocalInferenceAcceleratorIdSchema.make("uuid:bbbb")
+    const devA = LocalInferenceDeviceIdSchema.make("vulkan:0")
+    const devB = LocalInferenceDeviceIdSchema.make("vulkan:1")
+    const vramA = LocalInferenceMemoryDomainIdSchema.make("vram-a")
+    const vramB = LocalInferenceMemoryDomainIdSchema.make("vram-b")
+    const sys = LocalInferenceMemoryDomainIdSchema.make("system")
+    const hw: LocalInferenceHardware = {
+      platform: "Linux",
+      architecture: "X64",
+      productName: Option.some("Dual AMD Box"),
+      identity: { _tag: "Unavailable", formFactor: "Desktop" },
+      processor: Option.some("AMD Ryzen 9 9950X"),
+      chipCores: 16,
+      logicalCpus: 32,
+      cpuPoolCores: 16,
+      totalSystemMemoryBytes: 64 * GiB,
+      accelerators: [
+        { acceleratorId: uuidA, name: "AMD Radeon RX 7900 XTX", executors: [{ deviceId: devA, backend: "vulkan", memoryDomainIds: [vramA] }] },
+        { acceleratorId: uuidB, name: "AMD Radeon RX 7900 XTX", executors: [{ deviceId: devB, backend: "vulkan", memoryDomainIds: [vramB] }] },
+      ],
+      activeDeviceId: devB,
+      activeDeviceIds: [devB],
+      deviceSelectionMode: "custom",
+      memoryDomains: [
+        { memoryDomainId: sys, kind: "System", totalBytes: 64 * GiB, availableBytes: Option.some(48 * GiB) },
+        { memoryDomainId: vramA, kind: "PhysicalDevice", totalBytes: 24 * GiB, availableBytes: Option.some(23 * GiB), physicalDeviceId: uuidA },
+        { memoryDomainId: vramB, kind: "PhysicalDevice", totalBytes: 24 * GiB, availableBytes: Option.some(22 * GiB), physicalDeviceId: uuidB },
+      ],
+      modelStorage: Option.some({ freeBytes: 500 * GiB }),
+    }
+
+    const machine = machineView(hw)
+    expect(machine.gpus.map(g => [g.id, g.active])).toEqual([
+      [devB, true],
+      [devA, false],
+    ])
+
+    const domains = buildMemoryLimitDomains(hw, { devices: { [uuidB]: { maxBytes: 8 * GiB } } })
+    expect(domains.filter(d => d.kind === "PhysicalDevice").map(d => ({
+      label: d.label,
+      physicalDeviceId: d.physicalDeviceId,
+      gpuDeviceId: d.gpuDeviceId,
+      appliedActive: d.appliedActive,
+      appliedMaxBytes: d.appliedMaxBytes,
+    }))).toEqual([
+      {
+        label: "GPU 1 · AMD Radeon RX 7900 XTX",
+        physicalDeviceId: uuidB,
+        gpuDeviceId: devB,
+        appliedActive: true,
+        appliedMaxBytes: 8 * GiB,
+      },
+      {
+        label: "GPU 2 · AMD Radeon RX 7900 XTX",
+        physicalDeviceId: uuidA,
+        gpuDeviceId: devA,
+        appliedActive: false,
+        appliedMaxBytes: null,
+      },
+    ])
   })
 })

@@ -4,7 +4,7 @@ const loadRuntime = () => import("./inference-runtime")
 
 const JSON_HELP = "Print one machine-readable JSON document"
 const DRAFTER_HELP = "auto (the preselected drafter), none, built-in, a model ID, a Hugging Face reference, or a GGUF path"
-const CONTEXT_HELP = "auto (largest fitting size at least 32K) or a context size such as 24k, 48k, 64k, or 1m"
+const CONTEXT_HELP = "auto (largest fitting size at least 32K), a size such as 24k, 48k, 64k, or 1m, or an exact token count"
 
 export const registerInferenceCommands = (program: Command): void => {
   program.command("hardware")

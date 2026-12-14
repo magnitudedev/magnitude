@@ -131,6 +131,8 @@ export const formatTransferRate = (bytesPerSecond: number): string => {
   return `${megabytes >= 10 ? Math.round(megabytes) : megabytes.toFixed(1)} MB/s`
 }
 
+export { formatContextArgument } from "@magnitudedev/utils"
+
 /** A context length as people name it: 32K for 32,768 tokens, 1M for 1,048,576. */
 export const formatContext = (tokens: number): string => tokens < 1_000
   ? String(tokens)

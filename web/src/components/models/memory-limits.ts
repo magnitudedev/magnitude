@@ -7,7 +7,7 @@ import {
   type MemoryLimitsSettings,
   type StoreMemoryLimit,
 } from "@magnitudedev/sdk"
-import { formatMemoryCapacity, useAgentClient } from "@magnitudedev/client-common"
+import { formatMemoryCapacity, orderedPhysicalMemoryDomains, useAgentClient } from "@magnitudedev/client-common"
 import type { MachineMemoryLimitDomain, MachineMemoryLimitsProps } from "./parts"
 
 const GIB = 1024 ** 3
@@ -114,75 +114,60 @@ export function buildMemoryLimitDomains(
   limits: MemoryLimitsSettings,
 ): readonly ResolvedDomainMeta[] {
   const osLabel = platformOsLabel(hardware.platform)
-  const activeDeviceIds = new Set(
-    hardware.activeDeviceIds && hardware.activeDeviceIds.length > 0
-      ? hardware.activeDeviceIds
-      : [hardware.activeDeviceId],
-  )
-  const discreteDomains = hardware.memoryDomains.filter(d => d.kind === "PhysicalDevice")
-  const severalGpus = discreteDomains.length > 1
+  const orderedPhysical = orderedPhysicalMemoryDomains(hardware)
+  const severalGpus = orderedPhysical.length > 1
 
-  const ordered = [
-    ...discreteDomains,
-    ...hardware.memoryDomains.filter(d => d.kind !== "PhysicalDevice"),
-  ]
-
-  let gpuIndex = 0
-  return ordered.map((domain): ResolvedDomainMeta => {
-    if (domain.kind === "PhysicalDevice") {
-      const idx = gpuIndex
-      gpuIndex += 1
-      const accelerator = hardware.accelerators.find(acc =>
-        acc.executors.some(exec => exec.memoryDomainIds.includes(domain.memoryDomainId)),
-      )
-      const activeExec = accelerator?.executors.find(exec => activeDeviceIds.has(exec.deviceId))
-      const primaryExec = activeExec ?? accelerator?.executors[0]
-      const physicalDeviceId = (domain.physicalDeviceId ?? accelerator?.acceleratorId) as string | undefined
-      const rawName = accelerator?.name ?? `GPU ${idx + 1}`
-      const shortName = shortGpuLabel(rawName)
-      const shortLabel = severalGpus ? `GPU ${idx + 1} · ${shortName}` : shortName
-      const label = severalGpus ? `GPU ${idx + 1} · ${rawName}` : rawName
-      const perDevice = physicalDeviceId ? limits.devices?.[physicalDeviceId] : undefined
-      const effectiveConfig: StoreMemoryLimit | undefined = perDevice ?? limits.vram ?? domain.configuredLimit
-      const appliedMaxBytes = effectiveConfig?.maxBytes ?? null
-      const appliedReserveBytes = effectiveConfig?.reserveBytes ?? null
-      const bounds = computeSliderBounds(domain.totalBytes, "PhysicalDevice")
-      return {
-        domainId: domain.memoryDomainId as string,
-        kind: "PhysicalDevice",
-        label,
-        shortLabel,
-        systemLabel: "display & system",
-        totalBytes: domain.totalBytes,
-        bounds,
-        gpuIndex: idx,
-        ...(primaryExec ? { gpuDeviceId: primaryExec.deviceId as string } : {}),
-        ...(physicalDeviceId ? { physicalDeviceId } : {}),
-        appliedActive: activeExec !== undefined || !severalGpus,
-        appliedMaxBytes,
-        appliedReserveBytes,
-      }
-    }
-
-    const isUnified = domain.kind === "UnifiedMemory"
-    const effectiveConfig: StoreMemoryLimit | undefined = limits.host ?? domain.configuredLimit
+  const gpuMetas: ResolvedDomainMeta[] = orderedPhysical.map(({ index, domain, device, physicalDeviceId }): ResolvedDomainMeta => {
+    const rawName = device?.accelerator.name ?? `GPU ${index}`
+    const shortName = shortGpuLabel(rawName)
+    const shortLabel = severalGpus ? `GPU ${index} · ${shortName}` : shortName
+    const label = severalGpus ? `GPU ${index} · ${rawName}` : rawName
+    const perDevice = physicalDeviceId ? limits.devices?.[physicalDeviceId] : undefined
+    const effectiveConfig: StoreMemoryLimit | undefined = perDevice ?? limits.vram ?? domain.configuredLimit
     const appliedMaxBytes = effectiveConfig?.maxBytes ?? null
     const appliedReserveBytes = effectiveConfig?.reserveBytes ?? null
-    const autoHint = isUnified ? hardware.unifiedGpuCapacityBytes : undefined
-    const bounds = computeSliderBounds(domain.totalBytes, domain.kind, autoHint)
+    const bounds = computeSliderBounds(domain.totalBytes, "PhysicalDevice")
     return {
       domainId: domain.memoryDomainId as string,
-      kind: domain.kind,
-      label: isUnified ? "Unified memory" : "System RAM",
-      shortLabel: isUnified ? "Unified memory" : "System RAM",
-      systemLabel: `${osLabel} & other apps`,
+      kind: "PhysicalDevice",
+      label,
+      shortLabel,
+      systemLabel: "display & system",
       totalBytes: domain.totalBytes,
       bounds,
-      appliedActive: true,
+      gpuIndex: index - 1,
+      ...(device?.deviceId ? { gpuDeviceId: device.deviceId as string } : {}),
+      ...(physicalDeviceId ? { physicalDeviceId: physicalDeviceId as string } : {}),
+      appliedActive: (device?.active ?? false) || !severalGpus,
       appliedMaxBytes,
       appliedReserveBytes,
     }
   })
+
+  const hostMetas: ResolvedDomainMeta[] = hardware.memoryDomains
+    .filter(d => d.kind !== "PhysicalDevice")
+    .map((domain): ResolvedDomainMeta => {
+      const isUnified = domain.kind === "UnifiedMemory"
+      const effectiveConfig: StoreMemoryLimit | undefined = limits.host ?? domain.configuredLimit
+      const appliedMaxBytes = effectiveConfig?.maxBytes ?? null
+      const appliedReserveBytes = effectiveConfig?.reserveBytes ?? null
+      const autoHint = isUnified ? hardware.unifiedGpuCapacityBytes : undefined
+      const bounds = computeSliderBounds(domain.totalBytes, domain.kind, autoHint)
+      return {
+        domainId: domain.memoryDomainId as string,
+        kind: domain.kind,
+        label: isUnified ? "Unified memory" : "System RAM",
+        shortLabel: isUnified ? "Unified memory" : "System RAM",
+        systemLabel: `${osLabel} & other apps`,
+        totalBytes: domain.totalBytes,
+        bounds,
+        appliedActive: true,
+        appliedMaxBytes,
+        appliedReserveBytes,
+      }
+    })
+
+  return [...gpuMetas, ...hostMetas]
 }
 
 export function buildMemoryLimitsPayload(

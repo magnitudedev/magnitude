@@ -24,7 +24,7 @@ import {
 import { Effect, Option, Schema } from "effect"
 import { resolveDrafterChoice } from "./hugging-face-runtime"
 import { addressableModels, readCatalog, withClient, withResolvedModelId, type CliModelsClient } from "./inference-client"
-import { formatContext } from "./inference-format"
+import { formatContext, formatContextArgument } from "./inference-format"
 import {
   absolutePath,
   ModelCommandError,
@@ -134,7 +134,7 @@ export const renderContextRungs = (view: ContextRungsView): string => {
     ? Option.some(view.current.tokens)
     : view.autoRung
   const footer = firstFit !== undefined
-    ? ["", `Change: magnitude models context ${view.modelId} <auto | ${formatContext(firstFit).toLowerCase()} | ...>`]
+    ? ["", `Change: magnitude models context ${view.modelId} <auto | ${formatContextArgument(firstFit)} | ...>`]
     : []
   return ensureTrailingNewline([
     `Context options for ${view.modelId}`,
