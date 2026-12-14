@@ -1,5 +1,33 @@
 # @magnitudedev/cli
 
+## 0.3.31
+
+### Patch Changes
+
+- [`3affa64`](https://github.com/magnitudedev/magnitude/commit/3affa6421e4c7340da44356c653a0e3dfbd425bb) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Update DeepSeek V4.1 Flash catalog entries to the 2026-12-14 release (AtomicChat GSQ-RCO IQ2_XXS, AD-Q3_K, AD-MXFP4, BF16 vision projector, and DSpark drafter) and generalize tier-0 GSQ-RCO recommendation matching.
+
+- [`1c94f53`](https://github.com/magnitudedev/magnitude/commit/1c94f532e4b2ab9b115f77ddd864c66c0fddefc5) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - - Fix Windows 11 unified-memory Vulkan (e.g. AMD Strix Halo with VGM enabled) miscalculating free dedicated VRAM as unused supply once dedicated `DEVICE_LOCAL` memory is filled, preventing phantom elastic expert-bank growth into `Vulkan allocation refused` / HTTP 503 `overloaded` failures ([#568](https://github.com/magnitudedev/magnitude/issues/568)).
+
+  - Report per-heap Vulkan overcommit and largest single-heap admissible room through `reconcile_driver_memory` and poll live unified Vulkan heap headroom per block during elastic bank growth so mid-growth WDDM budget drops or cross-heap fragmentation stop cleanly before refusing allocations ([#568](https://github.com/magnitudedev/magnitude/issues/568)).
+  - Normalize unified-memory Vulkan `HeapReserve` submit/import refusals to `DeviceMemory` instead of `HostStaging` and escalate repeated mid-submit capacity relief (`1x`–`16x`) so multi-GiB WDDM budget shortfalls recover cleanly ([#568](https://github.com/magnitudedev/magnitude/issues/568)).
+
+- [`2729fd9`](https://github.com/magnitudedev/magnitude/commit/2729fd9528f70605373f6b3498da71a412b410f4) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - - Distinguish Windows `WSAEACCES` (10013) reserved port range failures (Hyper-V / WinNAT `excludedportrange`) from port-in-use conflicts when nothing is accepting connections on the service port, surfacing the OS error code, `netsh int ipv4 show excludedportrange protocol=tcp` hint, and port configuration options instead of falsely reporting the port as already in use ([#572](https://github.com/magnitudedev/magnitude/issues/572)).
+
+  - Allow configuring the main Magnitude HTTP server port via `network.port` in `config.json` or the `MAGNITUDE_PORT` environment variable (defaults to `10100`), shared consistently across Desktop, CLI, and the ACN service ([#572](https://github.com/magnitudedev/magnitude/issues/572)).
+
+- [`ad72ad8`](https://github.com/magnitudedev/magnitude/commit/ad72ad8762077a0b93931b89492fe130fef24f87) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - - Fix multi-GPU memory limits with a shared `vram` cap in `config.json` so setting one GPU to **Auto** and clicking **Apply** clears the shared `vram.maxBytes` fallback while preserving per-GPU caps on the remaining GPUs ([#584](https://github.com/magnitudedev/magnitude/issues/584)).
+
+  - Preserve image, text, and PDF attachments (including image-only messages) when clicking **New chat** under a `context_length_exceeded` error, carrying over in-memory uploads or reloading stored attachments into the new chat composer draft ([#582](https://github.com/magnitudedev/magnitude/issues/582)).
+
+- [`fcb3240`](https://github.com/magnitudedev/magnitude/commit/fcb3240c35546c55f1a8cdb95c052846f07ed212) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - - Fix ~14× prompt-processing slowdown when resuming from a post-generation prefix cache checkpoint (such as multi-turn agent loops replaying unchanged assistant `reasoning_content`) with DFlash / DFlash2 or MTP speculative drafters ([#586](https://github.com/magnitudedev/magnitude/issues/586)).
+
+  - Flush any trailing host drafter rows (`pending` / `OpenFeature::Host`) before resumed prompt prefill begins and preserve on-device priming across skipped drafter rounds (`skipped > 0`) for DFlash, MTP, and fronting MTP across all backends ([#586](https://github.com/magnitudedev/magnitude/issues/586)).
+
+- [`3a23632`](https://github.com/magnitudedev/magnitude/commit/3a236325362fbe94a1669ab4272632bc6947b2a8) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Fix Vulkan intra-batch transfer read-after-write hazard (`SYNC-HAZARD-READ-AFTER-WRITE` when seeding expert bank slots from scratch ring in `TransferQueue::copy_after` and `DirectBatch::transfer`) that could copy stale/corrupted expert weights into resident VRAM slots and trigger `sampling distribution is nonfinite` on Linux RADV/RDNA4 ([#587](https://github.com/magnitudedev/magnitude/issues/587)), and guard boundary-parked Vulkan `DeviceLanding::converted` against releasing staging before submission completion.
+
+- [`d110290`](https://github.com/magnitudedev/magnitude/commit/d110290b38e7e5563d952d67ff4ea0d848482ad2) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - - Resolve `magnitude memory set --device N`, `magnitude memory show`, `magnitude hardware`, and UI GPU memory views through the same canonical active-first GPU ordering as `magnitude devices list` and `magnitude devices set`, preventing VRAM limits from being written to the wrong GPU when the active GPU is not at raw index 0 ([#588](https://github.com/magnitudedev/magnitude/issues/588)).
+  - Format copy-pasteable CLI context arguments with binary `k`/`m` suffixes only for exact binary multiples and exact token counts otherwise (e.g. `131000` instead of `131k`), and list the exact copy-pasteable context sizes in `invalid_context_rung` errors so suggested context values always round-trip and pass validation ([#589](https://github.com/magnitudedev/magnitude/issues/589)).
+
 ## 0.3.30
 
 ### Patch Changes
