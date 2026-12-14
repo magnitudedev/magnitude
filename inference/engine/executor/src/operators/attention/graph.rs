@@ -1153,8 +1153,8 @@ fn select<'a, G: GraphDraft + 'a>(
         complete: &complete,
     };
     let total_rows = rows.fixed();
-    let align_rows = selection::selected_align_rows(read.words.fixed());
-    let chunk_m = selection::indexer_row_tile(total_rows, source.scores.fixed(), align_rows);
+    let chunk_m = selection::IndexerRowTiling::selected(read.words.fixed(), source.scores.fixed())
+        .row_tile(total_rows);
     let selected = if let Some(unit_segments) = fused_unit_segments {
         let visible = &controls
             .read

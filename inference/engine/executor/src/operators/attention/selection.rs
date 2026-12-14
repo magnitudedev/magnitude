@@ -274,7 +274,7 @@ impl IndexerClass<'_> {
 /// graph; long-context prefill tiles `0..M` in steps of `chunk_m` so every
 /// chunk's score and candidate-block workspace aliases onto the same ~144 MiB
 /// slice.
-pub(crate) const INDEXER_SCORE_TILE_BUDGET_BYTES: u64 = 128 * 1024 * 1024;
+const INDEXER_SCORE_TILE_BUDGET_BYTES: u64 = 128 * 1024 * 1024;
 
 const fn gcd_u64(mut a: u64, mut b: u64) -> u64 {
     while b != 0 {
@@ -288,7 +288,7 @@ const fn gcd_u64(mut a: u64, mut b: u64) -> u64 {
 /// Smallest leading-row quantum whose byte stride is a multiple of
 /// `seismic::sizing::BUFFER_ALIGNMENT` given a guaranteed byte divisor of one
 /// row (`row_bytes_divisor > 0`).
-pub(crate) const fn aligned_row_step(row_bytes_divisor: u64) -> u64 {
+const fn aligned_row_step(row_bytes_divisor: u64) -> u64 {
     let align = seismic::sizing::BUFFER_ALIGNMENT;
     align / gcd_u64(align, if row_bytes_divisor == 0 { 1 } else { row_bytes_divisor })
 }
@@ -297,7 +297,7 @@ pub(crate) const fn aligned_row_step(row_bytes_divisor: u64) -> u64 {
 /// `picks` (`[M, top]` i32) and, when producing a candidate pool, `pool`
 /// (`[M, blocks + R, 2]` i32, whose row bytes are always a multiple of 8
 /// regardless of `R`).
-pub(crate) const fn pooled_align_rows(top: u64, produces: bool) -> u64 {
+const fn pooled_align_rows(top: u64, produces: bool) -> u64 {
     let picks = aligned_row_step(top.saturating_mul(4));
     if produces {
         let pool = aligned_row_step(8);
@@ -309,7 +309,7 @@ pub(crate) const fn pooled_align_rows(top: u64, produces: bool) -> u64 {
 
 /// Minimum aligned row step for a selected token read's `store_slice` outputs:
 /// `bitmap` (`[M, words]` u32) and `segments` (`[M, ..., 2]` i32).
-pub(crate) const fn selected_align_rows(words: u64) -> u64 {
+const fn selected_align_rows(words: u64) -> u64 {
     let bitmap = aligned_row_step(words.saturating_mul(4));
     let segments = aligned_row_step(8);
     if bitmap > segments { bitmap } else { segments }
@@ -318,7 +318,7 @@ pub(crate) const fn selected_align_rows(words: u64) -> u64 {
 /// Row-tile step `chunk_m` for scoring `rows` query rows over `scores`
 /// candidates per row, rounded to a power of two and aligned to `align_rows`
 /// (itself a power-of-two divisor of `BUFFER_ALIGNMENT`).
-pub(crate) fn indexer_row_tile(rows: u64, scores: u64, align_rows: u64) -> u64 {
+fn indexer_row_tile(rows: u64, scores: u64, align_rows: u64) -> u64 {
     let align_rows = align_rows.max(1);
     let score_row_bytes = scores.saturating_mul(4);
     if rows == 0
@@ -336,13 +336,55 @@ pub(crate) fn indexer_row_tile(rows: u64, scores: u64, align_rows: u64) -> u64 {
     floored.max(align_rows).next_multiple_of(align_rows).min(rows)
 }
 
-/// Number of row-tile chunks emitted for `(rows, scores, align_rows)`.
-pub(crate) fn indexer_tile_chunks(rows: u64, scores: u64, align_rows: u64) -> u64 {
-    if rows == 0 {
-        return 1;
+/// Row-tiling geometry for a sparse indexer (`scores` candidates per row and
+/// minimum `BUFFER_ALIGNMENT`-aligned row step `align_rows`).
+///
+/// Single owner shared by graph builders (`attention::{graph, pooled}`) and
+/// certified-group partitioners (`native_target_graph`, `native_head`) so
+/// emitted tile loops and certification topology keys cannot drift.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct IndexerRowTiling {
+    scores: u64,
+    align_rows: u64,
+}
+
+impl IndexerRowTiling {
+    /// Row-tiling geometry for a pooled index-list source (`attention::pooled`).
+    pub(crate) const fn pooled(scores: u64, top: u64, produces: bool) -> Self {
+        Self {
+            scores,
+            align_rows: pooled_align_rows(top, produces),
+        }
     }
-    let step = indexer_row_tile(rows, scores, align_rows);
-    rows.div_ceil(step)
+
+    /// Row-tiling geometry for a selected token read (`attention::graph::select`).
+    pub(crate) const fn selected(words: u64, scores: u64) -> Self {
+        Self {
+            scores,
+            align_rows: selected_align_rows(words),
+        }
+    }
+
+    /// Row-tiling geometry for a selected read's [`crate::SelectionShape`].
+    pub(crate) fn of_selection(shape: crate::SelectionShape) -> Self {
+        Self::selected(shape.words, shape.units())
+    }
+
+    /// Row-tile step `chunk_m` emitted by the graph builder for `rows` query rows.
+    pub(crate) fn row_tile(self, rows: u64) -> u64 {
+        indexer_row_tile(rows, self.scores, self.align_rows)
+    }
+
+    /// Structural tile tag for certified-group partitioning: `0` when untiled
+    /// (`chunks <= 1`), or `chunks` (`> 1`) when row-tiled.
+    pub(crate) fn tile_tag(self, rows: u64) -> u64 {
+        if rows == 0 {
+            return 0;
+        }
+        let step = self.row_tile(rows);
+        let chunks = rows.div_ceil(step);
+        if chunks > 1 { chunks } else { 0 }
+    }
 }
 
 /// What the indexer of one class computes: each row's scores over its list

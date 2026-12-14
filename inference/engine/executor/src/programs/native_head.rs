@@ -2324,8 +2324,14 @@ struct HeadGroupKey {
     prefix_tail: bool,
     history: HeadHistoryGeometry,
     entry_form: RowForm,
+    /// Structural sparse-indexer row-tile tag (`0` when untiled or not scoring,
+    /// `chunks > 1` when row-tiled) for the entry pass (`pass == 0`).
+    entry_indexer_tile: u64,
     certified: bool,
     slot_form: Option<RowForm>,
+    /// Structural sparse-indexer row-tile tag for chained passes (`pass > 0`,
+    /// `rows == slots`), `None` when `steps <= 1`.
+    slot_indexer_tile: Option<u64>,
 }
 
 impl HeadGroupKey {
@@ -2333,18 +2339,31 @@ impl HeadGroupKey {
         let passes = HeadPasses::of(class.launch);
         let steps = class.steps();
         let slots = class.slots();
+        let scored = class.scored();
+        let tile_tag = |rows: u64| {
+            if scored {
+                split.selection.map_or(0, |(shape, _)| {
+                    operators::attention::selection::IndexerRowTiling::of_selection(shape)
+                        .tile_tag(rows)
+                })
+            } else {
+                0
+            }
+        };
         Self {
             front: passes.front,
             steps,
             shaped: passes.shaped,
-            scored: class.scored(),
+            scored,
             device: passes.device,
             prefix: passes.prefix,
             prefix_tail: passes.prefix && class.entry_rows > 1,
             history: class.history,
             entry_form: RowForm::of(class.entry_rows),
+            entry_indexer_tile: tile_tag(class.entry_rows),
             certified: steps > 0 && split.plans.certifies(slots),
             slot_form: (steps > 1).then(|| RowForm::of(slots)),
+            slot_indexer_tile: (steps > 1).then(|| tile_tag(slots)),
         }
     }
 }
@@ -3981,5 +4000,250 @@ mod composition_tests {
         assert!(!head_admits_launch(limits, proposals, true, 17, 17, 3));
         assert!(head_admits_launch(limits, proposals, true, 16, 512, 0));
         assert!(!head_admits_launch(limits, proposals, true, 16, 513, 0));
+    }
+
+    /// Regression for issue #604: a selected-read MTP head at 262K context
+    /// crosses `INDEXER_SCORE_TILE_BUDGET_BYTES` (128 MiB) within the prefill
+    /// `RowForm` (`entry_rows = 256` untiled vs `entry_rows = 512` row-tiled),
+    /// and chained passes (`steps > 1`) can likewise cross the tile budget on
+    /// `slots` within the same `slot_form`. `HeadGroupKey` must separate tiled
+    /// and untiled (and distinct chunk-count) classes on both entry and chained
+    /// passes so assessment (`SizingOutline`) and native load (`NativeGraphLayout`)
+    /// certify cleanly without port divergence.
+    #[test]
+    fn selected_mtp_head_certifies_across_indexer_row_tile_boundaries() {
+        let (mut definition, manifest) = crate::planning::fixtures::glm_slice_b_mtp_fixture();
+        // With GLM_SLICE_B_RATE = 4, context_limit = 262_144 yields
+        // words = 262_144 / 4 / 32 + 1 = 2049, units = 65_568 (262_272 B/row):
+        // entry_rows = 256 fits in 1 chunk (~67 MiB <= 128 MiB), while
+        // entry_rows = 512 crosses 128 MiB (~134.3 MiB) into 2 row-tiled chunks.
+        definition.decoder.context_limit = 262_144;
+        let method = crate::PlannedMethod::Mtp {
+            greedy_proposals: 15,
+            sampled_proposals: 15,
+            widths: crate::DraftWidths::Adaptive,
+        };
+        let limits = ResourceLimits {
+            max_launch_rows: 512,
+            max_prefill_rows: 512,
+            max_launch_slots: 32,
+            max_selected_rows: 32,
+            max_drafting_slots: 32,
+            exported_logits_rows: 0,
+            max_images_per_request: 1,
+            max_image_cells: 0,
+            lookahead: false,
+            chain_capacity: std::num::NonZeroUsize::MIN,
+            conversations: std::num::NonZeroUsize::MIN,
+        };
+        for backend in [BackendName::Cuda, BackendName::Vulkan] {
+            let layout = crate::resident_layout(crate::ExecutionPath::Native, backend);
+            let load = ModelLoadPlan::derive(
+                &manifest,
+                &definition,
+                crate::ComponentSelection { head: true, vision: false },
+                layout,
+                method,
+                limits,
+            )
+            .unwrap();
+            let state = crate::ResourcePlanner::state_plan(
+                &definition,
+                &load,
+                method,
+                magnitude_state::KvCodec::AffineK8V4,
+                limits,
+                crate::ResourceCapacity {
+                    domain_bytes: 4 * 1024 * 1024 * 1024,
+                    tensor_operations: crate::TensorOperations::Absent,
+                    allocations: seismic::NativeAllocations::EXACT,
+                },
+            )
+            .unwrap();
+            let plan = load
+                .program_plan(&definition, magnitude_state::KvCodec::AffineK8V4)
+                .unwrap();
+            let head = definition.head.clone().unwrap();
+            let head_block = CausalHeadBlock::of(&head, &head.blocks[0]).unwrap();
+            let geometry = state.head_state().unwrap().head_geometry().unwrap();
+            assert!(geometry.indexer.is_some(), "selected-read MTP head has indexer state");
+            let binding = plan.head().unwrap().blocks()[0];
+            let classes = head_graph_classes(
+                limits,
+                geometry,
+                method.draft_rows(),
+                load.chains_front(),
+                plan.head().unwrap().has_bank(),
+            )
+            .unwrap()
+            .into_iter()
+            .filter(|class| class.steps() <= 1)
+            .collect::<Vec<_>>();
+            let untiled_small = HeadGraphClass {
+                entry_rows: 128,
+                history: geometry,
+                launch: HeadLaunchClass::Transaction {
+                    slots: 32,
+                    steps: 1,
+                    shaped: false,
+                    scored: true,
+                    device: false,
+                    prefix: false,
+                },
+            };
+            let untiled = HeadGraphClass {
+                entry_rows: 256,
+                ..untiled_small
+            };
+            let tiled = HeadGraphClass {
+                entry_rows: 512,
+                ..untiled_small
+            };
+            assert!(
+                classes.contains(&untiled_small)
+                    && classes.contains(&untiled)
+                    && classes.contains(&tiled)
+            );
+            assert_eq!(RowForm::of(untiled.entry_rows), RowForm::of(tiled.entry_rows));
+            let checked = CheckedHeadEntries::new(binding, backend, &load).unwrap();
+            let split = HeadSplit::of(
+                &load,
+                &definition.decoder,
+                head_block,
+                binding.feed_forward,
+                checked.bank.as_ref(),
+            )
+            .unwrap();
+            let untiled_small_key = HeadGroupKey::of(untiled_small, &split);
+            let untiled_key = HeadGroupKey::of(untiled, &split);
+            let tiled_key = HeadGroupKey::of(tiled, &split);
+            assert_eq!(untiled_small_key, untiled_key);
+            assert_eq!(untiled_key.entry_indexer_tile, 0);
+            assert_eq!(tiled_key.entry_indexer_tile, 2);
+            assert_ne!(untiled_key, tiled_key);
+
+            let (composed, _, _) = HeadFamilyComposition::evaluate(
+                backend,
+                &load,
+                &definition.decoder,
+                head_block,
+                binding,
+                &classes,
+            )
+            .unwrap_or_else(|error| panic!("{backend:?} assessment evaluation failed: {error}"));
+            assert!(composed.storage.workspace > 0, "{backend:?}");
+            verify_head_family_certificates(
+                backend,
+                &load,
+                &definition.decoder,
+                head_block,
+                binding,
+                &[untiled_small, untiled, tiled],
+            )
+            .unwrap_or_else(|error| panic!("{backend:?} native certificate failed: {error}"));
+        }
+
+        // Chained pass (`steps = 2`) slot-tiling boundary: at 2M context with
+        // rate = 4 (words = 16_385, units = 524_320, align_rows = 64,
+        // chunk_m = 64), `slots = 64` is untiled (1 chunk, tag 0) while
+        // `slots = 128` is row-tiled (2 chunks, tag 2), even though both share
+        // `RowForm::of(64) == RowForm::of(128)` and the same `entry_rows = 128`.
+        definition.decoder.context_limit = 2_097_152;
+        let chained_method = crate::PlannedMethod::Mtp {
+            greedy_proposals: 2,
+            sampled_proposals: 2,
+            widths: crate::DraftWidths::Adaptive,
+        };
+        let chained_limits = ResourceLimits {
+            max_launch_rows: 128,
+            max_prefill_rows: 128,
+            max_launch_slots: 128,
+            max_selected_rows: 128,
+            max_drafting_slots: 128,
+            ..limits
+        };
+        let backend = BackendName::Cuda;
+        let layout = crate::resident_layout(crate::ExecutionPath::Native, backend);
+        let load = ModelLoadPlan::derive(
+            &manifest,
+            &definition,
+            crate::ComponentSelection { head: true, vision: false },
+            layout,
+            chained_method,
+            chained_limits,
+        )
+        .unwrap();
+        let plan = load
+            .program_plan(&definition, magnitude_state::KvCodec::AffineK8V4)
+            .unwrap();
+        let head = definition.head.clone().unwrap();
+        let head_block = CausalHeadBlock::of(&head, &head.blocks[0]).unwrap();
+        let binding = plan.head().unwrap().blocks()[0];
+        let geometry = HeadHistoryGeometry {
+            tokens: DomainRows { read: 0, rows: 16_384, slab_rows: 1024 },
+            indexer: Some([
+                DomainRows { read: 1, rows: 65_536, slab_rows: 1024 },
+                DomainRows { read: 2, rows: 16_384, slab_rows: 1024 },
+            ]),
+            span_limit: 8,
+        };
+        let chained_classes = vec![
+            HeadGraphClass {
+                entry_rows: 128,
+                history: geometry,
+                launch: HeadLaunchClass::Transaction {
+                    slots: 64,
+                    steps: 2,
+                    shaped: false,
+                    scored: true,
+                    device: false,
+                    prefix: false,
+                },
+            },
+            HeadGraphClass {
+                entry_rows: 128,
+                history: geometry,
+                launch: HeadLaunchClass::Transaction {
+                    slots: 128,
+                    steps: 2,
+                    shaped: false,
+                    scored: true,
+                    device: false,
+                    prefix: false,
+                },
+            },
+        ];
+        assert_eq!(RowForm::of(64), RowForm::of(128));
+        let checked = CheckedHeadEntries::new(binding, backend, &load).unwrap();
+        let split = HeadSplit::of(
+            &load,
+            &definition.decoder,
+            head_block,
+            binding.feed_forward,
+            checked.bank.as_ref(),
+        )
+        .unwrap();
+        assert_eq!(HeadGroupKey::of(chained_classes[0], &split).entry_indexer_tile, 2);
+        assert_eq!(HeadGroupKey::of(chained_classes[1], &split).entry_indexer_tile, 2);
+        assert_eq!(HeadGroupKey::of(chained_classes[0], &split).slot_indexer_tile, Some(0));
+        assert_eq!(HeadGroupKey::of(chained_classes[1], &split).slot_indexer_tile, Some(2));
+        HeadFamilyComposition::evaluate(
+            backend,
+            &load,
+            &definition.decoder,
+            head_block,
+            binding,
+            &chained_classes,
+        )
+        .unwrap_or_else(|error| panic!("chained slot-tiling assessment failed: {error}"));
+        verify_head_family_certificates(
+            backend,
+            &load,
+            &definition.decoder,
+            head_block,
+            binding,
+            &chained_classes,
+        )
+        .unwrap_or_else(|error| panic!("chained slot-tiling certificate failed: {error}"));
     }
 }

@@ -99,22 +99,23 @@ pub(super) fn class_topology((class, stage): StagedClass) -> Topology {
     (RowForm::of(rows), listed > 0, scored > 0, stage, pass)
 }
 
-/// Per-block sparse-indexer row-tiling geometry, mirroring
-/// `operators::attention::{pooled, graph, selection}` so `FamilyOutline` splits
-/// certified topologies identically to graph construction.
+/// Per-block sparse-indexer row-tiling geometry, sharing
+/// `operators::attention::selection::IndexerRowTiling` with the graph builders
+/// so `FamilyOutline` splits certified topologies identically to graph
+/// construction.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) enum BlockIndexerTiling {
     /// Pooled index-list source (`Picked::Indexed`), active on every attending
     /// run stage (`Whole`, `Resident`, `Front`).
-    Pooled { scores: u64, align_rows: u64 },
+    Pooled(crate::operators::attention::selection::IndexerRowTiling),
     /// Selected token read (`attention::graph::select`), active only on scored
     /// classes (`scored == true`) of attending run stages.
-    Selected { scores: u64, align_rows: u64 },
+    Selected(crate::operators::attention::selection::IndexerRowTiling),
 }
 
 impl BlockIndexerTiling {
     fn derive(geometry: &Decoder, state: &StateResourcePlan, block_index: usize) -> Result<Option<Self>, String> {
-        use crate::operators::attention::{self as attn, selection};
+        use crate::operators::attention::{self as attn, selection::IndexerRowTiling};
         use crate::operators::{Mixer, paired_block};
         use magnitude_family_contracts::SublayerIndex;
 
@@ -149,15 +150,14 @@ impl BlockIndexerTiling {
                     (pool.units().min(base_scores), false)
                 }
             };
-            let align_rows = selection::pooled_align_rows(indexer.top, produces);
-            return Ok(Some(Self::Pooled { scores, align_rows }));
+            return Ok(Some(Self::Pooled(IndexerRowTiling::pooled(
+                scores,
+                indexer.top,
+                produces,
+            ))));
         }
         if let Some(shape) = attn::selection_shape(operator, geometry.context_limit) {
-            let align_rows = selection::selected_align_rows(shape.words);
-            return Ok(Some(Self::Selected {
-                scores: shape.units(),
-                align_rows,
-            }));
+            return Ok(Some(Self::Selected(IndexerRowTiling::of_selection(shape))));
         }
         Ok(None)
     }
@@ -169,13 +169,11 @@ impl BlockIndexerTiling {
         ) {
             return 0;
         }
-        let (scores, align_rows) = match self {
-            Self::Pooled { scores, align_rows } => (scores, align_rows),
-            Self::Selected { scores, align_rows } if scored => (scores, align_rows),
-            Self::Selected { .. } => return 0,
-        };
-        let chunks = crate::operators::attention::selection::indexer_tile_chunks(rows, scores, align_rows);
-        if chunks > 1 { chunks } else { 0 }
+        match self {
+            Self::Pooled(tiling) => tiling.tile_tag(rows),
+            Self::Selected(tiling) if scored => tiling.tile_tag(rows),
+            Self::Selected(_) => 0,
+        }
     }
 }
 

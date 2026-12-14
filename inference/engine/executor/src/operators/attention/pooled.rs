@@ -937,8 +937,8 @@ pub(crate) fn picked<'a, G: GraphDraft + 'a>(
     };
     let total_rows = rows.fixed();
     let produces = matches!(index.candidates, Candidates::Produce(_));
-    let align_rows = selection::pooled_align_rows(top.fixed(), produces);
-    let chunk_m = selection::indexer_row_tile(total_rows, list_scores.fixed(), align_rows);
+    let chunk_m = selection::IndexerRowTiling::pooled(list_scores.fixed(), top.fixed(), produces)
+        .row_tile(total_rows);
     let (picks_view, stored) = if chunk_m >= total_rows {
         let indexed = selection::indexer(
             graph,
