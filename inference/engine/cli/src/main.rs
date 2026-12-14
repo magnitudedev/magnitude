@@ -19,7 +19,7 @@ use magnitude_engine::options::{
     standard_service_limits,
 };
 use magnitude_engine::telemetry::{DEFAULT_TRACES_ENDPOINT, Telemetry, log_to_stderr};
-use magnitude_engine::worker::transport::stdio_worker_transport;
+use magnitude_engine::worker::transport::worker_process_transport;
 use magnitude_engine::worker::{EngineClient, WorkerExit, serve_worker};
 use magnitude_executor::platform::{DeviceRequest, ReleaseRate};
 use magnitude_executor::{ExecutionPath, WeightBound, TuningSettings};
@@ -364,7 +364,14 @@ fn start() {
             eprintln!("magnitude-engine: {error}");
             std::process::exit(1);
         }
-        let served = serve_worker(stdio_worker_transport());
+        let transport = match worker_process_transport() {
+            Ok(transport) => transport,
+            Err(error) => {
+                eprintln!("magnitude-engine: failed to open worker transport: {error}");
+                std::process::exit(1);
+            }
+        };
+        let served = serve_worker(transport);
         let code = match &served.exit {
             WorkerExit::Prepared | WorkerExit::Shutdown => 0,
             exit => {

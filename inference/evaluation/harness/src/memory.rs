@@ -307,7 +307,7 @@ struct StoreRoom {
 /// Pass each line of the worker's `diagnostics` on to this process's
 /// standard error unchanged, keeping `rooms` at each store's latest
 /// reading of its room ([`room_read`]), until the stream closes.
-fn forward(diagnostics: std::process::ChildStderr, rooms: &Mutex<HashMap<String, StoreRoom>>) -> Result<(), String> {
+fn forward(diagnostics: std::fs::File, rooms: &Mutex<HashMap<String, StoreRoom>>) -> Result<(), String> {
     use std::io::{BufRead, Write};
     let mut lines = std::io::BufReader::new(diagnostics);
     let mut line = Vec::new();

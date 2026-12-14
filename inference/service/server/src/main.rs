@@ -124,7 +124,7 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// The contained engine worker: load one model and serve it over standard streams.
+    /// The contained engine worker: load one model and serve it over its dedicated IPC pipe.
     #[command(hide = true)]
     InferenceWorker {
         /// The threads the worker may run at once: its share of the machine.
@@ -160,9 +160,9 @@ fn uses_service_heap_policy(command: &Command) -> bool {
 
 fn serve(command: Command) -> anyhow::Result<()> {
     match command {
-        // The engine worker owns standard output for its protocol: it exports no telemetry and
-        // runs no async runtime of the service's. Its events go to standard error, which the
-        // service records in its log, at the level the launcher sets (`RUST_LOG`).
+        // The engine worker speaks framed IPC over stdin and its dedicated inherited write pipe
+        // (stdout is redirected to stderr at spawn time). It exports no telemetry and runs no
+        // async runtime of the service's; diagnostics go to stderr, which the service records.
         Command::InferenceWorker { threads } => {
             worker_process::install_parent_watchdog()?;
             telemetry::init_worker()?;
