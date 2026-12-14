@@ -48,4 +48,6 @@ Each quant shows where it runs on your machine:
 
 When a model's full context doesn't fit in memory, Magnitude serves it with a shorter one: the largest power of two that fits, which the app shows in orange, such as **64K context**. It never goes below 32K, because a coding agent's prompt and tools fill much of a smaller context.
 
-On a machine with several GPUs, a model runs on one GPU.
+On a machine with several GPUs, Magnitude can split a model across them. It keeps a model on one GPU when the model fits there and splitting it would be slower, and the app says why. `magnitude devices list` shows the GPUs Magnitude detected, and `magnitude devices set` chooses which ones it uses (`auto` lets Magnitude choose).
+
+To leave memory for other apps, `magnitude memory set` caps how much RAM or VRAM Magnitude uses or keeps free, for example `magnitude memory set --vram-reserve 4G`. `magnitude memory show` lists the limits, and `magnitude memory reset` returns them to automatic.

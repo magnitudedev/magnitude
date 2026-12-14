@@ -42,15 +42,19 @@ magnitude status
 magnitude hardware
 magnitude devices list
 magnitude devices set <auto | device-numbers...>
+magnitude memory show
+magnitude memory set [--ram-max <size>] [--ram-reserve <size>] [--vram-max <size>] [--vram-reserve <size>] [--device <device>]
+magnitude memory reset
 magnitude models list [--all]
 magnitude models recommend [--country <code>] [--limit <count>]
 magnitude models search <query> [--limit <count>] [--more <cursor>]
 magnitude models show <model-id | owner/repo[:QUANT] | huggingface-url>
-magnitude models pull <model-id | owner/repo[:QUANT] | huggingface-url> [--drafter auto|none|<drafter>] [--force] [--only projector|drafter]
+magnitude models pull <model-id | owner/repo[:QUANT] | huggingface-url> [--drafter auto|none|<drafter>] [--context auto|<size>] [--force] [--only projector|drafter]
 magnitude models cancel|rm <model-id>
 magnitude models load <model-id>
 magnitude models stop [model-id]
 magnitude models drafter <model-id> <auto | none | drafter>
+magnitude models context <model-id> [auto | <size>]
 magnitude models hide|unhide <model-id>
 magnitude models folders list
 magnitude models folders add|remove <path>
@@ -91,7 +95,7 @@ Each command prints only the product information relevant to that operation. Col
 use borderless tables when the rows are directly comparable; detail commands use labeled fields.
 Exact model and harness IDs are always printed so their output can be used in later commands.
 
-Every `hardware`, `models`, and `hf` command accepts `--json` and then prints one JSON document
+Every `hardware`, `devices`, `memory`, `models`, and `hf` command accepts `--json` and then prints one JSON document
 of the same facts instead of text, with exact IDs, structured reasons a model can't run (with the
 engine's developer `detail`), and drafter verdicts. Optional fields are omitted when absent. Errors
 stay on stderr with a nonzero exit in both modes; with `--json` an error is one JSON document,
