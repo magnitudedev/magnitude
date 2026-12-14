@@ -468,6 +468,7 @@ export interface DeviceEntryView {
   readonly backend: string
   readonly active: boolean
   readonly deviceId: string
+  readonly physicalDeviceId: string
 }
 
 export interface DevicesView {
@@ -495,6 +496,7 @@ export const devicesViewFromHardware = (hardware: LocalInferenceHardware): Devic
       backend: primaryExec ? formatLocalInferenceBackend(primaryExec.backend) : "Unknown",
       active: activeExec !== undefined,
       deviceId: primaryExec?.deviceId ?? "",
+      physicalDeviceId: device.accelerator.acceleratorId,
     }
   })
   return {
@@ -829,18 +831,15 @@ export const setMemoryLimits = (options: SetMemoryLimitsOptions) => commandEffec
 
     if (options.device !== undefined) {
       const token = options.device.trim()
-      const discreteDomains = hardware.memoryDomains.filter((d) => d.kind === "PhysicalDevice")
+      const devices = devicesViewFromHardware(hardware).devices.filter((device) => device.vramBytes !== null)
       const numeric = Number(token)
-      let targetPhysicalId: string | undefined
-      if (Number.isInteger(numeric) && numeric >= 1 && numeric <= discreteDomains.length) {
-        targetPhysicalId = discreteDomains[numeric - 1]?.physicalDeviceId as string | undefined
-      } else {
-        const direct = discreteDomains.find((d) => (d.physicalDeviceId as string | undefined) === token)
-        targetPhysicalId = direct?.physicalDeviceId as string | undefined
-      }
+      const physicalId = devices.find((device) => device.index === numeric)?.physicalDeviceId ?? token
+      const targetPhysicalId = hardware.memoryDomains.find((domain) =>
+        domain.kind === "PhysicalDevice" && domain.physicalDeviceId === physicalId
+      )?.physicalDeviceId
       if (!targetPhysicalId) {
         return yield* new ModelCommandError({
-          message: `Unknown GPU device '${token}'. Run 'magnitude devices list' to see available GPU numbers (1-${discreteDomains.length}).`,
+          message: `Unknown GPU device '${token}'. Run 'magnitude devices list' to see available GPU numbers (1-${devices.length}).`,
         })
       }
       let nextDevice = mergeStoreLimitField(nextDevices[targetPhysicalId], "maxBytes", vramMax)

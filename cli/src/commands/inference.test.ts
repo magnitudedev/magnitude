@@ -1655,6 +1655,46 @@ describe("hardware output", () => {
     expect(presentation.accelerators).toEqual([])
   })
 
+  it.each([
+    { gpus: ["a", "b"], device: "1", target: "b" },
+    { gpus: ["a", "b"], device: "2", target: "a" },
+    { gpus: ["a", "b"], device: "uuid:a", target: "a" },
+    { gpus: ["b"], device: "1", target: "b" },
+  ])("applies --device $device to GPU $target with $gpus and B active", async ({ gpus, device, target }) => {
+    const hardware = makeHardware({
+      activeDeviceId: LocalInferenceDeviceIdSchema.make("vulkan:b"),
+      accelerators: gpus.map((id) => ({
+        acceleratorId: LocalInferenceAcceleratorIdSchema.make(`uuid:${id}`),
+        name: "AMD Radeon",
+        executors: [{
+          deviceId: LocalInferenceDeviceIdSchema.make(`vulkan:${id}`),
+          backend: "vulkan",
+          memoryDomainIds: [LocalInferenceMemoryDomainIdSchema.make(id)],
+        }],
+      })),
+      memoryDomains: gpus.map((id) => ({
+        memoryDomainId: LocalInferenceMemoryDomainIdSchema.make(id),
+        kind: "PhysicalDevice",
+        physicalDeviceId: LocalInferenceAcceleratorIdSchema.make(`uuid:${id}`),
+        totalBytes: 16 * GiB,
+        availableBytes: Option.some(15 * GiB),
+      })),
+    })
+    expect(devicesViewFromHardware(hardware).devices[0]?.deviceId).toBe("vulkan:b")
+    const setLimits = vi.fn((limits) => Effect.succeed(limits))
+    const client = {
+      models: { getLocalEnvironment: () => Effect.succeed(hardware) },
+      configuration: { getMemoryLimits: () => Effect.succeed({}), setMemoryLimits: setLimits },
+    } as unknown as CliModelsClient
+    const result = await capture(() =>
+      setMemoryLimits({ device, vramMax: "8G" }).pipe(
+        Effect.provideService(CliModelsConnection, { connect: Effect.succeed(client) }),
+      ),
+    )
+    expect(result.stderr).toBe("")
+    expect(setLimits).toHaveBeenCalledWith({ devices: { [`uuid:${target}`]: { maxBytes: 8 * GiB } } })
+  })
+
   it("shows, sets (global + per-device), and resets memory limits via CLI", async () => {
     const system = LocalInferenceMemoryDomainIdSchema.make("system")
     const vram0 = LocalInferenceMemoryDomainIdSchema.make("vram0")
