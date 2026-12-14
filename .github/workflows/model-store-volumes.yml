@@ -42,10 +42,14 @@ permissions:
 env:
   RUST_VERSION: "1.91.1"
   CARGO_TERM_COLOR: never
-  # The store and snapshot tests, and the crash tests that end child processes.
-  STORE_TESTS: store
-  SNAPSHOT_TESTS: crash without_links killed snapshot_blobs download::tests::publishing
-  # On exFAT and FAT32 four existing tests check what the file system cannot store, not what this
+  # The store and snapshot tests, the crash tests that end child processes, and the volume's
+  # largest file (FAT32's 4 GiB), which each step checks against what its volume is.
+  STORE_TESTS: "store volume::"
+  SNAPSHOT_TESTS: >-
+    crash without_links killed snapshot_blobs a_fat32 download::tests::publishing
+    store_fs:: download::tests::set_aside download::tests::resume download::tests::partial_without
+    download::tests::completed_blob download::tests::recover_ download::tests::persist_integrity
+  # On exFAT and FAT32 six existing tests check what the file system cannot store, not what this
   # change does: Unix permission bits (FAT keeps none; macOS reports 0700 for every file), and
   # fixtures that themselves create hard links or symlinks (refused there: ERROR_INVALID_FUNCTION
   # on Windows, EPERM on Linux), the very refusal this change handles. They run on every other
@@ -58,6 +62,8 @@ env:
     --skip snapshot_blobs::tests::resolves_symlinked_and_hard_linked_entries_to_their_blob
     --skip snapshot_blobs::tests::resolves_entries_whose_blob_links_into_the_shared_hub_store
     --skip snapshot_blobs::tests::rejects_blob_links_that_leave_the_hub
+    --skip download::tests::recover_partial_quarantines_foreign_directory_and_broken_checkpoint_symlink
+    --skip store_fs::tests::owned_layout_replaces_invalid_child_nodes_without_touching_their_targets
 
 jobs:
   volumes:
@@ -172,12 +178,16 @@ jobs:
       # whose timing tests depend on the runner (one fails on Windows on unchanged main, one
       # depends on the page cache on macOS). Every test of the models crate runs.
       - name: Native volume, store module and every models test
+        env:
+          MAGNITUDE_EXPECT_LARGEST_FILE: none
         run: |
           set -o pipefail
           cargo test --locked -p seismic-io --lib -- $STORE_TESTS | tee "$RUNNER_TEMP/native-seismic-io.log"
           cargo test --locked -p magnitude-service-models --lib | tee "$RUNNER_TEMP/native-models.log"
 
       - name: exFAT, store and snapshot tests
+        env:
+          MAGNITUDE_EXPECT_LARGEST_FILE: none
         run: |
           set -o pipefail
           export TMPDIR="$EXFAT_TMP" TMP="$EXFAT_TMP" TEMP="$EXFAT_TMP"
@@ -185,6 +195,8 @@ jobs:
           cargo test --locked -p magnitude-service-models --lib -- $SNAPSHOT_TESTS $FAT_SKIPS | tee "$RUNNER_TEMP/exfat-models.log"
 
       - name: FAT32, store and snapshot tests
+        env:
+          MAGNITUDE_EXPECT_LARGEST_FILE: "4294967295"
         run: |
           set -o pipefail
           export TMPDIR="$FAT32_TMP" TMP="$FAT32_TMP" TEMP="$FAT32_TMP"
@@ -193,6 +205,8 @@ jobs:
 
       - name: SMB share, store and snapshot tests
         if: runner.os == 'Windows'
+        env:
+          MAGNITUDE_EXPECT_LARGEST_FILE: none
         run: |
           set -o pipefail
           export TMP="$SMB_TMP" TEMP="$SMB_TMP"
