@@ -198,6 +198,22 @@ export function buildMemoryLimitsPayload(
     currentLimits.vram ? { ...currentLimits.vram } : undefined
   const nextDevices: Record<string, StoreMemoryLimit> = { ...(currentLimits.devices ?? {}) }
 
+  // A GPU on Auto would inherit the shared cap again. Move that cap to the other
+  // GPUs that still use it before removing it from the shared default.
+  const fallsBackToSharedCap = gpuMetas.some(({ domainId, physicalDeviceId, appliedMaxBytes }) =>
+    physicalDeviceId !== undefined && appliedMaxBytes !== null && draftMaxBytes[domainId] === null
+    && (nextDevices[physicalDeviceId]?.reserveBytes ?? 0) === 0,
+  )
+  if (gpuMetas.length > 1 && nextVram?.maxBytes !== undefined && fallsBackToSharedCap) {
+    for (const { domainId, physicalDeviceId } of gpuMetas) {
+      if (physicalDeviceId && nextDevices[physicalDeviceId] === undefined && draftMaxBytes[domainId] !== null) {
+        nextDevices[physicalDeviceId] = { ...nextVram }
+      }
+    }
+    delete nextVram.maxBytes
+    if (nextVram.reserveBytes === undefined) nextVram = undefined
+  }
+
   for (const meta of metas) {
     const draftVal = draftMaxBytes[meta.domainId]
     if (draftVal === undefined) continue
@@ -234,8 +250,9 @@ export function buildMemoryLimitsPayload(
     } else if (meta.physicalDeviceId) {
       // Multi-GPU: store per-GPU overrides under `devices[physicalId]` so turning a GPU off
       // preserves its custom limit cleanly and asymmetric splits work out of the box.
+      if (draftVal === meta.appliedMaxBytes) continue
       const existing = nextDevices[meta.physicalDeviceId]
-      const updated: { maxBytes?: number; reserveBytes?: number } = { ...(existing ?? {}) }
+      const updated: { maxBytes?: number; reserveBytes?: number } = { ...(existing ?? (clamped === null ? undefined : nextVram)) }
       if (clamped === null) {
         delete updated.maxBytes
       } else {
@@ -246,17 +263,6 @@ export function buildMemoryLimitsPayload(
       } else {
         nextDevices[meta.physicalDeviceId] = updated
       }
-    }
-  }
-
-  // On multi-GPU, if the user edited any GPU slider while a global `vram.maxBytes` existed,
-  // clear global `vram.maxBytes` if any GPU was explicitly set to Auto so it doesn't silently fall back.
-  if (gpuMetas.length > 1 && nextVram?.maxBytes !== undefined) {
-    const anyAuto = gpuMetas.some(m => (draftMaxBytes[m.domainId] ?? m.appliedMaxBytes) === null)
-    if (anyAuto) {
-      const copy: { maxBytes?: number; reserveBytes?: number } = { ...nextVram }
-      delete copy.maxBytes
-      nextVram = copy.reserveBytes === undefined ? undefined : copy
     }
   }
 

@@ -233,4 +233,60 @@ describe("MachineCard memory limits progressive disclosure", () => {
       },
     })
   })
+
+  describe("shared VRAM caps", () => {
+    const cap = 12 * GiB
+    const reserve = 2 * GiB
+    const gpuMeta = (index: number, appliedMaxBytes: number | null) => ({
+      domainId: `gpu-${index}`,
+      kind: "PhysicalDevice" as const,
+      label: `GPU ${index + 1}`,
+      shortLabel: `GPU ${index + 1}`,
+      systemLabel: "display & system",
+      totalBytes: 24 * GiB,
+      bounds: computeSliderBounds(24 * GiB, "PhysicalDevice"),
+      physicalDeviceId: `device-${index}`,
+      appliedActive: true,
+      appliedMaxBytes,
+      appliedReserveBytes: reserve,
+    })
+
+    it.each([true, false])("preserves the other GPU's inherited cap when setting one GPU to Auto (full draft: %s)", (fullDraft) => {
+      const limits = { vram: { maxBytes: cap, reserveBytes: reserve } }
+      const draft: Record<string, number | null> = { "gpu-0": null }
+      if (fullDraft) draft["gpu-1"] = cap
+      const payload = buildMemoryLimitsPayload([gpuMeta(0, cap), gpuMeta(1, cap)], limits, draft)
+
+      expect(payload).toEqual({
+        vram: { reserveBytes: reserve },
+        devices: { "device-1": { maxBytes: cap, reserveBytes: reserve } },
+      })
+    })
+
+    it("keeps the shared cap when a GPU with a reserve-only override was already on Auto", () => {
+      const limits = {
+        vram: { maxBytes: cap, reserveBytes: reserve },
+        devices: { "device-0": { reserveBytes: reserve } },
+      }
+      const payload = buildMemoryLimitsPayload([gpuMeta(0, null), gpuMeta(1, cap)], limits, { "gpu-0": null, "gpu-1": 16 * GiB })
+
+      expect(payload).toEqual({
+        vram: limits.vram,
+        devices: { ...limits.devices, "device-1": { maxBytes: 16 * GiB, reserveBytes: reserve } },
+      })
+    })
+
+    it("keeps the shared cap when the reset GPU can retain its own reserve-only override", () => {
+      const limits = {
+        vram: { maxBytes: cap },
+        devices: { "device-0": { maxBytes: 16 * GiB, reserveBytes: reserve } },
+      }
+      const payload = buildMemoryLimitsPayload([gpuMeta(0, 16 * GiB), gpuMeta(1, cap)], limits, { "gpu-0": null, "gpu-1": cap })
+
+      expect(payload).toEqual({
+        vram: limits.vram,
+        devices: { "device-0": { reserveBytes: reserve } },
+      })
+    })
+  })
 })
