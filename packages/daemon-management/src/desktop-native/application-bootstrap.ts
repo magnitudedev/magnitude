@@ -2,6 +2,7 @@ import { Effect, Layer, Option, Schema } from "effect"
 import { FileSystem } from "@effect/platform"
 import { posix, win32 } from "node:path"
 import { MAGNITUDE_RPC_VERSION } from "@magnitudedev/sdk"
+import { resolveServicePort } from "@magnitudedev/storage"
 import { mergeWindowsEnvironment, nativeWindowsJobOwnerLayer, nativeWindowsPrivatePipesLayer } from "@magnitudedev/utils/windows-native"
 import { makeUnixOwnedChildSpawner, OwnedChildSpawner, OwnedChildSpawnFailed, type OwnedChildCommand } from "./owned-child"
 import { makeWindowsOwnedChildSpawner } from "./windows-owned-child"
@@ -65,7 +66,7 @@ export const resolveApplicationProfile = (options: {
   const isolated = acceptance || runtime._tag === "Development" || environment.MAGNITUDE_DEV_DATA_DIR !== undefined
   const dataDirectory = environment.MAGNITUDE_DEV_DATA_DIR ?? paths(options.platform).join(options.home,
     acceptance ? ".magnitude-update-acceptance" : runtime._tag === "Installed" ? ".magnitude" : ".magnitude-desktop-dev")
-  const port = isolated ? Number(environment.MAGNITUDE_DEV_PORT ?? (acceptance ? 11143 : 11101)) : 10100
+  const port = resolveServicePort({ dataDirectory, isolated, acceptance, environment, platform: options.platform })
   return { dataDirectory, isolated, port, endpoint: `http://127.0.0.1:${port}` }
 }
 

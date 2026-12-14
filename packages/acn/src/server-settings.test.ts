@@ -232,6 +232,17 @@ describe("network access", () => {
     }))
     expect(Option.isSome(before) && Option.isSome(after) && before.value !== after.value).toBe(true)
   })
+
+  it("preserves network.port in config.json when updating network access settings", async () => {
+    const dataDir = fresh()
+    writeFileSync(join(dataDir, "config.json"), JSON.stringify({ network: { enabled: false, port: 10200 } }))
+    await run(dataDir, Effect.flatMap(ServerSettings, service => service.setNetworkAccess({
+      enabled: Option.some(true), bind: Option.none(), requireApiKey: Option.none(), remoteApp: Option.none(),
+    })))
+    const saved = JSON.parse(readFileSync(join(dataDir, "config.json"), "utf8")) as { network: { enabled: boolean; port?: number } }
+    expect(saved.network.enabled).toBe(true)
+    expect(saved.network.port).toBe(10200)
+  })
 })
 
 describe("served addresses", () => {

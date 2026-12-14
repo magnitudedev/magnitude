@@ -14,7 +14,7 @@ import { describe, expect, it, vi } from "vitest"
 import { ACN_INSTANCE_ID } from "./identity"
 import { makeAcnServiceLifecycle } from "./service-lifecycle"
 import { makeRemoteAccess } from "./remote-access"
-import { ACN_PUBLIC_PORT, AcnServerBindError, acnRpcServerOptions, acnStartupFailureDetail, bindHttpServer, installAcnHealthRoutes, installAcnPublicRoutes, launchAcnServer, readNetworkAccess } from "./server"
+import { ACN_PUBLIC_PORT, AcnServerBindError, acnRpcServerOptions, acnStartupFailureDetail, bindHttpServer, formatBindError, installAcnHealthRoutes, installAcnPublicRoutes, launchAcnServer, readNetworkAccess } from "./server"
 
 describe("ACN startup failure presentation", () => {
   it("finishes a delayed stopping report after application acquisition fails", async () => {
@@ -643,6 +643,118 @@ describe("HTTP bind error classification and stale bind fallback", () => {
       }
     } finally {
       vi.unstubAllEnvs()
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+
+  it("formats Windows WSAEACCES without an active listener as reserved-range access denied, not port-in-use", () => {
+    const reserved = formatBindError("0.0.0.0", 10100, Option.some("EACCES"), new Error("raw"), {
+      platform: "win32",
+      accepts: false,
+    })
+    expect(reserved).toContain("0.0.0.0:10100")
+    expect(reserved).toContain("WSAEACCES 10013")
+    expect(reserved).toContain("netsh int ipv4 show excludedportrange protocol=tcp")
+    expect(reserved).toContain("MAGNITUDE_PORT")
+    expect(reserved).toContain("network.port")
+    expect(reserved.toLowerCase()).not.toContain("in use")
+
+    const exclusive = formatBindError("127.0.0.1", 10100, Option.some("EACCES"), new Error("raw"), {
+      platform: "win32",
+      accepts: true,
+    })
+    expect(exclusive).toContain("port 10100 is already in use")
+    expect(exclusive).toContain("MAGNITUDE_PORT")
+
+    const unix = formatBindError("127.0.0.1", 80, Option.some("EACCES"), new Error("raw"), {
+      platform: "linux",
+      accepts: false,
+    })
+    expect(unix).toContain("EACCES")
+    expect(unix.toLowerCase()).not.toContain("in use")
+  })
+
+  const probeLaunchPort = async (dataDir: string, expectedPort: number) => {
+    const shutdown = Effect.runSync(Deferred.make<void>())
+    let sawHealth = false
+    await Effect.runPromise(launchAcnServer({ dataDir }, {
+      awaitStart: Effect.void,
+      awaitShutdown: Deferred.await(shutdown),
+      ownerState: Stream.never,
+      request: () => Effect.never,
+      reportHealth: health => Effect.gen(function* () {
+        if (health.state._tag === "Starting" && !sawHealth) {
+          const response = yield* Effect.tryPromise(() => fetch(`http://127.0.0.1:${expectedPort}/health`)).pipe(Effect.option)
+          if (Option.isSome(response) && response.value.status === 503) {
+            const body = yield* Effect.tryPromise(() => response.value.json() as Promise<{ service?: string }>).pipe(Effect.option)
+            if (Option.isSome(body) && body.value.service === "magnitude-acn") sawHealth = true
+          }
+        }
+      }),
+    }).pipe(Effect.exit, Effect.provide([BunContext.layer, FetchHttpClient.layer])))
+    return sawHealth
+  }
+
+  it("binds a custom port configured via network.port in config.json", async () => {
+    const probe = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response() })
+    const configPort = probe.port!
+    probe.stop(true)
+    const root = await mkdtemp(join(tmpdir(), "magnitude-config-port-"))
+    vi.stubEnv("MAGNITUDE_ICN_PATH", join(root, "absent-installation.json"))
+    vi.stubEnv("MAGNITUDE_PORT", undefined)
+    try {
+      await Bun.write(join(root, "config.json"), JSON.stringify({ network: { port: configPort } }))
+      expect(await probeLaunchPort(root, configPort)).toBe(true)
+    } finally {
+      vi.unstubAllEnvs()
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+
+  it("lets MAGNITUDE_PORT override network.port in config.json", async () => {
+    const probeA = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response() })
+    const configPort = probeA.port!
+    probeA.stop(true)
+    const probeB = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response() })
+    const envPort = probeB.port!
+    probeB.stop(true)
+    const root = await mkdtemp(join(tmpdir(), "magnitude-env-port-"))
+    vi.stubEnv("MAGNITUDE_ICN_PATH", join(root, "absent-installation.json"))
+    vi.stubEnv("MAGNITUDE_PORT", String(envPort))
+    try {
+      await Bun.write(join(root, "config.json"), JSON.stringify({ network: { port: configPort } }))
+      expect(await probeLaunchPort(root, envPort)).toBe(true)
+    } finally {
+      vi.unstubAllEnvs()
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+
+  it("reports terminal Stopping health with the classified bind error when launchAcnServer cannot bind", async () => {
+    const holder = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response("busy") })
+    const occupiedPort = holder.port!
+    const root = await mkdtemp(join(tmpdir(), "magnitude-bind-health-"))
+    const delivered: MagnitudeHealthResponse[] = []
+    try {
+      const result = await Effect.runPromise(launchAcnServer({ dataDir: root, port: occupiedPort }, {
+        awaitStart: Effect.void,
+        awaitShutdown: Effect.never,
+        ownerState: Stream.never,
+        request: () => Effect.never,
+        reportHealth: health => Effect.sync(() => { delivered.push(health) }),
+      }).pipe(Effect.exit, Effect.provide([BunContext.layer, FetchHttpClient.layer])))
+
+      expect(Exit.isFailure(result)).toBe(true)
+      const terminal = delivered.at(-1)?.state
+      expect(terminal?._tag).toBe("Stopping")
+      if (terminal?._tag === "Stopping") {
+        expect(terminal.reason).toBe("startup-failed")
+        expect(terminal.permanent).toEqual(Option.some(true))
+        expect(Option.getOrElse(terminal.safeDetail, () => "")).toContain(`port ${occupiedPort} is already in use`)
+        expect(Option.getOrElse(terminal.safeDetail, () => "")).toContain("MAGNITUDE_PORT")
+      }
+    } finally {
+      holder.stop(true)
       await rm(root, { recursive: true, force: true })
     }
   })

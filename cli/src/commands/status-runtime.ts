@@ -85,8 +85,6 @@ const readElsewhere: Effect.Effect<Option.Option<{ readonly health: AcnHealthRes
   return Option.some({ health, elsewhere })
 }).pipe(Effect.scoped, Effect.timeout("2 seconds"), Effect.orElseSucceed(() => Option.none()), Effect.provide([FetchHttpClient.layer, BunContext.layer]))
 
-const serviceAddress = new URL(desktopServiceOrigin).host
-
 const readActiveModel = Effect.scoped(Effect.gen(function* () {
   const connection = yield* existingAcnConnection
   const catalog = yield* connection.client.models.getCatalog({})
@@ -112,13 +110,15 @@ const ownStatus = desktopApplication.observe.pipe(
   Effect.map(Option.some),
   Effect.catchTag("ApplicationControlUnavailable", () => Effect.succeed(Option.none())),
   Effect.flatMap((snapshot) => {
+    const origin = Option.isSome(snapshot) ? snapshot.value.endpoint : desktopServiceOrigin
+    const address = new URL(origin).host
     const state = Option.isSome(snapshot) ? snapshot.value.service : undefined
     const activeModel = state?._tag === "Ready" ? readActiveModel.pipe(
       Effect.timeout("2 seconds"),
       Effect.orElseSucceed(() => ({ _tag: "Unavailable" } as const)),
     ) : Effect.succeed({ _tag: "Unavailable" } as const)
     const reach = state?._tag === "Ready" ? applicationDataDirectory.pipe(
-      Effect.flatMap(dataDirectory => readServerReach({ endpoint: desktopServiceOrigin, dataDirectory, service: false })), Effect.option)
+      Effect.flatMap(dataDirectory => readServerReach({ endpoint: origin, dataDirectory, service: false })), Effect.option)
       : Effect.succeed(Option.none<ServerReach>())
     const updateStatus = Option.isSome(snapshot) ? updateDesktopApplication("status").pipe(
       Effect.map(Option.some),
@@ -129,7 +129,7 @@ const ownStatus = desktopApplication.observe.pipe(
       const pinnedVersion = Option.flatMap(updateStatus, state =>
         state.preference._tag === "Known" ? state.preference.pinnedVersion : Option.none<string>())
       return {
-        status: state?._tag ?? "Stopped", address: serviceAddress,
+        status: state?._tag ?? "Stopped", address,
         version: state?._tag === "Ready" ? Option.some(String(state.health.version)) : Option.none(),
         pinnedVersion,
         startsAutomaticallyOnLogin: login, activeModel: model,

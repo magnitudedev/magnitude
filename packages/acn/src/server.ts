@@ -9,7 +9,7 @@ import {
   BunCommandExecutor,
 } from "@effect/platform-bun"
 import { Error as PlatformError, FetchHttpClient, FileSystem, HttpServerResponse, Socket as PlatformSocket } from "@effect/platform"
-import { createServer } from "node:net"
+import { connect, createServer } from "node:net"
 import { join } from "node:path"
 import * as HttpLayerRouter from "@effect/platform/HttpLayerRouter"
 import * as HttpServer from "@effect/platform/HttpServer"
@@ -50,6 +50,9 @@ import {
   LOOPBACK_BIND,
   LOOPBACK_ONLY,
   ALL_INTERFACES_BIND,
+  DEFAULT_SERVICE_PORT,
+  formatPortAccessDeniedMessage,
+  resolveServicePort,
   type NetworkAccess,
   type NetworkAccessConfig,
 } from "@magnitudedev/storage"
@@ -128,7 +131,7 @@ export interface AcnServerOptions {
   readonly drainTimeout?: Duration.DurationInput
 }
 
-export const ACN_PUBLIC_PORT = 10_100
+export const ACN_PUBLIC_PORT = DEFAULT_SERVICE_PORT
 export const ACN_INFERENCE_DRAIN_TIMEOUT = Duration.seconds(30)
 
 class InferenceProxyFailed extends Data.TaggedError("InferenceProxyFailed")<{
@@ -827,6 +830,27 @@ const probeSocketBindError = (hostname: string, port: number): Effect.Effect<Opt
     })
   }))
 
+const probePortAccepts = (hostname: string, port: number): Effect.Effect<boolean> =>
+  Effect.async<boolean>(resume => {
+    const targetHost = hostname === ALL_INTERFACES_BIND || hostname === "::" ? LOOPBACK_BIND : hostname
+    const socket = connect({ host: targetHost, port })
+    const settle = (accepted: boolean) => { socket.destroy(); resume(Effect.succeed(accepted)) }
+    socket.setTimeout(1000, () => settle(false))
+    socket.once("connect", () => settle(true))
+    socket.once("error", () => settle(false))
+    return Effect.sync(() => socket.destroy())
+  })
+
+/** When dual-stack `::` failed to bind, probe IPv4 explicitly to catch IPv4-only excludedportrange or conflicts. */
+const probeDualStackFallback = (hostname: string, port: number): Effect.Effect<Option.Option<string>> =>
+  hostname === "::" && port > 0
+    ? probeSocketBindError(ALL_INTERFACES_BIND, port).pipe(
+        Effect.flatMap(v4All => Option.isSome(v4All)
+          ? Effect.succeed(v4All)
+          : probeSocketBindError(LOOPBACK_BIND, port)),
+      )
+    : Effect.succeed(Option.none())
+
 /**
  * Classifies why `Bun.serve` could not bind `hostname:port`. Probing port 0 first separates an
  * address missing from local interfaces (`EADDRNOTAVAIL`) from port conflicts even when another
@@ -839,20 +863,34 @@ const diagnoseBindError = (hostname: string, port: number): Effect.Effect<Option
       : port === 0
         ? Effect.succeed(addressProbe)
         : probeSocketBindError(hostname, port).pipe(
-            Effect.map(portProbe => Option.orElse(portProbe, () => addressProbe)),
+            Effect.flatMap(portProbe => Option.isSome(portProbe)
+              ? Effect.succeed(portProbe)
+              : probeDualStackFallback(hostname, port).pipe(
+                  Effect.map(fallback => Option.orElse(fallback, () => addressProbe)),
+                )),
           )),
   )
 
-const formatBindError = (hostname: string, port: number, code: Option.Option<string>, cause: unknown): string => {
+export const formatBindError = (
+  hostname: string,
+  port: number,
+  code: Option.Option<string>,
+  cause: unknown,
+  options?: { readonly platform?: NodeJS.Platform; readonly accepts?: boolean },
+): string => {
   const endpoint = `${hostname.includes(":") ? `[${hostname}]` : hostname}:${port}`
+  const platform = options?.platform ?? process.platform
   if (Option.contains(code, "EADDRNOTAVAIL")) {
     return `Cannot bind to ${endpoint}: address is not available on any local network interface.`
   }
   if (Option.contains(code, "EADDRINUSE")) {
-    return `Cannot bind to ${endpoint}: port ${port} is already in use.`
+    return `Cannot bind to ${endpoint}: port ${port} is already in use. Stop the program using it, or set MAGNITUDE_PORT or network.port in config.json.`
   }
   if (Option.contains(code, "EACCES")) {
-    return `Cannot bind to ${endpoint}: permission denied.`
+    if (platform === "win32" && options?.accepts === true) {
+      return `Cannot bind to ${endpoint}: port ${port} is already in use (another process holds it exclusively). Stop it, or set MAGNITUDE_PORT or network.port in config.json.`
+    }
+    return formatPortAccessDeniedMessage(endpoint, port, platform)
   }
   const detail = Option.getOrElse(code, () => cause instanceof Error ? cause.message : String(cause))
   return `Cannot bind to ${endpoint}: ${detail}`
@@ -867,13 +905,19 @@ export const bindHttpServer = (hostname: string, port: number, scope: Scope.Scop
       if (Cause.isInterruptedOnly(cause)) return Effect.failCause(cause)
       const defect = Cause.squash(cause)
       return diagnoseBindError(hostname, port).pipe(
-        Effect.flatMap(code => Effect.fail(new AcnServerBindError({
-          hostname,
-          port,
-          code,
-          message: formatBindError(hostname, port, code, defect),
-          cause: defect,
-        }))),
+        Effect.flatMap(code =>
+          (Option.contains(code, "EACCES") && process.platform === "win32" && port > 0
+            ? probePortAccepts(hostname, port)
+            : Effect.succeed(false)
+          ).pipe(
+            Effect.flatMap(accepts => Effect.fail(new AcnServerBindError({
+              hostname,
+              port,
+              code,
+              message: formatBindError(hostname, port, code, defect, { accepts }),
+              cause: defect,
+            }))),
+          )),
       )
     }),
   )
@@ -922,14 +966,28 @@ export const launchAcnServer = (options: AcnServerOptions, owner: AcnOwnerContro
     const container = yield* readContainerInstallation().pipe(Effect.provide(BunFileSystem.layer))
     const inContainer = Option.isSome(container)
     const network = yield* readNetworkAccess(dataDir, container).pipe(Effect.provide(BunFileSystem.layer))
-    const requestedPort = options.port ?? ACN_PUBLIC_PORT
+    const requestedPort = options.port ?? resolveServicePort({ dataDirectory: dataDir })
     // Loopback always listens; all-interfaces subsumes it, any other address is added beside it.
     const primaryBind = network.bind === ALL_INTERFACES_BIND ? yield* allInterfacesListenAddress : LOOPBACK_BIND
     const baseInfrastructure = yield* Layer.buildWithScope(
       makeAcnBaseInfrastructure(options, lifecycle),
       baseScope,
     )
-    const primaryHttp = yield* bindHttpServer(primaryBind, requestedPort, httpScope)
+    const reportBindFailure = (error: AcnServerBindError) =>
+      lifecycle.beginStopping({
+        reason: "startup-failed",
+        detail: error.message,
+        permanent: Option.contains(error.code, "EACCES")
+          || Option.contains(error.code, "EADDRINUSE")
+          || Option.contains(error.code, "EADDRNOTAVAIL"),
+      }).pipe(
+        Effect.zipRight(Effect.logError(error.message)),
+        Effect.zipRight(closeServerScopes),
+        Effect.zipRight(Effect.fail(error)),
+      )
+    const primaryHttp = yield* bindHttpServer(primaryBind, requestedPort, httpScope).pipe(
+      Effect.catchTag("AcnServerBindError", reportBindFailure),
+    )
     const router = Context.get(baseInfrastructure, HttpLayerRouter.HttpRouter)
     const server = Context.get(primaryHttp, HttpServer.HttpServer)
     const boundPort = server.address._tag === "TcpAddress" ? server.address.port : requestedPort
@@ -939,7 +997,7 @@ export const launchAcnServer = (options: AcnServerOptions, owner: AcnOwnerContro
       const bound = yield* bindHttpServer(network.bind, boundPort, httpScope).pipe(
         Effect.map(Option.some),
         Effect.catchTag("AcnServerBindError", error => {
-          if (!Option.contains(error.code, "EADDRNOTAVAIL")) return Effect.fail(error)
+          if (!Option.contains(error.code, "EADDRNOTAVAIL")) return reportBindFailure(error)
           const warning = unavailableBindWarning(network.bind)
           activeNetwork = {
             ...network,

@@ -10,6 +10,7 @@ const HANDOFF_ENV_KEYS = [
   "MAGNITUDE_DEV_DATA_DIR",
   "MAGNITUDE_DESKTOP_STATE_DIR",
   "MAGNITUDE_DEV_PORT",
+  "MAGNITUDE_PORT",
 ] as const
 
 export interface MacHandoffCommandResult {

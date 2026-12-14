@@ -21,6 +21,7 @@ const SerializableOptional = <A, I, R>(schema: Schema.Schema<A, I, R>) =>
 export const NetworkAccessConfigSchema = Schema.Struct({
   enabled: Schema.optionalWith(Schema.Boolean, { default: () => false }),
   bind: Schema.optional(Schema.NonEmptyTrimmedString),
+  port: Schema.optional(Schema.Int.pipe(Schema.between(1, 65535))),
   apiKey: Schema.optional(Schema.NonEmptyTrimmedString),
   requireApiKey: Schema.optionalWith(Schema.Boolean, { default: () => true }),
   remoteApp: Schema.optional(Schema.Boolean),
