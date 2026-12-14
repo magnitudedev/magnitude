@@ -281,6 +281,12 @@ pub struct HostSample {
     /// The OS's pressure level; none where the OS reports none (Linux built
     /// or booted without PSI, `psi=0`).
     pub pressure: Option<PressureLevel>,
+    /// Cumulative monotonic OS memory full-stall counters in microseconds
+    /// (Linux `/proc/pressure/memory` and cgroup v2 `memory.pressure`
+    /// `full total=`), if reported by the OS. Consumers measuring their own
+    /// quiet intervals use deltas of these counters directly instead of sharing
+    /// process-global PSI delta state.
+    pub psi_stall_us: Option<PsiStallUs>,
     pub lag: Lag,
     /// Extra bytes beyond the OS/cgroup floor deducted from [`Self::total`] and
     /// [`Supply::free_beyond_target`] by configured `MemoryLimits::host.reserve_bytes`.
@@ -311,12 +317,10 @@ pub struct Supply {
     /// `external_page_count`) above the larger of `vm.vm_page_xpmapped_min`
     /// and any temporary compression floor while the OS compresses others'
     /// memory;
-    /// Linux `Active(file) + Inactive(file) − Dirty − Writeback − (Mapped − Shmem)`
-    /// (regular-file mappings excluded because executables/libraries stay
-    /// resident; `Shmem` is on the anon/unevictable LRU rather than the file
-    /// LRU, while mapped `Shmem` is counted in `Mapped`), within a cgroup its
-    /// `active_file + inactive_file − file_dirty − file_writeback −
-    /// (file_mapped − shmem)`; Windows reclaimable standby
+    /// Linux `Active(file) + Inactive(file) − Dirty − Writeback` on bare metal,
+    /// NUMA, and swap-enabled cgroups, and cold `inactive_file − file_dirty −
+    /// file_writeback` (excluding `active_file`) inside swapless hard cgroups;
+    /// Windows reclaimable standby
     /// lists (`Normal Priority` + `Reserve`, keeping `Standby Cache Core`
     /// protected), bounded with free pages by available system commit.
     pub clean_cache: u64,
@@ -489,17 +493,63 @@ pub struct Harm {
     pub own: u64,
 }
 
+/// Linux PSI `full` memory-stall percentage threshold classified as
+/// [`PressureLevel::Critical`]. Shared by Linux `PsiTracker` and consumers
+/// computing self-scoped quiet-window stall rates from [`PsiStallUs`].
+pub const PSI_FULL_CRITICAL_PCT: f64 = 0.5;
+
+/// Cumulative monotonic OS memory full-stall counters in microseconds
+/// (Linux `/proc/pressure/memory` and cgroup v2 `memory.pressure` `full total=`),
+/// kept separate so consumers can compute exact stall rates over any `[s0, s1]`
+/// wall interval without sharing process-global PSI delta state or mixing
+/// machine and cgroup baselines.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PsiStallUs {
+    /// Machine-wide `/proc/pressure/memory` `full total=` in microseconds.
+    pub machine_full_us: Option<u64>,
+    /// Process cgroup v2 `memory.pressure` `full total=` in microseconds.
+    pub cgroup_full_us: Option<u64>,
+}
+
+impl PsiStallUs {
+    /// Maximum cumulative `full` stall delta (in microseconds) across machine
+    /// and cgroup counters between `earlier` and `self`, computed independently
+    /// per counter without mixing baselines.
+    ///
+    /// Returns `None` (unproven recovery) if neither counter is present or if
+    /// any counter present in `earlier` disappears or regresses (`now < prev`,
+    /// e.g. cgroup move/reset) so a missing/reset cgroup counter can never
+    /// certify recovery from a quiet machine counter alone.
+    pub fn delta_full_us_since(self, earlier: Self) -> Option<u64> {
+        let checked_delta = |now: Option<u64>, prev: Option<u64>| -> Result<Option<u64>, ()> {
+            match (prev, now) {
+                (Some(p), Some(n)) if n >= p => Ok(Some(n - p)),
+                (Some(_), _) => Err(()),
+                (None, _) => Ok(None),
+            }
+        };
+        let machine = checked_delta(self.machine_full_us, earlier.machine_full_us).ok()?;
+        let cgroup = checked_delta(self.cgroup_full_us, earlier.cgroup_full_us).ok()?;
+        match (machine, cgroup) {
+            (Some(m), Some(c)) => Some(m.max(c)),
+            (Some(m), None) => Some(m),
+            (None, Some(c)) => Some(c),
+            (None, None) => None,
+        }
+    }
+}
+
 /// The OS's memory pressure level now.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum PressureLevel {
     Normal,
-    /// macOS `kern.memorystatus_vm_pressure_level` warn; Linux PSI `some
-    /// avg10 >= 1.0`; Windows the low-memory resource notification or commit
-    /// headroom within the host safety floor.
+    /// macOS `kern.memorystatus_vm_pressure_level` warn; Linux PSI `some >= 1.0%`;
+    /// Windows the low-memory resource notification or commit headroom within
+    /// the host safety floor.
     Warn,
-    /// macOS critical; Linux PSI `full avg10 >= 0.5`; Windows critical
-    /// commit exhaustion (`<= floor / 2`) or low-memory notification with
-    /// physical availability within the host safety floor.
+    /// macOS critical; Linux PSI `full >= 0.5%` ([`PSI_FULL_CRITICAL_PCT`]);
+    /// Windows critical commit exhaustion (`<= floor / 2`) or low-memory
+    /// notification with physical availability within the host safety floor.
     Critical,
 }
 
@@ -881,5 +931,47 @@ mod tests {
         assert!(s2.total() <= t2);
         let used2 = i128::from(t2) - i128::from(s2.balance());
         assert_eq!(used2, base_used, "reserve_bytes must never shift used/others");
+    }
+
+    #[test]
+    fn psi_stall_us_computes_independent_machine_and_cgroup_deltas() {
+        let s0 = PsiStallUs {
+            machine_full_us: Some(11_684_804_491),
+            cgroup_full_us: Some(5_000),
+        };
+        // Zero advance on both -> 0 us even with huge baseline.
+        assert_eq!(s0.delta_full_us_since(s0), Some(0));
+
+        // Cgroup advances more than machine -> takes max of independent deltas.
+        let s1 = PsiStallUs {
+            machine_full_us: Some(11_684_804_591), // +100 us
+            cgroup_full_us: Some(5_400),           // +400 us
+        };
+        assert_eq!(s1.delta_full_us_since(s0), Some(400));
+
+        // Machine advances more than cgroup.
+        let s2 = PsiStallUs {
+            machine_full_us: Some(11_684_805_491), // +1000 us from s0
+            cgroup_full_us: Some(5_200),           // +200 us from s0
+        };
+        assert_eq!(s2.delta_full_us_since(s0), Some(1_000));
+
+        // Machine-only or cgroup-only comparisons work when the same source persists.
+        let m0 = PsiStallUs { machine_full_us: Some(11_684_804_491), cgroup_full_us: None };
+        let m1 = PsiStallUs { machine_full_us: Some(11_684_804_791), cgroup_full_us: None };
+        assert_eq!(m1.delta_full_us_since(m0), Some(300));
+        let c0 = PsiStallUs { machine_full_us: None, cgroup_full_us: Some(5_000) };
+        let c1 = PsiStallUs { machine_full_us: None, cgroup_full_us: Some(5_250) };
+        assert_eq!(c1.delta_full_us_since(c0), Some(250));
+
+        // Disappearing or regressing counter returns None (unproven recovery —
+        // a lost/reset cgroup counter never certifies recovery from machine alone).
+        let cgroup_gone = PsiStallUs { machine_full_us: Some(11_684_804_491), cgroup_full_us: None };
+        assert_eq!(cgroup_gone.delta_full_us_since(s0), None);
+        let cgroup_reset = PsiStallUs { machine_full_us: Some(11_684_804_491), cgroup_full_us: Some(4_999) };
+        assert_eq!(cgroup_reset.delta_full_us_since(s0), None);
+
+        // Disjoint counters yield None (never mix machine and cgroup baselines).
+        assert_eq!(c1.delta_full_us_since(m0), None);
     }
 }

@@ -4118,6 +4118,7 @@ mod tests {
                     wired: None,
                     harm: None,
                     pressure: Some(seismic::PressureLevel::Normal),
+                    psi_stall_us: None,
                     lag: seismic::Lag {
                         release: std::time::Duration::ZERO,
                         growth: std::time::Duration::ZERO,
@@ -4364,6 +4365,7 @@ mod tests {
             wired: None,
             harm: Some(seismic::Harm { machine: 0, own: 0 }),
             pressure: Some(seismic::PressureLevel::Normal),
+            psi_stall_us: None,
             lag: seismic::Lag {
                 release: at_once,
                 growth: at_once,
@@ -4888,6 +4890,7 @@ mod tests {
                     wired: None,
                     harm: None,
                     pressure: Some(seismic::PressureLevel::Normal),
+                    psi_stall_us: None,
                     lag: seismic::Lag {
                         release: std::time::Duration::ZERO,
                         growth: std::time::Duration::ZERO,

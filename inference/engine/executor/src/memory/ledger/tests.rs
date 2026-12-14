@@ -106,6 +106,7 @@ pub(crate) fn host_sample(total: u64, available: u64) -> seismic::HostSample {
         wired: None,
         harm: Some(seismic::Harm { machine: 0, own: 0 }),
         pressure: Some(seismic::PressureLevel::Normal),
+        psi_stall_us: None,
         lag: NOW,
         user_reserve: 0,
         user_cap: None,
@@ -1973,6 +1974,7 @@ fn linux_unified_host_prices_cuda_and_vulkan_grants_without_wired_figures() {
         wired: None,
         harm: None,
         pressure: None,
+        psi_stall_us: None,
         lag: seismic::Lag { release: Duration::ZERO, growth: Duration::ZERO },
         user_reserve: 0,
         user_cap: None,
@@ -3290,9 +3292,10 @@ fn bank_growth_room_partial_prefix_boundary_and_unwired_uma_zero_growth() {
         "GraphSlots release still yields 0 net gain under competing unbacked commitments"
     );
 
-    // `PressureLevel::Critical` vetoes optional bank growth in both
-    // `unwired_uma_grow_room` and `bank_growth_room` even with abundant
-    // immediate supply and victim caches.
+    // An instantaneous `PressureLevel::Critical` tick with abundant immediate
+    // supply (and no standing `Boundary` cap) does NOT collapse unwired UMA
+    // admissible capacity to 0; sustained host stalls are confirmed in the
+    // resize guard while `Boundary` owns scarcity + `cap` + `admits_growth`.
     let t4 = t3 + Duration::from_secs(1);
     let crit_sample = seismic::HostSample {
         at: t4,
@@ -3307,23 +3310,28 @@ fn bank_growth_room_partial_prefix_boundary_and_unwired_uma_zero_growth() {
     let u2_crit = uma2.estimate();
     assert_eq!(
         u2_crit.unwired_uma_grow_room(prefill_reserve, 0).saturating_sub(10 * GB),
-        0,
-        "Critical pressure vetoes unwired_uma_grow_room"
+        uma_grow_comp,
+        "instantaneous Critical tick with abundant supply does not zero unwired_uma_grow_room"
     );
     assert_eq!(
         u2_crit.bank_growth_room(0, false, prefill_reserve),
-        0,
-        "Critical pressure vetoes base bank_growth_room"
+        uma_grow_comp,
+        "instantaneous Critical tick with abundant supply preserves base bank_growth_room"
     );
     assert_eq!(
         u2_crit.bank_growth_room(GB, false, prefill_reserve),
-        0,
-        "Critical pressure vetoes Prefix-victim bank_growth_room"
+        uma_grow_comp + GB,
+        "instantaneous Critical tick with abundant supply preserves Prefix-victim bank_growth_room"
     );
+    // Live swap-out (`newly_evicted`) reduces live unwired UMA immediate-supply
+    // headroom byte-for-byte: here immediate-supply headroom is `24 - 2 - 1 - 3 = 18 GB`
+    // (grant-clamped to 5 GB), so 15 GB of live swap-out pulls headroom down to 3 GB.
+    let mut swapped_sample = crit_sample.clone();
+    swapped_sample.evicted_anon = 15 * GB;
     assert_eq!(
-        u2_crit.bank_growth_room(2 * GB, true, prefill_reserve),
-        0,
-        "Critical pressure vetoes GraphSlots-victim bank_growth_room"
+        u2_crit.live_uma_bank_headroom(&swapped_sample, prefill_reserve, 0, 0),
+        3 * GB,
+        "live swap-out (newly_evicted) must deduct from live_uma_bank_headroom byte-for-byte"
     );
 }
 
@@ -5412,6 +5420,7 @@ fn wired_metal_prefix_and_bank_caches_exclude_cold_reclaimable() {
         }),
         harm: Some(seismic::Harm { machine: 0, own: 0 }),
         pressure: Some(seismic::PressureLevel::Normal),
+        psi_stall_us: None,
         lag: seismic::Lag { release: Duration::ZERO, growth: Duration::ZERO },
         user_reserve: 0,
         user_cap: None,

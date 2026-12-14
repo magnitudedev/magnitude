@@ -474,8 +474,9 @@ pub use seismic_discovery::{
     unplaced_processors, volume_available, volume_identity, ColdPages, Core, Counted,
     DiscoveryError, FormFactor, HardwareIdentity, Harm, HostNode, HostSample, Inventory, Lag,
     MemoryLimits, MemoryNode, ObservationError, OwnReclaimed, PciLocation, PressureEvents,
-    PressureLevel, PressureWaker, ProcessPlacement, Processors, RuntimeStatus, Sample, Status,
-    StoreMemoryLimit, Supply, SystemIdentity, Wake, WiredFigures, WiredLimit,
+    PressureLevel, PressureWaker, ProcessPlacement, Processors, PsiStallUs, RuntimeStatus, Sample,
+    Status, StoreMemoryLimit, Supply, SystemIdentity, Wake, WiredFigures, WiredLimit,
+    PSI_FULL_CRITICAL_PCT,
 };
 pub use seismic_lang::forms::MetalPacking;
 /// The threads this process may run at once (`seismic-threads`): its share

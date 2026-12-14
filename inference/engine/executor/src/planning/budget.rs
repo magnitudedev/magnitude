@@ -1457,6 +1457,7 @@ mod elastic_bank_budget_tests {
             wired: None,
             harm: None,
             pressure: None,
+            psi_stall_us: None,
             lag: seismic::Lag {
                 release: std::time::Duration::ZERO,
                 growth: std::time::Duration::ZERO,
@@ -1573,6 +1574,7 @@ mod elastic_bank_budget_tests {
             wired: None,
             harm: Some(seismic::Harm { machine: 0, own: 0 }),
             pressure: Some(seismic::PressureLevel::Normal),
+            psi_stall_us: None,
             lag: seismic::Lag { release: Duration::ZERO, growth: Duration::ZERO },
             user_reserve: 0,
             user_cap: None,
@@ -1641,19 +1643,25 @@ mod elastic_bank_budget_tests {
             "Unwired UMA live_status.for_elastic_bank and Estimate::bank_budget must agree byte-for-byte"
         );
 
-        // Critical pressure vetoes optional unwired UMA elastic growth while
-        // keeping mandatory settlement room intact.
+        // An instantaneous Critical PSI tick with abundant free RAM does NOT
+        // collapse unwired UMA admissible capacity to 0 (sustained stalls are
+        // confirmed separately in `experts::bank::resize`, while scarcity/cap
+        // remain owned by `Boundary`).
         let mut crit_host = gb10_host;
         crit_host.pressure = Some(seismic::PressureLevel::Critical);
         let crit_sample = Sample::scripted(scope.changes(), crit_host);
         let (crit_ledgers, _) = DeviceLedgers::unified_in(&scope, shape())
             .read_granted(&crit_sample, DeviceGrant::HostLimit { limit: 120 * GIB, dedicated: 0 });
         let crit_est = crit_ledgers.device().estimate();
-        assert_eq!(crit_est.unwired_uma_import_room(0, 0), 0, "Critical pressure vetoes optional UMA growth");
+        assert_eq!(
+            crit_est.unwired_uma_import_room(0, 0),
+            30 * GIB - expected_uma_reserve,
+            "instantaneous Critical tick does not zero unwired UMA import capacity"
+        );
         assert_eq!(
             crit_est.unwired_uma_settlement_room(),
             30 * GIB - expected_uma_reserve,
-            "Critical pressure does not zero mandatory settlement room"
+            "instantaneous Critical tick does not zero settlement room"
         );
 
         // 2. Wired Unified (Apple Silicon M4 Pro Metal): live_status, live_ledger,
@@ -1909,6 +1917,7 @@ mod elastic_bank_budget_tests {
                     wired: None,
                     harm: None,
                     pressure: None,
+                    psi_stall_us: None,
                     lag: seismic::Lag { release: Duration::ZERO, growth: Duration::ZERO },
                     user_reserve: 0,
                     user_cap: None,
@@ -2052,6 +2061,7 @@ mod elastic_bank_budget_tests {
             wired: None,
             harm: None,
             pressure: None,
+            psi_stall_us: None,
             lag: seismic::Lag {
                 release: std::time::Duration::ZERO,
                 growth: std::time::Duration::ZERO,
@@ -2245,6 +2255,7 @@ mod elastic_bank_budget_tests {
             wired: None,
             harm: None,
             pressure: None,
+            psi_stall_us: None,
             lag: seismic::Lag {
                 release: std::time::Duration::ZERO,
                 growth: std::time::Duration::ZERO,

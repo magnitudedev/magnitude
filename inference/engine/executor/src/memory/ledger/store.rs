@@ -1724,6 +1724,7 @@ mod tests {
             wired: None,
             harm: None,
             pressure: None,
+            psi_stall_us: None,
             lag: seismic::Lag { release: Duration::ZERO, growth: Duration::ZERO },
             user_reserve: 0,
             user_cap: None,

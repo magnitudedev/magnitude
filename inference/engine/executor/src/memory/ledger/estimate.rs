@@ -108,6 +108,7 @@ mod m5_estimate_derivation_tests {
             wired: None,
             harm: None,
             pressure: None,
+            psi_stall_us: None,
             lag: seismic::Lag { release: Duration::ZERO, growth: Duration::ZERO },
             user_reserve: 0,
             user_cap: None,
@@ -1035,11 +1036,10 @@ impl Estimate {
         }
     }
 
-    /// Single-owner unwired-UMA HostRam-ledger admission calculation for
-    /// optional bank growth across load import (`unwired_uma_import_room`),
-    /// runtime derivation (`unwired_uma_grow_room`), and per-OS-block growth
-    /// guards (`live_uma_bank_headroom`):
-    /// - vetoes optional growth under `PressureLevel::Critical`;
+    /// Single-owner unwired-UMA HostRam-ledger admissible capacity calculation
+    /// across load settlement (`unwired_uma_settlement_room`), load import
+    /// (`unwired_uma_import_room`), runtime derivation (`unwired_uma_grow_room`),
+    /// and per-OS-block growth guards (`live_uma_bank_headroom`):
     /// - prices incremental backing directly against `immediate_supply`
     ///   (`free_beyond_target + clean_cache`), never consuming swap-backed
     ///   `cold_reclaimable`, never adding uncharged `rest_bytes` as bank room,
@@ -1051,15 +1051,17 @@ impl Estimate {
     ///   `self_reserved_unbacked` credits only the still-unbacked portion of
     ///   THIS growth already claimed on the ledger before backing), unallocated
     ///   `planned_prefill_reserve` (crediting `GraphSlots` only when retained
-    ///   and excluded from bank room, i.e. `!graph_slots_yield_to_bank()`), and
-    ///   any unclaimed `remaining_non_bank_load`;
-    /// - bounds by any standing `grant` and pressure `cap`.
+    ///   and excluded from bank room, i.e. `!graph_slots_yield_to_bank()`),
+    ///   any unclaimed `remaining_non_bank_load`, and live anonymous swap
+    ///   growth (`newly_evicted`);
+    /// - bounds by any standing `grant`, boundary `cap`, and `user_cap`.
+    ///   Sustained host stalls are handled separately in the growth guard
+    ///   (`experts::bank::resize`) rather than collapsing capacity to 0 on a
+    ///   single instantaneous `PressureLevel::Critical` tick.
     #[allow(clippy::too_many_arguments)]
     fn unwired_uma_incremental_headroom(
         &self,
         immediate_supply: i64,
-        pressure: Option<seismic::PressureLevel>,
-        allow_pressure_veto: bool,
         rise: u64,
         planned_prefill_reserve: u64,
         remaining_non_bank_load: u64,
@@ -1067,12 +1069,11 @@ impl Estimate {
     ) -> u64 {
         self.unwired_uma_incremental_headroom_with_grant(
             immediate_supply,
-            pressure,
-            allow_pressure_veto,
             rise,
             planned_prefill_reserve,
             remaining_non_bank_load,
             self_reserved_unbacked,
+            0,
             self.read.grant,
         )
     }
@@ -1081,12 +1082,11 @@ impl Estimate {
     fn unwired_uma_incremental_headroom_with_grant(
         &self,
         immediate_supply: i64,
-        pressure: Option<seismic::PressureLevel>,
-        allow_pressure_veto: bool,
         rise: u64,
         planned_prefill_reserve: u64,
         remaining_non_bank_load: u64,
         self_reserved_unbacked: u64,
+        newly_evicted: u64,
         grant: Option<u64>,
     ) -> u64 {
         let competing_unbacked = self
@@ -1105,15 +1105,15 @@ impl Estimate {
         };
         policy.live_incremental_headroom(LiveIncrementalInput {
             immediate_supply,
-            pressure,
-            allow_pressure_veto,
+            pressure: None,
+            allow_pressure_veto: false,
             unit: self.read.unit,
             rise,
             allocated: self.allocated,
             credited: self.read.credited,
             competing_unbacked,
             extra_demand,
-            newly_evicted: 0,
+            newly_evicted,
             wired_room: None,
             grant,
             cap: self.read.cap,
@@ -1129,16 +1129,11 @@ impl Estimate {
     /// which already includes `PoolClass::Records` spare blocks via
     /// `State::count(Holding::Pool(_))`) plus
     /// [`Self::unwired_uma_incremental_headroom`] (the planner prices non-bank
-    /// load and `prefill_idle_class_bytes` out of this room itself). Does not
-    /// apply the optional-growth `PressureLevel::Critical` veto so transient
-    /// PSI ticks during startup cannot zero out mandatory load settlement while
-    /// `immediate_supply` is abundant.
+    /// load and `prefill_idle_class_bytes` out of this room itself).
     pub fn unwired_uma_settlement_room(&self) -> u64 {
         self.cache()
             .saturating_add(self.unwired_uma_incremental_headroom(
                 self.read.immediate_supply,
-                self.read.pressure,
-                false,
                 self.guarantee(),
                 0,
                 0,
@@ -1156,8 +1151,6 @@ impl Estimate {
         let bank = self.cache_of(CacheKind::Bank) + self.cache_of(CacheKind::Table) + self.bank_spare;
         bank.saturating_add(self.unwired_uma_incremental_headroom(
             self.read.immediate_supply,
-            self.read.pressure,
-            true,
             self.guarantee(),
             planned_prefill_reserve,
             remaining_non_bank_load,
@@ -1176,8 +1169,6 @@ impl Estimate {
         let bank = self.cache_of(CacheKind::Bank) + self.cache_of(CacheKind::Table) + self.bank_spare;
         let room = bank.saturating_add(self.unwired_uma_incremental_headroom(
             self.read.immediate_supply,
-            self.read.pressure,
-            true,
             self.peak_guarantee(),
             planned_prefill_reserve,
             remaining_non_bank_load,
@@ -1193,14 +1184,16 @@ impl Estimate {
     /// growth already claimed on the ledger before backing began, credited so
     /// the growth does not double-count itself while still deducting all
     /// competing unrelated unbacked commitments. Delegates to the single-owner
-    /// [`Self::unwired_uma_incremental_headroom`].
+    /// [`Self::unwired_uma_incremental_headroom_with_grant`], deducting live
+    /// anonymous swap growth (`sample.evicted_anon - self.read.evicted_anon`).
     ///
     /// Does not check `self.read.grows`: `Boundary::admits_growth()` is a
     /// between-growth gate enforced before starting a resize, whereas an
     /// in-progress multi-slot growth's own `live_allocated` delta opens
     /// `Boundary::step` (flipping `read.grows` false) while slots are still
-    /// backing. Per-slot pressure, immediate supply, grant, and standing `cap`
-    /// remain enforced on every slot.
+    /// backing. Per-slot immediate supply, `newly_evicted`, grant, and
+    /// standing `cap` / `user_cap` remain enforced on every slot, while
+    /// sustained host stalls are confirmed separately in `experts::bank::resize`.
     pub fn live_uma_bank_headroom(
         &self,
         sample: &seismic::HostSample,
@@ -1222,6 +1215,9 @@ impl Estimate {
     /// before each OS block on the resize thread:
     /// - bounds `dedicated_free` by live `device_local_left` (never adding
     ///   already-allocated dedicated VRAM into `immediate_supply`);
+    /// - deducts live anonymous swap growth (`sample.evicted_anon -
+    ///   self.read.evicted_anon`) so swap-out during a growth burst never
+    ///   fabricates phantom free headroom;
     /// - updates the grant ceiling to live `allocated + credited + grant.left`
     ///   (so mid-growth WDDM budget drops such as `dwm.exe` stop growth with
     ///   0 overshoot);
@@ -1250,17 +1246,17 @@ impl Estimate {
             }
             None => (self.read.dedicated_free, self.read.grant, None),
         };
+        let newly_evicted = sample.evicted_anon.saturating_sub(self.read.evicted_anon);
         let immediate_supply = Reading::host(sample)
             .with_dedicated_free(self.read.dedicated, dedicated_free)
             .immediate_supply();
         let headroom = self.unwired_uma_incremental_headroom_with_grant(
             immediate_supply,
-            sample.pressure,
-            true,
             self.guarantee(),
             planned_prefill_reserve,
             remaining_non_bank_load,
             self_reserved_unbacked,
+            newly_evicted,
             effective_grant,
         );
         max_block_left.map_or(headroom, |max_block| headroom.min(max_block))
@@ -1375,7 +1371,7 @@ impl Estimate {
     /// On unwired unified host stores (`Self::is_unwired_unified_host`),
     /// delegates directly to the single-owner [`Self::unwired_uma_grow_room`]
     /// on the counterfactual store state (with `reclaimed_cache` released,
-    /// `Critical` pressure veto, competing unbacked commitments, and retained
+    /// competing unbacked commitments, and retained
     /// `GraphSlots` credited against `prefill_reserve` unless evicted). On
     /// discrete and wired stores, reuses [`Self::room_for_growth_with`] gated
     /// by `read.grows`.

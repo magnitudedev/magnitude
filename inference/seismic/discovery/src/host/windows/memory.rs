@@ -519,6 +519,7 @@ pub(crate) fn sample_with_limits(sys: &impl Sys, limit: &StoreMemoryLimit) -> Ho
         wired: None,
         harm: None,
         pressure: Some(pressure),
+        psi_stall_us: None,
         // A free decommits in the call, and a growth commits in it.
         lag: Lag {
             release: Duration::ZERO,

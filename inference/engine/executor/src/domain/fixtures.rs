@@ -2326,7 +2326,7 @@ impl ElasticBank for FakeBank {
 
     /// Its slots' growth takes its cache on `ledgers` first, as the served
     /// bank's does.
-    fn grow(&self, ledgers: &crate::memory::ledger::DeviceLedgers, holding: crate::BankHolding, to: u64, wake: crate::CompletionWake) -> Result<BankStep, DomainError> {
+    fn grow(&self, ledgers: &crate::memory::ledger::DeviceLedgers, holding: crate::BankHolding, to: u64, _mode: super::GrowthMode, wake: crate::CompletionWake) -> Result<BankStep, DomainError> {
         if !self.is_serving() {
             return Ok(BankStep::Deferred);
         }

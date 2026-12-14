@@ -218,8 +218,11 @@ pub trait ElasticBank {
     /// begins: [`BankStep::Deferred`]): expert slots' and host slots' storage is backed off this thread
     /// a slot at a time, each slot joining the bank as soon as it is backed,
     /// beside running steps, `wake` completed once the growth ends; table
-    /// records' are backed now.
-    fn grow(&self, ledgers: &crate::memory::ledger::DeviceLedgers, holding: BankHolding, to: u64, wake: crate::CompletionWake) -> Result<BankStep, super::DomainError>;
+    /// records' are backed now. `mode` distinguishes post-startup settlement
+    /// ([`GrowthMode::Startup`]) from runtime serving growth
+    /// ([`GrowthMode::Serving`]) for unwired-UMA sustained-stall pacing while
+    /// enforcing the exact same capacity law in both modes.
+    fn grow(&self, ledgers: &crate::memory::ledger::DeviceLedgers, holding: BankHolding, to: u64, mode: GrowthMode, wake: crate::CompletionWake) -> Result<BankStep, super::DomainError>;
 
     /// The storage `holding` lies in, which its resizes are of: each store
     /// resizes on its own ([`BankStep::Begun`]).
@@ -390,6 +393,26 @@ pub enum OptionalComponent {
 
 impl OptionalComponent {
     pub const ALL: [Self; 2] = [Self::Drafter, Self::Vision];
+}
+
+/// Latency/stall scheduling mode for elastic expert-bank growth.
+///
+/// Both modes enforce the exact same capacity safety law (`headroom >= delta`
+/// across immediate supply, `cache_reserve`, `unit`, `rise`, competing
+/// unbacked commitments, unallocated prefill, `newly_evicted`, live grant,
+/// `cap`, and `user_cap`); they differ only in how sustained host stalls
+/// during unwired-UMA growth are tolerated while capacity remains available.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GrowthMode {
+    /// Post-startup settlement (`settle_bank_after_startup` /
+    /// `settle_device_bank_sync`) before live serving begins: allows bounded
+    /// quiet-probe retries up to `STARTUP_STALL_RECOVERY_DWELL` (2 s) before
+    /// retreating on an uninterrupted external stall.
+    Startup,
+    /// Runtime serving growth (`follow_cache_targets` / `follow_live_target`):
+    /// retreats immediately if a quiet re-sample confirms the host remains
+    /// stalled with zero allocation in flight.
+    Serving,
 }
 
 /// What asking an elastic bank for a resize came to.

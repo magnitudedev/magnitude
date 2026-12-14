@@ -51,9 +51,9 @@ pub mod fixtures;
 mod domain_tests;
 
 pub use family::{
-    BankHolding, BankResize, BankResized, BankStep, ElasticBank, ExpertResidency, HostResidency,
-    NativeFamily,
-    ProgramFamily, ResizeTimes, RunningBegun, RunningPressure, TableResidency, OptionalComponent, TrafficHold, Trip,
+    BankHolding, BankResize, BankResized, BankStep, ElasticBank, ExpertResidency, GrowthMode,
+    HostResidency, NativeFamily, ProgramFamily, ResizeTimes, RunningBegun, RunningPressure,
+    TableResidency, OptionalComponent, TrafficHold, Trip,
 };
 pub use reader::{DeviceReader, LoadRoom, MachineReading, StatusReading};
 pub use in_flight::{

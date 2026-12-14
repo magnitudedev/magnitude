@@ -3608,7 +3608,7 @@ fn cpu_loads_whole_and_tier_placed_expert_banks() {
             // Start a Host growth: Host waits, but Bank does NOT wait and can
             // begin an Experts VRAM growth concurrently.
             assert_eq!(
-                served.grow(&tier_ledgers, crate::BankHolding::Host, 2, wake()).unwrap(),
+                served.grow(&tier_ledgers, crate::BankHolding::Host, 2, crate::domain::GrowthMode::Serving, wake()).unwrap(),
                 crate::domain::BankStep::Begun(BankTier::Host),
             );
             assert!(served.growth_waits(BankTier::Host).unwrap());
@@ -3618,7 +3618,7 @@ fn cpu_loads_whole_and_tier_placed_expert_banks() {
             );
             let target_slots = bank.slots() + 2;
             assert_eq!(
-                served.grow(&tier_ledgers, crate::BankHolding::Experts, target_slots, wake()).unwrap(),
+                served.grow(&tier_ledgers, crate::BankHolding::Experts, target_slots, crate::domain::GrowthMode::Serving, wake()).unwrap(),
                 crate::domain::BankStep::Begun(BankTier::Bank),
                 "Experts VRAM growth must begin while Host growth is running"
             );

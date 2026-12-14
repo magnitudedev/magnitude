@@ -83,6 +83,7 @@ fn recorded_setup(
         wired: None,
         harm: Some(seismic::Harm { machine: 0, own: 0 }),
         pressure: Some(seismic::PressureLevel::Normal),
+        psi_stall_us: None,
         lag: seismic::Lag { release: at_once, growth: at_once },
         user_reserve: 0,
         user_cap: None,

@@ -474,8 +474,11 @@ pub struct StoreHeadroomInput {
     pub user_cap: Option<u64>,
     /// OS memory pressure level, if reported.
     pub pressure: Option<PressureLevel>,
-    /// Whether OS pressure vetoes optional elastic growth (`true` for optional
-    /// elastic growth; `false` for mandatory load settlement / hold ceilings).
+    /// Whether OS pressure vetoes optional elastic growth on wired unified
+    /// Metal (`true` for optional elastic growth; `false` for mandatory load
+    /// settlement / hold ceilings). Unwired UMA capacity is never zeroed on a
+    /// single instantaneous pressure tick; sustained stalls are confirmed in
+    /// the growth guard (`experts::bank::resize`).
     pub allow_critical_veto: bool,
 }
 
@@ -512,7 +515,7 @@ pub struct LiveIncrementalInput {
     pub immediate_supply: i64,
     /// Fresh OS memory pressure level, if reported.
     pub pressure: Option<PressureLevel>,
-    /// Whether OS pressure vetoes optional elastic growth.
+    /// Whether OS pressure vetoes optional elastic growth (wired unified Metal).
     pub allow_pressure_veto: bool,
     /// Pool block unit.
     pub unit: u64,
@@ -526,7 +529,9 @@ pub struct LiveIncrementalInput {
     pub competing_unbacked: u64,
     /// Additional unallocated demand (`unallocated_prefill + remaining_non_bank_load`).
     pub extra_demand: u64,
-    /// Newly evicted anonymous bytes since the last reading (for wired Metal).
+    /// Newly evicted anonymous bytes since the last reading (for host, wired
+    /// Metal, and unwired UMA so swap/compressor refills never fabricate
+    /// phantom free headroom).
     pub newly_evicted: u64,
     /// Live wired room (`effective_limit - wire_count - execution_reserve`), for wired Metal.
     pub wired_room: Option<u64>,
@@ -938,17 +943,10 @@ impl StoreReservePolicy {
                     );
                 }
                 let unwired_cap = clamp_cap(unwired_cap);
-                let elastic_bank_budget =
-                    if input.allow_critical_veto && input.pressure == Some(PressureLevel::Critical)
-                    {
-                        0
-                    } else {
-                        unwired_cap
-                    };
                 StoreHeadroom {
                     resident_budget: unwired_cap,
-                    elastic_bank_budget,
-                    elastic_bank_hold_ceiling: elastic_bank_budget,
+                    elastic_bank_budget: unwired_cap,
+                    elastic_bank_hold_ceiling: unwired_cap,
                     pinned_budget,
                     max_allocation_bytes: self.max_allocation_bytes,
                 }
@@ -1024,13 +1022,11 @@ impl StoreReservePolicy {
                 apply_cap(live)
             }
             StoreReserveKind::UnwiredUnified { cache_reserve, .. } => {
-                if input.allow_pressure_veto && input.pressure == Some(PressureLevel::Critical) {
-                    return 0;
-                }
                 let reserve = i128::from(cache_reserve)
                     .saturating_add(i128::from(input.unit))
                     .saturating_add(i128::from(input.rise))
-                    .saturating_add(i128::from(demand));
+                    .saturating_add(i128::from(demand))
+                    .saturating_add(i128::from(input.newly_evicted));
                 let mut live = u64::try_from((i128::from(input.immediate_supply) - reserve).max(0))
                     .expect("a store's bytes fit u64");
                 if let Some(grant) = input.grant {
@@ -1123,7 +1119,7 @@ mod tests {
     }
 
     #[test]
-    fn unwired_unified_policy_deducts_cache_reserve_excludes_cold_and_vetoes_critical() {
+    fn unwired_unified_policy_enforces_capacity_and_newly_evicted_without_instant_critical_zero() {
         let cache_reserve = 2 * GIB;
         let policy = StoreReservePolicy {
             kind: StoreReserveKind::UnwiredUnified {
@@ -1147,15 +1143,54 @@ mod tests {
             30 * GIB - cache_reserve - 64 * MIB
         );
 
-        // Warn does NOT veto unwired UMA; Critical DOES veto elastic_bank_budget
-        // when allow_critical_veto == true while keeping resident_budget intact.
+        // Instantaneous Warn or Critical PSI ticks must NOT collapse unwired
+        // UMA admissible capacity to 0 (sustained stalls are confirmed in the
+        // growth guard and scarcity/cap are owned by `Boundary`).
         input.pressure = Some(PressureLevel::Warn);
         assert_eq!(policy.compute(input).elastic_bank_budget, normal.elastic_bank_budget);
         input.pressure = Some(PressureLevel::Critical);
-        assert_eq!(policy.compute(input).elastic_bank_budget, 0);
-        assert_eq!(policy.compute(input).resident_budget, normal.resident_budget);
-        input.allow_critical_veto = false;
         assert_eq!(policy.compute(input).elastic_bank_budget, normal.elastic_bank_budget);
+        assert_eq!(policy.compute(input).resident_budget, normal.resident_budget);
+
+        // `live_incremental_headroom` enforces every capacity domain:
+        // cache_reserve, unit, rise, competing_unbacked, extra_demand,
+        // newly_evicted (byte-for-byte!), grant, cap, and user_cap.
+        let base_live = LiveIncrementalInput {
+            immediate_supply: (20 * GIB) as i64,
+            pressure: Some(PressureLevel::Critical),
+            allow_pressure_veto: true,
+            unit: 64 * MIB,
+            rise: 128 * MIB,
+            allocated: 40 * GIB,
+            credited: 0,
+            competing_unbacked: 256 * MIB,
+            extra_demand: 512 * MIB,
+            newly_evicted: 0,
+            wired_room: None,
+            grant: Some(120 * GIB),
+            cap: None,
+            user_cap: None,
+            discrete_live: None,
+            total: 128 * GIB,
+            others: 68 * GIB,
+        };
+        let expected_base = 20 * GIB - cache_reserve - 64 * MIB - 128 * MIB - 256 * MIB - 512 * MIB;
+        assert_eq!(policy.live_incremental_headroom(base_live), expected_base);
+
+        // Swap growth (`newly_evicted`) reduces live unwired UMA headroom byte-for-byte.
+        let mut with_eviction = base_live;
+        with_eviction.newly_evicted = 3 * GIB;
+        assert_eq!(
+            policy.live_incremental_headroom(with_eviction),
+            expected_base - 3 * GIB
+        );
+
+        // Standing `cap` and `user_cap` still bound headroom strictly.
+        let mut with_cap = base_live;
+        with_cap.cap = Some(40 * GIB + 256 * MIB + 512 * MIB + GIB);
+        assert_eq!(policy.live_incremental_headroom(with_cap), GIB);
+        with_cap.user_cap = Some(40 * GIB + 256 * MIB + 512 * MIB + 512 * MIB);
+        assert_eq!(policy.live_incremental_headroom(with_cap), 512 * MIB);
     }
 
     #[test]
