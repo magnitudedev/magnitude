@@ -1786,11 +1786,9 @@ async fn recover_partial(
     let partial_len = regular_file_len(&paths.partial).await;
     let record = read_integrity_record(&paths.checkpoint).await;
     let Some((partial_len, record)) = partial_len.zip(record) else {
-        if tokio::fs::symlink_metadata(&paths.partial).await.is_ok()
-            || tokio::fs::symlink_metadata(&paths.checkpoint).await.is_ok()
-        {
-            discard_component_files(paths).await?;
-        }
+        // Whatever is there of the two, a checkpoint found only as the version a replacement set
+        // aside of it among them, goes: nothing is left that the store's sweep would put back.
+        discard_component_files(paths).await?;
         return Ok(DownloadIntegrity::empty(component));
     };
     let integrity = match DownloadIntegrity::restore(component, record) {
@@ -1925,19 +1923,17 @@ async fn publish_verified_blob(paths: &DownloadComponentPaths) -> Result<(), Dow
     sync_parent(&paths.blob).await
 }
 
+/// The integrity checkpoint at `path`, none if none is there or it does not read. It is a file of
+/// the model store, read through the store ([`crate::store_fs::read_file`]): on a volume that sets
+/// a replaced file aside, one a replacement's crash cut off is read as the version set aside. A
+/// link, or anything larger than a checkpoint, is none.
 async fn read_integrity_record(path: &Path) -> Option<DownloadIntegrityRecord> {
-    read_bounded_json(path).await
-}
-
-async fn read_bounded_json<T: for<'de> Deserialize<'de>>(path: &Path) -> Option<T> {
-    let metadata = tokio::fs::symlink_metadata(path).await.ok()?;
-    if !metadata.is_file() || metadata.file_type().is_symlink() {
-        return None;
-    }
-    if metadata.len() > MAX_INTEGRITY_RECORD_BYTES {
-        return None;
-    }
-    let bytes = tokio::fs::read(path).await.ok()?;
+    let path = path.to_owned();
+    let bytes = magnitude_service_utils::blocking::run(move || {
+        crate::store_fs::read_file(&path, MAX_INTEGRITY_RECORD_BYTES)
+    })
+    .await
+    .ok()??;
     serde_json::from_slice(&bytes).ok()
 }
 
@@ -1958,7 +1954,11 @@ async fn discard_component_files(paths: &DownloadComponentPaths) -> Result<(), D
             // The store only ever writes regular files at these paths; anything
             // else is foreign and is preserved by rename instead of deleted.
             Ok(_) => quarantine(path).await?,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            // A checkpoint absent may still be set aside by a replacement a crash cut off,
+            // which the store's sweep would put back: removing it takes that version along.
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                remove_store_file(path).await.map_err(download_io)?;
+            }
             Err(error) => return Err(download_io(error)),
         }
     }
@@ -1982,9 +1982,12 @@ async fn discard_partial_components(repo_root: &Path, components: &[ModelCompone
             continue;
         }
         for path in [&paths.partial, &paths.checkpoint] {
-            if regular_file_len(path).await.is_some()
-                && let Err(error) = remove_store_file(path).await
-            {
+            // A regular file, or none, whose version a replacement set aside goes along.
+            let removable = match tokio::fs::symlink_metadata(path).await {
+                Ok(metadata) => metadata.is_file() && !metadata.file_type().is_symlink(),
+                Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+            };
+            if removable && let Err(error) = remove_store_file(path).await {
                 tracing::warn!(path = %path.display(), %error, "cancelled download file was not removed");
             }
         }
@@ -4158,6 +4161,55 @@ mod tests {
                 .expect("completed blob recovery")
         );
         assert!(paths.checkpoint.is_file());
+    }
+
+    /// On a volume that sets a replaced file aside (exFAT, FAT32, SMB), a checkpoint a crash cut
+    /// off between a replacement's renames is found only as the version set aside, as the store
+    /// names it. A resumed download reads it through the store and keeps the bytes it covers; a
+    /// discarded one takes it along, so the store's sweep puts nothing back. Elsewhere a
+    /// replacement sets nothing aside.
+    #[tokio::test]
+    async fn set_aside_checkpoint_cut_off_by_a_crash_is_resumed_and_discarded() {
+        let contents = b"resumed model contents";
+        let split = 9;
+        let component = model_component(contents);
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let store = crate::store_fs::model_store(directory.path()).expect("store");
+        if store.replacement() != seismic_io::Replacement::SetAside {
+            return;
+        }
+        let paths = DownloadComponentPaths::new(directory.path(), &blob_key(&component.content));
+        tokio::fs::write(&paths.partial, &contents[..split])
+            .await
+            .expect("partial contents");
+        let mut original = DownloadIntegrity::empty(&component);
+        original
+            .update(&contents[..split])
+            .expect("downloaded prefix");
+        for _ in 0..2 {
+            atomic_json(&paths.checkpoint, &original.record(&component))
+                .await
+                .expect("integrity checkpoint");
+        }
+        let name = paths.checkpoint.file_name().unwrap().to_string_lossy();
+        let aside = directory.path().join(format!(".{name}.aside.tmp"));
+        std::fs::remove_file(&aside).expect("the last version set aside");
+        std::fs::rename(&paths.checkpoint, &aside).expect("the crash between the renames");
+
+        let integrity = recover_partial(&paths, &component)
+            .await
+            .expect("resume integrity");
+        assert_eq!(integrity.bytes, split as u64, "the cut-off checkpoint covers the partial");
+        assert!(paths.partial.exists());
+        assert!(aside.exists(), "read without a lock, it is still cut off");
+
+        discard_component_files(&paths)
+            .await
+            .expect("discarded download");
+        assert!(
+            store.list(Path::new("")).expect("listing").is_empty(),
+            "nothing of the download is left for the sweep to put back"
+        );
     }
 
     #[tokio::test]
