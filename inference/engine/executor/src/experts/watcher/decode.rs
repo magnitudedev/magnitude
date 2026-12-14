@@ -590,7 +590,7 @@ impl Decode {
             // Fast path: already converted in pageable `HostOverflow` RAM ->
             // restore directly into a claimed `HostTier` record with zero NVMe
             // I/O, zero staging slot, and zero CPU format conversion (~35 µs).
-            if let Some(payload) = core.overflow.get((stack, expert)) {
+            if let Some(payload) = core.overflow.peek((stack, expert)) {
                 let park = shared.steps.park(waits.at.point, core.layers.len());
                 let grant = match demand_claim(core, shared, staged, Demand::Lacked, &park) {
                     Some(Claim::Taken(grant)) => grant,
@@ -612,23 +612,28 @@ impl Decode {
                     .expect("HostOverflow restore requires a HostTier");
                 // SAFETY: `grant` exclusively owns `Host::Landing` record `tier`
                 // (unmapped, no concurrent GPU or CPU reader/writer).
-                unsafe {
-                    crate::experts::overflow::HostOverflow::copy_to_tier(&payload, tier_tensors, tier);
+                if unsafe { crate::experts::overflow::HostOverflow::try_copy_to_tier(&payload, tier_tensors, tier) } {
+                    // Remove from `HostOverflow` after restoring into `HostTier` so
+                    // `VRAM ⊥ HostTier ⊥ HostOverflow` stays strictly disjoint (1-for-1
+                    // lossless swap with the cold victim captured in `refill_tier`).
+                    core.overflow.finish_restore((stack, expert), payload.bytes());
+                    grant.map();
+                    core.directory.landed(stack, HostRecord(tier), expert, Some(waits.at.point.sequence));
+                    core.directory.answer(stack, HostRecord(tier), waits.at.point);
+                    let waits = waiting.remove(index);
+                    if waits.record {
+                        crate::experts::landing::LandingAccount::add(&shared.landings.waited, waits.named.elapsed());
+                    }
+                    waits.answer.publish(Some(tier));
+                    progressed = true;
+                    continue;
                 }
-                // Remove from `HostOverflow` after restoring into `HostTier` so
-                // `VRAM ⊥ HostTier ⊥ HostOverflow` stays strictly disjoint (1-for-1
-                // lossless swap with the cold victim captured in `refill_tier`).
+                // `tier`'s slab still has an unsettled `AdoptFence` from a
+                // concurrent `HostTier` shrink. Release the claim and fall
+                // through to the asynchronous landing path whose worker thread
+                // safely awaits `AdoptFence` outside `NoBlockingAllocationGuard`.
+                core.directory.unlanded(stack, HostRecord(tier));
                 core.overflow.remove((stack, expert));
-                grant.map();
-                core.directory.landed(stack, HostRecord(tier), expert, Some(waits.at.point.sequence));
-                core.directory.answer(stack, HostRecord(tier), waits.at.point);
-                let waits = waiting.remove(index);
-                if waits.record {
-                    crate::experts::landing::LandingAccount::add(&shared.landings.waited, waits.named.elapsed());
-                }
-                waits.answer.publish(Some(tier));
-                progressed = true;
-                continue;
             }
             let Some(record) = prefetch.staging.take_beyond_within(0, core.table.staging_limit(layer)) else {
                 short(&mut waiting);

@@ -491,24 +491,38 @@ impl HostOverflow {
     }
 
     /// Look up `staged` in `HostOverflow` and clone its `Arc<OverflowPayload>`
-    /// (O(1), lock held only for the hash lookup + refcount bump).
-    pub(in crate::experts) fn get(&self, staged: Staged) -> Option<Arc<OverflowPayload>> {
+    /// without counting a restore hit or removing the entry yet (call
+    /// [`Self::finish_restore`] once copying into `HostTier` succeeds).
+    pub(in crate::experts) fn peek(&self, staged: Staged) -> Option<Arc<OverflowPayload>> {
         if !self.contains(staged) {
             return None;
         }
         let group = *self.layer_groups.get(staged.0)?;
-        let payload = {
-            let mut state = self.state.lock().expect("host overflow state");
-            let g = state.groups.get_mut(group)?;
-            let tick = g.next_tick;
-            g.next_tick = g.next_tick.wrapping_add(1);
-            let entry = g.entries.get_mut(&staged)?;
-            entry.0 = tick;
-            let payload = Arc::clone(&entry.1);
-            g.lru.push_back((staged, tick));
-            g.compact_lru_if_needed();
-            payload
-        };
+        let mut state = self.state.lock().expect("host overflow state");
+        let g = state.groups.get_mut(group)?;
+        let tick = g.next_tick;
+        g.next_tick = g.next_tick.wrapping_add(1);
+        let entry = g.entries.get_mut(&staged)?;
+        entry.0 = tick;
+        let payload = Arc::clone(&entry.1);
+        g.lru.push_back((staged, tick));
+        g.compact_lru_if_needed();
+        Some(payload)
+    }
+
+    /// Record a completed restore from `HostOverflow` into `HostTier` and
+    /// remove `staged` so `VRAM ⊥ HostTier ⊥ HostOverflow` stays disjoint.
+    pub(in crate::experts) fn finish_restore(&self, staged: Staged, bytes: u64) {
+        self.hits.fetch_add(1, Ordering::Relaxed);
+        self.bytes_saved.fetch_add(bytes, Ordering::Relaxed);
+        self.remove(staged);
+    }
+
+    /// Look up `staged` in `HostOverflow` and clone its `Arc<OverflowPayload>`
+    /// (O(1), lock held only for the hash lookup + refcount bump).
+    #[cfg(test)]
+    pub(in crate::experts) fn get(&self, staged: Staged) -> Option<Arc<OverflowPayload>> {
+        let payload = self.peek(staged)?;
         self.hits.fetch_add(1, Ordering::Relaxed);
         self.bytes_saved.fetch_add(payload.bytes(), Ordering::Relaxed);
         Some(payload)
@@ -545,46 +559,76 @@ impl HostOverflow {
         drop(removed);
     }
 
-    /// Copy the already-converted resident bytes of `HostTier` record `record`
-    /// into a pageable [`OverflowPayload`].
+    /// Non-blockingly copy the already-converted resident bytes of `HostTier`
+    /// record `record` into a pageable [`OverflowPayload`].
+    ///
+    /// Safe inside `residency` / `NoBlockingAllocationGuard`: acquires every
+    /// tensor's slab hold via [`Records::try_hold`](super::source::Records::try_hold)
+    /// first and returns `None` without calling `AdoptFence::wait` if any slab
+    /// still has an unsettled compaction copy (`Slots::adopt`).
     ///
     /// # Safety
     /// `record` must hold a complete, immutable resident expert (`Host::Kept`
     /// or `Host::Answering`, never `Host::Landing`) for the duration of this call.
-    pub(in crate::experts) unsafe fn copy_from_tier(tier_tensors: &[TierTensor], record: u32) -> OverflowPayload {
-        let mut tensors = Vec::with_capacity(tier_tensors.len());
+    pub(in crate::experts) unsafe fn try_copy_from_tier(
+        tier_tensors: &[TierTensor],
+        record: u32,
+    ) -> Option<OverflowPayload> {
+        let mut held_all = Vec::with_capacity(tier_tensors.len());
         for tt in tier_tensors {
             let len = usize::try_from(tt.records.bytes()).expect("tier record bytes fit host usize");
-            let held = tt.records.hold(u64::from(record));
-            // SAFETY: caller guarantees `record` holds a complete immutable resident expert.
+            let held = tt.records.try_hold(u64::from(record))?;
+            held_all.push((held, len));
+        }
+        let mut tensors = Vec::with_capacity(held_all.len());
+        for (held, len) in held_all {
+            // SAFETY: caller guarantees `record` holds a complete immutable resident expert
+            // and `try_hold` proved the slab's adoption copy has settled.
             let src = unsafe { std::slice::from_raw_parts(held.address().as_ptr(), len) };
             let mut dst = vec![0u8; len].into_boxed_slice();
             dst.copy_from_slice(src);
             tensors.push(dst);
         }
-        OverflowPayload { tensors }
+        Some(OverflowPayload { tensors })
     }
 
-    /// Copy the already-converted resident bytes of `payload` directly into a
-    /// claimed `HostTier` landing record `record`.
+    /// Non-blockingly copy the already-converted resident bytes of `payload`
+    /// directly into a claimed `HostTier` landing record `record`.
+    ///
+    /// Safe inside `residency` / `NoBlockingAllocationGuard`: acquires every
+    /// tensor's slab hold via [`Records::try_hold`](super::source::Records::try_hold)
+    /// before writing any byte, returning `false` without partial writes or
+    /// `AdoptFence::wait` if any slab still has an unsettled compaction copy.
     ///
     /// # Safety
     /// `record` must be exclusively claimed as `Host::Landing` (unmapped, no
     /// concurrent device or CPU reader/writer) for the duration of this call.
-    pub(in crate::experts) unsafe fn copy_to_tier(payload: &OverflowPayload, tier_tensors: &[TierTensor], record: u32) {
+    pub(in crate::experts) unsafe fn try_copy_to_tier(
+        payload: &OverflowPayload,
+        tier_tensors: &[TierTensor],
+        record: u32,
+    ) -> bool {
         assert_eq!(
             payload.tensors.len(),
             tier_tensors.len(),
             "overflow payload tensor count mismatch"
         );
+        let mut held_all = Vec::with_capacity(tier_tensors.len());
         for (src, tt) in payload.tensors.iter().zip(tier_tensors) {
             let len = usize::try_from(tt.records.bytes()).expect("tier record bytes fit host usize");
             assert_eq!(src.len(), len, "overflow payload tensor byte length mismatch");
-            let held = tt.records.hold(u64::from(record));
-            // SAFETY: caller guarantees exclusive write ownership of `Host::Landing` record.
-            let dst = unsafe { std::slice::from_raw_parts_mut(held.address().as_ptr(), len) };
+            let Some(held) = tt.records.try_hold(u64::from(record)) else {
+                return false;
+            };
+            held_all.push((src, held));
+        }
+        for (src, held) in held_all {
+            // SAFETY: caller guarantees exclusive write ownership of `Host::Landing` record
+            // and `try_hold` proved the slab's adoption copy has settled.
+            let dst = unsafe { std::slice::from_raw_parts_mut(held.address().as_ptr(), src.len()) };
             dst.copy_from_slice(src);
         }
+        true
     }
 
     /// Delta telemetry since the last call (for per-request logging).
@@ -761,5 +805,106 @@ mod tests {
         assert!(!ov.active());
         let floor = reclaimer.reclaim(1024, ReliefBoundary::Idle).unwrap();
         assert_eq!(floor, ReclaimOutcome::AtFloor);
+    }
+
+    /// Reproduces #527 (0.3.30): copying from/to a pooled `HostTier` slab
+    /// carrying an unsettled `AdoptFence` (installed by `Pool::return_freed`
+    /// -> `Slots::adopt` right after `memory released ... holding=Host`)
+    /// inside a `NoBlockingAllocationGuard` scope (such as `expert-requests`
+    /// holding `residency::lock`) must never call `AdoptFence::wait`.
+    #[test]
+    fn overflow_copy_with_unsettled_adopt_fence_under_no_blocking_allocation_does_not_panic() {
+        use crate::experts::source::{RecordStore, Records};
+
+        struct SingleSlabStore {
+            store: Arc<seismic::SlabTensor>,
+            region: usize,
+        }
+
+        impl RecordStore for SingleSlabStore {
+            fn view(&self, record: u64) -> Option<seismic::Tensor> {
+                self.store.slab_region(record as usize, self.region).unwrap()
+            }
+
+            fn count(&self) -> u64 {
+                self.store.capacity() as u64
+            }
+        }
+
+        let devices = seismic::Devices::discover(&[]).unwrap();
+        let device = crate::test_support::open_backend(&devices, seismic::BackendName::Cpu).unwrap();
+        let charges = seismic::Charges::tally(&device);
+        let regions = [
+            seismic::SlabRegion { element: seismic::Element::i32(), row_shape: vec![16] },
+            seismic::SlabRegion { element: seismic::Element::i32(), row_shape: vec![16] },
+        ];
+        let layout = seismic::SlabLayout::for_regions(1, 2, &regions).unwrap();
+        let granule = layout.slab_bytes.next_multiple_of(layout.slab_alignment);
+        let block_bytes = 2 * granule;
+        let pool = seismic::Pool::open(&seismic::PoolCharges::one(&charges), seismic::Contract::Shared, granule, block_bytes).unwrap();
+        let store = Arc::new(seismic::SlabTensor::in_pool(&charges, &pool, 1, 2, &regions).unwrap());
+        assert_eq!(store.add_slab(seismic::SlabFill::Zeroed).unwrap(), 0);
+
+        let record_bytes = 16 * 4u64;
+        let tier_tensors: Vec<TierTensor> = (0..2)
+            .map(|region| {
+                let records = Records::pooled(
+                    Arc::new(SingleSlabStore { store: store.clone(), region }),
+                    record_bytes,
+                );
+                TierTensor::new(records, seismic::Element::i32(), seismic::Element::i32(), [1, 16], record_bytes).unwrap()
+            })
+            .collect();
+
+        // Attach an unsettled `AdoptFence` to slot 0 (simulating `Slots::adopt`
+        // during a concurrent `holding=Host` shrink).
+        let gate = store.attach_pending_adopt_for_test(0);
+
+        // While unsettled under `NoBlockingAllocationGuard`, blocking `hold()`
+        // (what `copy_from_tier` / `copy_to_tier` previously called) panics on
+        // `AdoptFence::wait`, whereas `try_copy_from_tier` and `try_copy_to_tier`
+        // must decline cleanly without calling `AdoptFence::wait` or partially
+        // writing bytes.
+        let src = OverflowPayload {
+            tensors: vec![
+                vec![0xABu8; record_bytes as usize].into_boxed_slice(),
+                vec![0xCDu8; record_bytes as usize].into_boxed_slice(),
+            ],
+        };
+        {
+            let _no_alloc = seismic::memory::enter_no_blocking_allocation();
+            let panic_err = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = tier_tensors[0].records.hold(0);
+            }))
+            .expect_err("blocking Records::hold on an unsettled slab inside NoBlockingAllocationGuard must panic");
+            let msg = panic_err
+                .downcast_ref::<String>()
+                .map(String::as_str)
+                .or_else(|| panic_err.downcast_ref::<&str>().copied())
+                .unwrap_or("");
+            assert!(
+                msg.contains("AdoptFence::wait called inside a no-blocking-allocation scope"),
+                "expected exact #527 AdoptFence::wait panic, got: {msg}"
+            );
+            assert!(
+                unsafe { HostOverflow::try_copy_from_tier(&tier_tensors, 0) }.is_none(),
+                "unsettled adopt fence must decline capture without panicking"
+            );
+            assert!(
+                !unsafe { HostOverflow::try_copy_to_tier(&src, &tier_tensors, 0) },
+                "unsettled adopt fence must decline restore without panicking"
+            );
+        }
+
+        // Once the adopt fence settles, both capture and restore succeed
+        // lock-free inside `NoBlockingAllocationGuard` and round-trip exact bytes.
+        gate.settle();
+        {
+            let _no_alloc = seismic::memory::enter_no_blocking_allocation();
+            assert!(unsafe { HostOverflow::try_copy_to_tier(&src, &tier_tensors, 0) });
+            let captured = unsafe { HostOverflow::try_copy_from_tier(&tier_tensors, 0) }
+                .expect("settled slab must capture cleanly");
+            assert_eq!(captured.tensors, src.tensors);
+        }
     }
 }

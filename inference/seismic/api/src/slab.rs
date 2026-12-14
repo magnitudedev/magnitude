@@ -328,6 +328,14 @@ impl SlabTensor {
     pub fn logical_region(&self, region: usize) -> Result<Tensor, TensorError> {
         self.store.logical_region(region).map(Tensor::of_inner)
     }
+
+    /// Attach an unsettled `AdoptFence` to backed `slot` so downstream tests
+    /// can deterministically exercise the window between `Slots::adopt` and
+    /// copy settlement on any backend.
+    #[cfg(feature = "fixtures")]
+    pub fn attach_pending_adopt_for_test(&self, slot: usize) -> seismic_runtime::pool::PendingAdoptGate {
+        self.store.attach_pending_adopt_for_test(slot)
+    }
 }
 
 #[cfg(test)]
