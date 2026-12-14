@@ -681,19 +681,25 @@ const acquireIcn = (input: IcnLifecycleConfig) =>
       ),
       onSome: Effect.succeed,
     });
+    // The identity fields are present only when the health answer carried
+    // the owner capability; this client always sends it, so an absent field
+    // is a mismatch rather than an old server's shape.
+    const actualInstanceId = Option.getOrElse(health.instanceId, () => "")
+    const actualApiVersion = Option.getOrElse(health.apiVersion, () => 0)
+    const actualNativeBuild = Option.getOrElse(health.nativeBuild, () => "")
     if (!health.ready ||
-      health.instanceId !== instanceId ||
-      health.apiVersion !== binary.identity.api_version ||
-      health.nativeBuild !== binary.identity.native_build) {
+      actualInstanceId !== instanceId ||
+      actualApiVersion !== binary.identity.api_version ||
+      actualNativeBuild !== binary.identity.native_build) {
       const currentOutput = yield* Ref.get(output);
       return yield* new IcnHealthIdentityMismatch({
         expectedInstanceId: instanceId,
         expectedApiVersion: binary.identity.api_version,
         expectedNativeBuild: binary.identity.native_build,
         actualReady: health.ready,
-        actualInstanceId: health.instanceId,
-        actualApiVersion: health.apiVersion,
-        actualNativeBuild: health.nativeBuild,
+        actualInstanceId,
+        actualApiVersion,
+        actualNativeBuild,
         output: currentOutput,
       });
     }

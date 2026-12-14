@@ -6399,11 +6399,7 @@
         "type": "object",
         "required": [
           "status",
-          "ready",
-          "version",
-          "apiVersion",
-          "instanceId",
-          "nativeBuild"
+          "ready"
         ],
         "properties": {
           "status": {
@@ -6413,7 +6409,8 @@
             "type": "boolean"
           },
           "version": {
-            "type": "string"
+            "type": "string",
+            "description": "The fields below identify the build and instance. They are absent from\nan answer that did not carry the owner capability: a peer on the LAN\nsees only that the service is up (see [`health`])."
           },
           "apiVersion": {
             "type": "integer",

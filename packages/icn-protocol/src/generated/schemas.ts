@@ -1665,12 +1665,12 @@ export type HardwareVolumeRole = S.Schema.Type<typeof HardwareVolumeRole>
 export type HardwareVolumeRoleEncoded = S.Schema.Encoded<typeof HardwareVolumeRole>
 
 export const HealthResponse = S.Struct({
-  apiVersion: S.Number.pipe(S.int(), S.greaterThanOrEqualTo(0)),
-  instanceId: S.String,
-  nativeBuild: S.String,
+  apiVersion: S.optionalWith(S.Number.pipe(S.int(), S.greaterThanOrEqualTo(0)), { exact: true, as: "Option" }),
+  instanceId: S.optionalWith(S.String, { exact: true, as: "Option" }),
+  nativeBuild: S.optionalWith(S.String, { exact: true, as: "Option" }),
   ready: S.Boolean,
   status: S.String,
-  version: S.String,
+  version: S.optionalWith(S.String, { exact: true, as: "Option" }),
 })
 export type HealthResponse = S.Schema.Type<typeof HealthResponse>
 export type HealthResponseEncoded = S.Schema.Encoded<typeof HealthResponse>
