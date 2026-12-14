@@ -1917,6 +1917,8 @@ pub(super) fn qualify_general_routed(
                             experts: &block_experts,
                             used: &used,
                             norm: &expert_norm_w,
+                            map,
+                            step,
                             epsilon: 1.0e-5,
                             result: &mut normed,
                         })

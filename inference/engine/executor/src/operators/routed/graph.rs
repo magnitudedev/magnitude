@@ -1289,11 +1289,14 @@ fn expand<'a, G: GraphDraft + 'a>(
     };
     match (expert_norm, &stacks.output_norm, form.expert_output_norm) {
         (Some(entry), Some(norm), Some(epsilon)) => {
+            let map_dims = reads.map_dimensions();
             let norm_dims = [
                 ("B", blocks.clone()),
                 ("T", Dim::from(TILE_ROWS)),
                 ("H", shape.expert_hidden.clone()),
-                ("E", reads.stacks_rows.clone()),
+                ("E", shape.experts.clone()),
+                map_dims[0].clone(),
+                map_dims[1].clone(),
             ];
             if let Some((into, stored)) = output_into {
                 graph.enqueue(
@@ -1304,6 +1307,8 @@ fn expand<'a, G: GraphDraft + 'a>(
                         experts: block_experts.into(),
                         used: used.into(),
                         norm: norm.into(),
+                        map: (&reads.map).into(),
+                        step: (&reads.step).into(),
                         epsilon: epsilon.f32(),
                         result: into.tensor_mut().into(),
                     },
@@ -1320,6 +1325,8 @@ fn expand<'a, G: GraphDraft + 'a>(
                         experts: block_experts.into(),
                         used: used.into(),
                         norm: norm.into(),
+                        map: (&reads.map).into(),
+                        step: (&reads.step).into(),
                         epsilon: epsilon.f32(),
                         result: normed.tensor_mut().into(),
                     },
@@ -1353,11 +1360,15 @@ fn apply_expert_norm_decode<'a, G: GraphDraft + 'a>(
     let all_used = GraphConstant::i32(graph, &[i32::MAX])?;
     let used_tensor = all_used.port().tensor().clone();
     constants.push(all_used);
+    let map = super::fused_graph::absent_map(graph, constants)?;
+    let step = GraphConstant::empty_of(graph, seismic::Element::i32(), &[0], constants)?;
     let norm_dims = [
         ("B", total),
         ("T", Dim::from(1u64)),
         ("H", shape.expert_hidden.clone()),
         ("E", shape.experts.clone()),
+        ("X", Dim::from(0u64)),
+        ("QS", Dim::from(0u64)),
     ];
     let mut normed = graph.local_for(entry, "result", &norm_dims)?;
     graph.enqueue(
@@ -1368,6 +1379,8 @@ fn apply_expert_norm_decode<'a, G: GraphDraft + 'a>(
             experts: (&experts_view).into(),
             used: (&used_tensor).into(),
             norm: norm.into(),
+            map: (&map).into(),
+            step: (&step).into(),
             epsilon,
             result: normed.tensor_mut().into(),
         },

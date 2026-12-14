@@ -146,10 +146,17 @@ fn open_domain(
             let floor = windowed_load.expert_bank().unwrap().floor();
             let floor_load = windowed_load.with_bank_slots(floor, floor).unwrap();
             let cap = floor_load.weight_bytes().unwrap();
-            draft
+            match draft
+                .clone()
                 .with_bank::<crate::AssessmentMemoryCharge>(definition, Some(crate::WeightBound::Cap(cap)), &prices)
-                .unwrap_or_else(|error| panic!("{backend:?}: {error}"))
-                .into_draft()
+            {
+                Ok(fit) => fit.into_draft(),
+                Err(crate::PlanError::WeightBound { needed, .. }) => draft
+                    .with_bank::<crate::AssessmentMemoryCharge>(definition, Some(crate::WeightBound::Cap(needed)), &prices)
+                    .unwrap_or_else(|error| panic!("{backend:?}: {error}"))
+                    .into_draft(),
+                Err(error) => panic!("{backend:?}: {error}"),
+            }
         }
     };
     let state = ResourcePlanner::state_plan(
@@ -538,6 +545,56 @@ fn a_windowed_conveyor_streams_cold_layers_bit_identically_within_its_bounded_le
             );
             assert_eq!(unwindowed, resident, "{backend:?}: unwindowed floor bank matches resident bit for bit");
             assert_eq!(windowed, resident, "{backend:?}: windowed conveyor matches resident bit for bit across prompt groups and decode");
+        }
+    }
+    std::fs::remove_dir_all(&directory).ok();
+}
+
+/// Windowed conveyor (`window_slots < widest`, `windows >= 4`) with per-expert
+/// output RMSNorm (`RoutedFfn::expert_output_norm`, as in Ergo): `routed_expert_norm`
+/// must address the full `E` norm table and leave inactive-window blocks in
+/// `PassPorts::experts` untouched across window passes so windowed streaming
+/// matches resident execution bit for bit.
+#[test]
+fn a_windowed_conveyor_with_expert_output_norm_streams_bit_identically() {
+    use magnitude_family_contracts::{Operator, RmsNorm, WeightDescriptor};
+
+    let mut definition = qwen4exp_fixture_definition_of(3, 128);
+    definition.decoder.context_limit = CONTEXT_LIMIT;
+    let hidden = definition.decoder.hidden;
+    for (layer_idx, block) in definition.decoder.blocks.iter_mut().enumerate() {
+        for sublayer in &mut block.sublayers {
+            if let Operator::RoutedFfn(routed) = &mut sublayer.op {
+                let experts = routed.experts;
+                routed.shared = None;
+                routed.expert_output_norm = Some(RmsNorm {
+                    weight: WeightDescriptor::stored(
+                        format!("blk.{layer_idx}.ffn_exp_out_norm.weight"),
+                        vec![experts, hidden],
+                    ),
+                    epsilon: 1e-6,
+                });
+            }
+        }
+    }
+    let (directory, definition, package) = fixture("windowed-conveyor-exp-norm", definition);
+    {
+        let _placement = crate::test_support::process_placement();
+        let catalog = seismic::Devices::discover(&[]).expect("devices are discovered");
+        for backend in STREAMING_BACKENDS.into_iter().filter(|&backend| available(&catalog, backend)) {
+            let (resident, _, _) = run_workload(&catalog, &definition, &package, backend, Mode::Resident);
+            let (windowed, _, windowed_shape) =
+                run_workload(&catalog, &definition, &package, backend, Mode::WindowedFloor);
+
+            let (w_slots, w_widest, w_windows) = windowed_shape.expect("windowed bank");
+            assert!(
+                w_slots < w_widest && w_windows >= 4,
+                "{backend:?}: windowed floor stepped down to window_slots={w_slots} of {w_widest} (windows={w_windows})"
+            );
+            assert_eq!(
+                windowed, resident,
+                "{backend:?}: windowed conveyor with expert_output_norm matches resident bit for bit"
+            );
         }
     }
     std::fs::remove_dir_all(&directory).ok();

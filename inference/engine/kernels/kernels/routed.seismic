@@ -3123,24 +3123,32 @@ native routed_down_sited for cpu from "cpu/routed_down_sited.rs":
 # for each active block `b` (`i32(b) < used[0]`) with `e = experts[b]` in `0..E`
 # and row `t`, normalizes `rows[b, t]` in F32 and scales by `norm[e]` into
 # `result[b, t]`; active blocks with out-of-range `e` (`e < 0` or `e >= E`)
-# write zeros without reading `norm`; inactive blocks (`i32(b) >= used[0]`) are
-# skipped without reading `experts`, `rows`, or `norm` and leave `result[b]`
-# untouched.
-fn routed_expert_norm[B, T, H, E](rows: &tensor[B, T, H] A,
+# write zeros without reading `norm`; inactive blocks (`i32(b) >= used[0]`, or
+# when mapped with `X > 0`, blocks whose expert is absent from the active
+# streaming window `held(map, e, step) == -1`) are skipped without reading
+# `rows` or `norm` and leave `result[b]` untouched.
+fn routed_expert_norm[B, T, H, E, X, QS](rows: &tensor[B, T, H] A,
     experts: &tensor[B] i32, used: &tensor[1] i32, norm: &tensor[E, H] NW,
-    epsilon: f32, result: &mut tensor[B, T, H] A):
+    map: &tensor[X, MAP_WORDS] i32, step: &tensor[QS] i32,
+    epsilon: f32, result: &mut tensor[B, T, H] A)
+    where X >= 0 and QS >= 0 and ((X == 0 and QS == 0) or (X >= E and QS == STEP_WORDS)):
     parallel for b in 0..B:
         if i32(b) < used[0]:
             let e = experts[b]
-            parallel for t in 0..T:
-                if e >= 0 and e < i32(E):
-                    let r = f32(rows[b, t])
-                    let inverse = rsqrt(sum_any_order(r * r) / f32(H) + epsilon)
-                    parallel for h in 0..H:
-                        result[b, t, h] = f32(rows[b, t, h]) * inverse * f32(norm[e, h])
-                else:
-                    parallel for h in 0..H:
-                        result[b, t, h] = f32(0.0)
+            let mut active = true
+            if X > 0 and QS == STEP_WORDS:
+                let q = (u64(u32(step[STEP_HIGH])) << u64(32)) | u64(u32(step[STEP_LOW]))
+                active = e >= 0 and e < i32(X) and held(map, e, q) != i32(-1)
+            if active:
+                parallel for t in 0..T:
+                    if e >= 0 and e < i32(E):
+                        let r = f32(rows[b, t])
+                        let inverse = rsqrt(sum_any_order(r * r) / f32(H) + epsilon)
+                        parallel for h in 0..H:
+                            result[b, t, h] = f32(rows[b, t, h]) * inverse * f32(norm[e, h])
+                    else:
+                        parallel for h in 0..H:
+                            result[b, t, h] = f32(0.0)
 
 native routed_expert_norm for metal from "metal/routed_expert_norm.metal":
     launch routed_expert_norm:

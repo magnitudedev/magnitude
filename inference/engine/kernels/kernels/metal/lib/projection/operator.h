@@ -220,7 +220,8 @@
         return;                                                                                                 \
     PROJECTION_OPERANDS(0u);                                                                                    \
     PROJECTION_SINGLE_INT8_SCRATCH;                                                                             \
-    projection::int8_quantize(in, scratch, m, k, index, thread_index, lane, 1.0f)
+    projection::int8_quantize<projection::int8_biased<packets::W0>()>(in, scratch, m, k, index, thread_index,   \
+        lane, 1.0f)
 
 #define PROJECTION_SINGLE_COEFFICIENTS                                                                          \
     if constexpr (!projection::int8_path<packets::W0>())                                                        \
@@ -359,7 +360,8 @@
         return;                                                                                                 \
     PROJECTION_OPERANDS;                                                                                        \
     PROJECTION_PAIRED_INT8_SCRATCH;                                                                             \
-    projection::int8_quantize(in, scratch0, m, k, index, thread_index, lane, 1.0f)
+    projection::int8_quantize<projection::int8_biased<packets::W0, packets::W1>()>(in, scratch0, m, k, index,   \
+        thread_index, lane, 1.0f)
 
 #define PROJECTION_PAIRED_COEFFICIENTS                                                                          \
     if constexpr (!PROJECTION_PAIRED_INT8_PATH)                                                                 \
@@ -1050,13 +1052,19 @@ inline void segment_tall(thread const In &in, thread const Out &out, thread cons
     PROJECTION_SEGMENT_INT8_SCRATCH_AT(s, (((uint(PROJECTION_N##s) + 31u) / 32u) * 32u),                        \
         PROJECTION_DENSE_CODE_WEIGHTS_ONE(s))
 
+#define PROJECTION_INT8_BIASED_ONE(s, ...)                                                                      \
+    (PROJECTION_INT8_SERVED(s)                                                                                  \
+        && (projection::int8_biased<PROJECTION_PACKET(s)>()                                                     \
+            || (PROJECTION_PAIRED(s) && projection::int8_biased<PROJECTION_PARTNER_PACKET(s)>()))) ||
+
 #define PROJECTION_SEGMENTED_INT8_QUANTIZE                                                                      \
     PROJECTION_SEGMENTED_INT8_ADMITTED;                                                                         \
     if constexpr (SEISMIC_HAS_TENSOR_OPS) {                                                                     \
         PROJECTION_OPERANDS;                                                                                    \
         const projection::int8_scratch scratch = projection::int8_scratch_of(operand, operand_factors,          \
             operand_scales, factors, scales, 0ul, 0ul, k);                                                      \
-        projection::int8_quantize(in, scratch, m, k, index, thread_index, lane, 1.0f);                          \
+        constexpr bool BIASED = PROJECTION_EACH_SEGMENT(PROJECTION_INT8_BIASED_ONE, ) false;                    \
+        projection::int8_quantize<BIASED>(in, scratch, m, k, index, thread_index, lane, 1.0f);                  \
     }
 
 #define PROJECTION_SEGMENT_INT8_COEFFICIENTS(s, ...)                                                            \

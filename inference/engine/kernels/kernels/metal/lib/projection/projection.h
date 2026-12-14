@@ -4399,6 +4399,16 @@ template <typename W, typename... V> constexpr bool int8_path() {
     return SEISMIC_HAS_TENSOR_OPS;
 }
 
+template <typename W> constexpr bool int8_biased_one() {
+    if constexpr (packets::admits<W>::int8)
+        return packets::int8<W>::biased;
+    return false;
+}
+
+template <typename... W> constexpr bool int8_biased() {
+    return (int8_biased_one<W>() || ...);
+}
+
 // The min-term product takes 32 blocks a run (the widest the operation
 // forms; a run's cost is nearly independent of its width): its operands are
 // laid out in chunks of 32 blocks, the last padded with zeros.
@@ -4427,8 +4437,12 @@ inline ulong int8_scale_at(uint m, uint g, uint groups) {
 // 8 columns at a time, four neighbouring lanes one 32-column block. The block
 // is scaled by `packets::int8_scale_of` of its peak
 // (`packets::magnitude_peak`), coded by `packets::int8_code_of` and stored in
-// sequential fragment order. Rows at or past `m_rows` are zero.
-template <typename In>
+// sequential fragment order. Rows at or past `m_rows` are zero. When `BIASED`
+// is set, also stores the F16 block sum for biased weights' min-term pass; an
+// exceptional block (non-finite F16 row scale or overflowing F16 block sum)
+// stores a non-finite row scale and a zero block sum so `bias_op` contributes
+// zero and `gemm_int8_exceptional_groups` evaluates the full F32 group dot.
+template <bool BIASED = false, typename In>
 inline void int8_quantize(thread const In &in, thread const int8_scratch &s, uint m_rows, uint columns, uint m,
     uint thread_index, uint lane, float inverse) {
     const uint groups = columns / 32u;
@@ -4453,17 +4467,29 @@ inline void int8_quantize(thread const In &in, thread const int8_scratch &s, uin
             + ((ulong(tile) * groups + g) * 32u + int8_lane::of(rr, first / 2u)) * 32u);
         to[h] = char4(qa);
         to[4u + h] = char4(qb);
-        float sum = float(qa.x + qa.y + qa.z + qa.w + qb.x + qb.y + qb.z + qb.w);
-        sum += simd_shuffle_xor(sum, ushort(1));
-        sum += simd_shuffle_xor(sum, ushort(2));
-        if ((lane & 3u) == 0) {
-            s.row_scales[int8_scale_at(m, g, groups)] = half(scale);
-            s.block_sums[int8_sum_at(m, g, groups)] = half(scale * sum * 0x1p-6f);
+        if constexpr (BIASED) {
+            float sum = float(qa.x + qa.y + qa.z + qa.w + qb.x + qb.y + qb.z + qb.w);
+            sum += simd_shuffle_xor(sum, ushort(1));
+            sum += simd_shuffle_xor(sum, ushort(2));
+            if ((lane & 3u) == 0) {
+                const half row_scale = half(scale);
+                const half block_sum = metal::isfinite(row_scale) ? half(scale * sum * 0x1p-6f) : 0.0h;
+                const bool exceptional = !metal::isfinite(row_scale) || !metal::isfinite(block_sum);
+                s.row_scales[int8_scale_at(m, g, groups)] = exceptional
+                    ? (metal::isnan(scale) ? half(NAN) : half(INFINITY))
+                    : row_scale;
+                s.block_sums[int8_sum_at(m, g, groups)] = exceptional ? 0.0h : block_sum;
+            }
+        } else {
+            if ((lane & 3u) == 0)
+                s.row_scales[int8_scale_at(m, g, groups)] = half(scale);
         }
     }
     // The blocks that pad the min-term product's last 32 are zero.
-    if (groups + thread_index < int8_min_chunks(groups) * 32u)
-        s.block_sums[int8_sum_at(m, groups + thread_index, groups)] = 0.0h;
+    if constexpr (BIASED) {
+        if (groups + thread_index < int8_min_chunks(groups) * 32u)
+            s.block_sums[int8_sum_at(m, groups + thread_index, groups)] = 0.0h;
+    }
 }
 
 // A 32-row weight tile's factored coefficients, in 16-byte words: the rows'
@@ -4864,7 +4890,6 @@ inline void gemm_int8_products(thread const In &in, thread const Weights<W> &w, 
     int8_scale_cursor<W> cursor(s, tile_m, tile_n, groups, at);
     constexpr uint LOCAL_GROUPS = packets::int8<W>::local_groups;
     bool has_exceptional = false;
-    (void)has_exceptional;
     for (uint g = 0; g < groups; ++g) {
         const uint4 a0 = right_codes[right_at + g * 64u], a1 = right_codes[right_at + g * 64u + 1u];
         float4 near, far, weight;
@@ -4900,15 +4925,13 @@ inline void gemm_int8_products(thread const In &in, thread const Weights<W> &w, 
             const float4 s00 = near * weight[2u * i], s10 = near * weight[2u * i + 1u];
             const float4 s01 = far * weight[2u * i], s11 = far * weight[2u * i + 1u];
             float4 g00 = s00, g10 = s10, g01 = s01, g11 = s11;
-            if constexpr (packets::dense_weight<W>::value) {
-                if (!(metal::all(metal::isfinite(s00)) && metal::all(metal::isfinite(s10))
-                        && metal::all(metal::isfinite(s01)) && metal::all(metal::isfinite(s11)))) {
-                    has_exceptional = true;
-                    g00 = metal::select(s00, float4(0.0f), !metal::isfinite(s00));
-                    g10 = metal::select(s10, float4(0.0f), !metal::isfinite(s10));
-                    g01 = metal::select(s01, float4(0.0f), !metal::isfinite(s01));
-                    g11 = metal::select(s11, float4(0.0f), !metal::isfinite(s11));
-                }
+            if (!(metal::all(metal::isfinite(s00)) && metal::all(metal::isfinite(s10))
+                    && metal::all(metal::isfinite(s01)) && metal::all(metal::isfinite(s11)))) {
+                has_exceptional = true;
+                g00 = metal::select(s00, float4(0.0f), !metal::isfinite(s00));
+                g10 = metal::select(s10, float4(0.0f), !metal::isfinite(s10));
+                g01 = metal::select(s01, float4(0.0f), !metal::isfinite(s01));
+                g11 = metal::select(s11, float4(0.0f), !metal::isfinite(s11));
             }
             PROJECTION_UNROLL
             for (uint16_t x = 0; x < 4; ++x) {
@@ -4919,10 +4942,8 @@ inline void gemm_int8_products(thread const In &in, thread const Weights<W> &w, 
             }
         }
     }
-    if constexpr (packets::dense_weight<W>::value) {
-        if (has_exceptional)
-            gemm_int8_exceptional_groups(in, w, s, m_rows, rows, groups, m0, n0, at, f);
-    }
+    if (has_exceptional)
+        gemm_int8_exceptional_groups(in, w, s, m_rows, rows, groups, m0, n0, at, f);
 }
 
 // The weight row and operand row of element e of `gemm_int8_products`'
