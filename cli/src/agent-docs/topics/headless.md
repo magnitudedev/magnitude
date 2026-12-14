@@ -48,6 +48,8 @@ API and the Magnitude app on `http://127.0.0.1:10100`, so by default only this c
 - OpenAI-compatible: `http://127.0.0.1:10100/inference/v1`
 - Anthropic-compatible: `http://127.0.0.1:10100/inference/anthropic`
 
+Set `MAGNITUDE_PORT` or `network.port` in `config.json` to change the port (default `10100`). Set `MAGNITUDE_ENGINE_PORT` or `inference.enginePort` to pin the internal engine's loopback port.
+
 While it serves, `magnitude app open` opens the Magnitude app in this computer's browser at
 `http://127.0.0.1:10100`, or prints that address where there is no browser. It is the same app as the
 desktop app, without one-click Connect in Connections.

@@ -35,7 +35,7 @@ Assessment and downloads run in the background. Use status commands to check pro
 | `devices list` | List detected GPUs, their memory, and which ones Magnitude uses. |
 | `devices set <selection...>` | Use specific GPUs by their numbers from `devices list`, or `auto` to let Magnitude choose. |
 | `memory show` | Show RAM and VRAM limits alongside physical capacity. |
-| `memory set` | Limit the RAM or VRAM Magnitude uses (`--ram-max`, `--vram-max`) or keeps free (`--ram-reserve`, `--vram-reserve`), with a size such as `44G` or `auto` to clear one. `--device` applies a VRAM limit to one GPU. |
+| `memory set` | Cap or reserve RAM/VRAM (`--ram-max`, `--ram-reserve`, `--vram-max`, `--vram-reserve`) with a size like `44G` or `auto`. Add `--device` to target one GPU. |
 | `memory reset` | Return every RAM and VRAM limit to automatic. |
 | `models list` | List the models on this computer with their quant, size, speed, context, source and status, and assessment progress. `--all` adds models that can't run and hidden ones. |
 | `models recommend` | Show the models recommended for this computer, each at the quant chosen for it with its ladder of quants; a limit of 10 by default. |

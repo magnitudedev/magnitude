@@ -30,12 +30,14 @@ Magnitude reads `~/.magnitude/config.json`, or `%USERPROFILE%\.magnitude\config.
 | `modelsDirectory` | Absolute path of the model folder. Absent means `~/.magnitude/models`. A symbolic link is followed. | Next start |
 | `network.enabled` | `true` to accept connections from other devices. Absent or `false` means this computer only. | Next start |
 | `network.bind` | One IP address of this computer. Absent means all interfaces. | Next start |
+| `network.port` | TCP port (`1`–`65535`) for the Magnitude API and app. Default `10100`. Overridden by `MAGNITUDE_PORT`. | Next start |
 | `network.apiKey` | The key other devices must send. Generated when enabled through Settings. When editing this file, supply a long, randomly generated secret. | Next start |
 | `network.requireApiKey` | `false` lets other devices connect for inference without a key. Default `true`. Remote web sign-in still requires `network.apiKey`. | Next start |
 | `network.remoteApp` | `true` serves the browser web interface remotely when `network.enabled` is `true`, signed in with `network.apiKey`. Default `false` on native installs (always `true` in Docker). | Next start |
 | `network.allowedHosts` | Hostnames accepted in requests from other devices, in addition to IP addresses, `localhost`, `host.docker.internal`, and `.ts.net` names. | Next start |
-| `devices` | GPUs used for inference: `{"mode": "automatic"}`, or `{"mode": "custom", "deviceIds": [...]}`. Managed by `magnitude devices set`. | Immediately from the CLI or app (next start if edited by hand) |
-| `memoryLimits` | RAM and VRAM limits in bytes: `host` and `vram` each take `maxBytes` and `reserveBytes`, and `devices` holds per-GPU VRAM limits by device ID. Absent means automatic. Managed by `magnitude memory set` and `magnitude memory reset`. | Immediately from the CLI or app (next start if edited by hand) |
+| `inference.enginePort` | Pin the internal inference engine's loopback port (`1`–`65535`). Absent picks a free port automatically. Overridden by `MAGNITUDE_ENGINE_PORT`. | Next start |
+| `devices` | GPUs used for inference: `{"mode": "automatic"}` or `{"mode": "custom", "deviceIds": [...]}`. Managed by **Models** and `magnitude devices set`. | Immediately from CLI/app (next start if hand-edited) |
+| `memoryLimits` | RAM/VRAM caps and reserves in bytes (`host`, `vram`, and per-GPU `devices` by physical device ID). Absent means automatic. Managed by **Models** and `magnitude memory`. | Immediately from CLI/app (next start if hand-edited) |
 | `modelIdleTimeoutMinutes` | Minutes a loaded model stays loaded without requests. A whole number from `1` to `65535`, or `null` to never unload automatically. Absent means `60`. Also configurable in **Settings → General → Unload idle models**. | Immediately from Settings (next start if edited by hand) |
 | `contextLimits.softCapRatio` | Fraction of a model's context window used before compaction. Default `0.9`. | Next model load |
 | `contextLimits.softCapMaxTokens` | Absolute cap on context tokens, or `null`. | Next model load |

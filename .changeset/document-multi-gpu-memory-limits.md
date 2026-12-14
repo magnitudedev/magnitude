@@ -2,4 +2,4 @@
 "@magnitudedev/cli": patch
 ---
 
-Document `magnitude memory` and `magnitude models context` in `magnitude docs cli`.
+Document `magnitude memory`, `magnitude models context`, and configurable service/engine ports in `magnitude docs`.
