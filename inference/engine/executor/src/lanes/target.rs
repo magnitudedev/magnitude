@@ -19,8 +19,9 @@ pub struct TargetSlot {
     pub advance: TentativeAdvance,
     /// Accepted tokens the sequence holds before this slot's first row,
     /// oldest first, as many as the model's row rules read (empty for a
-    /// model without one): the host's form of the n-gram token window.
-    pub preceding: Vec<u64>,
+    /// model without one): the host's form of the n-gram token window (`None`
+    /// marks a blocked media position under `NGramMedia::Blocking`).
+    pub preceding: Vec<Option<u64>>,
 }
 
 /// Per-slot host-only launch inputs: conditioning overlays and host guesses

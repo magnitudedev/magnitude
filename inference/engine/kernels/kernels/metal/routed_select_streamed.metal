@@ -20,6 +20,8 @@ typedef ELEMENT_OF(SEISMIC_ROUTER_NORM) RouterNorm;
     device const uchar *router_norm [[buffer(SEISMIC_BUFFER_ROUTER_NORM)]],                 \
     device const uchar *router [[buffer(SEISMIC_BUFFER_ROUTER)]],                           \
     device const float *bias [[buffer(SEISMIC_BUFFER_BIAS)]],                               \
+    device const float *media_bias [[buffer(SEISMIC_BUFFER_MEDIA_BIAS)]],                   \
+    device const int *media_mask [[buffer(SEISMIC_BUFFER_MEDIA_MASK)]],                     \
     device const float *expert_scale [[buffer(SEISMIC_BUFFER_EXPERT_SCALE)]],               \
     device int *routes [[buffer(SEISMIC_BUFFER_ROUTES)]],                                   \
     SEISMIC_OUT_WEIGHTS_PARAM(weights_cells),                                               \
@@ -82,7 +84,7 @@ typedef ELEMENT_OF(SEISMIC_ROUTER_NORM) RouterNorm;
             const element::Out<element::F32> weights_out(weights_cells);                    \
             ROUTED_KEYS_RECORD;                                                             \
             for (uint r = sg; r < m; r += simdgroups) {                                     \
-                select_row(r, logits, bias, expert_scale, routes,                           \
+                select_row(r, logits, bias, media_bias, media_mask, expert_scale, routes,   \
                     weights_out, seismic_words, lane, ROUTED_ROW_KEYS(r));                  \
             }                                                                               \
             threadgroup int *words = reinterpret_cast<threadgroup int *>(shared);           \

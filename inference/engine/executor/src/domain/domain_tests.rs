@@ -2261,11 +2261,13 @@ fn vision_definition() -> ModelDefinition {
         merger: VisionMerger {
             norm: None,
             reduction: CellReduction::Concatenate,
+            padding: Default::default(),
             standardize: None,
             projection_norm: None,
             stages: Vec::new(),
             feed_forward: None,
             output_norm: None,
+            framing: None,
         },
     }));
     definition
@@ -3183,7 +3185,7 @@ fn host_rows_from_the_token_history_equal_the_device_rows() {
             .unwrap()
             .unwrap();
         // The statics the backend declares, of the rule's one owner.
-        let statics = crate::planning::NGramRowRule::of(hash)
+        let statics = crate::planning::NGramRowRule::of(hash, false)
             .statics()
             .into_iter()
             .filter(|(name, _)| implementation.statics.iter().any(|declared| declared == name))
@@ -3229,6 +3231,7 @@ fn host_rows_from_the_token_history_equal_the_device_rows() {
                     )
                     .unwrap(),
                     boundary: &ints(&charges, &[boundary.len() as u64], &boundary),
+                    media_mask: &ints(&charges, &[0], &[]),
                     segments: &ints(&charges, &[2, 2], &[0, rows as i32, rows as i32, rows as i32]),
                     stop: &ints(&charges, &[1], &[*stop]),
                     previous_bank: &ints(&charges, &[1], &[*source]),

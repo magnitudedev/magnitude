@@ -266,6 +266,7 @@ fn encoder(reader: &mut Reader, output_hidden: u64) -> Result<Box<VisionDescript
             reduction: CellReduction::Average {
                 scale: (hidden as f64).sqrt(),
             },
+            padding: Default::default(),
             standardize,
             projection_norm: Some(VisionNorm::Rms {
                 weight: None,
@@ -278,6 +279,7 @@ fn encoder(reader: &mut Reader, output_hidden: u64) -> Result<Box<VisionDescript
             }],
             feed_forward: None,
             output_norm: None,
+            framing: None,
         },
     }))
 }
@@ -340,6 +342,7 @@ fn unified(reader: &mut Reader, output_hidden: u64) -> Result<Box<VisionDescript
         merger: VisionMerger {
             norm: None,
             reduction: CellReduction::Concatenate,
+            padding: Default::default(),
             standardize: None,
             projection_norm: Some(VisionNorm::Rms {
                 weight: None,
@@ -352,6 +355,7 @@ fn unified(reader: &mut Reader, output_hidden: u64) -> Result<Box<VisionDescript
             }],
             feed_forward: None,
             output_norm: None,
+            framing: None,
         },
     }))
 }

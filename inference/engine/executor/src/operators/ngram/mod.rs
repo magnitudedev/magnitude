@@ -56,21 +56,11 @@ pub(super) fn admit(sublayer: &Sublayer) -> Result<NGramSublayer<'_>, PlanError>
     Ok(NGramSublayer { op })
 }
 
-/// Until vision rows reach the row rule, an n-gram input whose media rows
-/// block (`NGramMedia::Blocking`) admits a text-only decoder and refuses one
-/// with a vision component by name.
-pub(crate) fn admit_media(decoder: &Decoder, vision: bool) -> Result<(), PlanError> {
-    let blocking = decoder.sublayers().any(|(_, sublayer)| {
-        matches!(
-            &sublayer.op,
-            magnitude_family_contracts::Operator::NGramInput(input)
-                if input.hash.media == NGramMedia::Blocking
-        )
-    });
-    match vision && blocking {
-        true => Err(PlanError::Unsupported("media rows blocking an n-gram lookback")),
-        false => Ok(()),
-    }
+/// Media rows blocking an n-gram lookback (`NGramMedia::Blocking`) are
+/// handled natively by `ngram_rows` and `ngram_gate` via the launch's per-row
+/// media mask (`NM = 1`) and by host-side `NGramHash::rows_with_media`.
+pub(crate) fn admit_media(_decoder: &Decoder, _vision: bool) -> Result<(), PlanError> {
+    Ok(())
 }
 
 /// Every numerical parameter of the sublayer a sealed graph holds apart
@@ -117,6 +107,7 @@ pub(crate) fn binding(
     lookup: impl Fn(WeightKind) -> Result<Element, PlanError>,
     table: Element,
     activation: Element,
+    vision: bool,
 ) -> Result<NGramBinding, PlanError> {
     let op = sublayer.op;
     let streams = StreamsGeometry::of(decoder)?.ok_or(PlanError::Topology(
@@ -152,7 +143,7 @@ pub(crate) fn binding(
     Ok(NGramBinding {
         hidden: decoder.hidden,
         streams: streams.streams,
-        rule: NGramRowRule::of(&op.hash),
+        rule: NGramRowRule::of(&op.hash, vision),
         width: op.width,
         gate,
         convolution,

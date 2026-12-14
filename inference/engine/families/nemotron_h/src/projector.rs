@@ -231,6 +231,7 @@ pub fn describe_projector(
             None
         },
         reduction: CellReduction::Concatenate,
+        padding: Default::default(),
         standardize: None,
         projection_norm: Some(VisionNorm::Rms {
             weight: Some(r.tensors.bind("mm.model.mlp.0.weight", &[cell])?),
@@ -250,6 +251,7 @@ pub fn describe_projector(
         ],
         feed_forward: None,
         output_norm: None,
+        framing: None,
     };
     let preprocessing = VisionPreprocessing {
         resize: VisionResize::PatchBounds {

@@ -17,7 +17,11 @@ void select_select_row(uint64_t logits_base, uint64_t row, bool live) {
     const uint lane = SEISMIC_LANE;
     float chosen[SELECT_K];
     int winners[SELECT_K];
-    select_rank_at(logits_base, SEISMIC_PTR(SEISMIC_BUFFER_BIAS), SEISMIC_BIAS_STRIDE_0,
+    const bool use_media = (SEISMIC_DIM_MB != 0ul)
+        && (element_i32_at(SEISMIC_PTR(SEISMIC_BUFFER_MEDIA_MASK) + row * SEISMIC_MEDIA_MASK_STRIDE_0 * 4ul) != 0);
+    const uint64_t bias_base = use_media ? SEISMIC_PTR(SEISMIC_BUFFER_MEDIA_BIAS) : SEISMIC_PTR(SEISMIC_BUFFER_BIAS);
+    const uint64_t bias_stride = use_media ? SEISMIC_MEDIA_BIAS_STRIDE_0 : SEISMIC_BIAS_STRIDE_0;
+    select_rank_at(logits_base, bias_base, bias_stride,
         int(SEISMIC_PARAM_SCORE), row, chosen, winners);
     float denominator = 0.0;
     for (uint slot = 0u; slot < SELECT_K; ++slot)

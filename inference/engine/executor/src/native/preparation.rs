@@ -2580,6 +2580,7 @@ impl<'a> Preparation<'a> {
                 ("H", binding.hidden),
                 ("S", binding.streams),
                 ("PR", binding.gate.product()),
+                ("NM", binding.rule.media_blocking),
             ],
             ngram_gate::native_entry_with(ngram_gate::Elements { NW: binding.norm }),
         )?;
@@ -5783,6 +5784,13 @@ impl<'a> Preparation<'a> {
                         self.vision_kernels()
                             .residual_add
                             .insert(kernel.clone(), native);
+                    }
+                }
+                VisionEntry::Frame => {
+                    if let Some(native) =
+                        self.spec.fixed(&label, statics, vision_frame::native_entry())?
+                    {
+                        self.vision_kernels().frame.insert(kernel.clone(), native);
                     }
                 }
             }

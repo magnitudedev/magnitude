@@ -218,6 +218,9 @@ pub struct GeneralRoutedShape {
     pub scale: u32,
     /// Whether the router ranks on a stored selection bias.
     pub bias: bool,
+    /// Whether the router ranks media rows on a separate selection bias
+    /// (`Router::media_bias`, active when the load has a vision component).
+    pub media_bias: bool,
     /// Whether per-expert output scales multiply the combine weights.
     pub expert_scale: bool,
     /// Whether the router reads its own normalization of the residual.
@@ -234,8 +237,19 @@ pub struct GeneralRoutedShape {
 }
 
 impl GeneralRoutedShape {
-    /// The shape of an admitted general routed operator.
+    /// The shape of an admitted general routed operator (without a media-row
+    /// selection bias; use [`Self::of_with_media`] on vision-capable targets).
     pub(crate) fn of(hidden: u64, routed: &RoutedFfn) -> Result<Self, PlanError> {
+        Self::of_with_media(hidden, routed, false)
+    }
+
+    /// The shape of an admitted general routed operator; `media_bias` is
+    /// enabled when `vision` is true and the router declares one.
+    pub(crate) fn of_with_media(
+        hidden: u64,
+        routed: &RoutedFfn,
+        vision: bool,
+    ) -> Result<Self, PlanError> {
         admit(routed)?;
         let router = &routed.router;
         let (normalization, epsilon) = match router.normalization {
@@ -266,6 +280,7 @@ impl GeneralRoutedShape {
             normalization_epsilon: (epsilon as f32).to_bits(),
             scale: (router.scale as f32).to_bits(),
             bias: matches!(router.selection, ExpertSelection::TopK { bias: Some(_) }),
+            media_bias: vision && router.media_bias.is_some(),
             expert_scale: routed.expert_scale.is_some(),
             router_norm: matches!(router.input, RouterInput::Residual(_)),
             shared_output_norm_epsilon: routed
@@ -306,6 +321,7 @@ impl GeneralRoutedShape {
                 normalization_epsilon: f64::from(f32::from_bits(self.normalization_epsilon)),
                 scale: f64::from(f32::from_bits(self.scale)),
                 bias: self.bias,
+                media_bias: self.media_bias,
                 expert_scale: self.expert_scale,
                 router_norm: self.router_norm,
                 shared_output_norm: self
@@ -365,6 +381,7 @@ pub(crate) struct GeneralRoutedForm<R = Argument<f64>> {
     pub normalization_epsilon: R,
     pub scale: R,
     pub bias: bool,
+    pub media_bias: bool,
     pub expert_scale: bool,
     pub router_norm: bool,
     /// Shared expert output RMSNorm epsilon, when present.
@@ -385,6 +402,7 @@ impl<R> Numbers<R> for GeneralRoutedForm<R> {
             normalization_epsilon: f(self.normalization_epsilon),
             scale: f(self.scale),
             bias: self.bias,
+            media_bias: self.media_bias,
             expert_scale: self.expert_scale,
             router_norm: self.router_norm,
             shared_output_norm: self.shared_output_norm.map(&mut *f),
@@ -604,17 +622,17 @@ pub(crate) fn admit(routed: &RoutedFfn) -> Result<(), PlanError> {
 }
 
 /// Media rows of a decoder whose routers rank them on their own selection
-/// bias (`Router::media_bias`): no selection reads that bias yet, so a
-/// decoder with a vision component and one is refused, rather than ranking
-/// its media rows on the text bias. Without a vision component there are no
-/// media rows, and text rows never read it.
+/// bias (`Router::media_bias`): supported on the general routed path
+/// (`routed_select` / `routed_select_streamed`), refused only if declared on a
+/// fused router that does not read a selection bias.
 pub(crate) fn admit_media(decoder: &Decoder, vision: bool) -> Result<(), PlanError> {
-    let media_biased = decoder.sublayers().any(|(_, sublayer)| {
-        routed_ffn(&sublayer.op).is_some_and(|routed| routed.router.media_bias.is_some())
+    let unsupported_fused = decoder.sublayers().any(|(_, sublayer)| {
+        routed_ffn(&sublayer.op)
+            .is_some_and(|routed| is_fused(routed) && routed.router.media_bias.is_some())
     });
-    match vision && media_biased {
+    match vision && unsupported_fused {
         true => Err(PlanError::Unsupported(
-            "media rows ranked on their own expert selection bias",
+            "media rows ranked on their own expert selection bias in a fused router",
         )),
         false => Ok(()),
     }
@@ -629,6 +647,9 @@ pub(super) fn weights<'a>(routed: &'a RoutedFfn, push: &mut super::WeightPush<'_
     }
     if let ExpertSelection::TopK { bias: Some(bias) } = &router.selection {
         push(WeightKind::RouterSelectionBias, bias);
+    }
+    if let Some(bias) = &router.media_bias {
+        push(WeightKind::RouterMediaSelectionBias, bias);
     }
     if let Some(SharedExpert {
         gate: SharedExpertGate::Sigmoid(gate),
@@ -748,8 +769,9 @@ pub(super) fn binding(
     lookup: impl Fn(WeightKind) -> Result<Element, PlanError>,
     scalable: impl Fn(WeightKind) -> Result<ScalableWeight, PlanError>,
     activation: Element,
+    vision: bool,
 ) -> Result<GeneralRoutedBinding, PlanError> {
-    let shape = GeneralRoutedShape::of(hidden, routed)?;
+    let shape = GeneralRoutedShape::of_with_media(hidden, routed, vision)?;
     let norm = if plain_input {
         Element::f32()
     } else {
@@ -893,11 +915,10 @@ mod tests {
         }
     }
 
-    /// Until a selection reads it, a router's media-row bias admits a
-    /// text-only decoder (its text rows never read it) and refuses one with
-    /// a vision component by name: no media row is ranked on the text bias.
+    /// A general router's media-row bias is admitted both with and without
+    /// vision (active when vision is attached, ignored otherwise).
     #[test]
-    fn a_media_row_bias_is_refused_beside_vision_and_ignored_without_it() {
+    fn a_media_row_bias_is_admitted_on_general_routers() {
         let mut definition = crate::planning::fixtures::sinkhorn_fixture_definition(1);
         let decoder = &mut definition.decoder;
         assert_eq!(admit_media(decoder, true), Ok(()));
@@ -906,12 +927,7 @@ mod tests {
         };
         routed.router.media_bias = Some(descriptor("exp_probs_b_vl", &[routed.experts]));
         assert_eq!(admit_media(decoder, false), Ok(()));
-        assert_eq!(
-            admit_media(decoder, true),
-            Err(PlanError::Unsupported(
-                "media rows ranked on their own expert selection bias"
-            ))
-        );
+        assert_eq!(admit_media(decoder, true), Ok(()));
     }
 
     #[test]
@@ -940,6 +956,7 @@ mod tests {
                 normalization_epsilon: 1e-20_f32.to_bits(),
                 scale: 1.5_f32.to_bits(),
                 bias: true,
+                media_bias: false,
                 expert_scale: false,
                 router_norm: false,
                 shared_output_norm_epsilon: None,

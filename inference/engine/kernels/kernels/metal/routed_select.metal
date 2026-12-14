@@ -16,6 +16,8 @@ typedef ELEMENT_OF(SEISMIC_ROUTER_NORM) RouterNorm;
     device const uchar *router_norm [[buffer(SEISMIC_BUFFER_ROUTER_NORM)]],                 \
     device const uchar *router [[buffer(SEISMIC_BUFFER_ROUTER)]],                           \
     device const float *bias [[buffer(SEISMIC_BUFFER_BIAS)]],                               \
+    device const float *media_bias [[buffer(SEISMIC_BUFFER_MEDIA_BIAS)]],                   \
+    device const int *media_mask [[buffer(SEISMIC_BUFFER_MEDIA_MASK)]],                     \
     device const float *expert_scale [[buffer(SEISMIC_BUFFER_EXPERT_SCALE)]],               \
     device int *routes [[buffer(SEISMIC_BUFFER_ROUTES)]],                                   \
     SEISMIC_OUT_WEIGHTS_PARAM(weights_cells),                                               \
@@ -90,7 +92,7 @@ typedef ELEMENT_OF(SEISMIC_ROUTER_NORM) RouterNorm;
     do {                                                                                    \
         if (arrive::last(arrivals, ordered_tiles, reinterpret_cast<threadgroup uint *>(shared), sg * 32u + lane)) {           \
             for (uint r = sg; r < m; r += simdgroups) {                                     \
-                select_row(r, logits, bias, expert_scale, routes,                           \
+                select_row(r, logits, bias, media_bias, media_mask, expert_scale, routes,   \
                     element::Out<element::F32>(weights_cells), seismic_words, lane);        \
             }                                                                               \
         }                                                                                   \
@@ -118,7 +120,7 @@ kernel void routed_select_select(PROJECTION_ARGUMENTS,
     uint lane [[thread_index_in_simdgroup]]) {
     const ulong row = ulong(group) * 8ul + sg;
     if (row < SEISMIC_DIM_M) {
-        select_row(row, logits, bias, expert_scale, routes,
+        select_row(row, logits, bias, media_bias, media_mask, expert_scale, routes,
             element::Out<element::F32>(weights_cells), seismic_words, lane);
     }
 }

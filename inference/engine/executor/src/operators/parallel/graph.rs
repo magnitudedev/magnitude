@@ -183,6 +183,7 @@ pub(crate) fn parallel<'a, G: GraphDraft + 'a>(
         rows,
         epsilon,
         split,
+        None,
     )?;
     if front {
         return Ok((routed, sequence));

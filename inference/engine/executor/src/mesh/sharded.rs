@@ -2559,6 +2559,7 @@ struct ControlSlab {
     device: Tensor,
     host: Vec<u8>,
     tokens_byte_offset: usize,
+    media_mask_byte_offset: Option<usize>,
     coords_byte_offset: Option<usize>,
     domain_byte_offsets: Vec<DomainSlabOffsets>,
     recurrent_byte_offsets: Option<(usize, usize, usize, usize)>,
@@ -2614,6 +2615,7 @@ struct ShardedRowClassGraphs {
     _constants: Vec<Tensor>,
     control_slab: ControlSlab,
     tokens_buf: Tensor,
+    media_mask_buf: Option<Tensor>,
     coords_buf: Tensor,
     domain_controls: Vec<DomainControlBufs>,
     out_row_buf: Tensor,
@@ -2730,7 +2732,7 @@ pub struct ShardedVisionRuntime {
     pool: crate::VisionGraphPool,
     domain: crate::ResourceDomainId,
     max_image_cells: usize,
-    cell_rows: u64,
+    grid_layout: magnitude_family_contracts::VisionGridLayout,
 }
 
 impl ShardedVisionRuntime {
@@ -2755,7 +2757,7 @@ impl ShardedVisionRuntime {
             pool,
             domain,
             max_image_cells,
-            cell_rows: vision.cell_rows(),
+            grid_layout: vision.grid_layout(),
         })
     }
 
@@ -2796,17 +2798,19 @@ impl ShardedVisionRuntime {
     ) -> Result<Vec<u8>, String> {
         self.ensure_program_bound(charges, attested, definition)?;
 
-        let cell = usize::try_from(self.cell_rows)
+        let cell = usize::try_from(self.grid_layout.cell_rows())
             .map_err(|_| "vision merge area exceeds host domain".to_owned())?;
-        let patch_rows = prepared.spatial().rows();
-        if cell == 0 || !patch_rows.is_multiple_of(cell) || patch_rows / cell > self.max_image_cells
-        {
+        let actual_cells = self
+            .grid_layout
+            .cell_count(prepared.grid())
+            .map_err(|e| format!("sharded vision cell grid: {e}"))?;
+        if cell == 0 || actual_cells == 0 || actual_cells > self.max_image_cells {
             return Err(format!(
-                "image encodes {patch_rows} vision patch rows but sharded rank 0 prepares at most {}",
-                self.max_image_cells.saturating_mul(cell)
+                "image encodes {actual_cells} vision cells but sharded rank 0 prepares at most {}",
+                self.max_image_cells
             ));
         }
-        let cells = magnitude_batching::image_cell_class(patch_rows / cell)
+        let cells = magnitude_batching::image_cell_class(actual_cells)
             .ok_or("image encodes no vision cells")?;
         let class_patch_rows = cells
             .checked_mul(cell)
@@ -2853,7 +2857,10 @@ impl ShardedVisionRuntime {
         let completed = crate::programs::ProgramSubmission::finish(submission)
             .map_err(|e| format!("sharded vision finish: {e}"))?;
         let (core, graph_output) = completed.into_parts();
-        let output_rows = core.batch().patch_rows() / cell;
+        let output_rows = self
+            .grid_layout
+            .output_rows(core.batch().input().grid())
+            .map_err(|e| format!("sharded vision output rows: {e}"))?;
         let view = graph_output
             .slice_leading(0, output_rows as u64)
             .map_err(|e| format!("sharded vision slice output: {e}"))?;
@@ -7037,6 +7044,7 @@ impl ShardedRank {
         let rows_usize = rows as usize;
         let has_attention = !self.state_plan.target_state().domains.is_empty();
         let has_recurrent = !self.state_plan.target_state().recurrent_components.is_empty();
+        let has_media_mask = self.load_plan.has_media_mask(decoder);
         let domain_plans = &self.state_plan.target_state().domains;
         let num_domains = domain_plans.len();
         let align16 = |n: u64| (n + 15) & !15; // 16 * 4 B = 64 B alignment
@@ -7047,6 +7055,7 @@ impl ShardedRank {
             (start, elems)
         };
         let tok_span = reserve(rows);
+        let media_mask_span = if has_media_mask { Some(reserve(rows)) } else { None };
         let coords_span = if has_attention { Some(reserve(rows * 4)) } else { None };
         let mut domain_spans = Vec::with_capacity(num_domains);
         if has_attention {
@@ -7083,6 +7092,9 @@ impl ShardedRank {
         };
         let mut control_slab_host = vec![0u8; (control_slab_elems as usize) * 4];
         let tokens_buf = slice_ctrl(tok_span, &[rows])?;
+        let media_mask_buf = media_mask_span
+            .map(|span| slice_ctrl(span, &[rows]))
+            .transpose()?;
         let coords_buf = match coords_span {
             Some(span) => slice_ctrl(span, &[rows, 4])?,
             None => Tensor::zeros(&graph_charges, Element::i32(), &[rows, 4])
@@ -7163,6 +7175,7 @@ impl ShardedRank {
             device: control_slab_dev,
             host: control_slab_host,
             tokens_byte_offset: (tok_span.0 as usize) * 4,
+            media_mask_byte_offset: media_mask_span.map(|s| (s.0 as usize) * 4),
             coords_byte_offset: coords_span.map(|s| (s.0 as usize) * 4),
             domain_byte_offsets,
             recurrent_byte_offsets: rec_spans.map(|(s, pb, pt, nb)| {
@@ -8041,6 +8054,7 @@ impl ShardedRank {
                         )>,
                                               mut consts: Vec<GraphConstant>,
                                               step_inputs: Option<StepInputs>,
+                                              media_mask_port: Option<NativePort>,
                                               with_reusable_outputs: bool,
                                               label: &str|
                          -> Result<ShardedGroupedStage<()>, String> {
@@ -8071,6 +8085,12 @@ impl ShardedRank {
                                     .map_err(|e| format!("block {block_idx} {label} zero guesses: {e}"))?;
                                 fixed_owned.push((g_port.clone(), zeros.clone()));
                                 all_constants.push(zeros);
+                            }
+                            if let Some(mm_port) = media_mask_port {
+                                let mm_buf = media_mask_buf.as_ref().ok_or_else(|| {
+                                    format!("block {block_idx} {label}: missing media_mask_buf")
+                                })?;
+                                fixed_owned.push((mm_port, mm_buf.clone()));
                             }
                             let fixed_refs: Vec<(&NativePort, &Tensor)> =
                                 fixed_owned.iter().map(|(p, t)| (p, t)).collect();
@@ -8191,6 +8211,7 @@ impl ShardedRank {
                                     f_parks,
                                     f_consts,
                                     front_step_inputs,
+                                    None,
                                     true,
                                     "ffn front",
                                 )?;
@@ -8230,6 +8251,7 @@ impl ShardedRank {
                                     fill_banks,
                                     fill_parks,
                                     fill_consts,
+                                    None,
                                     None,
                                     true,
                                     "ffn fill",
@@ -8278,6 +8300,7 @@ impl ShardedRank {
                                     pass_banks,
                                     pass_parks,
                                     pass_consts,
+                                    None,
                                     None,
                                     true,
                                     "ffn pass",
@@ -8387,6 +8410,7 @@ impl ShardedRank {
                                     combine_parks,
                                     combine_consts,
                                     None,
+                                    None,
                                     true,
                                     "ffn combine",
                                 )?;
@@ -8413,10 +8437,14 @@ impl ShardedRank {
                                 operators::FeedForward::GeneralRouted(routed_op),
                                 AttestedFeedForward::GeneralRouted(gen_kernels),
                             ) => {
-                                let gen_shape = crate::GeneralRoutedShape::of(hidden, routed_op)
-                                    .map_err(|e| {
-                                        format!("block {block_idx} general routed shape: {e}")
-                                    })?;
+                                let gen_shape = crate::GeneralRoutedShape::of_with_media(
+                                    hidden,
+                                    routed_op,
+                                    self.load_plan.vision().is_some(),
+                                )
+                                .map_err(|e| {
+                                    format!("block {block_idx} general routed shape: {e}")
+                                })?;
                                 let (g_topo, g_nums) = {
                                     let mut dummy_b = Vec::new();
                                     let mut dummy_p = Vec::new();
@@ -8456,6 +8484,14 @@ impl ShardedRank {
                                     parks: &mut f_parks,
                                     unified: None,
                                 });
+                                let front_media_mask = if gen_shape.media_bias {
+                                    Some(
+                                        GraphDraft::port(&mut f_graph, Element::i32(), &[&rows_dim])
+                                            .map_err(|e| e.to_string())?,
+                                    )
+                                } else {
+                                    None
+                                };
                                 let (_, front_step_inputs) =
                                     operators::routed::graph::general_routed_with_ownership(
                                         &mut f_graph,
@@ -8473,6 +8509,7 @@ impl ShardedRank {
                                         seismic::Argument::from(eps),
                                         Some(front_split.split()),
                                         Some(grouped_owned),
+                                        front_media_mask.as_ref().map(|p| p.tensor()),
                                     )
                                     .map_err(|e| {
                                         format!(
@@ -8505,6 +8542,7 @@ impl ShardedRank {
                                     f_parks,
                                     f_consts,
                                     front_step_inputs,
+                                    front_media_mask,
                                     true,
                                     "ffn front",
                                 )?;
@@ -8546,6 +8584,7 @@ impl ShardedRank {
                                     fill_banks,
                                     fill_parks,
                                     fill_consts,
+                                    None,
                                     None,
                                     true,
                                     "ffn fill",
@@ -8596,6 +8635,7 @@ impl ShardedRank {
                                     pass_banks,
                                     pass_parks,
                                     pass_consts,
+                                    None,
                                     None,
                                     true,
                                     "ffn pass",
@@ -8651,6 +8691,7 @@ impl ShardedRank {
                                         &rows_dim,
                                         seismic::Argument::from(eps),
                                         Some(combine_split.split()),
+                                        None,
                                     )
                                     .map_err(|e| {
                                         format!(
@@ -8670,6 +8711,7 @@ impl ShardedRank {
                                     combine_banks,
                                     combine_parks,
                                     combine_consts,
+                                    None,
                                     None,
                                     true,
                                     "ffn combine",
@@ -8791,6 +8833,7 @@ impl ShardedRank {
                         block_handle.output_scales.feed_forward,
                     );
                     let mut f_post_norm: Option<ShardedPostNormGraph<()>> = None;
+                    let mut f_media_mask_port: Option<NativePort> = None;
                     let (raw_output, f_sharded, f_step_inputs) = match (&ffn_sub.op, ffn_kernels) {
                         (
                             operators::FeedForward::Dense(dense_op),
@@ -9200,8 +9243,12 @@ impl ShardedRank {
                             } else {
                                 LayerBank::Held
                             };
-                            let gen_shape = crate::GeneralRoutedShape::of(hidden, routed_op)
-                                .map_err(|e| format!("block {block_idx} general routed shape: {e}"))?;
+                            let gen_shape = crate::GeneralRoutedShape::of_with_media(
+                                hidden,
+                                routed_op,
+                                self.load_plan.vision().is_some(),
+                            )
+                            .map_err(|e| format!("block {block_idx} general routed shape: {e}"))?;
                             let (g_topo_f64, g_nums_u64) = operators::routed::graph::split(
                                 &self.load_plan,
                                 ffn_scope,
@@ -9244,6 +9291,12 @@ impl ShardedRank {
                             };
                             let probe_hook = self.router_probe_graph_shape.hook_for_layer(block_idx);
                             let mut built_probe: Option<operators::routed::RoutedProbePorts> = None;
+                            if gen_shape.media_bias {
+                                f_media_mask_port = Some(
+                                    GraphDraft::port(&mut f_graph, Element::i32(), &[&rows_dim])
+                                        .map_err(|e| e.to_string())?,
+                                );
+                            }
                             let (f_out, step_inputs) =
                                 operators::routed::graph::general_routed_with_probe(
                                     &mut f_graph,
@@ -9263,6 +9316,7 @@ impl ShardedRank {
                                     owned,
                                     probe_hook,
                                     Some(&mut built_probe),
+                                    f_media_mask_port.as_ref().map(|p| p.tensor()),
                                 )
                                 .map_err(|e| format!("block {block_idx} general routed graph: {e}"))?;
                             if let Some(rp) = built_probe {
@@ -9471,6 +9525,12 @@ impl ShardedRank {
                         f_fixed_owned.push((g_port.clone(), zeros.clone()));
                         all_constants.push(zeros);
                     }
+                    if let Some(mm_port) = f_media_mask_port {
+                        let mm_buf = media_mask_buf.as_ref().ok_or_else(|| {
+                            format!("block {block_idx} ffn: missing media_mask_buf")
+                        })?;
+                        f_fixed_owned.push((mm_port, mm_buf.clone()));
+                    }
                     let f_fixed_refs: Vec<(&NativePort, &Tensor)> =
                         f_fixed_owned.iter().map(|(p, t)| (p, t)).collect();
                     let f_bound = f_plan
@@ -9541,6 +9601,7 @@ impl ShardedRank {
                             .map(|w| w.resident)
                             .ok_or("missing NGramTable weight")?,
                         activation(decoder),
+                        self.load_plan.vision().is_some(),
                     )
                     .map_err(|e| format!("block {block_idx} ngram binding: {e}"))?;
                     let comp_off = recurrent_component;
@@ -9569,6 +9630,14 @@ impl ShardedRank {
                     let ng_topo = constant_reals(ng_topo_f64).tables(Table::from);
                     let ng_nums = constant(ng_nums_u64);
                     let ng_entries: NGramEntries<'_, NativeGraph> = ng_kernels.into();
+                    let ng_media_mask_port = if ng_binding.rule.media_blocking != 0 {
+                        Some(
+                            GraphDraft::port(&mut ng_graph, Element::i32(), &[&rows_dim])
+                                .map_err(|e| e.to_string())?,
+                        )
+                    } else {
+                        None
+                    };
                     let (ng_out, ng_ports) = ngram_graph(
                         &mut ng_graph,
                         ng_entries,
@@ -9580,6 +9649,7 @@ impl ShardedRank {
                         &mut ng_consts,
                         ng_streams_in.tensor(),
                         None,
+                        ng_media_mask_port.as_ref().map(|p| p.tensor()),
                     )
                     .map_err(|e| format!("block {block_idx} ngram graph: {e}"))?;
                     ng_graph.export(&ng_out).map_err(|e| e.to_string())?;
@@ -9600,6 +9670,12 @@ impl ShardedRank {
                         .as_ref()
                         .ok_or("NGramInput requires entry kept_tokens_rows_buf")?;
                     ng_fixed.push((&ng_ports.step.tokens, ng_tok_buf.clone()));
+                    if let Some(mm_port) = &ng_media_mask_port {
+                        let mm_buf = media_mask_buf.as_ref().ok_or_else(|| {
+                            format!("block {block_idx} ngram: missing media_mask_buf")
+                        })?;
+                        ng_fixed.push((mm_port, mm_buf.clone()));
+                    }
                     if let Some(ctrl) = &ng_ports.controls {
                         ng_fixed.push((&ctrl.segments, segments_buf.clone()));
                         ng_fixed.push((&ctrl.stop, stop_buf.clone()));
@@ -9843,6 +9919,7 @@ impl ShardedRank {
             _constants: all_constants,
             control_slab,
             tokens_buf,
+            media_mask_buf,
             coords_buf,
             domain_controls,
             out_row_buf,
@@ -13414,8 +13491,8 @@ impl ShardedMeshExecutor {
         class_key: ShardedClassKey,
         layer_idx: usize,
         advance: &magnitude_state::MeshOwnedAdvance,
-        ngram_preceding: &[u64],
-        ngram_toks_u64: &[u64],
+        ngram_preceding: &[Option<u64>],
+        ngram_toks_u64: &[Option<u64>],
         pending: &mut [Option<NativeGraphSequence>],
         pending_ngram_indices: &mut [Vec<usize>],
         residual_tensors: &mut [Tensor],
@@ -13439,7 +13516,7 @@ impl ShardedMeshExecutor {
                     b.set(&rank.charges, port, arena)
                         .map_err(|e| format!("bind ngram bank {i}: {e}"))?;
                 }
-                let rows_needed = ng.hash.rows(ngram_preceding, ngram_toks_u64);
+                let rows_needed = ng.hash.rows_with_media(ngram_preceding, ngram_toks_u64);
                 let (stored_step, ngram_entry_idx) = queued_ngram_reads
                     .queue(
                         &ng.stored_table,
@@ -15835,6 +15912,16 @@ impl ShardedMeshExecutor {
                 .iter()
                 .flat_map(|t| t.to_le_bytes())
                 .collect();
+            let mut media_mask_i32 = vec![0i32; tokens.len()];
+            if let Some(overlays) = conditioning {
+                for ov in overlays {
+                    media_mask_i32[ov.row_start..ov.row_end].fill(1);
+                }
+            }
+            let media_mask_bytes: Vec<u8> = media_mask_i32
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect();
             if use_whole_step {
                 let gate_ref = whole_gate.as_ref().expect("whole_gate prepared");
                 let mut all_writes: Vec<Vec<(u64, &[u8])>> = Vec::with_capacity(p);
@@ -15842,8 +15929,11 @@ impl ShardedMeshExecutor {
                 for (r_idx, payload) in per_rank_payloads.iter().enumerate() {
                     let g = self.ranks[r_idx].graphs.get(&class_key).expect("graphs ensured");
                     let mut writes: Vec<(u64, &[u8])> =
-                        Vec::with_capacity(6 + payload.domain_payloads.len() * 5);
+                        Vec::with_capacity(7 + payload.domain_payloads.len() * 5);
                     writes.push((g.tokens_buf.device_address(), &raw_token_bytes));
+                    if let Some(mm) = &g.media_mask_buf {
+                        writes.push((mm.device_address(), &media_mask_bytes));
+                    }
                     if has_attention {
                         writes.push((g.coords_buf.device_address(), &coord_bytes));
                         for (dom_ctrl, enc) in
@@ -15896,6 +15986,9 @@ impl ShardedMeshExecutor {
                         .expect("graphs ensured");
                     let slab = &mut g.control_slab;
                     slab.write_slice(slab.tokens_byte_offset, &raw_token_bytes);
+                    if let Some(mm_off) = slab.media_mask_byte_offset {
+                        slab.write_slice(mm_off, &media_mask_bytes);
+                    }
                     if let Some(c_off) = slab.coords_byte_offset {
                         slab.write_slice(c_off, &coord_bytes);
                         for (d_idx, enc) in payload.domain_payloads.iter().enumerate() {
@@ -15982,13 +16075,27 @@ impl ShardedMeshExecutor {
         let mut sublayer_taps: BTreeMap<(u32, u32), Tensor> = BTreeMap::new();
         let mut pre_collapse_rank0_residual: Option<Tensor> = None;
 
-        let ngram_preceding: Vec<u64> = if has_ngram && position > 0 {
-            advance.recent_ngram_tokens(self.ngram_max_context).to_vec()
+        let mut step_media_flags = vec![false; tokens.len()];
+        if let Some(overlays) = conditioning {
+            for ov in overlays {
+                step_media_flags[ov.row_start..ov.row_end].fill(true);
+            }
+        }
+        let ngram_preceding: Vec<Option<u64>> = if has_ngram && position > 0 {
+            advance
+                .recent_ngram_tokens(self.ngram_max_context)
+                .iter()
+                .map(|&t| (t != magnitude_state::BLOCKED_NGRAM_TOKEN).then_some(t))
+                .collect()
         } else {
             Vec::new()
         };
-        let ngram_toks_u64: Vec<u64> = if has_ngram {
-            tokens.iter().map(|&t| t as u64).collect()
+        let ngram_toks_u64: Vec<Option<u64>> = if has_ngram {
+            tokens
+                .iter()
+                .enumerate()
+                .map(|(i, &t)| (!step_media_flags[i]).then_some(t as u64))
+                .collect()
         } else {
             Vec::new()
         };
@@ -16019,7 +16126,7 @@ impl ShardedMeshExecutor {
                         for (layer_idx, layer) in g.layers.iter().enumerate() {
                             if let Some(ng) = &layer.ngram {
                                 let rows_needed =
-                                    ng.hash.rows(&ngram_preceding, &ngram_toks_u64);
+                                    ng.hash.rows_with_media(&ngram_preceding, &ngram_toks_u64);
                                 let (stored_step, entry_idx) = queued_ngram_reads
                                     .queue(
                                         &ng.stored_table,
@@ -17311,7 +17418,7 @@ impl ShardedMeshExecutor {
             }
         };
         if has_ngram {
-            next_seq.record_committed_tokens(tokens);
+            next_seq.record_committed_tokens_with_media(tokens, |i| step_media_flags[i]);
         }
         let t6 = Instant::now();
         let other_host_ms = ((t1 - t0) + (t4 - t3) + (t6 - t5)).as_secs_f64() * 1e3;
@@ -17499,6 +17606,10 @@ impl ShardedMeshExecutor {
             }
             let slab = &mut g.control_slab;
             slab.write_slice(slab.tokens_byte_offset, &raw_token_bytes);
+            if let Some(mm_off) = slab.media_mask_byte_offset {
+                let zero_mask = vec![0u8; batch_usize * 4];
+                slab.write_slice(mm_off, &zero_mask);
+            }
             if let Some(c_off) = slab.coords_byte_offset {
                 slab.write_slice(c_off, &coords_bytes);
                 for (d_idx, dom_ctrl) in g.domain_controls.iter().enumerate() {
@@ -18022,17 +18133,24 @@ impl ShardedMeshExecutor {
             .map(|r| r.device.cuda_compute_stream_raw().expect("CUDA compute stream"))
             .collect();
 
-        let ngram_preceding_a: Vec<u64> = if has_ngram && position > 0 {
-            advance.recent_ngram_tokens(self.ngram_max_context).to_vec()
+        let ngram_preceding_a: Vec<Option<u64>> = if has_ngram && position > 0 {
+            advance
+                .recent_ngram_tokens(self.ngram_max_context)
+                .iter()
+                .map(|&t| (t != magnitude_state::BLOCKED_NGRAM_TOKEN).then_some(t))
+                .collect()
         } else {
             Vec::new()
         };
-        let ngram_toks_a_u64: Vec<u64> = if has_ngram {
-            tokens[..batch_usize].iter().map(|&t| t as u64).collect()
+        let ngram_toks_a_u64: Vec<Option<u64>> = if has_ngram {
+            tokens[..batch_usize]
+                .iter()
+                .map(|&t| Some(t as u64))
+                .collect()
         } else {
             Vec::new()
         };
-        let ngram_preceding_b: Vec<u64> = if has_ngram && split {
+        let ngram_preceding_b: Vec<Option<u64>> = if has_ngram && split {
             let mut v = ngram_preceding_a.clone();
             v.extend_from_slice(&ngram_toks_a_u64);
             if v.len() > self.ngram_max_context {
@@ -18043,8 +18161,11 @@ impl ShardedMeshExecutor {
         } else {
             Vec::new()
         };
-        let ngram_toks_b_u64: Vec<u64> = if has_ngram && split {
-            tokens[batch_usize..].iter().map(|&t| t as u64).collect()
+        let ngram_toks_b_u64: Vec<Option<u64>> = if has_ngram && split {
+            tokens[batch_usize..]
+                .iter()
+                .map(|&t| Some(t as u64))
+                .collect()
         } else {
             Vec::new()
         };
@@ -18518,8 +18639,8 @@ impl ShardedMeshExecutor {
                                    residuals: &mut [Tensor],
                                    residual_ptrs: &mut [u64],
                                    advance: &magnitude_state::MeshOwnedAdvance,
-                                   ngram_prec: &[u64],
-                                   ngram_toks: &[u64],
+                                   ngram_prec: &[Option<u64>],
+                                   ngram_toks: &[Option<u64>],
                                    seq: &mut NativeGraphSequence,
                                    queued_ngram_reads: &mut QueuedNGramReads,
                                    fail_after_ngram_queue: &mut Option<usize>|
@@ -18544,7 +18665,7 @@ impl ShardedMeshExecutor {
                             b.set(&rank.charges, port, arena)
                                 .map_err(|e| format!("bind ngram bank {i}: {e}"))?;
                         }
-                        let rows_needed = ng.hash.rows(ngram_prec, ngram_toks);
+                        let rows_needed = ng.hash.rows_with_media(ngram_prec, ngram_toks);
                         let (stored_step, entry_idx) = queued_ngram_reads
                             .queue(
                                 &ng.stored_table,
@@ -18586,8 +18707,8 @@ impl ShardedMeshExecutor {
                                                 residuals: &mut [Tensor],
                                                 residual_ptrs: &mut [u64],
                                                 advance: &magnitude_state::MeshOwnedAdvance,
-                                                ngram_prec: &[u64],
-                                                ngram_toks: &[u64],
+                                                ngram_prec: &[Option<u64>],
+                                                ngram_toks: &[Option<u64>],
                                                 completions: &mut Vec<NativeGraphCompletion>,
                                                 queued_ngram_reads: &mut QueuedNGramReads,
                                                 fail_after_ngram_queue: &mut Option<usize>,
@@ -18676,8 +18797,8 @@ impl ShardedMeshExecutor {
                                   residual_ptrs: &mut [u64],
                                   pre_tensors: &mut [Option<Tensor>],
                                   advance: &magnitude_state::MeshOwnedAdvance,
-                                  ngram_prec: &[u64],
-                                  ngram_toks: &[u64],
+                                  ngram_prec: &[Option<u64>],
+                                  ngram_toks: &[Option<u64>],
                                   router_probe: Option<&RouterProbeConfig>,
                                   completions: &mut Vec<NativeGraphCompletion>,
                                   retained: &mut Vec<Tensor>,
@@ -25748,6 +25869,7 @@ mod tests {
                         seismic::Argument::from(eps),
                         None,
                         owned,
+                        None,
                     )
                     .expect("general_routed_with_ownership")
                     .0
@@ -26554,6 +26676,7 @@ mod tests {
                             seismic::Argument::from(eps),
                             None,
                             owned,
+                            None,
                         )
                         .expect("general_routed_with_ownership")
                         .0

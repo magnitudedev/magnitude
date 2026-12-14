@@ -572,7 +572,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         match operations.first() {
             Some(Operation::Encode { image, .. }) => {
                 let class = self
-                    .image_class(image.patches())
+                    .image_class(image.grid(), image.patches())
                     .map_err(DomainError::Input)?;
                 self.provision_vision(class as u64)?;
             }

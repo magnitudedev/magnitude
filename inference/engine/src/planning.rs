@@ -1955,6 +1955,7 @@ pub fn model_geometry_from_load(
             }
             WeightKind::Router
             | WeightKind::RouterSelectionBias
+            | WeightKind::RouterMediaSelectionBias
             | WeightKind::ExpertOutputNorm
             | WeightKind::ExpertScale => {
                 extra_replicated_bytes = extra_replicated_bytes.saturating_add(resident_bytes);

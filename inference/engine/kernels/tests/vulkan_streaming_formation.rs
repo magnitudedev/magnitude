@@ -91,7 +91,7 @@ fn vulkan_streaming_forms() {
     let mut route_without_shared = route;
     route_without_shared.iter_mut().find(|(name, _)| *name == "S").unwrap().1 = 0;
     requests.push(request("routed_route_shared", &route_elements, &route_without_shared));
-    let select = [("H", 2048), ("E", 64), ("K", 4), ("ES", 0)];
+    let select = [("H", 2048), ("E", 64), ("K", 4), ("ES", 0), ("MB", 0)];
     let select_elements = [("A", b), ("NW", b), ("RNW", b), ("RW", b)];
     requests.push(request("routed_select", &select_elements, &select));
     // Across a link (a tier, TM = E) and on unified memory (none).

@@ -21,9 +21,9 @@ pub use domain::{
     HistorySource, chained_window_state_bytes, produced_domain, slab_regions, state_bytes,
 };
 pub use mesh::{
-    MeshAdvanceResolution, MeshCheckpoint, MeshOwnedAdvance, MeshOwnedTailRelocation,
-    MeshPlacement, MeshScratchBank, MeshSequenceState, MeshStateStore, MeshTransaction,
-    RankPlacement,
+    BLOCKED_NGRAM_TOKEN, MeshAdvanceResolution, MeshCheckpoint, MeshOwnedAdvance,
+    MeshOwnedTailRelocation, MeshPlacement, MeshScratchBank, MeshSequenceState, MeshStateStore,
+    MeshTransaction, RankPlacement,
 };
 
 pub use codec::{

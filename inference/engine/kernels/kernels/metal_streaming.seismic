@@ -31,7 +31,7 @@ native routed_route_streamed for metal from "metal/routed_route_streamed.metal":
     scratch arrivals bytes (4) sync
 
 native routed_select_streamed for metal from "metal/routed_select_streamed.metal":
-    static (H, E, K, ES, TM)
+    static (H, E, K, ES, MB, TM)
     where H % 32 == 0 and E <= 1024 and K <= E and K <= 32
     project dense single (router) rows rms ordered (router)
     scratch logits bytes (M * E * 4)

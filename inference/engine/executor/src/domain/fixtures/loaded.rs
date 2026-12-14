@@ -143,6 +143,7 @@ pub(crate) fn drafted_with_vision(
         merger: VisionMerger {
             norm: Some(layer_norm("post", 128)),
             reduction: CellReduction::Concatenate,
+            padding: Default::default(),
             standardize: None,
             projection_norm: None,
             stages: vec![
@@ -159,6 +160,7 @@ pub(crate) fn drafted_with_vision(
             ],
             feed_forward: None,
             output_norm: None,
+            framing: None,
         },
     };
     let mut named = std::collections::HashSet::new();

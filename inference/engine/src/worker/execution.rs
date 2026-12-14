@@ -3987,6 +3987,7 @@ mod tests {
                 merger: VisionMerger {
                     norm: None,
                     reduction: CellReduction::Concatenate,
+                    padding: Default::default(),
                     standardize: None,
                     projection_norm: None,
                     stages: vec![MergerStage {
@@ -4000,6 +4001,7 @@ mod tests {
                     }],
                     feed_forward: None,
                     output_norm: None,
+                    framing: None,
                 },
             }));
 

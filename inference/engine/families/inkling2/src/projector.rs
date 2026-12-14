@@ -239,6 +239,7 @@ pub fn describe_projector(
     let merger = VisionMerger {
         norm: None,
         reduction: CellReduction::Concatenate,
+        padding: Default::default(),
         standardize: None,
         projection_norm: None,
         stages: vec![
@@ -255,6 +256,7 @@ pub fn describe_projector(
         ],
         feed_forward: None,
         output_norm: None,
+        framing: None,
     };
     tensors.finish()?;
 

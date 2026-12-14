@@ -747,6 +747,7 @@ fn shared_head_graph<'a, G: GraphDraft + 'a>(
                 &mut constants,
                 None,
                 None,
+                None,
             )?;
             blocks.push(BlockPorts {
                 coordinates,

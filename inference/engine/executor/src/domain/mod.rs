@@ -3278,7 +3278,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                 (
                     PoolClass::Vision {
                         patch_rows: self
-                            .image_class(image.patches())
+                            .image_class(image.grid(), image.patches())
                             .map_err(DomainError::Input)?,
                     },
                     Vec::new(),

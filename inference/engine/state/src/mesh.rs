@@ -567,6 +567,10 @@ pub struct MeshSequenceState {
     request_id: Option<Rc<RequestLease>>,
 }
 
+/// Sentinel stored in [`MeshSequenceState::committed_tokens`] for a media
+/// position blocked under `NGramMedia::Blocking` (never a valid token ID).
+pub const BLOCKED_NGRAM_TOKEN: u64 = u64::MAX;
+
 impl MeshSequenceState {
     /// Stable logical request ID owned by this sequence (`0` when request
     /// lifecycle hooks are uninstalled).
@@ -603,8 +607,24 @@ impl MeshSequenceState {
     /// Record committed tokens into this sequence's history (call strictly
     /// after `commit_all` / `commit` succeeds).
     pub fn record_committed_tokens(&mut self, tokens: &[i32]) {
+        self.record_committed_tokens_with_media(tokens, |_| false);
+    }
+
+    /// Record committed tokens into this sequence's history, marking positions
+    /// where `is_blocked_media(index)` is true with [`BLOCKED_NGRAM_TOKEN`].
+    pub fn record_committed_tokens_with_media(
+        &mut self,
+        tokens: &[i32],
+        is_blocked_media: impl Fn(usize) -> bool,
+    ) {
         self.committed_tokens
-            .extend(tokens.iter().map(|&t| t as u64));
+            .extend(tokens.iter().enumerate().map(|(i, &t)| {
+                if is_blocked_media(i) {
+                    BLOCKED_NGRAM_TOKEN
+                } else {
+                    t as u64
+                }
+            }));
     }
 
     pub fn rank_count(&self) -> usize {

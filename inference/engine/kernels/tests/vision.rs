@@ -19,8 +19,8 @@ mod random;
 use random::Rng;
 
 use magnitude_kernels::{
-    vision_attention, vision_clamp, vision_gated_convolution, vision_linear, vision_norm,
-    vision_patch_stem, vision_pool, vision_position,
+    vision_attention, vision_clamp, vision_frame, vision_gated_convolution, vision_linear,
+    vision_norm, vision_patch_stem, vision_pool, vision_position,
 };
 use seismic::{Device, Element, NativeSpecialization, Tensor};
 use seismic_lang::{
@@ -91,6 +91,13 @@ impl Host {
             values.into_iter().map(|v| v as f32).collect(),
         )
     }
+    fn signed_ints(shape: &[usize], values: impl IntoIterator<Item = i32>) -> Self {
+        Self::new(
+            DType::I32,
+            shape,
+            values.into_iter().map(|v| v as f32).collect(),
+        )
+    }
     /// An optional operand of `count` rows (0 or 1) of `row` shape.
     fn rows(
         dtype: DType,
@@ -142,13 +149,18 @@ impl Host {
     }
 }
 
-/// The values of an f32 or f16 result.
+/// The values of an f32, f16 or bf16 result.
 fn read_values(tensor: &Tensor) -> Vec<f32> {
     let bytes = tensor.read_to_host().unwrap();
     if tensor.element() == Element::f16() {
         bytes
             .chunks_exact(2)
             .map(|b| f16_to_f32(u16::from_le_bytes(b.try_into().unwrap())))
+            .collect()
+    } else if tensor.element() == Element::bf16() {
+        bytes
+            .chunks_exact(2)
+            .map(|b| f32::from_bits(u32::from(u16::from_le_bytes(b.try_into().unwrap())) << 16))
             .collect()
     } else {
         bytes
@@ -1109,6 +1121,171 @@ fn position_matches_its_portable_body() {
             &expected,
             1e-6,
             1e-7,
+        );
+    }
+}
+
+#[test]
+fn vision_norm_zero_pads_negative_order_slots_across_backends() {
+    let module = crate::common::kernels();
+    let (cells, g, h) = (4usize, 9usize, 64usize);
+    for device in devices() {
+        let charges = seismic::Charges::tally(&device);
+        let mut rng = Rng::new(0x5eed_0041);
+        let source = Host::random(DType::F32, &[cells, g, h], 1.0, &mut rng);
+        let weight = Host::random(DType::F32, &[1, h], 1.0, &mut rng);
+        let bias = Host::new(DType::F32, &[0, h], Vec::new());
+        // Simulate a 4x4 patch grid zero-padded into 2x2 cells of 3x3 patches (16 real patches,
+        // 20 negative slots including partial right/bottom edges).
+        let mut order_vals = vec![-1i32; cells * g];
+        for cy in 0..2usize {
+            for cx in 0..2usize {
+                for dy in 0..3usize {
+                    let py = cy * 3 + dy;
+                    if py >= 4 {
+                        continue;
+                    }
+                    for dx in 0..3usize {
+                        let px = cx * 3 + dx;
+                        if px >= 4 {
+                            continue;
+                        }
+                        order_vals[(cy * 2 + cx) * 9 + dy * 3 + dx] = (py * 4 + px) as i32;
+                    }
+                }
+            }
+        }
+        let order = Host::signed_ints(&[1, cells * g], order_vals.iter().copied());
+        for interleave in [0i32, 1i32] {
+            let expected = interpret(
+                &module,
+                "vision_norm",
+                &[
+                    ("NWE", DType::F32),
+                    ("NBE", DType::F32),
+                    ("Y", DType::BF16),
+                ],
+                &[
+                    Input::Tensor(&source),
+                    Input::Tensor(&weight),
+                    Input::Tensor(&bias),
+                    Input::Tensor(&order),
+                    Input::F32(1e-6),
+                    Input::I32(0),
+                    Input::I32(interleave),
+                    Input::I32(0),
+                ],
+            );
+            let kernel = declared::prepared(
+                &device,
+                &vision_norm::native_entry_with(vision_norm::Elements {
+                    NWE: Element::f32(),
+                    NBE: Element::f32(),
+                    Y: Element::bf16(),
+                }),
+                &specialization_on(
+                    &device,
+                    &[("G", g), ("H", h), ("NW", 1), ("NB", 0), ("NO", 1)],
+                ),
+            )
+            .unwrap();
+            let t = |host: &Host| host.tensor(&device);
+            let result = kernel
+                .call(
+                    &charges,
+                    vision_norm::Args {
+                        source: &t(&source),
+                        weight: &t(&weight),
+                        bias: &t(&bias),
+                        order: &t(&order),
+                        epsilon: 1e-6,
+                        centered: 0,
+                        interleave,
+                        activation: 0,
+                    },
+                )
+                .unwrap()
+                .value;
+            let got = read_values(&result);
+            relative_error(
+                &format!("vision_norm zero-pad interleave={interleave} {:?}", device.backend()),
+                &got,
+                &expected,
+                2e-2,
+                1e-3,
+            );
+            // Verify negative order slots produced exact 0.0.
+            for cell in 0..cells {
+                for member in 0..g {
+                    if order_vals[cell * g + member] < 0 {
+                        for col in 0..h {
+                            let idx = if interleave != 0 {
+                                cell * (g * h) + col * g + member
+                            } else {
+                                cell * (g * h) + member * h + col
+                            };
+                            assert_eq!(got[idx], 0.0, "expected exact zero at cell={cell} member={member} col={col}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn vision_frame_assembles_cells_and_learned_markers_across_backends() {
+    let module = crate::common::kernels();
+    let (cells_count, h) = (6usize, 130usize);
+    // 2x3 cell grid -> [start, c0, c1, c2, row_end, c3, c4, c5, row_end, end, pad, pad]
+    let layout_vals = vec![-1i32, 0, 1, 2, -2, 3, 4, 5, -2, -3, -4, -4];
+    let o = layout_vals.len();
+    for device in devices() {
+        let charges = seismic::Charges::tally(&device);
+        let mut rng = Rng::new(0x5eed_0042);
+        let cells = Host::random(DType::F32, &[cells_count, h], 1.0, &mut rng);
+        let start = Host::random(DType::F32, &[1, h], 1.0, &mut rng);
+        let row_end = Host::random(DType::F32, &[1, h], 1.0, &mut rng);
+        let end = Host::random(DType::F32, &[1, h], 1.0, &mut rng);
+        let layout = Host::signed_ints(&[o], layout_vals.iter().copied());
+        let expected = interpret(
+            &module,
+            "vision_frame",
+            &[],
+            &[
+                Input::Tensor(&cells),
+                Input::Tensor(&start),
+                Input::Tensor(&row_end),
+                Input::Tensor(&end),
+                Input::Tensor(&layout),
+            ],
+        );
+        let kernel = declared::prepared(
+            &device,
+            &vision_frame::native_entry(),
+            &specialization_on(&device, &[("H", h), ("NS", 1), ("NR", 1), ("NE", 1)]),
+        )
+        .unwrap();
+        let t = |host: &Host| host.tensor(&device);
+        let result = kernel
+            .call(
+                &charges,
+                vision_frame::Args {
+                    cells: &t(&cells),
+                    start: &t(&start),
+                    row_end: &t(&row_end),
+                    end: &t(&end),
+                    layout: &t(&layout),
+                },
+            )
+            .unwrap()
+            .value;
+        relative_error(
+            &format!("vision_frame {:?}", device.backend()),
+            &read_values(&result),
+            &expected,
+            0.0,
+            0.0,
         );
     }
 }

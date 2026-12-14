@@ -1820,6 +1820,17 @@ impl NGramHash {
     /// oldest first: its last `context` tokens, or every token of a sequence
     /// that has fewer.
     pub fn rows(&self, preceding: &[u64], tokens: &[u64]) -> Vec<u64> {
+        let preceding = preceding.iter().copied().map(Some).collect::<Vec<_>>();
+        let tokens = tokens.iter().copied().map(Some).collect::<Vec<_>>();
+        self.rows_with_media(&preceding, &tokens)
+    }
+
+    /// The table rows of every non-blocked position of `tokens`, `heads()` per
+    /// active position in head order. `None` marks a blocked media position
+    /// (`NGramMedia::Blocking`): it emits no table rows (matching `ngram_rows`'s
+    /// `(-1, 0)` output on device) and cuts lookback for every following
+    /// position, filling that and older predecessors with `fill`.
+    pub fn rows_with_media(&self, preceding: &[Option<u64>], tokens: &[Option<u64>]) -> Vec<u64> {
         let context = self.context as usize;
         let heads_per_order = self.heads_per_order as usize;
         let preceding = &preceding[preceding.len().saturating_sub(context)..];
@@ -1828,21 +1839,26 @@ impl NGramHash {
             Some(map) => u64::from(map[token as usize]),
             None => token,
         };
+        let is_cut = |entry: Option<u64>| match entry {
+            None => true,
+            Some(token) => Some(token) == self.boundary,
+        };
         let mut rows = Vec::with_capacity(tokens.len() * context * heads_per_order);
-        // The latest boundary strictly before the position.
-        let mut latest = self
-            .boundary
-            .and_then(|boundary| preceding.iter().rposition(|token| *token == boundary));
+        // The latest boundary or blocked media position strictly before the position.
+        let mut latest = preceding.iter().rposition(|entry| is_cut(*entry));
         let mut c = vec![0u64; context + 1];
         for at in preceding.len()..history.len() {
-            if at > preceding.len() && Some(history[at - 1]) == self.boundary {
+            if at > preceding.len() && is_cut(history[at - 1]) {
                 latest = Some(at - 1);
             }
-            c[0] = hashed(history[at]);
+            let Some(current) = history[at] else {
+                continue;
+            };
+            c[0] = hashed(current);
             for distance in 1..=context {
                 c[distance] = match at.checked_sub(distance) {
                     Some(source) if latest.is_none_or(|cut| source > cut) => {
-                        hashed(history[source])
+                        hashed(history[source].expect("positions after latest cut are non-media"))
                     }
                     _ => self.fill,
                 };
@@ -3607,4 +3623,42 @@ fn positive_epsilon(epsilon: f64) -> Result<(), DefinitionError> {
         return Err(DefinitionError::new("invalid normalization epsilon"));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod ngram_hash_tests {
+    use super::*;
+
+    #[test]
+    fn rows_with_media_blocks_lookback_and_matches_chunked_splits() {
+        let hash = NGramHash {
+            context: 2,
+            heads_per_order: 2,
+            multipliers: vec![31, 131, 521],
+            sizes: vec![97, 101, 103, 107],
+            offsets: vec![0, 97, 198, 301],
+            token_map: None,
+            fill: 7,
+            boundary: None,
+            media: NGramMedia::Blocking,
+        };
+        let seq_a = [Some(5), Some(11), Some(19), None, None, Some(23), Some(29), Some(31)];
+        let seq_b = [Some(41), Some(43), Some(47), None, None, Some(23), Some(29), Some(31)];
+
+        // Uninterrupted vs split right at the media->text transition.
+        let whole = hash.rows_with_media(&[], &seq_a);
+        let chunk1 = hash.rows_with_media(&[], &seq_a[..5]);
+        let chunk2 = hash.rows_with_media(&seq_a[3..5], &seq_a[5..]);
+        let mut combined = chunk1;
+        combined.extend(chunk2);
+        assert_eq!(combined, whole, "chunked split at media->text boundary must match uninterrupted");
+
+        // Post-image rows match a fresh sequence starting at `[23, 29, 31]` and are
+        // invariant to pre-image tokens (`seq_b`).
+        let post_from_a = hash.rows_with_media(&seq_a[3..5], &seq_a[5..]);
+        let post_from_b = hash.rows_with_media(&seq_b[3..5], &seq_b[5..]);
+        let post_fresh = hash.rows(&[], &[23, 29, 31]);
+        assert_eq!(post_from_a, post_fresh);
+        assert_eq!(post_from_b, post_fresh);
+    }
 }

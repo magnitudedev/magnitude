@@ -2031,6 +2031,7 @@ fn non_cuda_p2_sharded_vision_encode_and_overlay_matches_p1() {
         merger: VisionMerger {
             norm: None,
             reduction: CellReduction::Concatenate,
+            padding: Default::default(),
             standardize: None,
             projection_norm: None,
             stages: vec![MergerStage {
@@ -2044,6 +2045,7 @@ fn non_cuda_p2_sharded_vision_encode_and_overlay_matches_p1() {
             }],
             feed_forward: None,
             output_norm: None,
+            framing: None,
         },
     }));
 

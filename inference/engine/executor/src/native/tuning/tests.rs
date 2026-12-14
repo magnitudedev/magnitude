@@ -5812,6 +5812,7 @@ fn expert_owned_routed_kernels_separate_global_and_local_experts() {
             normalization_epsilon: 0,
             scale: 1.0_f32.to_bits(),
             bias: false,
+            media_bias: false,
             expert_scale: false,
             router_norm: false,
             shared_output_norm_epsilon: None,

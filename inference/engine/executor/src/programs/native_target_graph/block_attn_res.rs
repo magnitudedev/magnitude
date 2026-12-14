@@ -504,6 +504,7 @@ fn prepare_non_streamed_routed_block(
             &rows_dim,
             Argument::from(ffn_eps),
             None,
+            None,
         )?;
         // Non-streamed (`Home`/`Held`) routed layers never call `graph.share`
         // on `output`, so `graph.store` writes directly into `out_port` with
@@ -637,6 +638,7 @@ fn prepare_streamed_decode_stage<'a>(
         &rows_dim,
         Argument::from(ffn_eps),
         None,
+        None,
     )?;
     // Streamed routed decode calls `graph.share(&summed, &resident)` on
     // `output`, so `graph.store(&output, &out_port)` cannot alias it directly;
@@ -722,6 +724,7 @@ fn prepare_streamed_grouped_front_stage<'a>(
         &rows_dim,
         Argument::from(ffn_eps),
         Some(split_build.split()),
+        None,
     )?;
     let plan = crate::programs::graph::seal_plan_with_mode(graph, submission)
         .map_err(|e| GraphError::from(e.to_string()))?;
@@ -871,6 +874,7 @@ fn prepare_streamed_grouped_back_stage<'a>(
         &rows_dim,
         Argument::from(ffn_eps),
         Some(split_build.split()),
+        None,
     )?;
     GraphDraft::store(&mut graph, &output, &out_port)?;
     let plan = crate::programs::graph::seal_plan_with_mode(graph, submission)

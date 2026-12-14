@@ -269,11 +269,13 @@ pub fn describe_projector(
         merger: VisionMerger {
             norm: Some(merger_norm),
             reduction: CellReduction::Concatenate,
+            padding: Default::default(),
             standardize: None,
             projection_norm: None,
             stages,
             feed_forward: None,
             output_norm: None,
+            framing: None,
         },
     });
     description

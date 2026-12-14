@@ -867,8 +867,12 @@ impl BlockSublayers<'_> {
                         (FeedForwardTopology::Routed(topology), FeedForwardNumbers::Routed(numbers))
                     }
                     FeedForward::GeneralRouted(operator) => {
-                        let shape =
-                            GeneralRoutedShape::of(hidden, operator).map_err(|error| error.to_string())?;
+                        let shape = GeneralRoutedShape::of_with_media(
+                            hidden,
+                            operator,
+                            load.vision().is_some(),
+                        )
+                        .map_err(|error| error.to_string())?;
                         let post_norm = post_norm(sublayer.output, output_scales.feed_forward);
                         let (topology, numbers) =
                             general_split(load, scope, &shape, operator.input_basis, post_norm, bank)?;
@@ -1321,6 +1325,7 @@ impl<W: PlannedWeights + ?Sized> SublayerGraph<'_, W> {
         constants: &mut Vec<GraphConstant>,
         split: Option<Split<'_>>,
         operand: Option<routed_graph::OperandOut<'_, G::Forms>>,
+        media_mask: Option<&WorkflowTensor>,
     ) -> Result<FeedForwardOutput, GraphError> {
         let FeedForwardGraph { entries, bank } = feed_forward;
         let (planned, rows, scope) = (self.weights, &self.numbers.rows, self.scope(1));
@@ -1448,6 +1453,7 @@ impl<W: PlannedWeights + ?Sized> SublayerGraph<'_, W> {
                             rows,
                             epsilon,
                             split,
+                            media_mask,
                         )?;
                         let output = match (front, &topology.post_norm, entries.tail) {
                             (true, _, _) | (false, None, None) => output,
@@ -1546,6 +1552,7 @@ impl<W: PlannedWeights + ?Sized> SublayerGraph<'_, W> {
                                         rows,
                                         epsilon,
                                         split,
+                                        media_mask,
                                     )
                                 },
                             )?;
@@ -1595,6 +1602,7 @@ impl<W: PlannedWeights + ?Sized> SublayerGraph<'_, W> {
                             rows,
                             epsilon,
                             split,
+                            media_mask,
                         )?;
                         if front {
                             return Ok(FeedForwardOutput {
@@ -1759,6 +1767,7 @@ impl<W: PlannedWeights + ?Sized> SublayerGraph<'_, W> {
         residual: WorkflowTensor,
         weights: &mut Vec<(WeightPort, NativePort)>,
         constants: &mut Vec<GraphConstant>,
+        media_mask: Option<&WorkflowTensor>,
     ) -> Result<(WorkflowTensor, Option<NGramStepPorts>), GraphError> {
         let (topology, numbers, entries) = match (&self.topology.ngram, &self.numbers.ngram, entries) {
             (None, None, None) => return Ok((residual, None)),
@@ -1776,6 +1785,7 @@ impl<W: PlannedWeights + ?Sized> SublayerGraph<'_, W> {
             constants,
             &residual,
             block.bank.as_ref().map(|bank| &bank.controls),
+            media_mask,
         )?;
         let NGramPorts { bank, step, controls } = ports;
         block.join_ngram(bank, controls)?;

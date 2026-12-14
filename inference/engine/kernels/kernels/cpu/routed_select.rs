@@ -64,9 +64,23 @@ fn routed_select_select<L: Isa, E: Elements>(_l: L, cx: &Context<'_, E>, group: 
     select::scores(cx.arg_score(), scores);
     // SAFETY: each work item writes its own row of the routes and weights.
     let (routes, mut weights) = unsafe { (cx.arg_routes().row_mut([row, 0]), cx.arg_weights().row_mut([row, 0])) };
+    let use_media = cx.dim_mb() != 0 && cx.arg_media_mask().get([row]) != 0;
     let bias = cx.arg_bias();
+    let media_bias = cx.arg_media_bias();
     weights.compute(|weights| {
-        select::top_k(scores, |expert| bias.get([expert]), order, routes, weights);
+        select::top_k(
+            scores,
+            |expert| {
+                if use_media {
+                    media_bias.get([expert])
+                } else {
+                    bias.get([expert])
+                }
+            },
+            order,
+            routes,
+            weights,
+        );
         let denominator = weights.iter().sum::<f32>();
         let (normalization, epsilon, scale) =
             (cx.arg_normalization(), cx.arg_normalization_epsilon(), cx.arg_scale());

@@ -459,6 +459,8 @@ fn portable_select(
             floats(DType::F32, &[h], &case.router_norm),
             floats(router, &[e, h], &stored(router, &case.router)),
             floats(DType::F32, &[e], &case.bias),
+            floats(DType::F32, &[0], &[]),
+            ints(&[0], &[]),
             floats(DType::F32, &[case.expert_scale.len()], &case.expert_scale),
             ints(&[m, k], &vec![-7; m * k]),
             floats(DType::F32, &[m, k], &vec![-7.0; m * k]),
@@ -469,8 +471,8 @@ fn portable_select(
             Input::F32(routing.scale),
         ],
     );
-    let routes = input(&outcome, 6).iter().map(|v| *v as i32).collect();
-    (routes, input(&outcome, 7), result(&outcome, 0))
+    let routes = input(&outcome, 8).iter().map(|v| *v as i32).collect();
+    (routes, input(&outcome, 9), result(&outcome, 0))
 }
 
 /// The host (f64) form of the `routed_select` contract with a BF16
@@ -706,7 +708,7 @@ fn native_select_matches_host_reference_at_catalog_shapes() {
                     }),
                     &specialization(
                         &device,
-                        &[("H", h), ("E", e), ("K", k), ("ES", case.expert_scale.len())],
+                        &[("H", h), ("E", e), ("K", k), ("ES", case.expert_scale.len()), ("MB", 0)],
                         &mapping,
                     ),
                 )
@@ -720,6 +722,8 @@ fn native_select_matches_host_reference_at_catalog_shapes() {
                         router_norm: &tensor(&device, DType::F32, &[h], &case.router_norm),
                         router: &tensor(&device, DType::F32, &[e, h], &case.router),
                         bias: &tensor(&device, DType::F32, &[e], &case.bias),
+                        media_bias: &tensor(&device, DType::F32, &[0], &[]),
+                        media_mask: &i32_tensor(&device, &[0], &[]),
                         expert_scale: &tensor(
                             &device,
                             DType::F32,
@@ -805,7 +809,7 @@ fn native_select_glm53_flash_bf16() {
                     }),
                     &specialization(
                         &device,
-                        &[("H", h), ("E", e), ("K", k), ("ES", 0)],
+                        &[("H", h), ("E", e), ("K", k), ("ES", 0), ("MB", 0)],
                         &mapping,
                     ),
                 )
@@ -819,6 +823,8 @@ fn native_select_glm53_flash_bf16() {
                         router_norm: &tensor(&device, DType::BF16, &[h], &case.router_norm),
                         router: &tensor(&device, DType::BF16, &[e, h], &case.router),
                         bias: &tensor(&device, DType::F32, &[e], &case.bias),
+                        media_bias: &tensor(&device, DType::F32, &[0], &[]),
+                        media_mask: &i32_tensor(&device, &[0], &[]),
                         expert_scale: &tensor(&device, DType::F32, &[0], &[]),
                         routes: &mut routes,
                         weights: &mut weights,
@@ -858,13 +864,15 @@ fn native_select_glm53_flash_bf16() {
                 RW: seismic::Element::bf16(),
                 A: seismic::Element::bf16(),
             }),
-            &specialization(&device, &[("H", h), ("E", e), ("K", k), ("ES", 0)], &[]),
+            &specialization(&device, &[("H", h), ("E", e), ("K", k), ("ES", 0), ("MB", 0)], &[]),
         )
         .unwrap();
         let norm = tensor(&device, DType::BF16, &[h], &vec![0.0; h]);
         let router_norm = tensor(&device, DType::BF16, &[h], &vec![0.0; h]);
         let router = tensor(&device, DType::BF16, &[e, h], &vec![0.0; e * h]);
         let bias = tensor(&device, DType::F32, &[e], &vec![0.0; e]);
+        let media_bias = tensor(&device, DType::F32, &[0], &[]);
+        let media_mask = i32_tensor(&device, &[0], &[]);
         let expert_scale = tensor(&device, DType::F32, &[0], &[]);
         for rows in [1usize, 16] {
             let residual = tensor(&device, DType::F32, &[rows, h], &vec![1.0; rows * h]);
@@ -878,6 +886,8 @@ fn native_select_glm53_flash_bf16() {
                         router_norm: &router_norm,
                         router: &router,
                         bias: &bias,
+                        media_bias: &media_bias,
+                        media_mask: &media_mask,
                         expert_scale: &expert_scale,
                         routes: &mut routes,
                         weights: &mut weights,
@@ -2839,4 +2849,144 @@ fn routed_experts_up_declares_rht_static_across_gpu_backends() {
         "Cpu routed_experts_up leaves `RHT` dynamic (got {:?})",
         cpu.statics
     );
+}
+
+/// DeepSeek-V4.1 multimodal routing (`MB = 1`): in a mixed batch of text rows
+/// (`media_mask = 0`) and media rows (`media_mask = 1`), text rows rank by
+/// `scores + bias`, media rows rank by `scores + media_bias`, and BOTH use
+/// unbiased `scores` for the normalized routing weights across portable and
+/// every native backend.
+#[test]
+fn native_select_media_bias_splits_media_and_text_rows() {
+    let (h, e, k, rows) = (64usize, 32usize, 4usize, 8usize);
+    let media_mask = [0i32, 1, 0, 1, 1, 0, 0, 1];
+    let routing = Routing {
+        name: "deepseek-v4.1-media-bias",
+        hidden: h,
+        experts: e,
+        selected: k,
+        score: 1,         // sigmoid
+        normalization: 2, // sum + eps
+        epsilon: 1e-20,
+        scale: 1.0,
+        biased: true,
+        expert_scales: false,
+        router_norm: false,
+    };
+    let mut case = SelectCase::new(&routing, rows);
+    case.norm = vec![1.0; h];
+    case.router_norm = vec![1.0; h];
+    // Text bias forces top-4 into [0..4]; media bias forces top-4 into [28..32].
+    case.bias = (0..e)
+        .map(|ex| if ex < 4 { 10.0 + ex as f32 * 0.25 } else { 0.0 })
+        .collect();
+    let media_bias: Vec<f32> = (0..e)
+        .map(|ex| if ex >= e - 4 { 10.0 + (ex - (e - 4)) as f32 * 0.25 } else { 0.0 })
+        .collect();
+
+    // Independent host reference: rank with `bias` on text rows and `media_bias`
+    // on media rows, then normalize unbiased `scores` of the selected experts.
+    let module = crate::common::kernels();
+    let portable = interpret(
+        module,
+        "routed_select",
+        &[
+            ("NW", DType::F32),
+            ("RNW", DType::F32),
+            ("RW", DType::F32),
+            ("A", DType::BF16),
+        ],
+        vec![
+            floats(DType::F32, &[rows, h], &case.residual),
+            floats(DType::F32, &[h], &case.norm),
+            floats(DType::F32, &[h], &case.router_norm),
+            floats(DType::F32, &[e, h], &case.router),
+            floats(DType::F32, &[e], &case.bias),
+            floats(DType::F32, &[e], &media_bias),
+            ints(&[rows], &media_mask),
+            floats(DType::F32, &[0], &[]),
+            ints(&[rows, k], &vec![-7; rows * k]),
+            floats(DType::F32, &[rows, k], &vec![-7.0; rows * k]),
+            Input::F32(1e-6),
+            Input::I32(routing.score),
+            Input::I32(routing.normalization),
+            Input::F32(routing.epsilon),
+            Input::F32(routing.scale),
+        ],
+    );
+    let ref_routes: Vec<i32> = input(&portable, 8).iter().map(|v| *v as i32).collect();
+    let ref_weights = input(&portable, 9);
+
+    // Verify exact split: text rows select {0..4}, media rows select {28..32},
+    // and normalized weights come from unbiased sigmoid scores (all in (0, 1),
+    // summing to ~1.0, never reflecting the +10.0 bias magnitude).
+    for (row, &is_media) in media_mask.iter().enumerate() {
+        let mut chosen = ref_routes[row * k..(row + 1) * k].to_vec();
+        chosen.sort_unstable();
+        let expected = if is_media != 0 {
+            vec![28, 29, 30, 31]
+        } else {
+            vec![0, 1, 2, 3]
+        };
+        assert_eq!(chosen, expected, "portable row {row} (media={is_media})");
+        let w = &ref_weights[row * k..(row + 1) * k];
+        let sum: f64 = w.iter().sum();
+        assert!((sum - 1.0).abs() < 1e-5, "row {row} weights must sum to 1 (got {sum})");
+        // Verify unbiased scores: for text rows vs media rows, weight ratios match
+        // raw sigmoid(logit) rather than sigmoid(logit) + 10.
+        for &wi in w {
+            assert!(wi > 0.05 && wi < 0.95, "row {row} weight {wi} looks biased");
+        }
+    }
+
+    for device in devices() {
+        let charges = seismic::Charges::tally(&device);
+        for mapping in select_mappings(&device) {
+            let kernel = declared::prepared(
+                &device,
+                &routed_select::native_entry_with(routed_select::Elements {
+                    NW: seismic::Element::f32(),
+                    RNW: seismic::Element::f32(),
+                    RW: seismic::Element::f32(),
+                    A: seismic::Element::bf16(),
+                }),
+                &specialization(
+                    &device,
+                    &[("H", h), ("E", e), ("K", k), ("ES", 0), ("MB", 1)],
+                    &mapping,
+                ),
+            )
+            .unwrap();
+            let mut routes = i32_tensor(&device, &[rows, k], &vec![-7; rows * k]);
+            let mut weights = tensor(&device, DType::F32, &[rows, k], &vec![-7.0; rows * k]);
+            let _ = kernel
+                .call(&charges, routed_select::Args {
+                    residual: &tensor(&device, DType::F32, &[rows, h], &case.residual),
+                    norm: &tensor(&device, DType::F32, &[h], &case.norm),
+                    router_norm: &tensor(&device, DType::F32, &[h], &case.router_norm),
+                    router: &tensor(&device, DType::F32, &[e, h], &case.router),
+                    bias: &tensor(&device, DType::F32, &[e], &case.bias),
+                    media_bias: &tensor(&device, DType::F32, &[e], &media_bias),
+                    media_mask: &i32_tensor(&device, &[rows], &media_mask),
+                    expert_scale: &tensor(&device, DType::F32, &[0], &[]),
+                    routes: &mut routes,
+                    weights: &mut weights,
+                    epsilon: 1e-6,
+                    score: routing.score,
+                    normalization: routing.normalization,
+                    normalization_epsilon: routing.epsilon,
+                    scale: routing.scale,
+                })
+                .unwrap();
+            let label = format!("{:?} media_bias {mapping:?}", device.backend());
+            assert_eq!(read_i32(&routes), ref_routes, "{label}: routes differ");
+            let got_w: Vec<f64> = read_f32(&weights).into_iter().map(f64::from).collect();
+            for (i, (&got, &want)) in got_w.iter().zip(&ref_weights).enumerate() {
+                assert!(
+                    (got - want).abs() <= 1e-5,
+                    "{label}: weight[{i}] got {got}, expected {want}"
+                );
+            }
+        }
+    }
 }

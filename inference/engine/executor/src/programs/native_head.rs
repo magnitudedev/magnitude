@@ -1996,6 +1996,7 @@ fn head_feed_forward<'a, G: GraphDraft + 'a>(
                 rows,
                 epsilon,
                 None,
+                None,
             )?;
             if let Some(inputs) = step {
                 step_inputs.push(inputs);

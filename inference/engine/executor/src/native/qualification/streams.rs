@@ -268,10 +268,12 @@ impl<'a> QualificationView<'a> {
             .into_iter()
             .collect::<Vec<_>>();
         let map = hash.token_map.as_deref().unwrap_or(&[]);
+        let media_mask = zeros(Element::i32(), &[binding.rule.media_blocking])?;
         let rows = kernels
             .rows
             .call(charges, ngram_rows::Args {
                 tokens: &tokens,
+                media_mask: &media_mask,
                 multipliers: &u64_tensor(charges, &hash.multipliers, "ngram_rows", label)?,
                 sizes: &u64_tensor(charges, &hash.sizes, "ngram_rows", label)?,
                 offsets: &u64_tensor(charges, &hash.offsets, "ngram_rows", label)?,
@@ -381,6 +383,7 @@ impl<'a> QualificationView<'a> {
                 key_norm: &norm,
                 query_norm: &zeros(binding.norm, &[s * (1 - product), h])?,
                 form: &zeros(Element::i32(), &[0, product])?,
+                media_mask: &media_mask,
                 epsilon: EPSILON,
             })
             .map_err(|error| qualification_dynamic("ngram_gate", label, error))?

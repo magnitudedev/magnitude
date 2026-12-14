@@ -491,6 +491,12 @@ impl ImageRef {
     pub fn patches(&self) -> usize {
         self.allocation.patches
     }
+    pub fn grid(&self) -> Option<[usize; 3]> {
+        self.allocation
+            .prepared
+            .as_ref()
+            .map(PreparedVisionInput::grid)
+    }
     pub fn prepared_input(&self) -> Result<PreparedVisionInput, ResourceError> {
         self.allocation
             .prepared

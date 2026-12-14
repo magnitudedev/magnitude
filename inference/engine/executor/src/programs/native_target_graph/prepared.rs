@@ -891,6 +891,7 @@ fn token_map_digest<'a>(
 
 fn block_geometry_shape<'a>(
     paired: &PairedBlock<'a>,
+    vision: bool,
     site: Option<operators::attention::DecoderSite<'_>>,
     token_map_cache: &mut Option<(&'a [u32], [u8; 32])>,
 ) -> Result<BlockGeometryShape, String> {
@@ -1024,12 +1025,13 @@ fn block_geometry_shape<'a>(
                     normalization: operator.router.normalization,
                 },
                 FeedForward::GeneralRouted(routed) => FeedForwardShapeKey::GeneralRouted {
-                    shape: GeneralRoutedShape::of(0, routed).map_err(|error| error.to_string())?,
+                    shape: GeneralRoutedShape::of_with_media(0, routed, vision)
+                        .map_err(|error| error.to_string())?,
                     input_basis: routed.input_basis,
                 },
                 FeedForward::Parallel(branches) => FeedForwardShapeKey::Parallel {
                     dense: dense_shape_key(branches.dense),
-                    routed: GeneralRoutedShape::of(0, branches.routed)
+                    routed: GeneralRoutedShape::of_with_media(0, branches.routed, vision)
                         .map_err(|error| error.to_string())?,
                     input_basis: branches.routed.input_basis,
                 },
@@ -1161,6 +1163,7 @@ pub(super) fn block_graph_shapes(
         let state = BlockStateShape { bank: bank_state, history };
         let geometry_shape = block_geometry_shape(
             &paired,
+            load.vision().is_some(),
             Some(operators::attention::DecoderSite {
                 decoder: geometry,
                 index: SublayerIndex {
@@ -1507,6 +1510,7 @@ impl PreparedTargetGraphs {
                     units: Vec::new(),
                     // Unused on BlockAttnRes (`region_bytes: 0`): `BarStepScratch` owns control uploads.
                     max_segments: 1,
+                    media_mask: false,
                     region_bytes: 0,
                 },
                 windows: 0,
@@ -2597,6 +2601,7 @@ impl PreparedTargetGraphs {
                 picked: Vec::new(),
                 units: Vec::new(),
                 max_segments: 1,
+                media_mask: false,
                 region_bytes: 0,
             },
             windows: 0,

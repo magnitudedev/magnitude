@@ -1451,6 +1451,7 @@ fn checked_vision_family_bounds_exact_patch_classes() {
         merger: VisionMerger {
             norm: Some(layer_norm("post", 128)),
             reduction: CellReduction::Concatenate,
+            padding: Default::default(),
             standardize: None,
             projection_norm: None,
             stages: vec![
@@ -1467,6 +1468,7 @@ fn checked_vision_family_bounds_exact_patch_classes() {
             ],
             feed_forward: None,
             output_norm: None,
+            framing: None,
         },
     };
     // A C-RADIO-shaped tower: three register rows ahead of the patches
@@ -1491,6 +1493,7 @@ fn checked_vision_family_bounds_exact_patch_classes() {
     radio.merger = VisionMerger {
         norm: None,
         reduction: CellReduction::Concatenate,
+        padding: Default::default(),
         standardize: None,
         projection_norm: Some(VisionNorm::Rms {
             weight: Some(stored("mm.norm.weight", &[512])),
@@ -1516,6 +1519,7 @@ fn checked_vision_family_bounds_exact_patch_classes() {
         ],
         feed_forward: None,
         output_norm: None,
+        framing: None,
     };
     radio.validate().unwrap();
     for description in [description, radio] {
