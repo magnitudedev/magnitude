@@ -32,6 +32,11 @@ Assessment and downloads run in the background. Use status commands to check pro
 | Command | Purpose |
 | --- | --- |
 | `hardware` | Inspect detected hardware and memory. |
+| `devices list` | List detected GPUs, their memory, and which ones Magnitude uses. |
+| `devices set <selection...>` | Use specific GPUs by their numbers from `devices list`, or `auto` to let Magnitude choose. |
+| `memory show` | Show RAM and VRAM limits alongside physical capacity. |
+| `memory set` | Cap or reserve RAM/VRAM (`--ram-max`, `--ram-reserve`, `--vram-max`, `--vram-reserve`) with a size like `44G` or `auto`. Add `--device` to target one GPU. |
+| `memory reset` | Return every RAM and VRAM limit to automatic. |
 | `models list` | List the models on this computer with their quant, size, speed, context, source and status, and assessment progress. `--all` adds models that can't run and hidden ones. |
 | `models recommend` | Show the models recommended for this computer, each at the quant chosen for it with its ladder of quants; a limit of 10 by default. |
 | `models search <query>` | Search Hugging Face, with each result's base model and how its recommended quant runs here. |
@@ -41,12 +46,13 @@ Assessment and downloads run in the background. Use status commands to check pro
 | `models load <model-id>` | Load a downloaded model into memory. |
 | `models stop [model-id]` | Stop a model, or the active one, without deleting it. |
 | `models rm <model-id>` | Remove a model Magnitude downloaded; a model found in another app's folder is hidden instead. |
+| `models context <model-id> [context]` | Show the context sizes a model can serve on this computer, or set one: `auto` or a size such as `48k`. |
 | `models drafter <model-id> <drafter>` | Add, change or turn off the drafter of a model that isn't recommended: `auto`, `none`, or a drafter reference. |
 | `models hide <model-id>` / `models unhide <model-id>` | Hide a model found in another app's folder, or show it again; its files are untouched. |
 | `models folders list` | List where Magnitude looks for GGUF files. `add <path>` and `remove <path>` manage your folders; `enable` and `disable` turn an automatic location (`huggingface-cache`, `lm-studio`, `llama-cpp`, `ollama`) on or off. |
 | `models families` | List the model families Magnitude runs. |
 
-Prefix each command with `magnitude`. Use `--country US` with `models recommend` to recommend only models from developers in one country, and `--limit` to show fewer. `models search` takes `--limit` and `--more` for the next page. `models pull` takes `--drafter` to choose a drafter and `--force` to download a quant that needs more memory than this computer has. Every hardware and model command takes `--json` for machine-readable output.
+Prefix each command with `magnitude`. Use `--country US` with `models recommend` to recommend only models from developers in one country, and `--limit` to show fewer. `models search` takes `--limit` and `--more` for the next page. `models pull` takes `--drafter` to choose a drafter, `--context` to choose a context size, and `--force` to download a quant that needs more memory than this computer has. Every hardware, device, memory, and model command takes `--json` for machine-readable output.
 
 ## Hugging Face
 

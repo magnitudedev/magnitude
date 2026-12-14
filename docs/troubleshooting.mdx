@@ -11,7 +11,7 @@ Desktop versions 0.3.21 and 0.3.22 fail to download updates in-app with "Could n
 
 ## The service won't start
 
-Read the error on **Status** and use **Retry service** when offered. If it reports an occupied port, close the application using that port before retrying. For a headless server, read the error printed by `magnitude serve`.
+Read the error on **Status** and use **Retry service** when offered. If port `10100` is occupied or reserved (for example by Windows Hyper-V/WinNAT), close the conflicting app or choose another port with `MAGNITUDE_PORT` or `network.port` in `config.json`. For a headless server, read the error printed by `magnitude serve`.
 
 For terminal diagnostics:
 
